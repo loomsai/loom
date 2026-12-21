@@ -32,6 +32,9 @@ SHIPPED = (
     "integrations/code-hook",
 )
 EXTRACTOR = "extractor/loom_extractor"
+# The transcriber's bundled clip, which the server wheel, without the transcriber's
+# runtimes, never reads.
+EXTRACTOR_SKIPPED = frozenset({"fixtures"})
 # The pages help.search reads: Markdown under docs/, outside these directories and
 # hidden ones (server/help/app/docs.py `_SKIPPED_DIRS`).
 DOCS_SKIPPED = frozenset({"development", "dist", "node_modules"})
@@ -70,7 +73,7 @@ class ShippedFiles(BuildHookInterface):
         # `loom lite` runs it as `python -m loom_extractor`.
         extractor = root / "extractor"
         if (extractor / "loom_extractor").is_dir():
-            found[EXTRACTOR] = files(extractor / "loom_extractor")
+            found[EXTRACTOR] = files(extractor / "loom_extractor", skipped=EXTRACTOR_SKIPPED)
             for file in found[EXTRACTOR]:
                 include[str(file)] = file.relative_to(extractor).as_posix()
         missing = [rel for rel in (*SHIPPED, "docs", EXTRACTOR) if rel not in found]

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { ApiError, type Identity } from "../../api";
-import { curatorOpinionsRequest, type CuratorOpinionsRequest } from "../../api/curator";
+import { curatorOpinionsRequest, type CuratorOpinionsRequest, type CuratorStatus } from "../../api/curator";
 import { CHANGED_BY } from "../../components/CuratorSetup";
 import { toast } from "../../components/Toast";
 import { Modal, ModalFooter, type ModalProps } from "../../components/ui/Modal";
@@ -25,19 +25,36 @@ interface Refusal {
   retry: boolean;
 }
 
+/** Why opinions cannot be asked for while the prerequisite `gate` does not hold. Its
+ *  `title` is what holds once it is met, so it is said as what opinions need. */
+function unmetLine(gate: string, title: string, changedBy: string): string {
+  const who = CHANGED_BY[changedBy] ?? changedBy;
+  // The gate's title says the mode is on, which it is in a mode other than assist.
+  if (gate === "mode") return `Opinions are asked for in assist mode. ${who} can change the namespace's curator mode.`;
+  return `Opinions need this first: ${title}. ${who} can change this.`;
+}
+
+/** Why the model cannot be asked for opinions now, from a `curator.status` answer: the
+ *  first prerequisite of a pass or of its opinions that does not hold, in the server's
+ *  order, with the mode met by assist alone, as `first_unmet`
+ *  (server/memory/app/curator_gates.py) refuses a request; null when each holds or no
+ *  answer was read. A prerequisite the answer could not read (`degraded`) is passed over:
+ *  the dialog's plan says whether it holds. */
+export function opinionsGate(status: Pick<CuratorStatus, "setup" | "mode" | "degraded"> | null): string | null {
+  const unmet = status?.setup?.find(
+    (s) =>
+      (s.needed_for === "pass" || s.needed_for === "opinions") &&
+      !status.degraded?.includes(`curator.status: prerequisite_unread (${s.code})`) &&
+      !(s.code === "mode" ? status.mode === "assist" : s.met),
+  );
+  return unmet ? unmetLine(unmet.code, unmet.title, unmet.changed_by) : null;
+}
+
 function refusalOf(err: unknown): Refusal {
   if (err instanceof ApiError && err.status === 409) {
     const { gate, title, changed_by, request_id, state } = err.detail;
     if (typeof gate === "string" && typeof title === "string") {
-      const who = CHANGED_BY[String(changed_by)] ?? String(changed_by);
-      // The gate's title says the mode is on, which it is in a mode other than assist.
-      if (gate === "mode") {
-        return {
-          text: `Opinions are asked for in assist mode. ${who} can change the namespace's curator mode.`,
-          retry: false,
-        };
-      }
-      return { text: `Not met yet: ${title}. ${who} can change this.`, retry: false };
+      return { text: unmetLine(gate, title, String(changed_by)), retry: false };
     }
     if (typeof request_id === "string" && request_id) {
       const open = state === "running" ? "running" : "queued";

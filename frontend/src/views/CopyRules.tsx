@@ -3,7 +3,7 @@
 // adds, revises, enables, pauses, schedules and deletes it here, and an admin of the
 // namespace deletes any rule. A writer previews a rule, its owner runs it from the preview,
 // and Past runs lists the records previews and runs left. Every viewer reads each rule's
-// schedule, what its last unattended run did and when the next is due. Every name, owner,
+// schedule, what its last run did and when the next is due. Every name, owner,
 // revision, count and time shown is the server's.
 import { useEffect, useId, useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
@@ -30,6 +30,7 @@ import {
   SCHEDULE_HINT,
   SCHEDULE_NEEDS_ENABLED,
   SCHEDULE_ON,
+  SOURCE_UNNAMED,
   UNREADABLE,
   WITHHELD,
   lastRunCounts,
@@ -56,9 +57,10 @@ import { useOpReason } from "../lib/useOpReason";
 
 const TAB = "Copy rules";
 
-/** What a copy rule is and is not: under the tabs, or in the empty state. */
-const DESCRIPTION =
-  "A copy rule proposes memories from another namespace to this one's reviewers. It approves nothing and gives nobody access to the source. To limit what agents may write here, use a guardrail policy.";
+/** What a copy rule is and is not, beside Copy live to namespace… which writes at once:
+ *  under the tabs, or in the empty state. */
+const description = (namespace: string) =>
+  `A copy rule proposes each new memory it selects in another namespace to ${namespace} for review: nothing lands until a reviewer approves it, and nobody gets access to the source. To write one memory's live copy here now, use Copy live to namespace… on the memory. To limit what agents may write here, use a guardrail policy.`;
 
 const HEADERS = [
   { label: "Rule" },
@@ -275,13 +277,19 @@ function RuleList() {
         <p className="m-0 text-sm text-text-muted">{COPY_RULES_ABSENT}</p>
       ) : empty ? (
         <>
-          <ListState kind="empty" icon="copy" title="No copy rules" description={DESCRIPTION} actions={add} />
+          <ListState
+            kind="empty"
+            icon="copy"
+            title="No copy rules"
+            description={description(identity.namespace)}
+            actions={add}
+          />
           {/* A deleted rule's records outlive it. */}
           <PastRuns />
         </>
       ) : (
         <>
-          <p className="mb-4 max-w-2xl text-sm text-text-muted">{DESCRIPTION}</p>
+          <p className="mb-4 max-w-2xl text-sm text-text-muted">{description(identity.namespace)}</p>
           {read?.error != null ? (
             <ListState
               kind="error"
@@ -310,8 +318,15 @@ function RuleList() {
                   const words = ruleWords(rule);
                   // Its owner changes a rule; an admin of the namespace may also delete it.
                   const owns = subject !== "" && subject === rule.owner;
+                  // A save sends the source back, so a rule whose source is withheld is not
+                  // saved from here.
                   const changeReason =
-                    saveReason ?? (owns ? null : `Only its owner, ${rule.owner}, changes this rule.`);
+                    saveReason ??
+                    (!owns
+                      ? `Only its owner, ${rule.owner}, changes this rule.`
+                      : rule.from_namespace === ""
+                        ? SOURCE_UNNAMED
+                        : null);
                   const removeReason =
                     deleteReason ??
                     (owns || role === "admin"
@@ -322,7 +337,12 @@ function RuleList() {
                     items: [
                       { label: <span className="break-all font-mono">{rule.rule_id}</span>, overflowMode: "wrap" },
                       {
-                        label: <span className="break-all font-mono">{rule.from_namespace}</span>,
+                        label:
+                          rule.from_namespace === "" ? (
+                            <span className="text-text-muted">{WITHHELD}</span>
+                          ) : (
+                            <span className="break-all font-mono">{rule.from_namespace}</span>
+                          ),
                         overflowMode: "wrap",
                       },
                       {
@@ -407,7 +427,7 @@ function RuleList() {
 }
 
 /** A rule's Schedule cell: the owner's switch, or the schedule in words for anyone else,
- *  then what the last unattended run did and when the next is due. */
+ *  then what the last run did and when the next is due. */
 function ScheduleCell({
   rule,
   runsOn,
@@ -457,7 +477,7 @@ function ScheduleCell({
   );
 }
 
-/** What a rule's last unattended run did, in lines every viewer reads, and when the next
+/** What a rule's last run did, in lines every viewer reads, and when the next
  *  is due while its schedule is live on a deployment that makes the runs. */
 function ScheduleState({ rule, runsOn }: { rule: CopyRule; runsOn: boolean }) {
   const run = rule.last_run ?? null;
@@ -478,7 +498,8 @@ function ScheduleState({ rule, runsOn }: { rule: CopyRule; runsOn: boolean }) {
   return (
     <>
       <p className={STATE_LINE}>
-        Last run <ListTime time={run.finished_at} quiet />
+        {/* A run by hand says so: the next scheduled run can still stop, at a restricted source. */}
+        Last run{run.trigger === "manual" && " by hand"} <ListTime time={run.finished_at} quiet />
         {counted && `: ${lastRunCounts(run)}`}
       </p>
       {counted && <p className={STATE_LINE}>{undecidedWords(run)}</p>}

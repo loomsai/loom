@@ -6,7 +6,7 @@ import { CONFIRM_MAX, CONFIRM_NOTE_MAX, confirmSections } from "../../api/living
 import { inTurn } from "../../lib/inTurn";
 import { docsText } from "../../lib/docsText";
 import { errorLine } from "../../lib/errorWords";
-import { notApplied } from "../../lib/notApplied";
+import { requireApplied } from "../../lib/notApplied";
 import { toast } from "../Toast";
 import { Alert, Unavailable } from "../ui";
 import { BusyButton } from "../ui/BusyButton";
@@ -40,16 +40,16 @@ function byDocument(items: readonly GroupItem[]): GroupItem[][] {
   return [...docs.values()];
 }
 
-/** Why one call did not close its sections' marks, or "" when it did. */
-async function confirmCall(calls: GroupItem[], note: string): Promise<string> {
+/** Why one call did not close its sections' marks, or "" when it did. `action` is the
+ *  dialog's words, which name the confirm a server a release behind did not apply. */
+async function confirmCall(calls: GroupItem[], note: string, action: string): Promise<string> {
   const { org, namespace, sourceUri } = calls[0];
   try {
     const answer = await confirmSections({ org, namespace }, sourceUri, {
       confirm: calls.map((it) => ({ section: it.mark.section, seen_commit: it.mark.latest_commit ?? "" })),
       note,
     });
-    const ignored = notApplied(answer, ["confirm"]);
-    if (ignored.length) return docsText("ui.not_supported_write", { field: ignored[0] });
+    requireApplied("knowledge.update_metadata", answer, ["confirm"], { labels: { confirm: action } });
     if (answer.confirm_results?.some((r) => r.result === "conflict")) return answer.note || sourceUri;
     return "";
   } catch (e) {
@@ -60,9 +60,9 @@ async function confirmCall(calls: GroupItem[], note: string): Promise<string> {
 /** Why one document's confirm did not close its marks, or "" when it did: its sections at
  *  most `CONFIRM_MAX` to a call, one call after another, each entry with the commit of its
  *  own mark. */
-async function confirmDocument(doc: GroupItem[], note: string): Promise<string> {
+async function confirmDocument(doc: GroupItem[], note: string, action: string): Promise<string> {
   for (let i = 0; i < doc.length; i += CONFIRM_MAX) {
-    const failed = await confirmCall(doc.slice(i, i + CONFIRM_MAX), note);
+    const failed = await confirmCall(doc.slice(i, i + CONFIRM_MAX), note, action);
     if (failed) return failed;
   }
   return "";
@@ -115,7 +115,9 @@ export function GroupConfirmDialog({
     setBusy(true);
     setError("");
     const docs = byDocument(writable);
-    const failures = (await inTurn(docs, DOCUMENTS_AT_ONCE, (d) => confirmDocument(d, note.trim()))).filter(Boolean);
+    const failures = (await inTurn(docs, DOCUMENTS_AT_ONCE, (d) => confirmDocument(d, note.trim(), title))).filter(
+      Boolean,
+    );
     setBusy(false);
     const done = docs.length - failures.length;
     if (done) toast(docsText("ui.still_accurate.done_many", { n: String(done) }), "ok");

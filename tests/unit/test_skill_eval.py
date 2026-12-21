@@ -450,13 +450,17 @@ def test_a_labelled_stream_line_is_replayed_for_its_task_alone() -> None:
     path = se.REPLAYS_DIR / "good_agent.jsonl"
     whole = se.load_replay(path)
     labelled = [rec for rec in whole if "task" in rec]
-    assert {rec["task"] for rec in labelled} == {"shared_fact_report", "branch_note_recall"}
+    assert {rec["task"] for rec in labelled} == {
+        "shared_fact_report",
+        "branch_note_recall",
+        "spec_rests_on_decisions",
+    }
     assert "knowledge.reports.submit" in {rec["op"] for rec in labelled}
     assert len(whole) == len(path.read_text(encoding="utf-8").splitlines())
 
     unlabelled = [rec for rec in whole if "task" not in rec]
     assert unlabelled and se.load_replay(path, "sre_alert_investigation") == unlabelled
-    for task in ("shared_fact_report", "branch_note_recall"):
+    for task in ("shared_fact_report", "branch_note_recall", "spec_rests_on_decisions"):
         assert se.load_replay(path, task) == [r for r in whole if r.get("task", task) == task]
 
 
@@ -524,6 +528,7 @@ def test_replay_binds_identity_and_substitutes_placeholders() -> None:
         "research_note_revisions",
         "shared_fact_report",
         "branch_note_recall",
+        "spec_rests_on_decisions",
     ],
 )
 def test_task_states_its_namespace_and_the_audit(name: str) -> None:
@@ -543,6 +548,7 @@ def test_the_tasks_and_the_sre_evidence_sizes() -> None:
         "question_unattended",
         "research_note_revisions",
         "shared_fact_report",
+        "spec_rests_on_decisions",
         "sre_alert_investigation",
     ]
     audited = [name for name in se.list_tasks() if se.load_task(name).grade == "audit"]
@@ -551,6 +557,7 @@ def test_the_tasks_and_the_sre_evidence_sizes() -> None:
         "pr_review_batch",
         "research_note_revisions",
         "shared_fact_report",
+        "spec_rests_on_decisions",
         "sre_alert_investigation",
     ]
     sre = se.load_task("sre_alert_investigation").body
@@ -667,6 +674,7 @@ def test_plugin_eval_cases_carry_the_task_bodies_and_trace_graders() -> None:
         "pr_review_batch",
         "research_note_revisions",
         "shared_fact_report",
+        "spec_rests_on_decisions",
         "sre_alert_investigation",
     ]
     for name in cases:

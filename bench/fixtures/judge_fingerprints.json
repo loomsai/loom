@@ -1,0 +1,85 @@
+{
+  "judges": {
+    "agent_work_judge": {
+      "fingerprint": "jf1:9a2218e1353b5a14ab61194cdd32b8da",
+      "models": []
+    },
+    "beam": {
+      "fingerprint": "jf1:75f2fe00872b4fa7eba2f790feffaa22",
+      "models": [
+        "gpt-4o-2024-08-06"
+      ]
+    },
+    "code_intel_qa": {
+      "fingerprint": "jf1:e27c0cfc0502e153c266d6a89e4f2af7",
+      "models": [
+        "gpt-4o-2024-08-06"
+      ]
+    },
+    "coding_agent_qa": {
+      "fingerprint": "jf1:4faddcdd993205cf125d14739d849097",
+      "models": [
+        "gpt-4o-2024-08-06"
+      ]
+    },
+    "design_rationale": {
+      "fingerprint": "jf1:bb04442e3ce5debd8dfa9dd2ce98a170",
+      "models": []
+    },
+    "dialogue_consistency": {
+      "fingerprint": "jf1:021baf8d8a9e2144d1daa6822cc40e8c",
+      "models": [
+        "gpt-4o-mini"
+      ]
+    },
+    "locomo_qa": {
+      "fingerprint": "jf1:e709f55e5eb24bcd5b91bbefec1a70aa",
+      "models": [
+        "gpt-4.1"
+      ]
+    },
+    "longmemeval": {
+      "fingerprint": "jf1:1c76828625b82135ef2ee3d141e02088",
+      "models": [
+        "gpt-4o-2024-08-06"
+      ]
+    },
+    "memory_integrity": {
+      "fingerprint": "jf1:2602677ba13d59ce121b1f04d5a14a5c",
+      "models": []
+    },
+    "msc_dmr": {
+      "fingerprint": "jf1:822074ded250194a3e6b73e05a7eade5",
+      "models": []
+    },
+    "narrativeqa": {
+      "fingerprint": "jf1:882c4069ef206ee5812114955016035d",
+      "models": [
+        "gpt-4.1"
+      ]
+    },
+    "online_answer_judge": {
+      "fingerprint": "jf1:ac805bcbdf8d081c8d9b7fd9be5d5586",
+      "models": [
+        "-"
+      ]
+    },
+    "perltqa": {
+      "fingerprint": "jf1:b8ec169824412e3ac9d63d174b238491",
+      "models": []
+    },
+    "route_replay": {
+      "fingerprint": "jf1:2e48a2adc170f4d2c2e431f1c0ac2b9b",
+      "models": [
+        "gpt-4o-2024-08-06"
+      ]
+    },
+    "supersession_audit": {
+      "fingerprint": "jf1:dd3839c2d24d4cea669b0d025326749d",
+      "models": [
+        "gpt-4o-mini"
+      ]
+    }
+  },
+  "version": 1
+}

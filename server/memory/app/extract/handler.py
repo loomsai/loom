@@ -12,6 +12,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
+from server.core import pg_lease
 from server.core.background import create_deferred_task
 from server.core.ch import get_client
 from server.core.datetimes import parse_iso_dt
@@ -104,7 +105,9 @@ async def _enqueue_deferred(
     Nothing is validated here beyond the input model — the replay runs the
     full inline path, so a batch the extractor rejects is reported on the
     queue row (`failed` + `last_error`) rather than here. Fail-closed: a
-    queue insert that fails is a 503, never a silent 200.
+    queue insert that fails is a 503, never a silent 200. A request the queue
+    refuses (its content refused, or a name the store cannot hold) is answered
+    as that refusal: sent again, it is refused again.
     """
     from server.identity.app.request_scope import request_scope
     from server.memory.app import extraction_queue
@@ -115,6 +118,8 @@ async def _enqueue_deferred(
     try:
         with traced("extract.defer_enqueue", messages=len(input.messages)):
             queue_id = await extraction_queue.enqueue(input, scope=scope, rule_agent=rule_agent)
+    except ValidationError:
+        raise
     except Exception as e:
         log.warning("memory_extraction_queue enqueue failed: %s", e)
         raise HTTPException(
@@ -360,6 +365,9 @@ async def _set_record_from_messages(
                 _degradations.partial(
                     "records", "projection_skipped", "read scope below the namespace"
                 )
+        except pg_lease.PublicationPending:
+            # Under Postgres the record is committed and the publish loop sends it: written.
+            pass
         except Exception as e:  # noqa: BLE001 — a projection; the write stands
             log.warning("memory_records inline projection failed (non-fatal): %s", e)
             await record_input_projection_failure(

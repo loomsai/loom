@@ -7,6 +7,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -158,3 +159,106 @@ async def test_resting_pages_reads_live_rests_on_edges_to_any_key(tmp_path: Path
     assert pages == [("docs", "a.md"), ("docs", "b.md"), ("team", "c.md")]
     assert await document_links.resting_pages("o", "n", [_D, _E], limit=2, ch=ch) == pages[:2]
     assert await document_links.resting_pages("o", "n", [], limit=10, ch=ch) == []
+
+
+async def test_focus_resting_adds_the_pages_mark_rows_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a purge's focus leaves out a page whose edge to the purged decision was
+    purged while a closed episode still names it, or is not a `settle` item."""
+    import json
+
+    from server.knowledge.app import anchor_reconcile
+    from server.knowledge.store import document_links, document_marks
+
+    s, t = ("team-arch", "s.md"), ("team-arch", "t.md")
+    asked: dict[str, Any] = {}
+
+    async def resting_pages(org, namespace, keys, *, limit, ch=None):
+        return [s]
+
+    async def pages_naming(org, needles, *, limit, ch=None):
+        asked["needles"] = list(needles)
+        return [s, t]
+
+    async def focus(org, **kw):
+        asked["focus"] = kw
+
+    monkeypatch.setattr(document_links, "resting_pages", resting_pages)
+    monkeypatch.setattr(document_marks, "pages_naming", pages_naming)
+    monkeypatch.setattr(anchor_reconcile, "focus", focus)
+    assert await rd.focus_resting("acme", "code-shop", [_D, _E]) == 2
+    assert asked["needles"] == [json.dumps(f"code-shop/{k}") for k in (_D, _E)]
+    assert asked["focus"] == {"documents": [s, t], "live_only": True, "settle": True}
+
+
+def _residue_row(page: tuple[str, str], address: str) -> Any:
+    from server.knowledge.domain import marks
+    from server.knowledge.store.document_marks import MarkParts
+
+    part = marks._new_part(
+        marks.PartChange(
+            key=address,
+            kind="decision",
+            channel="frontmatter",
+            declared="",
+            state="revised",
+            change_kind="revised",
+            commit="",
+            author="",
+            place=None,
+            was=None,
+        ),
+        datetime(2026, 12, 1),
+    )
+    return MarkParts(page[0], page[1], marks.encode_parts([part]))
+
+
+async def test_erased_residue_counts_rows_naming_an_address_with_no_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a row naming a decision that holds a row again, or a lagging one, counts
+    as residue, or when the states are read more than once per namespace."""
+    from server.knowledge.store import document_marks
+    from server.memory.app import decision_targets
+
+    a, b, c = "decision:000000000000000a", "decision:000000000000000b", "decision:000000000000000c"
+    pages = [("team-arch", "s.md"), ("team-arch", "t.md"), ("team-arch", "u.md")]
+    rows = [_residue_row(p, f"code-shop/{k}") for p, k in zip(pages, (a, b, c), strict=True)]
+    reads: list[tuple[str, list[str]]] = []
+
+    async def rows_naming(org, needles, *, outside, ch=None):
+        assert needles == ['"code-shop/decision:'] and list(outside) == ["code-shop"]
+        return rows
+
+    async def key_states(org, ns, keys, **kw):
+        reads.append((ns, sorted(keys)))
+        return {
+            a: SimpleNamespace(exists=False),
+            b: SimpleNamespace(exists=True),
+            c: SimpleNamespace(exists=True),  # lagging: a head ClickHouse lacks yet
+        }
+
+    monkeypatch.setattr(document_marks, "decision_rows_naming", rows_naming)
+    monkeypatch.setattr(decision_targets, "key_states", key_states)
+    got = await rd.erased_residue("acme", ["code-shop"])
+    assert got.rows == 1 and got.pages == (pages[0],)
+    assert got.addresses == {f"code-shop/{a}"}
+    assert reads == [("code-shop", [a, b, c])]
+
+
+async def test_erased_residue_reads_nothing_more_when_no_row_names_the_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.knowledge.store import document_marks
+    from server.memory.app import decision_targets
+
+    async def rows_naming(org, needles, *, outside, ch=None):
+        return []
+
+    async def key_states(*a, **kw):
+        raise AssertionError("no state read")
+
+    monkeypatch.setattr(document_marks, "decision_rows_naming", rows_naming)
+    monkeypatch.setattr(decision_targets, "key_states", key_states)
+    assert (await rd.erased_residue("acme", ["code-shop"])).rows == 0

@@ -1,8 +1,10 @@
-"""A search's one read-your-writes decision under the Postgres authority: the barrier's
-single statement reads, from one snapshot, the deliveries still owed and, on a replicated
+"""A read's one read-your-writes decision under the Postgres authority: the barrier's single
+statement reads, from one snapshot, the deliveries still owed and, on a replicated
 ClickHouse, the unconfirmed markers of each namespace the barrier captures, and the read
-goes sequentially when either says so (`pg_validation.admit`, `pg_memory.barrier`). No
-statement reads a write stamp."""
+goes sequentially when either says so (`pg_validation.admit`, `pg_memory.barrier`). A search
+reads its namespaces' gap and their markers instead (tests/unit/test_search_overlay.py) and
+waits only for a namespace past the gap's cap and for the markers self-managed replicas
+confirm."""
 
 from __future__ import annotations
 
@@ -14,7 +16,7 @@ from typing import Any
 
 import pytest
 
-from server.core import pg, unconfirmed, write_stamps
+from server.core import pg, unconfirmed
 from server.core.ch import query_settings, sequential_reads_active
 from server.memory.api.models_crud import MemoryListInput
 from server.memory.api.models_lifecycle import MemoryDefinitionsDisputesInput
@@ -128,16 +130,16 @@ async def test_with_nothing_owed_and_no_marker_the_read_stays_plain(
 
 
 @pytest.mark.asyncio
-async def test_the_barrier_statement_names_no_write_stamp(
+async def test_the_barrier_statement_takes_no_window(
     fake: _PG, waits: list[tuple[str, int]]
 ) -> None:
-    """Neither a barrier that finds nothing owed nor one that waits names the stamp table
-    or passes a window: org, targets and namespaces are its only arguments."""
+    """Neither a barrier that finds nothing owed nor one that waits passes a window: org,
+    targets and namespaces are its only arguments."""
     assert await pg_validation.admit("o", ["n"]) is False
     fake.rows = [_behind("n", 3)]
     assert await pg_validation.admit("o", ["n"]) is True
     assert waits == [("n", 3)]
-    assert all(write_stamps.TABLE not in sql and len(args) == 3 for sql, args in fake.calls)
+    assert all(len(args) == 3 for _, args in fake.calls)
 
 
 class _Stopped(Exception):
@@ -180,7 +182,7 @@ async def test_each_caller_waits_through_the_owed_deliveries_barrier(
     fake: _PG, monkeypatch: pytest.MonkeyPatch, caller: Callable[[], Awaitable[Any]]
 ) -> None:
     """These callers read sequentially whatever the barrier says. Their first Postgres
-    statement is a search's barrier, over the deliveries still owed."""
+    statement is the barrier's, over the deliveries still owed."""
 
     async def _fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
         fake.calls.append((sql, args))
@@ -190,7 +192,7 @@ async def test_each_caller_waits_through_the_owed_deliveries_barrier(
     with pytest.raises(_Stopped):
         await caller()
     ((sql, _),) = fake.calls
-    assert "loom.memory_deliveries" in sql and write_stamps.TABLE not in sql
+    assert "loom.memory_deliveries" in sql
 
 
 def _marked(monkeypatch: pytest.MonkeyPatch, marked: bool = True) -> None:
@@ -204,6 +206,17 @@ def _marked(monkeypatch: pytest.MonkeyPatch, marked: bool = True) -> None:
     monkeypatch.setattr(pg_memory, "barrier", _barrier)
 
 
+def _gap(monkeypatch: pytest.MonkeyPatch, gap: pg_memory.Gap) -> None:
+    """A search's gap read answers `gap`, on SharedMergeTree."""
+
+    async def _read(*_: Any, **__: Any) -> pg_memory.Gap:
+        return gap
+
+    monkeypatch.setattr(unconfirmed, "_listing", SHARED)
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_memory, "gap", _read)
+
+
 @pytest.mark.asyncio
 async def test_a_search_after_a_write_a_replica_lacks_launches_its_term_leg_sequential(
     monkeypatch: pytest.MonkeyPatch,
@@ -213,7 +226,7 @@ async def test_a_search_after_a_write_a_replica_lacks_launches_its_term_leg_sequ
     from server.memory.api.models_search import MemorySearchInput
     from server.memory.app.search import handler, term_leg
 
-    _marked(monkeypatch)
+    _gap(monkeypatch, pg_memory.Gap({}, {}, [], {"n": 7}, frozenset({"n"})))
     seen: list[Any] = []
 
     async def _leg() -> None:
@@ -231,7 +244,7 @@ async def test_a_search_after_a_write_a_replica_lacks_launches_its_term_leg_sequ
 
 
 def _search_admit() -> Awaitable[None]:
-    """A search's barrier over two namespaces (`handler._admit`)."""
+    """A search's admission over two namespaces (`handler._admit`)."""
     from server.memory.api.models_search import MemorySearchInput
     from server.memory.app.search import handler
 
@@ -242,35 +255,41 @@ def _search_admit() -> Awaitable[None]:
 
 
 @pytest.mark.parametrize(
-    "rows",
-    [[PARKED], [_behind("m", 4), PARKED], [], [_behind("m", 4)]],
-    ids=["parked", "owed-and-parked", "none", "owed"],
+    ("rows", "head"),
+    [
+        ([PARKED], True),
+        ([_behind("m", 4), PARKED], True),
+        ([PARKED], False),
+        ([], False),
+        ([_behind("m", 4)], False),
+    ],
+    ids=["parked", "owed-and-parked", "parked-not-a-head", "none", "owed"],
 )
 @pytest.mark.asyncio
-async def test_a_search_over_a_namespace_with_a_parked_write_says_so(
-    fake: _PG,
-    waits: list[tuple[str, int]],
-    monkeypatch: pytest.MonkeyPatch,
-    rows: list[dict[str, Any]],
+async def test_a_barrier_over_a_namespace_with_a_parked_write_says_so(
+    fake: _PG, waits: list[tuple[str, int]], rows: list[dict[str, Any]], head: bool
 ) -> None:
     """A parked delivery is in no namespace's watermark, so the barrier waits for none and
-    the search reads without its rows: the answer names that in `degraded`, and the
-    namespace is not refused."""
-    from server.memory.app.search import term_leg
-
-    monkeypatch.setattr(term_leg, "launch", lambda *_: None)
-    fake.rows, fake.value = rows, False
+    the read goes on without its rows: the answer names that in `degraded`, and the
+    namespace is not refused. A parked revision its key's head has replaced is not
+    named."""
+    fake.rows, fake.value = rows, head
     degradations.begin()
-    await _search_admit()
-    parked = PARKED in rows
-    assert degradations.current() == (["memory.search: writes_parked"] if parked else [])
+    await pg_validation.admit("o", ["n", "m"], parked="heads")
+    assert degradations.current() == (["memory.search: writes_parked"] if head else [])
     assert waits == ([("m", 4)] if _behind("m", 4) in rows else [])
-    # The barrier's one statement probes the parked deliveries of the namespaces read
-    # whose revision is still its key's live head.
+    # The barrier's statement probes the parked deliveries of the namespaces read; only
+    # once it found one does a second statement ask whether its revision is still its
+    # key's live head, from the journal.
     (sql, args), *after = fake.calls
     assert "UNION ALL SELECT 'parked'" in sql and "d.namespace = ANY($3::text[])" in sql
-    assert "JOIN loom.memory_current c" in sql and pg_memory.PAYLOAD_CLEARED not in sql
+    assert "JOIN loom.memory_current c" not in sql and pg_memory.PAYLOAD_CLEARED not in sql
     assert args == ("o", pg_memory.SEARCHED, ["n", "m"])
+    if PARKED in rows:
+        (heads, heads_args), *after = after
+        assert heads.startswith("SELECT EXISTS") and "JOIN loom.memory_journal j" in heads
+        assert "JOIN loom.memory_current c" in heads
+        assert heads_args == ("o", pg_memory.SEARCHED, ["n", "m"])
     # A wait it did not find parked is probed again once the wait ends.
     assert len(after) == int(rows == [_behind("m", 4)])
 
@@ -280,18 +299,20 @@ async def test_a_search_over_a_namespace_with_a_parked_write_says_so(
 async def test_a_write_that_parks_during_the_wait_is_named(
     fake: _PG, waits: list[tuple[str, int]], monkeypatch: pytest.MonkeyPatch, parked: bool
 ) -> None:
-    """The wait claims the namespace's due deliveries, and one out of attempts is parked
-    as it is claimed, so the wait ends without it: the namespaces waited for are probed
-    again, and a write parked meanwhile is named."""
+    """A search waits for a namespace past its gap's cap, through the generation the gap
+    read saw. The wait claims the namespace's due deliveries, and one out of attempts is
+    parked as it is claimed, so the wait ends without it: the namespaces waited for are
+    probed again, and a write parked meanwhile is named."""
     from server.memory.app.search import term_leg
 
     monkeypatch.setattr(term_leg, "launch", lambda *_: None)
-    fake.rows, fake.value = [_behind("m", 4)], parked
+    _gap(monkeypatch, pg_memory.Gap({}, {"m": 4}, []))
+    fake.value = parked
     degradations.begin()
     await _search_admit()
     assert waits == [("m", 4)]
     assert degradations.current() == (["memory.search: writes_parked"] if parked else [])
-    _, (sql, args) = fake.calls
+    ((sql, args),) = fake.calls
     assert sql.startswith("SELECT EXISTS") and "JOIN loom.memory_current c" in sql
     assert args == ("o", pg_memory.SEARCHED, ["m"])
 
@@ -315,13 +336,13 @@ async def test_a_search_trace_names_a_parked_write_as_its_search_does(
     monkeypatch.setattr(trace, "get_embedder", lambda: SimpleNamespace(model_name="m"))
     monkeypatch.setattr(trace, "embed_query", embed_query)
     monkeypatch.setattr(retrieval, "vector_search_trace", scored)
-    fake.rows = [PARKED]
+    fake.rows, fake.value = [PARKED], True
     degradations.begin()
     traced = MemorySearchTraceInput(org="o", namespace="n", agent="a", query="q")
     await trace.handle_memory_search_trace(traced)
     assert degradations.current() == ["memory.search: writes_parked"]
-    ((sql, _),) = fake.calls
-    assert "UNION ALL SELECT 'parked'" in sql and "JOIN loom.memory_current c" in sql
+    (sql, _), (heads, _) = fake.calls
+    assert "UNION ALL SELECT 'parked'" in sql and "JOIN loom.memory_current c" in heads
 
 
 @pytest.mark.asyncio
@@ -352,7 +373,7 @@ async def test_under_clickhouse_a_search_reads_no_parked_writes(
 
 
 @pytest.mark.asyncio
-async def test_a_failed_barrier_fails_the_search_before_any_leg(
+async def test_a_failed_gap_read_fails_the_search_before_any_leg(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No plain read in its place: the op answers 503 POSTGRES_UNAVAILABLE."""
@@ -366,7 +387,7 @@ async def test_a_failed_barrier_fails_the_search_before_any_leg(
         raise AssertionError("no leg reads ClickHouse")
 
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(pg_memory, "barrier", _down)
+    monkeypatch.setattr(pg_memory, "gap", _down)
     monkeypatch.setattr(term_leg, "launch", _leg)
     run = SimpleNamespace(namespaces=["n"], sequential_scope=ExitStack())
     budget = SimpleNamespace(wall_left_s=lambda: 1.0)

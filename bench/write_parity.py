@@ -108,6 +108,16 @@ from server.settings.catalog import OP_BUDGETS_P99_MS  # noqa: E402
 
 # Settings whose value differs in every request.
 MASKED_SETTINGS = frozenset({"insert_deduplication_token", "log_comment"})
+# Settings that follow the ClickHouse release, so a line with them would change with it.
+UNLISTED_SETTINGS = frozenset(
+    {
+        # Set on every connection while the oldest replica is older than 26.12
+        # (server/core/ch.py); its own tests cover it.
+        "use_query_condition_cache",
+        # The driver's wait_end_of_query on a buffered query; only newer releases log it.
+        "http_wait_end_of_query",
+    }
+)
 
 STATS = ("p50", "p95")
 PAIRS = 6
@@ -162,10 +172,11 @@ def shape_counts(
     statements: list[dict[str, Any]], without: frozenset[str] = frozenset()
 ) -> Counter[str]:
     """How many statements of a request share each line: a statement's kind, tables,
-    written rows, the views it fired with their written rows, its settings by name,
-    and the shape of its text. `statements`: rows of `system.query_log` with `views`
-    joined from `system.query_views_log`. A statement whose shape is in `without` has
-    no line: another statement on the same tables keeps its own."""
+    written rows, the views it fired with their written rows, its settings by name (but
+    `UNLISTED_SETTINGS`), and the shape of its text. `statements`: rows of
+    `system.query_log` with `views` joined from `system.query_views_log`. A statement
+    whose shape is in `without` has no line: another statement on the same tables keeps
+    its own."""
     lines: Counter[str] = Counter()
     for s in statements:
         shape = statement_shape(s["query"])
@@ -174,6 +185,7 @@ def shape_counts(
         sent = ", ".join(
             f"{name}={'*' if name in MASKED_SETTINGS else value}"
             for name, value in sorted(dict(s["settings"]).items())
+            if name not in UNLISTED_SETTINGS
         )
         lines[
             f"{s['query_kind']} tables=[{', '.join(sorted(s['tables']))}] "

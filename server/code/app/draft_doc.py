@@ -1,21 +1,22 @@
 """code.draft_doc: a cited document of a directory, a file or a tree of modules, drafted
 from the code index and held as a draft until a person publishes it.
 
-Each document: the facts P3-b gathers, cut to their caps and verified against the
-index; the trunk's decided decisions that touch its files; a Purpose from a docstring,
-a README or a model; then a digest of all of it, compared with the open drafts, the live
-document and the last rejection before any model call or write (N3.9)."""
+Each document: the facts `draft_doc_facts` gathers, cut to their caps and verified
+against the index; the trunk's decided decisions that touch its files; a Purpose from a
+docstring, a README or a model; then a digest of all of it, compared with the open
+drafts, the live document and the last rejection before any model call or write."""
 
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from itertools import batched, chain
-from typing import Any, Final
+from typing import Any, Final, NoReturn
 from urllib.parse import urlencode
 
 from server.auth import authz, machines
@@ -37,11 +38,13 @@ from server.code.domain.draft_doc import DecisionLine, DocText, Fact, IndexEntry
 from server.code.domain.index import citations as cit
 from server.code.domain.index.remote import written_ref
 from server.code.store.index import CodeRepo
-from server.core import ch, cursors
+from server.core import ch, cursors, request_work
 from server.core.background import bounded_gather
 from server.core.datetimes import iso_utc_ms
+from server.core.error_summary import error_summary
 from server.core.errors import (
     AuthInsufficientError,
+    BackendUnavailableError,
     DocumentLockedError,
     DraftLimitError,
     NotFoundError,
@@ -50,6 +53,8 @@ from server.core.errors import (
     ValidationError,
 )
 from server.core.hashing import sha256_document_text
+from server.core.listed_names import quoted_name
+from server.identity.app.policy_gate import gate_row
 from server.identity.domain import join_policy
 from server.knowledge.app import code_drafts, document_rules
 from server.knowledge.app import drafts as drafts_app
@@ -57,6 +62,7 @@ from server.knowledge.app.code_drafts import CodeDraftResult, CodeDraftState
 from server.knowledge.domain import mark_notes
 from server.knowledge.domain.code_doc_meta import PURPOSE_LINE_CHARS_MAX, CodeDocMeta, meta_json
 from server.knowledge.domain.decision_links import DECISION_LINKS_MIGRATION
+from server.llm import endpoint_posture
 from server.llm.client import LLMClient, get_llm_client_for_model, provider_key_missing
 from server.memory.app import code_plane_reads
 from server.memory.domain import decision_digest, sensitivity
@@ -67,24 +73,26 @@ from server.observability.genai import staged
 from server.operations.base import Role
 from server.settings import settings
 
+logger = logging.getLogger(__name__)
+
 # Every replica reads code drafts of a new address and serves the rests_on links of the
 # decisions a document lists (rolling upgrades, "Documents drafted from code"): computed,
 # never set by hand; tests/unit/test_code_draft_gate.py.
 CODE_DRAFT_GATE_MIGRATION: Final = max(
     DECISION_LINKS_MIGRATION, code_drafts.CODE_DRAFT_READER_MIGRATION
 )
-# Not a setting: the longest a tree call is expected to run (START_CUTOFF_S plus one
-# document); the SDK timeout is set from it.
-CALL_BUDGET_S: Final = 120
+# The longest a tree call is expected to run (START_CUTOFF_S plus one document).
+CALL_BUDGET_S: Final = 120  # not a setting: the SDK timeout is set from it
 START_CUTOFF_S: Final = 90  # not a setting: no document starts after it; one takes <= 30 s
 PURPOSE_TIMEOUT_S: Final = 30  # not a setting: the bound START_CUTOFF_S assumes
 DECISIONS_READ_MAX: Final = 200  # not a setting: the decided decisions one document reads
-VERIFY_PATHS_MAX: Final = 50  # the verifier reads 2,000 functions a call: 50 paths a group
-VERIFY_GROUPS_AT_ONCE: Final = 2
+# not a setting: the verifier reads 2,000 functions a call: 50 paths a group
+VERIFY_PATHS_MAX: Final = 50
+VERIFY_GROUPS_AT_ONCE: Final = 2  # not a setting: one draft's verifier calls in flight
 PROMPT_FACTS_MAX: Final = 150  # not a setting: the facts a purpose prompt sends
 PROMPT_CHARS_MAX: Final = 6_000  # not a setting: their text, in characters
-SCENARIO_CHARS_MAX: Final = 120
-OUTCOME_CHARS_MAX: Final = 200
+SCENARIO_CHARS_MAX: Final = 120  # not a setting: a listed decision's scenario, in characters
+OUTCOME_CHARS_MAX: Final = 200  # not a setting: and its outcome
 # A tree's modules read a call: one more than 2,000 says there are more.
 TREE_GROUPS_READ: Final = 2_001
 
@@ -147,12 +155,14 @@ async def handle_code_draft_doc(input: CodeDraftDocInput) -> CodeDraftDocOutput:
         raise ValidationError("Name the repository with repo (owner/name).")
     rr = await repo_scope.readable_repository(org, repo=ref, namespace="")
     if rr is None:
-        raise NotFoundError(f"No repository {written_ref(ref)} here, or you can't read it.")
+        named = written_ref(ref) or "of that name"
+        raise NotFoundError(f"No repository {named} here, or you can't read it.")
     trunk = rr.repository.code_namespace
     # The namespace the request named: the transport fills an absent one with the code
     # plane's default, which is no target here.
     target = input.named_namespace or trunk
     await _require_target(org, target, rr=rr)
+    await gate_row("code.draft_doc")
     try:
         path = dd.normalize_path(input.path)
     except ValueError as e:
@@ -170,7 +180,7 @@ async def handle_code_draft_doc(input: CodeDraftDocInput) -> CodeDraftDocOutput:
         target=target,
         in_trunk=target == trunk,
         repo_label=rr.repository.name,
-        repo_ref=dd.repo_ref(str(rr.cfg.git_remote or rr.cfg.repo or ""), rid),
+        repo_ref=dd.repo_ref(str(rr.cfg.git_remote or ""), str(rr.cfg.repo or ""), rid),
         requester=document_rules.review_actor(),
         link_template=targets[rid].options.link_template if rid in targets else "",
         model=_model(),
@@ -179,10 +189,7 @@ async def handle_code_draft_doc(input: CodeDraftDocInput) -> CodeDraftDocOutput:
     )
     as_of = await index_as_of(repo, org, call.trunk)
     if not as_of:
-        raise PreconditionFailedError(
-            f"{call.repo_label} has no indexed head yet; drafting works once indexing finishes.",
-            reason="index_not_ready",
-        )
+        await _refuse_without_as_of(call)
     head = str(as_of.get("commit") or "")
     sf = await draft_doc_facts.resolve_scope(repo, org, call.trunk, path)
     if sf is None:
@@ -207,6 +214,42 @@ async def handle_code_draft_doc(input: CodeDraftDocInput) -> CodeDraftDocOutput:
     return await _tree(call, sf, as_of)
 
 
+async def _refuse_without_as_of(call: _Call) -> NoReturn:
+    """`index_as_of` answers no block both for a trunk with no indexed head and for a read
+    that failed, so the head is read to tell them apart: no head yet is a 409, a failed read
+    a 503 that the call may be resent after, since nothing was drafted."""
+    try:
+        head = await call.repo.get_state(call.org, call.trunk, "git_head")
+    except Exception as e:  # any failed read is resent, never "not indexed yet"
+        raise _index_unread(call, f"failed ({error_summary(e)})") from e
+    if not head:
+        raise PreconditionFailedError(
+            f"{call.repo_label} has no indexed head yet; drafting works once indexing finishes.",
+            reason="index_not_ready",
+        )
+    # The block's own read failed, or indexing stored the head after it.
+    raise _index_unread(call, f"answered {head[:12]}")
+
+
+def _index_unread(call: _Call, head_read: str) -> BackendUnavailableError:
+    """The 503 for an index that could not be read, logged first: neither the error answer
+    nor the ledger row carries the notes in which `index_as_of` keeps its failure."""
+    logger.warning(
+        "code.draft_doc %s/%s: index unread; head read %s; notes: %s",
+        call.org,
+        call.trunk,
+        head_read,
+        "; ".join(degradations.current()) or "none",
+    )
+    return BackendUnavailableError(
+        f"The index of {quoted_name(call.repo_label)} could not be read; nothing was drafted. "
+        "Retry shortly.",
+        operation="code.draft_doc",
+        reason="index_unread",
+        retryable=True,
+    )
+
+
 async def _require_gate() -> None:
     if not await machines.fleet_at(ch.get_client(), CODE_DRAFT_GATE_MIGRATION):
         raise OverloadedError(
@@ -218,7 +261,9 @@ async def _require_gate() -> None:
 async def _require_target(org: str, target: str, *, rr: repo_scope.ReadableRepository) -> None:
     """Refuse a target that is another code index, or that the caller may not write, in
     the target's own role words: a repository's trunk needs a maintainer (its admin: a
-    code namespace has no writer role), any other namespace a writer."""
+    code namespace has no writer role), any other namespace a writer. A target the caller
+    may write is the namespace the call's ledger row is filed in and whose history rules
+    judge it (`request_work.note_row_namespace`)."""
     trunk, label = rr.repository.code_namespace, rr.repository.name
     tag = repo_scope.namespace_repo_tag(org, target)
     if tag and target != trunk:
@@ -248,6 +293,7 @@ async def _require_target(org: str, target: str, *, rr: repo_scope.ReadableRepos
                 f"you write>, or ask an admin of {target}."
             )
         raise AuthInsufficientError(msg, reason="namespace_role", namespace=target) from None
+    request_work.note_row_namespace(org, target)
 
 
 def _model() -> LLMClient | None:
@@ -537,7 +583,9 @@ async def _model_purpose(call: _Call, scope: Scope, cut: dd.Cut) -> ModelPurpose
     left = max(1.0, CALL_BUDGET_S - call.elapsed())
     try:
         async with asyncio.timeout(min(PURPOSE_TIMEOUT_S, left)):
-            answer = await _ask(call.model, purpose_prompt(scope, call.repo_label, sent))
+            # The facts are the trunk's index, whose namespace the target need not be.
+            with endpoint_posture.carrying([(call.org, call.trunk)]):
+                answer = await _ask(call.model, purpose_prompt(scope, call.repo_label, sent))
     except Exception as e:  # noqa: BLE001 — a failed purpose call leaves the purpose unstated, never the draft
         degradations.partial("llm", "purpose_model_failed", e)
         call.degrade("purpose_model_skipped")

@@ -1,0 +1,17 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files/1AcmeDocTravel000003",
+    "query": {
+      "fields": "trashed,parents,driveId,name,mimeType,modifiedTime",
+      "supportsAllDrives": "true"
+    }
+  },
+  "response": {
+    "status": 404,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"error\":{\"code\":404,\"message\":\"File not found.\",\"errors\":[{\"message\":\"File not found.\",\"domain\":\"global\",\"reason\":\"notFound\",\"location\":\"fileId\",\"locationType\":\"parameter\"}]}}"
+  }
+}

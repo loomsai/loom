@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import unicodedata
-from typing import Literal
+from datetime import date
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from server.code.domain.index.remote import OptionalRepoReference
+from server.core.content_tag import CONTENT
+from server.identity.api.models import (
+    ArchivedOnField,
+    DownRankFactorField,
+    PreferredNamespacesField,
+)
+from server.identity.api.models_attribution import (
+    AttributionPreviewField,
+    DryRunField,
+    OptOutAddField,
+    OptOutReadField,
+    OptOutRemoveField,
+    PreviewShaField,
+)
 from server.identity.domain.collection_names import SHAPING
 from server.knowledge.api.models_anchors import ClientChannelIn, DocumentRulesOut
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 # Format characters a title keeps: the joiners emoji and some scripts need, the soft
 # hyphen, and the tag characters of subdivision flags. When titles are compared the soft
@@ -147,6 +164,41 @@ class CollectionBudgetSetOutput(BaseModel):
     budget_alert_inbox: str = Field(description="The stored warning inbox; '' sends no warnings.")
 
 
+class CollectionSettingsSetInput(BaseModel):
+    """Change only the settings sent of a collection: its archive (the date it is archived
+    from, the namespaces that replace it and the factor a down-ranked search multiplies its
+    hits by) and its attribution opt-out list, previewed then confirmed."""
+
+    org: str
+    namespace: str
+    archived_on: ArchivedOnField = None
+    preferred_namespaces: PreferredNamespacesField = None
+    archived_down_rank_factor: DownRankFactorField = None
+    attribution_opt_out_add: OptOutAddField = None
+    attribution_opt_out_remove: OptOutRemoveField = None
+    dry_run: DryRunField = False
+    preview_sha256: PreviewShaField = None
+
+
+class CollectionSettingsSetOutput(BaseModel):
+    namespace: str
+    changed: bool = Field(
+        description="Whether the stored settings differed and a new row was written."
+    )
+    archived_on: date | None = Field(
+        default=None, description="The stored archive date; null when none is set."
+    )
+    preferred_namespaces: list[str] = Field(
+        default_factory=list,
+        description="The stored replacements, only those the caller reaches.",
+    )
+    archived_down_rank_factor: float | None = Field(
+        default=None,
+        description="The stored down-rank factor; null uses the server's setting.",
+    )
+    attribution_preview: AttributionPreviewField = None
+
+
 class CollectionDocumentRulesSetInput(BaseModel):
     """Set a collection's rules for its documents: Agent drafts, protected prefixes,
     automatic anchors and the repository its documents describe. They cover this
@@ -169,7 +221,7 @@ class CollectionDocumentRulesSetInput(BaseModel):
     # The repository this collection's documents describe when they name none themselves:
     # a repository id, `owner/name` or a remote URL the caller reads. '' clears it; None
     # keeps the stored value.
-    document_repo: str | None = Field(default=None, max_length=256)
+    document_repo: OptionalRepoReference = Field(default=None, max_length=256)
     # The client the person set the rules from, for the audit row.
     client_channel: ClientChannelIn = Field(default="http", json_schema_extra=MCP_HIDDEN)
 
@@ -185,7 +237,7 @@ class CollectionDocumentRulesSetOutput(BaseModel):
     children_without: list[str]
 
 
-class CollectionListInput(BaseModel):
+class CollectionListInput(ReplyChars):
     """List the collections the caller can read, by name."""
 
     org: str
@@ -204,7 +256,7 @@ class _CollectionEntry(BaseModel):
     parent: str
     personal: bool
     role: str  # the caller's role there: viewer, writer or admin
-    description: str = ""  # what it holds, as `collection.create` was given it
+    description: Annotated[str, CONTENT] = ""  # what it holds, as `collection.create` was given it
     title: str = ""  # what it is called on screen; '' for none (then its name)
     document_count: int | None = Field(
         default=None,
@@ -220,6 +272,14 @@ class _CollectionEntry(BaseModel):
     # The collection's rules for its documents (`collection.document_rules_set`); null
     # when it holds none, or they could not be read.
     document_rules: DocumentRulesOut | None = None
+    # The date the collection is archived from; null when none is set.
+    archived_on: date | None = None
+    # The namespaces that replace it, only those the caller reaches.
+    preferred_namespaces: list[str] = Field(default_factory=list)
+    # The factor a search's lifecycle down_rank multiplies its archived hits by; null
+    # when the server's setting applies.
+    archived_down_rank_factor: float | None = None
+    attribution_opt_out: OptOutReadField = None
 
 
 class CollectionListOutput(BaseModel):

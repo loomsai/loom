@@ -15,7 +15,7 @@ const TARGET_LABEL: Record<TuneTarget, string> = {
   "namespace.category": "Category",
   "namespace.guide": "Namespace guide",
   "namespace.ontology": "Ontology (entity type or relation verb)",
-  "settings.knowledge_chunking": "Chunk size and stride (deployment setting)",
+  "settings.knowledge_chunking": "Document window (deployment setting)",
   "settings.document_extractors_json": "Extractor routes (deployment setting)",
 };
 
@@ -23,17 +23,45 @@ const TARGET_LABEL: Record<TuneTarget, string> = {
 // change, not memories, and their evidence cites source URIs.
 const DOCUMENT_TARGETS = new Set<TuneTarget>(["settings.knowledge_chunking", "settings.document_extractors_json"]);
 
+/** The entry name an ontology draft registers, which its controls are named by; `proposed`
+ *  for any other draft. */
+export const draftName = (p: TuneProposal) => String(p.apply.args.name ?? p.proposed);
+
+const places = (n: number) => `${fmtInt(n)} ${n === 1 ? "place" : "places"}`;
+
+/** When agents are told an entity type drafted from code once it is accepted: its refs make
+ *  it deliverable at once, and a common-word name (an `orders` table drafts `order`) only
+ *  when a prompt writes it as code. A draft with no description is told as its name and refs. */
+function deliveryNote(p: TuneProposal): string {
+  const name = draftName(p);
+  const told = p.apply.args.description ? "this description" : "its name and code refs";
+  if (!p.evidence.code_only) return `Accepting tells agents ${told} when the term comes up.`;
+  const Name = name.charAt(0).toUpperCase() + name.slice(1);
+  return (
+    `${name} is a common word: accepting tells agents ${told} when a prompt writes it as code ` +
+    `(\`${name}\`, ${Name} mid-sentence, ${name}.id) or the agent opens one of its files. To match it in plain ` +
+    "prose, add an alias of two or more words in Structure after accepting."
+  );
+}
+
 /** The drafts namespace.tune returned. Each is a proposal only: each names the write and guard
  *  a person would make, and nothing here applies one; `actions` are the person's own controls
- *  for a draft (the tune card's: views/assistant/cards/TuneBody.tsx). */
-export function ReviewChanges({ tune, actions }: { tune: NamespaceTune; actions?: (p: TuneProposal) => ReactNode }) {
+ *  for a draft (the tune card's: views/assistant/cards/TuneBody.tsx). `skipped` is the lines of
+ *  `tune.skipped` listed: the tune card leaves out those it has already said in its own words. */
+export function ReviewChanges({
+  tune,
+  actions,
+  skipped = tune.skipped,
+}: {
+  tune: NamespaceTune;
+  actions?: (p: TuneProposal) => ReactNode;
+  skipped?: string[];
+}) {
   return (
     <div className="space-y-4" data-testid="assistant-review">
       {tune.proposals.length === 0 ? (
         <p className="text-sm text-text-muted" role="status">
-          {tune.skipped.length === 0
-            ? "The evidence supports no change."
-            : "No drafts. What was skipped, and why, is listed below."}
+          {noDrafts(tune.skipped, skipped)}
         </p>
       ) : (
         <ul className="space-y-4" aria-label="Pending proposals">
@@ -50,13 +78,13 @@ export function ReviewChanges({ tune, actions }: { tune: NamespaceTune; actions?
           Operator extraction policy not read: {tune.extraction_policy_unavailable}
         </p>
       )}
-      {tune.skipped.length > 0 && (
+      {skipped.length > 0 && (
         <div className="text-xs text-text-muted" data-testid="tune-skipped">
           {/* A failed read (`<section>: <error>`, which may leave a draft without its cited rows
               or counts) or evidence that ruled a draft out. */}
           <p>Skipped:</p>
           <ul className="list-disc pl-5">
-            {tune.skipped.map((s) => (
+            {skipped.map((s) => (
               <li key={s}>{s}</li>
             ))}
           </ul>
@@ -64,6 +92,13 @@ export function ReviewChanges({ tune, actions }: { tune: NamespaceTune; actions?
       )}
     </div>
   );
+}
+
+/** What an answer with no draft says: why, when something was skipped. With every skipped line
+ *  left out of `listed`, the card has already said each one. */
+function noDrafts(all: string[], listed: string[]): string {
+  if (listed.length > 0) return "No drafts. What was skipped, and why, is listed below.";
+  return all.length > 0 ? "No drafts." : "The evidence supports no change.";
 }
 
 /** What the counter count is for each target (server: TuneEvidence.counter_count). */
@@ -117,15 +152,20 @@ function ApplyBlock({ apply: a, testId }: { apply: TuneApply; testId: string }) 
   );
 }
 
-/** The document sample a chunking draft is judged on: the namespace's documents re-chunked
- *  in process at the current values, capped; no model runs and no text is returned. */
+/** The document sample a chunking draft is judged on: the namespace's documents classed in
+ *  process, capped, and the class with the most re-chunked at its current window; no model
+ *  runs and no text is returned. */
 function SampleNote({ sample: s }: { sample: ChunkingSample }) {
+  const classes = Object.entries(s.classes ?? {})
+    .map(([name, n]) => `${name} ${fmtInt(n)}`)
+    .join(", ");
   return (
     <p className="text-xs text-text-muted" data-testid="tune-sample">
       Document sample: {fmtInt(s.documents)} of{" "}
-      {s.population === null ? "an uncounted number of" : fmtInt(s.population)} live documents re-chunked at the current
-      values (cap {fmtInt(s.cap)}, at most {fmtInt(s.load_cap)} characters and bytes loaded
-      {s.unread ? `; ${fmtInt(s.unread)} picked and not read` : ""}) · embedder{" "}
+      {s.population === null ? "an uncounted number of" : fmtInt(s.population)} live documents classed (cap{" "}
+      {fmtInt(s.cap)}, at most {fmtInt(s.load_cap)} characters and bytes loaded
+      {s.unread ? `; ${fmtInt(s.unread)} picked and not read` : ""}){classes ? `, by content class: ${classes}` : ""},
+      the class with the most re-chunked at its current window · embedder{" "}
       <span className="font-mono break-all">{s.embedder_model}</span>, input limit{" "}
       {s.input_token_limit == null ? "not known" : `${fmtInt(s.input_token_limit)} tokens`}. No model runs and nothing
       is written.
@@ -133,19 +173,22 @@ function SampleNote({ sample: s }: { sample: ChunkingSample }) {
   );
 }
 
+// Shown for a measure a server a release behind does not send.
+const NOT_SENT = "—";
+
 const PREVIEW_ROWS: Array<[string, (s: ChunkStats) => string]> = [
-  ["Size / stride", (s) => `${fmtInt(s.size)} / ${fmtInt(s.stride)}`],
+  ["Content class", (s) => s.content_class ?? NOT_SENT],
+  [
+    "Window (tokens) / stride share",
+    (s) => `${s.window_tokens == null ? NOT_SENT : fmtInt(s.window_tokens)} / ${s.stride_share ?? NOT_SENT}`,
+  ],
   ["Chunks", (s) => fmtInt(s.chunks)],
   [
     "Characters per chunk (min / median / p90 / max)",
     (s) => `${fmtInt(s.min_chars)} / ${fmtInt(s.median_chars)} / ${fmtInt(s.p90_chars)} / ${fmtInt(s.max_chars)}`,
   ],
-  ["Sections cut by size", (s) => `${fmtInt(s.sections_cut)} of ${fmtInt(s.sections)}`],
-  ["Largest embedding input (tokens)", (s) => fmtInt(s.max_input_tokens)],
-  [
-    "Over the embedder's input limit",
-    (s) => (s.over_input_limit == null ? "limit not known" : fmtInt(s.over_input_limit)),
-  ],
+  ["Sections cut by the window", (s) => `${fmtInt(s.sections_cut)} of ${fmtInt(s.sections)}`],
+  ["Largest window (tokens)", (s) => fmtInt(s.max_input_tokens)],
 ];
 
 function SampleStats({ stats }: { stats: ChunkStats }) {
@@ -194,6 +237,9 @@ function ProposalCard({ proposal: p, actions }: { proposal: TuneProposal; action
   // the same, so the card's own prefix keeps it unique in the conversation.
   const head = `${prefix}-proposal-${p.id}`;
   const more = p.affected_agents_total === null ? 0 : Math.max(0, p.affected_agents_total - p.affected_agents.length);
+  const description = String(p.apply.args.description ?? "");
+  // The symbols an entity type drafted from code names; none for any other draft.
+  const symbols = (p.evidence.code_symbols?.length ?? 0) > 0 ? p.evidence.code_symbols : undefined;
   return (
     <li className="pane-card space-y-2 text-sm" aria-labelledby={head} data-proposal={p.id} data-target={p.target}>
       <div className="flex flex-wrap items-center gap-2">
@@ -222,13 +268,45 @@ function ProposalCard({ proposal: p, actions }: { proposal: TuneProposal; action
             <figcaption className="text-xs text-text-muted">Proposed</figcaption>
             <CodeBlock side="proposed">{p.proposed}</CodeBlock>
           </figure>
+          {p.target === "namespace.ontology" && (
+            <figure className="@md:col-span-2">
+              <figcaption className="text-xs text-text-muted">Description</figcaption>
+              <p className={description ? "text-text break-words" : "text-text-muted"}>
+                {description || "No description drafted"}
+              </p>
+            </figure>
+          )}
         </div>
       </div>
       <p className="text-xs text-text-muted">
         Evidence: {p.evidence.finding_codes.length > 0 && `${p.evidence.finding_codes.join(", ")} · `}
-        {fmtInt(p.evidence.supporting_count)} supporting
+        {symbols
+          ? `${fmtInt(p.evidence.supporting_count)} ${p.evidence.supporting_count === 1 ? "symbol" : "symbols"} in code`
+          : `${fmtInt(p.evidence.supporting_count)} supporting`}
         {p.evidence.counter_count !== null && ` · ${counterText(p.target, p.evidence.counter_count)}`}
       </p>
+      {symbols && (
+        <>
+          <ul className="space-y-1" aria-label={`Symbols in code for ${draftName(p)}`}>
+            {symbols.map((c) => (
+              <li
+                key={`${c.repo}:${c.path}#${c.qualified_name}`}
+                className="flex flex-wrap items-center gap-1.5 text-xs"
+              >
+                <Badge text={c.kind} state="neutral" size="sm" />
+                <span className="font-mono break-all">{c.qualified_name}</span>
+                <span className="font-mono text-text-muted break-all">
+                  {c.repo} {c.path}
+                </span>
+                <span className="text-text-muted">used from {places(c.uses)} outside tests</span>
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-text" data-testid="delivery-note">
+            {deliveryNote(p)}
+          </p>
+        </>
+      )}
       {p.preview && <ChunkPreview title={p.title} before={p.preview.before} after={p.preview.after} />}
       {(p.evidence.documents?.length ?? 0) > 0 && (
         <ul className="space-y-0.5" aria-label={`Documents cited for ${p.title}`}>
@@ -254,7 +332,7 @@ function ProposalCard({ proposal: p, actions }: { proposal: TuneProposal; action
       <div className="flex flex-wrap items-center gap-1.5 text-xs text-text-muted" data-testid="affected-agents">
         <span>Affected agents:</span>
         {p.affected_agents_total === null ? (
-          <span>the namespace's writers could not be read</span>
+          <span>the namespace's writers were not read</span>
         ) : p.affected_agents.length === 0 ? (
           <span>none</span>
         ) : (

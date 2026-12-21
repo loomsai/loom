@@ -8,9 +8,16 @@ from __future__ import annotations
 import pytest
 
 from server.memory.app.search.sql import anchor_pool_sql, digest_descent_sql
+from server.settings import settings
 from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, VECTOR, run
 
 pytestmark = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+
+
+@pytest.fixture(autouse=True)
+def _exact_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The reads are exact unless a test asks for `codes_first_reads`."""
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
 
 
 def _row(user: str, session: str, key: str = "user_city", scope: str = "private") -> str:

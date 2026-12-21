@@ -3,10 +3,6 @@
 // skill: a save of a draft, a fork of another namespace's skill, a delete and a decision.
 import { post } from "../api";
 import type { Coverage, Identity, RequestOpts } from "../api";
-import { WAITING_DRAFTS } from "./skillDrafts";
-
-// The badge's count of the drafts that wait, which the boot chunk holds.
-export { countSkillDrafts } from "./skillDrafts";
 
 // ===== Skills =====
 
@@ -49,13 +45,26 @@ export interface SkillRow {
   updated_at?: string | null;
 }
 
+/** One corpus a read searched, as its coverage block names it. */
+export interface CoverageLeg {
+  leg: string;
+  /** `searched`, `partial`, `cut_off`, `unavailable` or `skipped`. */
+  state: string;
+  reason?: string | null;
+  hits?: number | null;
+  /** The caller's namespaces a limit left unread. */
+  namespaces?: string[] | null;
+  /** How many more of them the summary view counts without naming them. */
+  namespaces_more?: number | null;
+}
+
 export interface SkillListResponse {
   skills: SkillRow[];
   /** How many skills match the kind, the state and the search, over every page. */
   total: number;
   next_cursor: string;
-  /** The caller's namespaces the read left out. */
-  namespaces_skipped?: string[];
+  /** What the read covered: its `skills` leg names the caller's namespaces it left out. */
+  coverage?: { legs?: CoverageLeg[]; summary?: string } | null;
   /** The namespaces read whose skills no session of the caller is listed: the caller may
    *  read them and has not taken them up. */
   namespaces_not_listed?: string[];
@@ -100,15 +109,24 @@ export async function listSkills(
   );
 }
 
-/** One page of the skills of `id.namespace` whose draft waits for review: the read
- *  `countSkillDrafts` counts, with its rows. `cursor` is the previous page's `next_cursor`. */
+/** One page of the skills of `id.namespace` whose draft waits for review: that namespace's
+ *  own skills, in every state, whose latest revision is a draft. `cursor` is the previous
+ *  page's `next_cursor`. */
 export async function listSkillDrafts(
   id: Pick<Identity, "org" | "namespace">,
   opts: { cursor?: string } & RequestOpts = {},
 ): Promise<SkillListResponse> {
   return post<SkillListResponse>(
     "/v1/skill.list",
-    { org: id.org, namespace: id.namespace, ...WAITING_DRAFTS, ...(opts.cursor ? { cursor: opts.cursor } : {}) },
+    {
+      org: id.org,
+      namespace: id.namespace,
+      namespace_scope: "this",
+      kind: "team",
+      state: "all",
+      open_draft_only: true,
+      ...(opts.cursor ? { cursor: opts.cursor } : {}),
+    },
     opts.signal,
   );
 }
@@ -219,6 +237,11 @@ export interface SkillDetail {
    *  `no_other_admin`. Empty when someone may, for a revision that is no draft, and from a
    *  server that answers no such field; a later server may answer another code. */
   no_publisher?: string;
+  /** Whether the caller may publish the answered draft themselves, also if they contributed
+   *  to it: where the namespace does not require independent review, an administrator who
+   *  is a person may. False for a revision that is no draft, absent from a server one
+   *  release behind. */
+  self_publish?: boolean;
   open_draft?: SkillOpenDraft | null;
   /** The operations and tools the answered revision named when it was saved, against the
    *  serving build. A stored name has no place in the text. */
@@ -461,6 +484,12 @@ export interface SkillSaveResponse {
   /** Every rule that refused the save: a package rule, or a bound of the namespace. */
   refusals: SkillNote[];
   current: SkillCurrent | null;
+  /** Why the draft stored may have nobody to publish it (`SkillDetail.no_publisher`). */
+  no_publisher?: string;
+  /** Whether the caller may publish the draft stored themselves. */
+  self_publish?: boolean;
+  /** Up to three administrators other than the caller who may publish the draft stored. */
+  publishers?: string[];
   /** The fields of the request this server did not read: `evidence` from a server one
    *  release behind, which stored the revision without it. */
   ignored_args?: string[];
@@ -567,6 +596,10 @@ export interface SkillDecideResponse {
    *  the serving build; empty for a reject and an archive, absent from a server one
    *  release behind. */
   operations?: SkillOperation[];
+  /** True when a contributor of the revision published it, which a review rule that is
+   *  off allows; the audit row records it as self-published. Absent from a server one
+   *  release behind. */
+  self_published?: boolean;
 }
 
 /** POST /v1/skill.decide: one decision on a namespace's skill. Each decision sends its own

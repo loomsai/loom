@@ -5,14 +5,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from server.core.tag_sql import tag_predicate
 from server.core.vectors.search_settings import vector_search_settings
-from server.memory.app.search_tag_filter import request_hard_tags as _request_hard_tags
 from server.memory.app.served_superseded import served_flags as _served
 from server.memory.domain.search_sql import (
     agent_filter,
     agent_or_shared_predicate,
     attested_copy_sql,
+    hard_tag_where,
 )
 from server.memory.domain.temporal_sql import served_status_sql
 
@@ -87,10 +86,7 @@ def _anchor_pool_where(input: Any, params: dict[str, Any]) -> list[str]:
         parts.append("e.run_id = {run_id:String}")
         params["run_id"] = run_id
     # The hard tag filter the fact leg carries, on this leg too.
-    hard_tags = _request_hard_tags(input)
-    if hard_tags:
-        parts.append(tag_predicate("e"))
-        params["tags"] = hard_tags
+    parts += hard_tag_where(input, params)
     return (
         parts
         + _attested_where(input)
@@ -111,9 +107,7 @@ def anchor_pool_sql(where_sql: str, limit: int) -> str:
     (`vector_search_settings`), so where the codes apply the inner read ranks by the bare
     distance alone and the outer one puts the rows it took in row order where they tie. It
     returns the rows its codes kept: of rows that hold one value any number can be missing,
-    wherever they rank, as on every codes-first read. A replica that rejects the codes flag
-    gets that statement again without it (`ch_errors.strip_quantized_setting`): a
-    full-precision read that takes its tied rows in no row order either."""
+    wherever they rank, as on every codes-first read."""
     codes_sql = vector_search_settings(limit=limit, table="loom.memory_embeddings")
     if not codes_sql:
         return f"""
@@ -334,10 +328,7 @@ def _key_match_where(input: Any, params: dict[str, Any]) -> list[str]:
         # without it the key-match arm would read past the run
         where.append("e.run_id = {run_id:String}")
         params["run_id"] = str(input.run_id)
-    hard_tags = _request_hard_tags(input)
-    if hard_tags:
-        where.append(tag_predicate("e"))
-        params["tags"] = hard_tags
+    where += hard_tag_where(input, params)
     return (
         where
         + _attested_where(input)
@@ -371,10 +362,7 @@ def _digest_descent_where(input: Any, params: dict[str, Any]) -> list[str]:
         # descent reads only its own
         where.append("run_id = {run_id:String}")
         params["run_id"] = str(input.run_id)
-    hard_tags = _request_hard_tags(input)
-    if hard_tags:
-        where.append(tag_predicate(""))
-        params["tags"] = hard_tags
+    where += hard_tag_where(input, params, alias="")
     return (
         where
         + _attested_where(input, alias="")

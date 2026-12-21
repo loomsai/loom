@@ -500,6 +500,27 @@ async def test_a_stewards_new_confirm_is_projected_at_its_own_time(
     assert _written(ch)["verified_at"] == T0.replace(tzinfo=None) + timedelta(seconds=1)
 
 
+async def test_a_request_for_evidence_in_a_repeats_second_clears_its_attestation(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A steward's repeat dates `verified_at` to the next whole second. A request for
+    evidence before that second is recorded after the attestation, so the revoke that
+    follows clears it and folds no upgrade confirm."""
+    world.add("confirm", "human:steward", 0.4, via="stewardship.review")
+    attested = _decision(
+        verified_by="human:steward", verified_sha256=SHA, verified_at=T0 + timedelta(seconds=1)
+    )
+    world.heads[MID] = attested
+    monkeypatch.setattr(dr, "_now", lambda: T0 + timedelta(milliseconds=700))
+    repeat = await dr.on_stewardship(attested, result="needs_evidence", actor="human:steward")
+    ch = _wire(monkeypatch, attested)
+    set_current_auth(_token("steward"))
+    with dr.via(repeat=repeat):
+        await _verify(revoke=True)
+    assert [r.action for r in world.records] == ["confirm", "cleared", "needs_evidence"]
+    assert _written(ch)["verified_by"] == ""
+
+
 async def test_a_steward_folds_the_head_read_under_the_lease(
     world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

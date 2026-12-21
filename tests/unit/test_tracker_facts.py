@@ -66,13 +66,13 @@ def _edges():
         },
         {
             "src_ref": f"{REPO}#300",
-            "rel_type": "backports",
+            "rel_type": "backport_of",
             "dst_ref": f"{REPO}#200",
             "direction": "out",
         },
         {
             "src_ref": f"{REPO}#200",
-            "rel_type": "backports",
+            "rel_type": "backport_of",
             "dst_ref": f"{REPO}#300",
             "direction": "in",
         },

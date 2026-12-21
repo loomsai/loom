@@ -6,6 +6,7 @@ from typing import Any
 
 from server.memory.api.models_search import SEARCH_TOP_K_MAX, MemorySearchInput
 from server.memory.domain.search_types import RANK_SCORE_PRE_RERANK
+from server.memory.domain.transcript_rows import HINT_KEY_PREFIX
 from server.settings import settings
 
 
@@ -52,7 +53,7 @@ def _effective_ann_boosts(hits: list[Any], *, rrf_pool: bool) -> dict[int, float
 
 # Rows the system wrote about itself carry these key shapes and are `asserted` by the
 # crystalliser; a person's fact is not one of them.
-_SYSTEM_KEY_PREFIXES = ("hint:", "procedure", "summary:", "obs:", "chunk:", "reflection:")
+_SYSTEM_KEY_PREFIXES = (HINT_KEY_PREFIX, "procedure", "summary:", "obs:", "chunk:", "reflection:")
 
 
 def asserted_component(hits: list[Any]) -> int:
@@ -174,6 +175,8 @@ def _score_explanation(input: MemorySearchInput) -> str:
         bits.append("rerank=requested")
     if input.tags:
         bits.append("tags=filtered")
+    if input.exclude_tags:
+        bits.append("exclude_tags=filtered")
     return ", ".join(bits)
 
 

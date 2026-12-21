@@ -13,12 +13,12 @@ describe("ListState", () => {
       <ListState
         kind="empty"
         icon="folder-open"
-        title="Your library is empty"
+        title="No documents yet"
         description="Add a document to search it."
         action={{ label: "Add document", onClick: onAdd }}
       />,
     );
-    expect(screen.getByRole("heading", { name: "Your library is empty" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "No documents yet" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Add document" }));
     expect(onAdd).toHaveBeenCalled();
   });
@@ -83,13 +83,13 @@ describe("ListState", () => {
     const onRetry = vi.fn();
     render(
       <main>
-        <h1>Library</h1>
+        <h1>Documents</h1>
         <ListState kind="error" things="documents" error="boom" onRetry={onRetry} />
       </main>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(onRetry).toHaveBeenCalled();
-    expect(screen.getByRole("heading", { name: "Library" })).toHaveFocus();
+    expect(screen.getByRole("heading", { name: "Documents" })).toHaveFocus();
   });
 
   // Clear filters leaves with the filtered state, so focus goes to the list's search field,
@@ -98,16 +98,16 @@ describe("ListState", () => {
     const onClear = vi.fn();
     render(
       <main>
-        <h1>Library</h1>
+        <h1>Documents</h1>
         <search aria-label="Search and filters">
-          <input type="search" aria-label="Search library" />
+          <input type="search" aria-label="Search documents" />
         </search>
         <ListState kind="filtered" things="documents" filter="tag:billing" onClear={onClear} />
       </main>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Clear filters" }));
     expect(onClear).toHaveBeenCalled();
-    expect(screen.getByRole("searchbox", { name: "Search library" })).toHaveFocus();
+    expect(screen.getByRole("searchbox", { name: "Search documents" })).toHaveFocus();
   });
 
   // Fails when the second button is not drawn, is drawn before Clear filters, or the state

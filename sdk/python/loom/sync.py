@@ -373,10 +373,14 @@ class SyncAgent:
     probe = _blocking(Agent.probe)
     capabilities = _blocking(Agent.capabilities)
     can_call = _blocking(Agent.can_call)
+    published_only = _blocking(Agent.published_only)
     # A `Session` / `AgentTools` whose coroutine methods block;
     # `with sa.session(...) as s:` flushes on exit.
     session = _proxied(Agent.session)
     tools = _proxied(Agent.tools)
+    # A `Publication` whose writes block; `with sa.publication(...) as pub:` completes it
+    # on a clean exit.
+    publication = _proxied(Agent.publication)
 
     def run_scope(self, **begin_kwargs: Any) -> SyncRunScope:
         """One agent execution as a `with` block — the blocking counterpart

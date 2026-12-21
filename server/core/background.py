@@ -122,6 +122,13 @@ async def bounded_gather[T](
     return await gather_or_cancel(*runs)
 
 
+def retrieve_task(task: asyncio.Task[Any]) -> None:
+    """Take a finished task's outcome, so an error nobody awaits is not reported as never
+    retrieved. A done callback."""
+    if not task.cancelled():
+        task.exception()
+
+
 class TaskSet:
     """Strong references to fire-and-forget tasks until each is done."""
 

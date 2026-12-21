@@ -7,7 +7,7 @@ import type { LegalHold } from "../api/legalHolds";
 import { holdBadgeName, holdTip, LegalHoldBadge } from "./LegalHoldBadge";
 
 beforeEach(() => {
-  window.history.replaceState(null, "", "/library");
+  window.history.replaceState(null, "", "/documents");
   act(() => {
     useStore.setState({ authed: true, identity: { org: "acme", namespace: "eng", agent: "loom-ui" } });
   });

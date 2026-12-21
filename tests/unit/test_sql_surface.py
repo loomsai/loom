@@ -18,6 +18,7 @@ from server.core.paths import MIGRATIONS_DIR
 from server.core.schema.journal import sorted_migrations
 from server.insights.domain import sql_surface as surface
 from tests.unit.ch_fake import RecordingCH, Statement, server_error
+from tests.unit.clock_fake import ManualClock
 from tests.unit.schema_ddl import ddl
 
 NOW = datetime(2026, 1, 2, tzinfo=UTC)
@@ -43,7 +44,10 @@ def test_each_view_reads_through_its_definer(view: str) -> None:
     assert body.startswith("DEFINER = CURRENT_USER SQL SECURITY DEFINER AS"), view
 
 
-_SCOPE_CTE = re.compile(r"WITH scope AS \(.*?\)\s*SELECT", re.S)
+# Each source read once, as a scalar, and the two CTEs over those scalars.
+_SCOPE_CTE = re.compile(
+    r"WITH \(SELECT groupUniqArray.*?arrayJoin\(restricted_rows\) AS r\)\)\s*SELECT", re.S
+)
 # Ends with the mirror term: no view shows a mirror's rows, whatever the grant.
 _ADMIT = re.compile(
     r"\(\(org, namespace\) IN \(SELECT org, namespace FROM scope\).*?restricted\)"
@@ -109,6 +113,18 @@ def test_a_granted_user_carries_the_views_profile_and_both_profiles_hold_the_sam
     ch = _fake(exists=True)
     _grant(ch, lambda user, password: "")
     assert ch.statements(surface.profile_user_sql("acme_bi"), kind="execute")
+
+
+def test_both_profiles_inherit_the_operators_profile_first() -> None:
+    # Every later element wins: the pins and caps override the operator's profile.
+    caps = surface.Caps(10, 1000, 2000, 4, 8)
+    statements = surface.profile_sql(caps, "analyst_work")
+    assert len(statements) == 4
+    assert all(
+        s.split("` SETTINGS ", 1)[1].startswith(f"INHERIT 'analyst_work', {surface.PINNED[0]}")
+        for s in statements
+    )
+    assert not any("INHERIT" in s for s in surface.profile_sql(caps))
 
 
 def test_a_user_on_either_profile_is_a_sql_user_of_the_surface() -> None:
@@ -211,6 +227,8 @@ def test_a_scope_names_something_to_read(scope: surface.Scope, refused: bool) ->
         ("acme`; DROP USER loom; --", True),
         ("acme-bi", True),
         ("loom", True),
+        # The SQL surface's probe user under the Postgres authority, of any deployment.
+        ("loom_sql_surface_probe_0123456789abcdef", True),
     ],
 )
 def test_a_user_name_is_plain_and_not_looms_own(name: str, refused: bool) -> None:
@@ -823,13 +841,41 @@ def test_the_login_check_waits_for_a_replica_to_see_the_user(
 
 
 def test_a_login_that_never_lands_is_unchecked(monkeypatch: pytest.MonkeyPatch) -> None:
-    from server.cli.sql_access import LOGIN_ATTEMPTS
     from server.insights.app.sql_access import LoginUnchecked
+    from server.insights.store.sql_access import LOGIN_ATTEMPTS
 
     login = _Login(fails=LOGIN_ATTEMPTS, read=None)
     with pytest.raises(LoginUnchecked, match="could not log in as it"):
         _check(monkeypatch, login)
     assert login.calls == LOGIN_ATTEMPTS
+
+
+def test_a_login_stops_at_its_deadline_and_bounds_each_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal that comes past LOGIN_WITHIN_S is raised with no other try, and each try's
+    requests wait no longer than what is left of it."""
+    import time
+
+    import clickhouse_connect
+
+    from server.insights.store.sql_access import LOGIN_WITHIN_S, log_in
+
+    clock = ManualClock()
+    timeouts: list[tuple[float, float]] = []
+
+    def refused(**kw: Any) -> Any:
+        timeouts.append((kw["connect_timeout"], kw["send_receive_timeout"]))
+        clock.advance(20)  # a slow refusal
+        raise RuntimeError("Code: 516. DB::Exception: Authentication failed")
+
+    monkeypatch.setattr(clickhouse_connect, "get_client", refused)
+    monkeypatch.setattr(time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(time, "sleep", clock.sleep)
+    with pytest.raises(RuntimeError, match="Authentication failed"):
+        log_in("acme_bi", "pw")
+    # The second refusal comes at 41 s, past the 30 s.
+    assert LOGIN_WITHIN_S == 30 and timeouts == [(10, 30), (9, 9)] and clock.sleeps == [1]
 
 
 def test_a_login_that_reads_system_processes_is_unsafe(monkeypatch: pytest.MonkeyPatch) -> None:

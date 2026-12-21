@@ -55,6 +55,9 @@ class EvidenceItem:
     # ` code_state=…` unless it is `fresh` (`code_change.shown`).
     code_state: str = ""
     use_guidance: UseGuidance | None = None
+    # A line the list skips when it does not fit, instead of ending there: a long note
+    # (a session hint) that would otherwise cut every shorter line ranked after it.
+    skip_if_unfit: bool = False
     # The served kind state of the row the item prints (`models_kinds.KindState`), which
     # the answer's use guidance carries; None for a row of no kind. Never printed.
     kind_state: Any = None
@@ -359,7 +362,8 @@ def pack_evidence(
     An item that `follows` another is outside the sort and the group cap: it is printed
     directly after that item's line when that line was kept, inside the budget, and one
     that does not fit is skipped without ending the list. The first one printed ends
-    with `DISPUTE_READ`. A kept definition that carries its other claims
+    with `DISPUTE_READ`. An ordered item marked `skip_if_unfit` that does not fit is
+    skipped too; any other ends the list. A kept definition that carries its other claims
     (`EvidenceItem.others`) ends with `DISPUTE_UNSHOWN` when one of them is not printed
     or its dispute object is incomplete, and the first such line names the read before
     the note when no following item was printed. The room of the note and of that read
@@ -376,6 +380,8 @@ def pack_evidence(
         group = item.group or item.source or "fact"
         if not fitted.add(item):
             truncated = True
+            if item.skip_if_unfit:
+                continue
             break
         if group not in groups:
             groups.append(group)

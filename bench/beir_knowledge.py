@@ -79,6 +79,7 @@ from bench.knowledge_retrieval import (
 )
 from bench.quality import run_metadata
 from server.knowledge.api.models_knowledge import KnowledgeSearchInput
+from server.knowledge.domain.discussion import discussion_kind
 from server.knowledge.domain.documents import MAX_SEARCH_TOP_K
 
 RELEASE = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{name}.zip"
@@ -130,22 +131,34 @@ def _jsonl(path: Path) -> list[dict]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def load(root: Path) -> tuple[list[dict], dict[str, str], dict[str, dict[str, int]]]:
-    """(the corpus as knowledge documents, the test queries by id, their qrels by query
-    id then document id). A query no judgement names is left out; a judgement of 0
-    stays in the qrels and counts as not relevant."""
+def read_qrels(path: Path) -> dict[str, dict[str, int]]:
+    """A qrels file (`query-id`, `corpus-id`, `score`, tab-separated, under a header) by
+    query id, then document id."""
     qrels: dict[str, dict[str, int]] = {}
-    for line in (root / "qrels" / "test.tsv").read_text(encoding="utf-8").splitlines()[1:]:
+    for line in path.read_text(encoding="utf-8").splitlines()[1:]:
         if line.strip():
             qid, doc_id, score = line.split("\t")
             qrels.setdefault(qid, {})[doc_id] = int(score)
+    return qrels
+
+
+def load(root: Path) -> tuple[list[dict], dict[str, str], dict[str, dict[str, int]]]:
+    """(the corpus as knowledge documents, the test queries by id, their qrels by query
+    id then document id). A query no judgement names is left out; a judgement of 0
+    stays in the qrels and counts as not relevant. A passage's `metadata` object is its
+    document's when it makes the passage a discussion (`discussion_kind`); other metadata,
+    such as a public corpus's links or authors, stays out of the document and its tag."""
+    qrels = read_qrels(root / "qrels" / "test.tsv")
     queries = {q["_id"]: q["text"] for q in _jsonl(root / "queries.jsonl") if q["_id"] in qrels}
     docs = []
     for row in _jsonl(root / "corpus.jsonl"):
         title, text = row.get("title") or "", row.get("text") or ""
         if text or title:  # a passage with neither has nothing to index
             uri = f"{URI_PREFIX}{row['_id']}"
-            docs.append({"source_uri": uri, "title": title, "content": text or title})
+            doc = {"source_uri": uri, "title": title, "content": text or title}
+            if discussion_kind(metadata := row.get("metadata") or {}):
+                doc["metadata"] = metadata
+            docs.append(doc)
     if not queries:
         raise SystemExit(f"{root}: no query in queries.jsonl has a test judgement")
     return docs, queries, {q: qrels[q] for q in queries}

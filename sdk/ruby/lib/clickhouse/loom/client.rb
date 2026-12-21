@@ -17,6 +17,7 @@ require_relative "operations"
 require_relative "pagination"
 require_relative "generated/errors"
 require_relative "generated/ops"
+require_relative "not_applied"
 
 module ClickHouse
   module Loom
@@ -58,10 +59,10 @@ module ClickHouse
     # is left out of the body, so the server's default applies. set, get, search and
     # delete are the hand-written memory calls with typed answers.
     #
-    # A call is resent as RetryPolicy describes, a 429 is waited out, and an op the server
-    # deduplicates gets one Idempotency-Key that every resend repeats. The client does not
-    # follow redirects, so a memory body and token never go to another origin: a 3xx
-    # answer raises an Error.
+    # A call is resent as RetryPolicy describes, a 429 is waited out, and an idempotent op
+    # that is not read-only gets one Idempotency-Key that every resend repeats. The client
+    # does not follow redirects, so a memory body and token never go to another origin: a
+    # 3xx answer raises an Error.
     #
     # Given a session protection store (see SessionProtection), the client checks every
     # answer for the mirrored mark before it returns it, and refuses a call the
@@ -84,7 +85,9 @@ module ClickHouse
       # for each level, and a value that holds itself recurses to the bound before it is
       # refused.
       WRITE_DEPTH_LIMIT = 256
-      private_constant :UNCHECKED, :BYTE_ORDER_MARK, :WRITE_DEPTH_LIMIT
+      # What the refusal of a key or of a provider's token says after naming where it came from.
+      NOT_PRINTABLE_ASCII = "must be printable ASCII: it holds a line break or another character outside printable ASCII"
+      private_constant :UNCHECKED, :BYTE_ORDER_MARK, :WRITE_DEPTH_LIMIT, :NOT_PRINTABLE_ASCII
 
       # The bound identity sent with every call ("org", "namespace", "agent"; blank ones left out).
       attr_reader :identity
@@ -98,8 +101,9 @@ module ClickHouse
       # The credential, first found wins: +token_provider+, +api_key+, the configured
       # token_provider, the configured api_key, LOOM_API_KEY, then the first line of
       # ~/.loom/token (see Credentials). Passing both +api_key+ and +token_provider+ raises
-      # ArgumentError. A provider is asked for a token on every request, and once more
-      # after a 401. +retry_policy+ is a
+      # ArgumentError, and so does a key that holds a character outside printable ASCII
+      # once it is stripped; the message holds no part of the key. A provider is asked for
+      # a token on every request, and once more after a 401. +retry_policy+ is a
       # Hash of RetryPolicy fields set over the configured policy ({ max_attempts: 1 }
       # disables retries); +rate_limit_max_wait+ is the seconds one call may spend waiting
       # out 429 answers (default 15, 0 raises the first). +logger+ and +log_level+ turn on
@@ -156,10 +160,14 @@ module ClickHouse
       end
 
       # Posts +input+ (a Hash) over the bound identity to /v1/<op> and returns the decoded
-      # answer. An op the generated table does not know (a newer server) is sent as it is:
+      # answer. A read whose agent defaults to every agent's rows (Generated::EVERY_AGENT_OPS,
+      # such as memory.search) is sent "*" there, not the bound agent, unless +input+ names
+      # one. An op the generated table does not know (a newer server) is sent as it is:
       # no Idempotency-Key unless one is given, and resent only when it provably never ran.
       # A request that asks the op for another time and gets an answer with no coverage
-      # block raises PastTimeNotAnswered: that server served today's state.
+      # block raises PastTimeNotAnswered: that server served today's state. An answer that
+      # shows a field the request sent was not applied raises NotAppliedError (see
+      # NotApplied): that server is a release behind.
       #
       # Each argument of +input+ is sent when its Arrays and Hashes nest at most 256 inside
       # one another. A deeper one, or one that holds itself, raises ArgumentError before
@@ -176,16 +184,23 @@ module ClickHouse
       # followed by ASCII letters, digits and underscores. Any other +op+ raises
       # ArgumentError before anything is sent and before the store is read; the message
       # repeats +op+ only when it is 1 to 64 characters of printable ASCII.
+      #
+      # +idempotency_key+ is sent as its text (to_s), in place of the key the client makes
+      # for an idempotent op that is not read-only. A text that is not printable ASCII, or
+      # that has a space at either end, raises ArgumentError before anything is sent and
+      # before the store is read; the message holds no part of the key.
       def call(op, input = nil, idempotency_key: nil, retry_policy: nil, automatic_capture: false)
         # One frozen plain copy: the name that is checked is the name every attempt sends.
         op = String.new(op).freeze if op.is_a?(String)
         check_op_name!(op)
         spec = Generated::OPS[op]
-        sent = @identity.merge((input || {}).transform_keys(&:to_s))
+        identity = Generated::EVERY_AGENT_OPS.include?(op) ? @identity.merge("agent" => "*") : @identity
+        sent = identity.merge((input || {}).transform_keys(&:to_s))
         policy = RetryPolicy.resolve(@retry_policy, retry_policy, "call #{op}")
-        headers = request_headers(spec, idempotency_key)
+        headers = request_headers(op, spec, idempotency_key)
         answer = send_with_retries(op, spec, request_body(op, sent), headers, policy, automatic_capture)
         require_coverage(op, sent, answer, headers["X-Request-Id"])
+        require_applied(op, sent, answer, headers)
         answer
       end
 
@@ -215,14 +230,14 @@ module ClickHouse
                    memory_type: out["memory_type"], version: out["version"], tags: Array(out["tags"]))
       end
 
-      # Ranks the memories that answer +query+. With no agent bound, it reads every
-      # agent's rows in the namespace; with one, only that agent's. +top_k+ left nil lets
-      # the server use 5; +tags+ keeps only rows carrying any of them. With no argument at
-      # all it is the search.* group (client.search.query(...)), like every other group.
-      def search(query = nil, top_k: nil, memory_type: nil, tags: nil)
-        return op_group("search") if [query, top_k, memory_type, tags].all?(&:nil?)
+      # Ranks the memories that answer +query+ from every agent's rows in the namespace,
+      # the bound agent's or not (Client#call), or from +agent+'s alone. +top_k+ left nil
+      # lets the server use 5; +tags+ keeps only rows carrying any of them. With no argument
+      # at all it is the search.* group (client.search.query(...)), like every other group.
+      def search(query = nil, top_k: nil, memory_type: nil, tags: nil, agent: nil)
+        return op_group("search") if [query, top_k, memory_type, tags, agent].all?(&:nil?)
 
-        body = { query: query, top_k: top_k, memory_type: memory_type, tags: tags }.compact
+        body = { query: query, top_k: top_k, memory_type: memory_type, tags: tags, agent: agent }.compact
         out = call("memory.search", body)
         hits = Array(out["results"]).map do |h|
           SearchHit.new(memory_key: h["memory_key"], memory_type: h["memory_type"],
@@ -272,16 +287,31 @@ module ClickHouse
         raise ArgumentError, "#{op}: an argument nests arrays and objects more than #{WRITE_DEPTH_LIMIT} deep"
       end
 
-      def request_headers(spec, idempotency_key)
+      # The headers every attempt of one call of +op+ sends. A caller's idempotency key
+      # whose text no header carries is refused here, before a request is built on it.
+      def request_headers(op, spec, idempotency_key)
         headers = { "Content-Type" => "application/json", "Accept" => "application/json",
                     "User-Agent" => SDK_IDENT, "X-Loom-SDK" => SDK_IDENT, "X-Request-Id" => SecureRandom.uuid }
         headers["Authorization"] = "Bearer #{@api_key}" if @api_key
         headers["X-Loom-Run-Id"] = @run_label if @run_label
         headers[SessionProtection::HEADER] = SessionProtection::DECLARATION if @declare_protection
-        # The server keeps no replay of a read-only op: its resend just runs again.
-        key = idempotency_key || (SecureRandom.uuid if spec&.deduplicated?)
-        headers["Idempotency-Key"] = key.to_s if key
+        # The client makes a key only for an idempotent op that is not read-only, one that
+        # declares replays false included (the server ignores that key); a caller's key is
+        # sent for any op.
+        key = idempotency_key || (SecureRandom.uuid if spec&.resendable?)
+        headers["Idempotency-Key"] = idempotency_key_text(op, key) if key
         headers
+      end
+
+      # +key+ as an Idempotency-Key value: its text, the empty text included. One that is
+      # not printable ASCII, or that has a space at either end, is refused in words that
+      # hold no part of it.
+      def idempotency_key_text(op, key)
+        text = key.to_s
+        return text if printable_ascii?(text) && !text.start_with?(" ") && !text.end_with?(" ")
+
+        raise ArgumentError, "#{op}: not sent: idempotency_key must be printable ASCII text with no space at either end",
+              cause: nil
       end
 
       # Sets the run of a copy made by with_run. The copy gets its own group cache: a group
@@ -298,7 +328,14 @@ module ClickHouse
         return nil unless text.ascii_only?
 
         label = text.strip
-        label unless label.empty? || label.match?(/[^\x20-\x7E]/)
+        label unless label.empty? || !printable_ascii?(label)
+      end
+
+      # Whether +text+ is printable ASCII, the empty text included: what a header value
+      # carries. A String that is not ASCII, or whose bytes are no valid text, reaches no
+      # pattern.
+      def printable_ascii?(text)
+        text.ascii_only? && !text.match?(/[^\x20-\x7E]/)
       end
 
       # One call: attempts until an answer to return or an error to raise. Every attempt
@@ -399,11 +436,12 @@ module ClickHouse
         raise SessionProtectionUnavailable.new, cause: nil
       end
 
-      # A base URL no request can be sent to builds no client: one URI() refuses, or one
-      # that is no http or https URL with a host. Neither does one Logging.server_shown
-      # cannot show: an "@" is left once its user information is cut, and an "@" in a path
-      # is written %40. The message holds no part of the value. Raised after the rescue
-      # has ended, so the error has no cause.
+      # A base URL no request can be sent to builds no client: one URI() refuses, one that
+      # is no http or https URL with a host, or one whose host holds an "@" written %40.
+      # Neither does one that holds an "@": an "@" Logging.server_shown cannot cut is left
+      # once the user information is cut, and an "@" in a path is written %40; any other
+      # "@" ends user information. The message holds no part of the value. Raised after
+      # the rescue has ended, so the error has no cause.
       def check_base_url
         uri = begin
           URI(@base_url)
@@ -411,15 +449,20 @@ module ClickHouse
           nil
         end
         refusal = "Client: base_url must be an http(s) URL with a host"
-        raise ArgumentError, refusal unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
-        return unless Logging.server_shown(@base_url) == Logging::SERVER_PLACEHOLDER
+        raise ArgumentError, refusal unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty? && !uri.host.include?("%40")
+        return unless @base_url.include?("@")
+        if Logging.server_shown(@base_url) == Logging::SERVER_PLACEHOLDER
+          raise ArgumentError, "#{refusal}; an @ in its path is written %40"
+        end
 
-        raise ArgumentError, "#{refusal}; an @ in its path is written %40"
+        raise ArgumentError, "Client: base_url must be an http(s) URL without user:password@"
       end
 
       # The credential, first found wins: the token_provider: argument, the api_key:
       # argument, the configured token_provider, the configured api_key, LOOM_API_KEY, then
-      # ~/.loom/token. Blank keys count as unset.
+      # ~/.loom/token. Blank keys count as unset. The key that is chosen, whichever of the
+      # four it came from, builds no client when it is not printable ASCII once it is
+      # stripped: no request is built on it, and the message holds no part of it.
       def resolve_credential(config, api_key, token_provider)
         if token_provider && !api_key.to_s.strip.empty?
           raise ArgumentError, "Client: pass api_key or token_provider, not both"
@@ -432,6 +475,10 @@ module ClickHouse
         unless @api_key || @token_provider
           @api_key = first_non_blank(config.api_key, ENV.fetch("LOOM_API_KEY", nil)) || Credentials.token_from_file
         end
+        unless @api_key.nil? || printable_ascii?(@api_key)
+          raise ArgumentError, "Client: api_key (the argument, the configured key, LOOM_API_KEY or ~/.loom/token) " \
+                               "#{NOT_PRINTABLE_ASCII}", cause: nil
+        end
         Credentials.check_origin!(@token_provider, @base_url) if @token_provider
       end
 
@@ -439,11 +486,17 @@ module ClickHouse
       # after a 401, and none when the provider has nothing to send. A provider with no
       # fresh token (it returns the refused one) leaves the 401 standing. The provider's
       # origin is checked again after each token it hands out, so a provider that moved to
-      # another server since construction never has its token sent here.
+      # another server since construction never has its token sent here. A token that is
+      # not printable ASCII once it is stripped is refused before the attempt is sent: the
+      # message names the provider and holds no part of the token, and no line is logged.
       def provider_bearer(headers, state)
         refused = state.delete(:refused)
         bearer = Credentials.provider_token(@token_provider, refused)
         Credentials.check_origin!(@token_provider, @base_url)
+        unless printable_ascii?(bearer)
+          raise ArgumentError, "the token from #{Credentials.provider_label(@token_provider)} #{NOT_PRINTABLE_ASCII}",
+                cause: nil
+        end
         raise state[:refusal] if refused && bearer == refused
 
         state[:bearer] = bearer
@@ -468,16 +521,28 @@ module ClickHouse
         true
       end
 
-      # Raises when +sent+ asked +op+ for another time and +answer+ has no coverage block.
-      # An op whose answer never carries the block is not checked.
+      # Raises when +sent+ asked +op+ for another time and +answer+ has no past-time
+      # coverage block, one whose clock is set. Some ops answer a present-time block on
+      # every request, so the block alone proves nothing. An op whose answer never
+      # carries the block is not checked.
       def require_coverage(op, sent, answer, request_id)
         fields, block = Generated::PAST_TIME_OPS[op]
-        return if fields.nil? || !answer.is_a?(Hash) || !answer[block].nil?
+        return if fields.nil? || !answer.is_a?(Hash)
+        return if answer[block].is_a?(Hash) && !answer[block]["clock"].nil?
 
         asked = fields.reject { |field| sent[field].nil? }
         return if asked.empty?
 
         raise PastTimeNotAnswered.new(op, asked, block, status: 200, request_id: request_id)
+      end
+
+      # Raises NotAppliedError when the answer shows a field the request sent was not
+      # applied (NotApplied.check!), and logs it first.
+      def require_applied(op, sent, answer, headers)
+        NotApplied.check!(op, sent, answer, headers: headers, request_id: headers["X-Request-Id"])
+      rescue NotAppliedError => e
+        @log.error("#{op} not_applied fields=#{e.fields.join(",")} rid=#{e.request_id}")
+        raise
       end
 
       # The decoded answer of a 2xx, and its summary line.
@@ -507,7 +572,7 @@ module ClickHouse
         raise Error.network(op, e) if e.is_a?(OpenSSL::SSL::SSLError)
 
         unsent = UNSENT_ERRORS.any? { |klass| e.is_a?(klass) }
-        # A timeout or a cut-off answer may follow a write: resent only where the server dedups.
+        # A timeout or a cut-off answer may follow a write: resent only for an idempotent op.
         resend = unsent ? policy.retry_connection_errors : may_rerun?(policy, spec)
         # The error raised in the end stays not retryable either way, as before: the call may have run.
         raise Error.network(op, e) unless resend && pause_before_next(policy, state, nil, e.message)
@@ -548,7 +613,7 @@ module ClickHouse
       end
 
       def may_rerun?(policy, spec)
-        policy.retry_timeouts == :always || (policy.retry_timeouts == :idempotent && spec&.deduplicated?)
+        policy.retry_timeouts == :always || (policy.retry_timeouts == :idempotent && spec&.resendable?)
       end
 
       # Sleeps before the next attempt and counts it, or returns false when the policy says

@@ -1,11 +1,15 @@
 // Claude Code's single endpoint also determines where its hooks call HTTP ops.
+import { withoutTrailing } from "./end-strip.mjs";
+
 const CURATED = new Set(["core", "coding", "atomic", "tasks", "tracker"]);
 const WHOLE = new Set(["readonly", "assistant", "all"]);
 const DEFAULT_ENDPOINT_SUFFIX = "/mcp?toolset=coding&schema_profile=plugin";
 
+const PY_SPACE = /[\p{White_Space}\u001c-\u001f]/u;
+const LEADING_PY_SPACE = /^[\p{White_Space}\u001c-\u001f]+/u;
+
 /** Trimmed as Python's `str.strip()` trims, the server's reading of the URL. */
-const trimSpace = (value) =>
-  String(value ?? "").replace(/^[\p{White_Space}\u001c-\u001f]+|[\p{White_Space}\u001c-\u001f]+$/gu, "");
+const trimSpace = (value) => withoutTrailing(String(value ?? "").replace(LEADING_PY_SPACE, ""), PY_SPACE);
 
 export class EndpointError extends Error {
   constructor() {

@@ -88,6 +88,7 @@ def _search_query_for(ctx: SearchContext, ns: str) -> Any:
         reinforcement_half_life_use_scale=_reinforcement_half_life_use_scale(input),
         recency_pool_weight=_recency_pool_weight(input),
         chunk_max_share=0.0 if rows_only else getattr(input, "chunk_max_share", None),
+        overlay=ctx.overlays.get(ns),
     )
 
 

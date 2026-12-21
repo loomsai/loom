@@ -10,10 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_kinds import without_unset_kind
 from server.memory.domain.quote_turns import LinkKind
 
@@ -89,9 +90,14 @@ class CheckFlagOut(BaseModel):
     # When the word was said, ISO 8601 UTC; null when unknown.
     said_at: datetime | None = None
     # For a term_near flag, the glossary term it is close to; '' otherwise.
-    suggestion: str = ""
+    suggestion: Annotated[str, CONTENT] = ""
     # True once a person confirmed or edited the decision at its current content.
     reviewed: bool = False
+    # The recording file offset_ms counts from (as QuoteOut.recording_file); 0 when none.
+    recording_file: int = 0
+    # Where to listen, as QuoteOut.offset_text: "12:34 into the recording", "0:05 into
+    # recording 2 of 2"; '' with no offset.
+    offset_text: str = ""
 
 
 class ReviewEntry(BaseModel):
@@ -119,12 +125,12 @@ class ReviewEntry(BaseModel):
     # correct only: the decision's text before and after the correction, as memory.history
     # serves those versions (redactions applied); null when that version is no longer
     # there (deleted, past the retention window) or when the decision reads high.
-    before: str | None = None
-    after: str | None = None
+    before: Annotated[str | None, CONTENT] = None
+    after: Annotated[str | None, CONTENT] = None
     # A reject's reason; served to writers of the namespace only, '' otherwise.
-    reason: str = ""
+    reason: Annotated[str, CONTENT] = ""
     # The reviewer's note; served to writers of the namespace only, '' otherwise.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     # withdraw only: the review_id it undoes.
     withdraws: str = ""
 

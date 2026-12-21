@@ -40,7 +40,7 @@ import { CiteEvidence } from "./CiteEvidence";
 import { entriesCount, isAvailable, kindLabel, withheldCount } from "./EvidencePanel";
 import type { SkillSeed } from "./fromMemories";
 import { checkNote, NoteField } from "./NoteField";
-import { lowerFirst, reviewLine, revisionLine } from "./revision";
+import { lowerFirst, reviewLine, revisionLine, savedToast } from "./revision";
 import { CheckedListing } from "./SessionListing";
 
 /** How long after the last keystroke the text is checked. */
@@ -55,6 +55,8 @@ description:
 ---
 
 `;
+/** What the untouched starter says in place of a check: its empty fields are no mistake yet. */
+const FILL_IN = "Fill in name and description. The text is checked as you type.";
 
 /** What a revision names as what it was built from, as its read answered it: the
  *  revision, the entries in namespaces the reader may read, how many entries the revision
@@ -179,6 +181,7 @@ export function SkillEditor({
 }) {
   const { org } = useIdentity();
   const whoami = useStore((s) => s.whoami);
+  const navigate = useStore((s) => s.navigate);
   // A seed starts a new skill only: an existing one opens on its latest revision.
   const from = name === null ? seed : undefined;
   const [start] = useState<Base | null>(() => (name !== null ? null : from ? seeded(from) : NEW));
@@ -237,8 +240,10 @@ export function SkillEditor({
   // answer is kept with the text and the revision it was asked for: a save reads it only
   // while both are still the editor's.
   const typed = useRef(false);
+  // The starter as it opened: nothing to check until the person writes in it.
+  const blank = text === STARTER;
   useEffect(() => {
-    if (base === null) return;
+    if (base === null || blank) return;
     const run = new AbortController();
     const files = filesOf(base, text);
     const timer = window.setTimeout(
@@ -254,7 +259,7 @@ export function SkillEditor({
       window.clearTimeout(timer);
       run.abort();
     };
-  }, [org, namespace, base, text]);
+  }, [org, namespace, base, text, blank]);
 
   const noted = checkNote(note);
   // An entry taken out, an entry added and a note are unsent work, as typed text is.
@@ -290,7 +295,7 @@ export function SkillEditor({
   // How many entries the next save names: the server takes no more than its bound.
   const cites = (kept?.length ?? 0) + added.length;
   const saveReason =
-    whyNot(report, checkError, base?.name ?? null) ??
+    (blank ? FILL_IN : whyNot(report, checkError, base?.name ?? null)) ??
     noted.reason ??
     (citeId.trim() ? CITE_UNADDED : null) ??
     (cites > SKILL_EVIDENCE_MAX ? CITE_FULL : null);
@@ -369,12 +374,12 @@ export function SkillEditor({
       }
       // A server one release behind stores the revision and none of its evidence.
       const unrecorded = answer.written && evidence !== null && (answer.ignored_args ?? []).includes("evidence");
-      const saved = `Saved revision ${answer.revision} of ${answer.name} as a draft`;
       if (unrecorded) {
         // Two sentences to read: the toast stays as long as a failure's line of that length.
-        const line = `${saved}. This server did not record its evidence: it is one release behind.`;
+        const line = `Saved revision ${answer.revision} of ${answer.name} as a draft. This server did not record its evidence: it is one release behind.`;
         toast(line, "info", { durationMs: errorToastMs(line) });
-      } else toast(answer.written ? saved : "No change to save", "ok");
+      } else if (answer.written) savedToast(answer, namespace, navigate);
+      else toast("No change to save", "ok");
       // A conflict, or an answer at a revision the editor did not open, is a skill the page
       // has not read.
       onClose(answer.written || stale.current || answer.revision !== base.revision);
@@ -460,20 +465,26 @@ export function SkillEditor({
               maxLength={MAX_FILE_CHARS}
               className="font-mono"
             />
-            {checkError !== null && (
-              <Alert
-                role="alert"
-                state="danger"
-                text={
-                  <>
-                    <strong>The text was not checked.</strong> {humanizeError(checkError, { read: true })}
-                  </>
-                }
-              />
+            {blank ? (
+              <p className="m-0 text-sm text-text-muted">{FILL_IN}</p>
+            ) : (
+              <>
+                {checkError !== null && (
+                  <Alert
+                    role="alert"
+                    state="danger"
+                    text={
+                      <>
+                        <strong>The text was not checked.</strong> {humanizeError(checkError, { read: true })}
+                      </>
+                    }
+                  />
+                )}
+                {report !== null && <CheckedListing report={report} />}
+                {report !== null && <CheckLists report={report} refused="Blocks saving" />}
+                {current === null && <Loading label="Checking the text" layout="inline" />}
+              </>
             )}
-            {report !== null && <CheckedListing report={report} />}
-            {report !== null && <CheckLists report={report} refused="Blocks saving" />}
-            {current === null && <Loading label="Checking the text" layout="inline" />}
             <div className="space-y-2">
               <CitedEvidence
                 cited={base.cited}

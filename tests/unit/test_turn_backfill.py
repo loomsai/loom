@@ -1,6 +1,7 @@
 """`discussion_turn_backfill`: a transcript an older build wrote gets the turn map of its
 revision, from one read of the store while it has the transcript or from a Meet
-export's stored text, and nothing else of it changes. The documents, maps, states,
+export's stored text, and nothing else of it changes. A map never names a person a
+speaker erasure keeps out of the namespace. The documents, maps, states,
 leases and registry are in-memory fakes, every other statement reaches a recording
 client, and the store answers through the recording tests' mock transport. Every
 response is written here."""
@@ -47,6 +48,8 @@ from tests.unit.test_knowledge_source_recordings import (
     _Stores,
     _zoom_recording,
 )
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 ORG, NS = "acme", "calls-ns"
 MIRROR = "acl-" + "1" * 24
@@ -398,8 +401,8 @@ def _two_files() -> dict[str, Any]:
 
 
 def _run(deadline_s: float = 600.0, *, resume: str = "") -> tuple[bf.BackfillResult, Any]:
-    """One pass inside a fresh pass context, which `asyncio.run` copies into its task."""
-    pass_context.clear()
+    """One pass in a fresh pass context, which `asyncio.run` copies into its task: no
+    caller holds a pass, so `ensure_pass` opens one."""
     with pass_context.ensure_pass(bf.WORKER) as ctx:
         ctx.resume_cursor = resume
         result = asyncio.run(bf.run_backfill(deadline_s=deadline_s))
@@ -842,7 +845,6 @@ def test_served_and_mirrored_sources_count_the_served_ones_alone(world: _World) 
     for n in range(3):
         world.drive_doc(n)
         world.drive_doc(n, src=mirrored.name, namespace=MIRROR)
-    pass_context.clear()
     with pass_context.ensure_pass(bf.WORKER) as ctx:
         result = asyncio.run(worker.run_pass())
     assert len(world.maps) == 6
@@ -863,7 +865,6 @@ def test_a_failed_mirrored_source_is_one_code_and_no_log(
     assert result.failed == 1 and result.errors == [f"{_key(src)}: SYNC_FAILED"]
     assert [r for r in caplog.records if r.name.startswith("loom")] == []
     with caplog.at_level(logging.DEBUG):
-        pass_context.clear()
         with pass_context.ensure_pass(bf.WORKER) as ctx:
             asyncio.run(worker.run_pass())
     assert [r.getMessage() for r in caplog.records if r.name.startswith("loom")] == [
@@ -954,7 +955,6 @@ def test_an_unanswered_lease_fails_the_source_and_the_next_is_mapped(world: _Wor
 def test_a_stopped_pass_writes_nothing_more_and_declares_its_counts(world: _World) -> None:
     world.sources = [_drive_src()]
     world.drive_doc(0)
-    pass_context.clear()
     with pass_context.ensure_pass(bf.WORKER) as ctx:
         ctx.stopped.set()
         with pytest.raises(pass_context.PassStopped):
@@ -1019,7 +1019,6 @@ def test_a_served_pass_records_its_figures_as_its_outcome(world: _World) -> None
     world.sources = [_drive_src(), _drive_src("held")]
     world.drive_doc(0)
     world.lease_error["held"] = leases.LeaseBusy("held")
-    pass_context.clear()
     with pass_context.ensure_pass(bf.WORKER) as ctx:
         asyncio.run(worker.run_pass())
     assert ctx.outcome == {
@@ -1032,3 +1031,168 @@ def test_a_served_pass_records_its_figures_as_its_outcome(world: _World) -> None
         "refused": 0,
         "failed": 0,
     }
+
+
+# -- the speaker suppression a backfilled map applies
+
+
+def _pending(d: Any, *, revision: int = 2) -> PendingDoc:
+    return PendingDoc(
+        d.row.org, d.row.namespace, d.source_uri, revision, "", "-", "-", "-", "{}", 1
+    )
+
+
+class _Suppression:
+    """One entry keeping Ana out of `sw.NS`, the stored documents a check reads, the holds
+    by source name and by address, and the reads made."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.erasure.app import speaker_entries
+        from server.knowledge.app import legal_holds
+        from server.knowledge.domain.legal_holds import HeldSet
+        from tests.unit import speaker_world as sw
+
+        self.entry = sw.entry_of(sw.stored(sw.request()))
+        self.docs: dict[str, Any] = {}
+        self.sources: dict[str, tuple[int, ...]] = {}
+        self.holds: dict[str, tuple[int, ...]] = {}
+        self.hold_reads: list[str] = []  # the namespaces whose held set was read
+        self.doc_reads: list[list[str]] = []
+
+        async def active_entries(org: str, ns: str) -> tuple[Any, ...]:
+            return (self.entry,)
+
+        async def held_set(org: str, ns: str) -> HeldSet:
+            self.hold_reads.append(ns)
+            return HeldSet(self.sources, self.holds)
+
+        async def held_documents(
+            org: str, ns: str, uris: list[str], *, held: HeldSet | None = None
+        ) -> dict[str, tuple[int, ...]]:
+            held = held or HeldSet(self.sources, self.holds)
+            names = {u: d.source_names for u, d in self.docs.items()}
+            return {u: nos for u in uris if (nos := held.covers(names.get(u), u))}
+
+        async def get_many_by_uris(org: str, ns: str, uris: list[str]) -> list[Any]:
+            self.doc_reads.append(list(uris))
+            return [self.docs[u].row for u in uris if u in self.docs]
+
+        monkeypatch.setattr(speaker_entries, "active_entries", active_entries)
+        monkeypatch.setattr(legal_holds, "held_set", held_set)
+        monkeypatch.setattr(legal_holds, "held_documents", held_documents)
+        monkeypatch.setattr(documents_repo, "get_many_by_uris", get_many_by_uris)
+
+    def add(self, d: Any) -> tuple[PendingDoc, TurnMap]:
+        self.docs[d.source_uri] = d
+        return _pending(d), d.turn_map
+
+
+def _speaker_src(**changed: Any) -> KnowledgeSource:
+    from tests.unit import speaker_world as sw
+
+    return KnowledgeSource(
+        org=sw.ORG, namespace=sw.NS, name="calls", kind="recording", source_id="s1", **changed
+    )
+
+
+async def test_a_map_the_persons_turns_are_in_reads_section(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The backfill never changes a stored text, so a map an entry would change the text
+    of names no one."""
+    from tests.unit import speaker_world as sw
+
+    s = _Suppression(monkeypatch)
+    spoke = s.add(sw.meeting("zoom://m/1", [("Ana Ruiz", sw.SHIP), ("Ben Ode", sw.DEMO)]))
+    out = await bf._suppressed_maps(_speaker_src(), sw.NS, [spoke])
+    [(row, tm)] = out.maps
+    assert row == spoke[0] and tm.time_precision == "section" and tm.participants == ()
+    assert out.applied == {s.entry.entry_id} and out.held == []
+
+
+async def test_a_silent_attendees_map_is_kept_without_them(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.unit import speaker_world as sw
+
+    s = _Suppression(monkeypatch)
+    silent = s.add(sw.meeting("zoom://m/2", [("Ben Ode", sw.DEMO)]))
+    [(_row, tm)] = (await bf._suppressed_maps(_speaker_src(), sw.NS, [silent])).maps
+    assert tm.time_precision == "turn" and [p.name for p in tm.participants] == ["Ben Ode"]
+
+
+async def test_a_held_documents_map_is_kept_and_its_turns_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit import speaker_world as sw
+
+    s = _Suppression(monkeypatch)
+    spoke = s.add(sw.meeting("zoom://m/1", [("Ana Ruiz", sw.SHIP)]))
+    s.holds = {"zoom://m/1": (6,)}
+    out = await bf._suppressed_maps(_speaker_src(), sw.NS, [spoke])
+    assert out.maps == [spoke]
+    [(uri, result, hold_ids)] = out.held
+    assert (uri, hold_ids, result.kept_for_holds) == ("zoom://m/1", (6,), 1)
+
+
+async def test_a_document_written_again_since_its_map_was_built_stays_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit import speaker_world as sw
+
+    s = _Suppression(monkeypatch)
+    row, tm = s.add(sw.meeting("zoom://m/1", [("Ana Ruiz", sw.SHIP)], revision=3))
+    section = bf._section(row)
+    out = await bf._suppressed_maps(_speaker_src(), sw.NS, [(row, tm), (row, section)])
+    assert out.maps == [(row, section)]  # a section map names no one and reads nothing
+    assert s.doc_reads == [["zoom://m/1"]]
+
+
+async def test_a_mirrored_sources_held_copy_keeps_its_map_and_its_turns_wait(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A mirrored source's copies are judged by the holds of its mirror, which reads its
+    namespace's source targets alone: a copy held through its source keeps its map as
+    built."""
+    from tests.unit import speaker_world as sw
+
+    s = _Suppression(monkeypatch)
+    src = _speaker_src(access=MIRRORED_ACCESS, mirror=MIRROR)
+    spoke = s.add(sw.meeting("zoom://m/1", [("Ana Ruiz", sw.SHIP)], ns=MIRROR, source=src.name))
+    s.sources = {src.name: (6,)}
+    out = await bf._suppressed_maps(src, MIRROR, [spoke])
+    assert s.hold_reads == [MIRROR] and out.maps == [spoke]
+    [(uri, _result, hold_ids)] = out.held
+    assert (uri, hold_ids) == ("zoom://m/1", (6,))
+
+
+async def test_a_mirrored_sources_unheld_copy_reads_section(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit import speaker_world as sw
+
+    s = _Suppression(monkeypatch)
+    spoke = s.add(sw.meeting("zoom://m/1", [("Ana Ruiz", sw.SHIP)], ns=MIRROR))
+    src = _speaker_src(access=MIRRORED_ACCESS, mirror=MIRROR)
+    out = await bf._suppressed_maps(src, MIRROR, [spoke])
+    assert s.hold_reads == [MIRROR] and out.maps[0][1].time_precision == "section"
+
+
+def test_an_erasure_registered_after_the_maps_were_built_writes_nothing_this_pass(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the turn lease the backfill reads the entry ids again: a suppression entry
+    written since the maps were checked against them leaves every map pending."""
+    from server.erasure.app import speaker_entries
+
+    world.sources = [_zoom_src()]
+    world.zoom_doc("r000")
+
+    async def suppressed(src: Any, namespace: str, maps: Any) -> Any:
+        return bf._Suppressed(list(maps), frozenset(), [])
+
+    async def entry_ids(org: str, ns: str) -> frozenset[str]:
+        return frozenset({"sx_000000000001"})
+
+    monkeypatch.setattr(bf, "_suppressed_maps", suppressed)
+    monkeypatch.setattr(speaker_entries, "entry_ids", entry_ids)
+    _run()
+    assert world.inserts == [] and world.maps == {}

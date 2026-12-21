@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import jwt as pyjwt
 import pytest
@@ -36,6 +37,8 @@ from server.settings import settings  # noqa: E402
 pytestmark = pytest.mark.usefixtures("subjects_not_revoked", "auth_attempts")
 
 _ISS = "https://idp.example.com"
+# The JIT alias check itself: every case but its own stubs it (`_no_alias_holders`).
+_HELD_AS_ALIAS = jit.held_as_alias
 _CLIENT_ID = "loom-oidc-client"
 # verify_id_token raises ValueError (nonce) or a PyJWT error (sig/aud/exp).
 _VERIFY_ERRORS = (pyjwt.PyJWTError, ValueError)
@@ -54,6 +57,12 @@ def _no_password_accounts(monkeypatch: pytest.MonkeyPatch) -> None:
         return []
 
     monkeypatch.setattr(sso_links, "reaching", no_links)
+
+
+@pytest.fixture(autouse=True)
+def _no_alias_holders(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No person holds the signed-in email as a verified alias unless a test says so."""
+    monkeypatch.setattr(jit, "held_as_alias", AsyncMock(return_value=False))
 
 
 @pytest.fixture
@@ -424,6 +433,31 @@ def _jit_on(monkeypatch, *, real_holds_state: bool = False) -> dict[str, Any]:
     return provisioned
 
 
+async def test_jit_makes_no_account_at_a_persons_verified_alias(monkeypatch) -> None:
+    """An address a person proved as an alias has one holder: a sign-in with it (a mailbox
+    the identity provider gave someone else) provisions no second account there."""
+    provisioned = _jit_on(monkeypatch)
+    monkeypatch.setattr(jit, "registry_row", _none_registered)
+    held = AsyncMock(return_value=True)
+    monkeypatch.setattr(jit, "held_as_alias", held)
+    assert await jit.jit_provision_for_email("Lee@Old.example.com") is None
+    assert provisioned == {}
+    held.assert_awaited_once_with("acme", "lee@old.example.com")
+
+
+async def test_an_alias_admits_the_jit_check_reads(monkeypatch) -> None:
+    """`held_as_alias` is the tie the reads admit by (`aliases.alias_holder`): an alias that
+    ties nobody (its person deactivated) leaves the address free."""
+    from server.auth import aliases
+
+    holder = AsyncMock(return_value=None)
+    monkeypatch.setattr(aliases, "alias_holder", holder)
+    assert await _HELD_AS_ALIAS("acme", "lee@old.example.com") is False
+    holder.return_value = "lee"
+    assert await _HELD_AS_ALIAS("acme", "Lee@Old.example.com") is True
+    holder.assert_awaited_with("acme", "Lee@Old.example.com")
+
+
 async def _no_admin_rows(org: str, subject: str) -> bool:
     return False
 
@@ -509,7 +543,16 @@ async def test_jit_in_clickhouse_only_mode_reads_the_census_and_no_postgres(monk
     monkeypatch.setattr(pg, "fetchrow", fetchrow)
     census: list[tuple[str, str]] = []
 
-    async def in_use(org: str, namespace: str, tables: list[str], *, ch: Any = None) -> bool:
+    async def in_use(
+        org: str,
+        namespace: str,
+        tables: list[str],
+        *,
+        ch: Any = None,
+        pg_answered: frozenset[str] = frozenset(),
+        skip_state: frozenset[str] = frozenset(),
+    ) -> bool:
+        assert pg_answered == frozenset()  # ClickHouse-only reads every mirror's leg
         census.append((org, namespace))
         return False
 
@@ -566,7 +609,7 @@ async def test_jit_refuses_a_person_whose_account_was_revoked(monkeypatch) -> No
             {"namespace": "bob", "owner": "bob", "active": False, "sso": True},
         ]
 
-    async def revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         asked.append(sorted(set(subjects)))
         return "bob" in subjects
 
@@ -586,7 +629,7 @@ async def test_a_revoked_password_account_naming_the_email_blocks_jit(monkeypatc
     async def accounts(org: str, ident: str) -> list[dict[str, Any]]:
         return [{"namespace": "eve", "owner": "eve", "active": False, "sso": False}]
 
-    async def revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return "eve" in subjects
 
     monkeypatch.setattr(jit, "accounts_naming", accounts)
@@ -603,7 +646,7 @@ async def test_an_active_password_account_naming_the_email_blocks_jit(monkeypatc
     async def accounts(org: str, ident: str) -> list[dict[str, Any]]:
         return [{"namespace": "mallory", "owner": "mallory", "active": True, "sso": False}]
 
-    async def not_revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def not_revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return False
 
     monkeypatch.setattr(jit, "accounts_naming", accounts)
@@ -621,7 +664,7 @@ async def test_a_deleted_account_alone_is_no_offboarding(monkeypatch) -> None:
             {"namespace": "u-bob-1234abcd", "owner": "u-bob-1234abcd", "active": False, "sso": True}
         ]
 
-    async def not_revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def not_revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return False
 
     async def registry_row(org: str, namespace: str) -> dict[str, Any] | None:
@@ -1198,7 +1241,9 @@ async def test_a_link_or_a_consent_finishes_only_at_the_connection_its_sign_in_s
             "sign_in": org_connections.Via.from_pending(sign_in).pending_fields(),
         },
     )
-    approved = await oauth._decide_connect({"ticket": ticket, "decision": "approve"})
+    approved = await oauth._decide_connect(
+        {"ticket": ticket, "decision": "approve"}, iss="https://loom.example"
+    )
     if now == 3:
         assert reached == ["link in acme", "code through c-1"] and approved.status_code == 302
         assert revoked == ["link-idp-token"]  # the link resolved no account

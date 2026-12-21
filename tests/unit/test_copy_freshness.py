@@ -7,7 +7,9 @@ requests that miss it together; a bound captured at the read; a stamp at the bou
 withheld; a source never verified judged by anything but its creation; a failed read
 that serves copies or is kept; a reserved name read; a cache that grows past its bound;
 a clause with the prefix written as a literal, or one that hides a source id in another
-namespace; and a chunk statement that takes its scope without the check.
+namespace; a chunk statement that takes its scope without the check; the copies a switch
+left served while its retirement waits; and a read after this process's own change that
+is not sequential.
 """
 
 from __future__ import annotations
@@ -22,7 +24,8 @@ from typing import Any
 import pytest
 
 from server.core import ch_params
-from server.knowledge.app import copy_freshness
+from server.core.ch import sequential_reads_active
+from server.knowledge.app import copy_freshness, namespace_reads
 from server.knowledge.domain import assigned_source
 from server.knowledge.store import documents as documents_repo
 from server.observability import degradations
@@ -74,6 +77,19 @@ def _store(sources: list[dict[str, Any]], states: list[dict[str, Any]]) -> Recor
     return RecordingCH().on(REGISTRY, registry).on(STATES, state)
 
 
+@pytest.fixture(autouse=True)
+def switched(monkeypatch: pytest.MonkeyPatch) -> set[tuple[str, str]]:
+    """The (namespace, source id) pairs whose switch to `mirrored` still waits for its
+    retirement there, as `switched_in` answers them: none unless a test adds one."""
+    found: set[tuple[str, str]] = set()
+
+    async def switched_in(org: str, namespaces: list[str], **_: Any) -> set[tuple[str, str]]:
+        return {pair for pair in found if pair[0] in namespaces}
+
+    monkeypatch.setattr(copy_freshness.retirements, "switched_in", switched_in)
+    return found
+
+
 def _reads(ch: RecordingCH) -> tuple[int, int]:
     return len(ch.statements(REGISTRY)), len(ch.statements(STATES))
 
@@ -81,7 +97,7 @@ def _reads(ch: RecordingCH) -> tuple[int, int]:
 @pytest.fixture(autouse=True)
 def clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
     clock = ManualClock(t=1000.0)
-    monkeypatch.setattr(copy_freshness.time, "monotonic", clock.monotonic)
+    monkeypatch.setattr(namespace_reads.time, "monotonic", clock.monotonic)
     monkeypatch.setattr(copy_freshness, "utc_now", lambda: NOW)
     held = copy_freshness.settings
     monkeypatch.setattr(held, "knowledge_source_worker_copy_withhold_seconds", WITHHOLD)
@@ -260,6 +276,88 @@ async def test_a_paused_source_is_judged_the_same_way() -> None:
     assert "worker_subject != ''" in sql
 
 
+async def test_a_mirrored_source_is_read_for_no_stamp() -> None:
+    """Fails when the stamp read takes a source assigned with mirrored access: it keeps
+    no copy in the namespace itself, so its stamp would withhold nothing there and only
+    turn the namespace's counted reads into the form that reads twice the rows."""
+    ch = _store([], [])
+    assert not await copy_freshness.withheld(ORG, ["docs"], ch=ch)
+    assert "'mirrored'" not in ch.statements(REGISTRY)[0].sql
+
+
+async def test_the_copies_a_switch_left_are_withheld_whatever_the_source_s_row_says(
+    switched: set[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when the namespace copies a switch to `mirrored` left are served, by stamp or
+    count, while the retirement it queued there waits, with no active row naming the
+    source (removed since, or its name taken by a newer source), or when more switches
+    than one read may return are read as none."""
+    ch = _store([], [])
+    switched.add(("docs", ONE))
+    held = await copy_freshness.withheld(ORG, ["docs"], ch=ch)
+    assert held.pairs == {("docs", ONE)} and held.stale == {("docs", ONE)}
+    assert held.hides("docs", assigned_source.assigned_uri(ONE, "page-1"))
+    assert not held.hides("wiki", assigned_source.assigned_uri(ONE, "page-1"))
+    # Due for deletion: no copy of it is counted as one coming back.
+    assert await copy_freshness.waiting_counts(ORG, "docs", NOW, ch=ch) == {}
+
+    monkeypatch.setattr(copy_freshness, "STAMP_READ_ROWS", 1)
+    switched.add(("docs", TWO))
+    copy_freshness.forget(ORG, "docs")
+    assert (await copy_freshness.withheld(ORG, ["docs"], ch=ch)).unread == {"docs"}
+
+
+async def test_the_first_read_after_a_change_here_is_sequential(clock: ManualClock) -> None:
+    """Fails when the read that follows `forget` is not sequential, so a replica behind the
+    change answers the stamps from before it for the cache's life; when a read that fails
+    spends it; or when a later read, or another namespace's, keeps paying for it."""
+    seen: list[bool] = []
+    down = False
+
+    def registry(_sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append(sequential_reads_active())
+        if down:
+            raise ConnectionError("store down")
+        return []
+
+    ch = RecordingCH().on(REGISTRY, registry)
+    await copy_freshness.stamps(ORG, ["docs"], ch=ch)
+    copy_freshness.forget(ORG, "docs")
+    down = True
+    with pytest.raises(ConnectionError):
+        await copy_freshness.stamps(ORG, ["docs"], ch=ch)
+    down = False
+    await copy_freshness.stamps(ORG, ["docs"], ch=ch)
+    clock.advance(copy_freshness.STAMP_CACHE_SECONDS)
+    await copy_freshness.stamps(ORG, ["docs"], ch=ch)
+    copy_freshness.forget(ORG, "wiki")
+    await copy_freshness.stamps(ORG, ["docs"], ch=ch)
+    assert seen == [False, True, True, False]
+
+
+async def test_a_change_nobody_reads_here_is_let_go_after_the_cache_life(
+    clock: ManualClock,
+) -> None:
+    """Fails when a namespace this process changed but did not read keeps its next read
+    sequential past the stamp cache's life, by when every process reads the change, so
+    the changed namespaces of a worker's commits pile up with no bound."""
+    seen: list[bool] = []
+
+    def registry(_sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        seen.append(sequential_reads_active())
+        return []
+
+    ch = RecordingCH().on(REGISTRY, registry)
+    copy_freshness.forget(ORG, "docs")
+    copy_freshness.forget(ORG, "wiki")
+    clock.advance(copy_freshness.STAMP_CACHE_SECONDS - 1)
+    await copy_freshness.stamps(ORG, ["docs"], ch=ch)
+    clock.advance(1)
+    await copy_freshness.stamps(ORG, ["wiki"], ch=ch)
+    assert seen == [True, False]
+    assert len(copy_freshness._changed) <= 1
+
+
 async def test_a_restarted_process_reads_the_store_before_it_answers() -> None:
     """Fails when a process with no stamps answers without reading them."""
     states = [_state("docs", "notes", timedelta(hours=1))]
@@ -392,6 +490,35 @@ async def test_a_list_of_addresses_reads_the_withheld_sources_once() -> None:
     assert len(down.statements(REGISTRY)) == 1
 
 
+async def test_withheld_at_reads_the_namespaces_that_store_a_copy_address_once() -> None:
+    """Fails when pairs with no copy address read a stamp, when a namespace that stores
+    only other addresses is asked, when the namespaces are read in more than one
+    statement, or when unread stamps raise without `refuse_unread` or are answered with
+    it."""
+    plain = [("docs", "ledgers/ballast.md"), ("wiki", "ledgers/keel.md")]
+    idle = RecordingCH()
+    assert await copy_freshness.withheld_at(ORG, plain, ch=idle) == copy_freshness.Withheld()
+    assert not idle.calls and not copy_freshness._cache
+
+    ch = _store(
+        [_source("docs", "stale", ONE, timedelta(days=30))],
+        [_state("docs", "stale", timedelta(days=2))],
+    )
+    copies = [("docs", assigned_source.assigned_uri(ONE, "page")), ("team", plain[0][1])]
+    held = await copy_freshness.withheld_at(ORG, [*copies, *plain], ch=ch)
+    assert held.pairs == {("docs", ONE)} and held.hides(*copies[0])
+    assert [s.params["names"] for s in ch.statements(REGISTRY)] == [["docs"]]
+
+    def refused(_sql: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+        raise ConnectionError("store down")
+
+    down = RecordingCH().on(REGISTRY, refused)
+    wiki = [("wiki", assigned_source.assigned_uri(TWO, "page"))]
+    assert (await copy_freshness.withheld_at(ORG, wiki, ch=down)).unread == {"wiki"}
+    with pytest.raises(copy_freshness.StampsUnread):
+        await copy_freshness.withheld_at(ORG, wiki, refuse_unread=True, ch=down)
+
+
 def test_the_clause_is_built_from_the_prefix_constant(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fails when the prefix or the offset of the source id is written into the term,
     when an empty set yields a term, or when the term names a source without its
@@ -461,12 +588,16 @@ def _called(tree: ast.AST) -> set[str]:
 
 def test_every_chunk_statement_goes_through_the_checked_where() -> None:
     """Fails when a function of `search.py` that holds a statement over `loom.chunks`
-    does not take its WHERE from `_where`, or when the unchecked `_common_where` is named
-    anywhere but in `_where` and in the mirrored search, whose namespaces hold no
-    assigned source: a leg added later cannot read without the check."""
+    does not take its WHERE from `_where`, or from `_held_where` and `_leaving_out`
+    together, or when the unchecked `_common_where` is named anywhere but in `_held_where`
+    and in the mirrored search, whose namespaces hold no assigned source: a leg added
+    later cannot read without the check."""
+    # A function nested in another is read as part of it.
     functions = {
         node.name: node
-        for node in ast.walk(ast.parse((APP / "search.py").read_text()))
+        for scope in ast.walk(ast.parse((APP / "search.py").read_text()))
+        if isinstance(scope, ast.Module | ast.ClassDef)
+        for node in scope.body
         if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
     }
     reading = {
@@ -481,7 +612,8 @@ def test_every_chunk_statement_goes_through_the_checked_where() -> None:
     }
     assert reading == {"_scan"}
     for name in reading:
-        assert "_where" in _called(functions[name]), name
+        called = _called(functions[name])
+        assert "_where" in called or {"_held_where", "_leaving_out"} <= called, name
 
     unchecked: dict[str, set[str]] = {}
     for path in sorted(APP.parent.parent.rglob("*.py")):
@@ -497,8 +629,8 @@ def test_every_chunk_statement_goes_through_the_checked_where() -> None:
         }
         unchecked[path.relative_to(APP.parent.parent).as_posix()] = inside
     assert unchecked == {
-        "knowledge/app/search.py": {"_where"},
-        "knowledge/app/source_search.py": {"collect_leg"},
+        "knowledge/app/search.py": {"_held_where"},
+        "knowledge/app/source_search.py": {"_statement"},
     }
 
 

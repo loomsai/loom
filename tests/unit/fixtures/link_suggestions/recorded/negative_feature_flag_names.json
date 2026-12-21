@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "bce1b06b50cfc4ec7a9e87f209effda5783cab87cb7875b26c3d43c5edb4b0a9",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "feature_flag_names",
+      "value": "Feature flags are named after the ticket that added them.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:flag-service",
+      "value": "Move feature flags to the managed flag service.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

@@ -5,12 +5,15 @@ reply order."""
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
 from server.code.api.models_common import _KeepsNamedNamespace
 from server.code.domain.draft_doc import DraftTargetKind
+from server.code.domain.index.remote import RepoReference
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 # Why a tree call stopped before its bound: a drafts cap; '' none.
 Stopped = Literal["", "author_drafts_max", "namespace_drafts_max"]
@@ -30,7 +33,7 @@ class CodeDraftDocInput(_KeepsNamedNamespace):
         description="The namespace written to; '' (default) is the repository's trunk, where "
         "a maintainer publishes them; an SDK Agent sends its own namespace unless you send ''.",
     )
-    repo: str = Field(
+    repo: RepoReference = Field(
         default="",
         max_length=512,
         description="The repository: owner/name, host/owner/name, repo:<id>, a git remote or "
@@ -79,14 +82,14 @@ class DraftDocRejection(BaseModel):
     # When, ISO 8601 UTC.
     at: str
     # The reject note.
-    note: str
+    note: Annotated[str, CONTENT]
 
 
 class DraftDocRow(BaseModel):
     # The document's address in `namespace`.
     source_uri: str
     # The directory or file it covers; '' is the root.
-    path: str
+    path: Annotated[str, CONTENT]
     # draft: a draft was written; unchanged: its inputs match an open draft or the live
     # document, nothing written; skipped: see skip_reason; edited_since_draft: people
     # edited the live document since its last draft, nothing written.
@@ -146,7 +149,7 @@ class CodeDraftDocOutput(BaseModel):
 DraftTargetState = Literal["none", "waiting", "unknown"]
 
 
-class CodeDraftTargetsInput(BaseModel):
+class CodeDraftTargetsInput(ReplyChars):
     """The scopes Explore offers to draft for the file a person views."""
 
     org: str = Field(
@@ -154,7 +157,7 @@ class CodeDraftTargetsInput(BaseModel):
         max_length=128,
         description="Your org; '' takes the deployment's code org (LOOM_CODE_ORG).",
     )
-    repo: str = Field(
+    repo: RepoReference = Field(
         min_length=1,
         max_length=512,
         description="The repository: owner/name, host/owner/name, repo:<id>, a git remote or "
@@ -169,7 +172,7 @@ class CodeDraftTargetsInput(BaseModel):
 
 class DraftTarget(BaseModel):
     # The directory a document would cover; '' is the repository root.
-    path: str
+    path: Annotated[str, CONTENT]
     # directory: the file's directory; module: the module above it.
     kind: DraftTargetKind
     # Live indexed files under it at the trunk's indexed head.

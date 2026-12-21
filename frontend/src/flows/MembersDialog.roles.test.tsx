@@ -92,6 +92,24 @@ describe("MembersDialog for a token scoped per namespace", () => {
     );
   });
 
+  it("keeps the admin's controls shut where the subject admins it and the token acts as less", async () => {
+    // alice holds an admin grant on team (the list below); this token acts as viewer there.
+    useStore.setState({
+      whoami: { authenticated: true, subject: "alice", org: "dev", roles: [], ns_roles: { team: "viewer" } },
+      myNamespaces: [{ namespace: "team", role: "admin", status: "active", token_role: "viewer" }] as never,
+    });
+    const admin = { subject: "alice", role: "admin", status: "active", granted_at: at, granted_by: "alice" };
+    vi.mocked(api.listGrants).mockResolvedValue({ rows: [...ROWS, admin] } as never);
+    render(<MembersDialog open onOpenChange={() => {}} org="dev" namespace="team" />);
+    await screen.findByRole("button", { name: "Approve as viewer" });
+    const add = screen.getByRole("button", { name: "Add member" });
+    expect(add).toHaveAttribute("aria-disabled", "true");
+    expect(add).toHaveAccessibleDescription(
+      "Needs admin on team. This token acts as viewer there: its own role, and any grant it acts within there, limit it.",
+    );
+    useStore.setState({ myNamespaces: null });
+  });
+
   it("says the server decides when the token's subject holds no grant here", async () => {
     signIn("stranger", []);
     render(<MembersDialog open onOpenChange={() => {}} org="dev" namespace="team" />);

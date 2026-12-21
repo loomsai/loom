@@ -55,8 +55,9 @@ def test_snapshot_query_and_restore_row_agree_with_the_model() -> None:
 
     selected = set(SNAPSHOT_COLUMNS)
     assert ATTESTATION <= selected, sorted(ATTESTATION - selected)
-    # capture provenance is never restored: it holds only for a write this deployment verified
-    capture = {"capture_origin", "capture_sha256"}
+    # capture provenance is never restored: it holds only for a write this deployment
+    # verified; neither is the idempotency key of the write that made a version
+    capture = {"capture_origin", "capture_sha256", "client_op_id"}
     assert selected == set(MEMORY_PERSISTED_COLS) - {"org", "namespace", "memory_id"} - capture
     # a snapshot reads live rows only, so the payload has no tombstoned_at
     payload_fields = set(_SnapshotMemoryRow.model_fields) | {"tombstoned_at"}
@@ -131,6 +132,51 @@ def test_a_restored_row_drops_a_copy_rules_marker() -> None:
 
     assert restored("copy_rule:shared@3") == ("", "finance", "proposed")
     assert restored("ticket 12") == ("ticket 12", "finance", "proposed")
+
+
+def test_a_restored_set_aside_decision_carries_the_set_aside_trace() -> None:
+    """Fails when a restore writes a set-aside decision without memory.set_aside's prefix,
+    so the upstream rule reads no state for a row every read labels set aside. A decision
+    not set aside, and a set-aside row of a kind whose state is always read, keep the
+    payload's trace."""
+    from server.memory.app.snapshot_rows import restore_rows
+    from server.memory.domain.delete_marks import SET_ASIDE_TRACE
+
+    aside = ["decision", "set-aside:priority", "set-aside-on:2026-12-15"]
+
+    def restored(memory_type: str, tags: list[str], trace: str) -> str:
+        row = _SnapshotMemoryRow(
+            memory_id="55555555-5555-5555-5555-555555555555",
+            agent="a",
+            user_id="-",
+            session_id="-",
+            run_id="-",
+            memory_key="decision/ledger-locks",
+            memory_type=memory_type,
+            value='"v"',
+            confidence=1.0,
+            source_trace=trace,
+            pinned=False,
+            tags=tags,
+        )
+        (out,) = restore_rows(
+            [row],
+            org="o",
+            target_namespace="n",
+            rebind_agent=None,
+            version_base=7,
+            actor="human:restorer",
+        )
+        assert out["tags"] == tags
+        return str(out["source_trace"])
+
+    assert restored("decision", aside, "ticket 12") == f"{SET_ASIDE_TRACE}ticket 12"
+    # A payload that holds the prefix gets it once.
+    assert restored("decision", aside, f"{SET_ASIDE_TRACE}ticket 12") == (
+        f"{SET_ASIDE_TRACE}ticket 12"
+    )
+    assert restored("decision", ["decision"], f"{SET_ASIDE_TRACE}ticket 12") == "ticket 12"
+    assert restored("hypothesis", ["set-aside:scope"], "ticket 12") == "ticket 12"
 
 
 def test_consolidation_writer_links_derived_from() -> None:

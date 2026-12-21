@@ -17,7 +17,9 @@ from loom import Agent, SyncAgent
 
 class _Server:
     """A scripted server: what each route was sent, and jobs that end in
-    `state` after `running` polls."""
+    `state` after `running` polls in `stage`. An upload answers `fmt` as its format
+    when given, an ingest names `ignored` in `ignored_args`, and knowledge.formats
+    answers `max_media_seconds` for audio and video, or `formats_status` when not 200."""
 
     def __init__(
         self,
@@ -26,8 +28,15 @@ class _Server:
         state: str = "ready",
         running: int = 1,
         refused: int = 0,
+        fmt: str = "",
+        stage: str = "parse",
+        ignored: list[str] | None = None,
+        max_media_seconds: float | None = 7_200,
+        formats_status: int = 200,
     ):
         self.state, self.running, self.refused = state, running, refused
+        self.fmt, self.stage, self.ignored = fmt, stage, ignored or []
+        self.max_media_seconds, self.formats_status = max_media_seconds, formats_status
         self.requests: list[httpx.Request] = []
         monkeypatch.setattr(
             httpx,
@@ -44,16 +53,34 @@ class _Server:
                 return httpx.Response(
                     429, headers={"Retry-After": "2"}, json={"detail": {"code": "RATE_LIMITED"}}
                 )
-            return httpx.Response(201, json={"upload_id": "up-1", "size": len(req.content)})
+            up = {"upload_id": "up-1", "size": len(req.content)}
+            return httpx.Response(201, json={**up, **({"format": self.fmt} if self.fmt else {})})
         if op == "knowledge.ingest":
-            return httpx.Response(200, json={"ingestion_id": "job-1", "state": "pending"})
+            job = {"ingestion_id": "job-1", "state": "pending", "ignored_args": self.ignored}
+            return httpx.Response(200, json=job)
         if op == "knowledge.ingest_status" and self.state == "gone":
             return httpx.Response(200, json={"found": False, "ingestion_id": "job-1"})
         if op == "knowledge.ingest_status":
             polls = sum(r.url.path.endswith("ingest_status") for r in self.requests)
-            state = "processing" if polls <= self.running else self.state
-            return httpx.Response(200, json={"found": True, "state": state, "revision": 2})
+            running = polls <= self.running
+            state, stage = ("processing", self.stage) if running else (self.state, "")
+            return httpx.Response(
+                200, json={"found": True, "state": state, "stage": stage, "revision": 2}
+            )
+        if op == "knowledge.formats" and self.formats_status != 200:
+            return httpx.Response(self.formats_status, json={"detail": {"code": "FORBIDDEN"}})
+        if op == "knowledge.formats":
+            bound = {"max_media_seconds": self.max_media_seconds}
+            formats = [
+                {"format": "pdf"},
+                {"format": "audio", **bound},
+                {"format": "video", **bound},
+            ]
+            return httpx.Response(200, json={"formats": formats})
         return httpx.Response(200, json={"found": True, "cancelled": True})
+
+    def sent(self, op: str) -> list[dict[str, Any]]:
+        return [dict(json.loads(r.content)) for r in self.requests if r.url.path == f"/v1/{op}"]
 
     def body(self, op: str) -> dict[str, Any]:
         (req,) = [r for r in self.requests if r.url.path == f"/v1/{op}"]
@@ -205,10 +232,51 @@ async def test_wait_for_ingest_returns_the_status_once_the_job_ends(
 async def test_wait_for_ingest_times_out_while_the_job_runs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _Server(monkeypatch, running=10**6)
+    _Server(monkeypatch, running=10**6, stage="transcribe")
     async with _agent() as a:
-        with pytest.raises(TimeoutError, match="job-1 is still processing"):
+        with pytest.raises(TimeoutError) as raised:
             await a.knowledge.wait_for_ingest("job-1", timeout_s=0)
+    assert str(raised.value) == (
+        "ingestion job-1 is still processing (transcribe) after 0s; it goes on on the server,"
+        " and knowledge.ingest_status follows it"
+    )
+
+
+async def test_wait_for_ingest_doubles_its_pause_while_the_job_transcribes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a transcription, which can take hours, is polled every second, or a
+    job past it keeps the long pause."""
+    _Server(monkeypatch, running=8, stage="transcribe")
+    async with _agent() as a:
+        await a.knowledge.wait_for_ingest("job-1")
+    assert SLEPT == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 30.0]
+    SLEPT.clear()
+    _Server(monkeypatch, running=3, stage="parse")
+    async with _agent() as a:
+        await a.knowledge.wait_for_ingest("job-1", poll_s=0.5)
+    assert SLEPT == [0.5, 0.5, 0.5]
+
+
+async def test_wait_for_ingest_never_sleeps_past_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the last pause runs its whole length past `timeout_s`."""
+    import types
+
+    clock = [0.0]
+
+    async def _sleep(delay: float) -> None:
+        SLEPT.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr("loom.knowledge.time", types.SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr("loom.knowledge.asyncio.sleep", _sleep)
+    _Server(monkeypatch, running=10**6, stage="transcribe")
+    async with _agent() as a:
+        with pytest.raises(TimeoutError):
+            await a.knowledge.wait_for_ingest("job-1", timeout_s=10)
+    assert SLEPT == [1.0, 2.0, 4.0, 3.0] and clock[0] == 10.0
 
 
 async def test_wait_for_ingest_returns_at_once_for_a_job_not_found(
@@ -252,6 +320,111 @@ async def test_ingest_file_leaves_a_json_transcripts_title_to_the_file_unless_gi
     ingests = [r for r in server.requests if r.url.path == "/v1/knowledge.ingest"]
     # An ingest that names no title has the server take the file's own.
     assert [json.loads(r.content)["title"] for r in ingests] == ["", "Q4 pricing"]
+
+
+async def test_ingest_file_sends_the_transcription_options_of_an_audio_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails when a keyword is dropped or renamed, an unset one is sent, or the
+    keywords replace a `transcription` given whole instead of adding to it."""
+    call = tmp_path / "standup.m4a"
+    call.write_bytes(b"\x00\x00\x00\x20ftypM4A ")
+    server = _Server(monkeypatch, fmt="audio")
+    async with _agent() as a:
+        await a.knowledge.ingest_file(call, wait=False, language="en", vocabulary=["Loom"])
+        await a.knowledge.ingest_file(call, wait=False)
+        await a.knowledge.ingest_file(
+            call,
+            wait=False,
+            diarize=False,
+            participants=[{"name": "Ana Silva", "email": "ana@example.com"}],
+            transcription={"language": "pt-BR", "started_at": "2026-03-02T09:30:00+00:00"},
+        )
+    keyed, plain, merged = server.sent("knowledge.ingest")
+    assert keyed["transcription"] == {"language": "en", "vocabulary": ["Loom"]}
+    assert "transcription" not in plain
+    assert merged["transcription"] == {
+        "language": "pt-BR",
+        "started_at": "2026-03-02T09:30:00+00:00",
+        "diarize": False,
+        "participants": [{"name": "Ana Silva", "email": "ana@example.com"}],
+    }
+
+
+async def test_ingest_file_sends_no_transcription_for_a_document(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails when a document upload carries the options, which the server names ignored
+    on any format but audio and video, so the document stored raises NotAppliedError."""
+    doc = tmp_path / "spec.pdf"
+    doc.write_bytes(b"%PDF-1.7")
+    server = _Server(monkeypatch, fmt="pdf")
+    async with _agent() as a:
+        status = await a.knowledge.ingest_file(doc, language="en")
+    assert status["state"] == "ready"
+    assert "transcription" not in server.body("knowledge.ingest")
+
+
+async def test_ingest_file_raises_when_the_server_did_not_apply_the_transcription(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from loom.errors import NotAppliedError
+
+    call = tmp_path / "standup.m4a"
+    call.write_bytes(b"\x00\x00\x00\x20ftypM4A ")
+    _Server(monkeypatch, fmt="audio", ignored=["transcription"])
+    async with _agent() as a:
+        with pytest.raises(NotAppliedError) as raised:
+            await a.knowledge.ingest_file(call, language="en")
+    assert raised.value.stored is True
+
+
+@pytest.mark.parametrize(
+    ("fmt", "max_media_seconds", "waited"),
+    [("pdf", 7_200, 600.0), ("audio", 7_200, 15_000.0), ("video", None, 15_000.0)],
+)
+async def test_ingest_file_sizes_its_wait_by_the_format(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    fmt: str,
+    max_media_seconds: float | None,
+    waited: float,
+) -> None:
+    """Fails when a recording is given a document's ten minutes, the wait ignores the
+    deployment's media bound, or a document upload reads the formats listing."""
+    upload = tmp_path / f"upload.{fmt}"
+    upload.write_bytes(b"bytes")
+    server = _Server(monkeypatch, fmt=fmt, max_media_seconds=max_media_seconds)
+    async with _agent() as a:
+        seen: list[float] = []
+        wait = a.knowledge.wait_for_ingest
+
+        async def _spy(ingestion_id: str, *, timeout_s: float) -> dict[str, Any]:
+            seen.append(timeout_s)
+            return await wait(ingestion_id, timeout_s=timeout_s)
+
+        monkeypatch.setattr(a.knowledge, "wait_for_ingest", _spy)
+        await a.knowledge.ingest_file(upload)
+        await a.knowledge.ingest_file(upload, timeout_s=5)
+    assert seen == [waited, 5]
+    listings = server.sent("knowledge.formats")
+    assert listings == ([] if fmt == "pdf" else [{"org": "acme", "namespace": "support"}])
+
+
+async def test_ingest_file_queues_nothing_when_its_wait_cannot_be_sized(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails when the formats listing is read after the job is queued: a read that fails
+    would then lose the job's id, and a retry would pay for a second transcription."""
+    from loom.errors import LoomError
+
+    call = tmp_path / "standup.m4a"
+    call.write_bytes(b"\x00\x00\x00\x20ftypM4A ")
+    server = _Server(monkeypatch, fmt="audio", formats_status=403)
+    async with _agent() as a:
+        with pytest.raises(LoomError):
+            await a.knowledge.ingest_file(call)
+    assert server.sent("knowledge.ingest") == []
 
 
 def test_the_sync_agent_ingests_a_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

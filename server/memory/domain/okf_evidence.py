@@ -4,7 +4,7 @@ On a conversation namespace 72% of the top-10 hits a question retrieves are
 raw conversation chunks (`loom.memory_chunks`) and session digests
 (`loom.session_summaries`), so a namespace exported as `loom.memory` alone and
 re-imported answers from a third of its evidence (bench/okf_roundtrip.py:
-Jaccard@10 0.106 against the source). `loom export-okf` writes these two
+Jaccard@10 0.106 against the source). `loom export` writes these two
 planes as files too:
 
     evidence/<session-slug>/<chunk_index>.md   type: Evidence, body = verbatim chunk

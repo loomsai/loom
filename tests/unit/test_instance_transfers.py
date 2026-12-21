@@ -50,6 +50,7 @@ from server.identity.api.models_instance import (
     TransferListInput,
 )
 from server.identity.app import instance_transfers as h
+from server.identity.app import transfers_restore
 from server.identity.domain.instance_map import (
     DELETED_VERSION,
     MAP_ORGS_MAX,
@@ -60,6 +61,7 @@ from server.identity.domain.instance_map import (
     quoted,
 )
 from server.identity.store import instance_transfers as store
+from server.identity.store import pg_transfers
 from server.observability.event_args import bounded_error
 from server.operations.base import Role
 from server.settings import settings
@@ -1150,6 +1152,138 @@ async def test_the_erasure_read_takes_its_orgs_in_parts_that_each_fit_a_field() 
     assert ids == every[:10] and ids[0] == f"e{9 - len(ch.parts)}-0"
 
 
+def test_the_orgs_of_an_import_job_include_those_its_map_names() -> None:
+    """Its bundle's orgs, each org an entry of its map names and the target orgs they land
+    in, as the org index was written for it. A job with no map names its `orgs` alone."""
+    mapped = json.dumps(
+        {"orgs": {"acme": "acme-eu"}, "subjects": {"globex/u1@example.com": "keep"}}
+    )
+    row = {"kind": "import", "orgs": ["acme"], "map_yaml": mapped}
+    assert sorted(transfers_restore.named(row)) == ["acme", "acme-eu", "globex"]
+    assert sorted(transfers_restore.named(row)) == sorted(named_orgs(["acme"], load_map(mapped)))
+    for kind in ("import", "export", "upload"):
+        bare = {"kind": kind, "orgs": ["acme", "globex"], "map_yaml": ""}
+        assert transfers_restore.named(bare) == ["acme", "globex"]
+
+
+async def test_a_reconcile_finds_each_job_the_org_index_does_not_name_for_one_of_its_orgs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The org index decides. A job that names an org the index holds no row of it for is
+    found, and one whose stored map does not parse is found and listed apart. A job the
+    index names for each of its orgs, and one that names no org, are left."""
+    mapped = json.dumps({"orgs": {"acme": "acme-eu"}})
+    held: dict[str, tuple[dict[str, Any], set[str]]] = {
+        "t1-export-named": ({"orgs": ["acme", "globex"], "map_yaml": ""}, {"acme", "globex", "x"}),
+        "t2-export-short": ({"orgs": ["acme", "globex"], "map_yaml": ""}, {"globex"}),
+        "t3-import-named": ({"orgs": ["acme"], "map_yaml": mapped}, {"acme", "acme-eu"}),
+        "t4-import-short": ({"orgs": ["acme"], "map_yaml": mapped}, {"acme"}),
+        "t5-import-unparsed": ({"orgs": ["acme"], "map_yaml": "orgs: ["}, {"acme"}),
+        "t6-upload-open": ({"orgs": [], "map_yaml": ""}, set()),
+        "t7-export-unnamed": ({"orgs": ["acme"], "map_yaml": ""}, set()),
+    }
+    asked: list[list[str]] = []
+
+    async def page(after: str, limit: int) -> list[dict[str, Any]]:
+        later = sorted(i for i in held if i > after)[:limit]
+        return [{"id": i, **held[i][0]} for i in later]
+
+    async def indexed_orgs(ids: list[str], *, ch: Any) -> dict[str, set[str]]:
+        asked.append(ids)
+        return {i: held[i][1] for i in ids if held[i][1]}
+
+    monkeypatch.setattr(pg_transfers, "page", page)
+    monkeypatch.setattr(store, "indexed_orgs", indexed_orgs)
+    monkeypatch.setattr(transfers_restore, "_PAGE", 3)
+    found = await transfers_restore.unindexed(object())
+    assert found.ids == [
+        "t2-export-short",
+        "t4-import-short",
+        "t5-import-unparsed",
+        "t7-export-unnamed",
+    ]
+    assert found.unparsed == ["t5-import-unparsed"]
+    assert asked == [sorted(held)[:3], sorted(held)[3:6], sorted(held)[6:]]
+
+
+async def test_a_reconcile_finds_no_job_when_a_read_of_the_org_index_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page whose index read fails is not read as a page the index names no org for: the
+    error leaves the function, and no job of that page or a later one is found."""
+    ids = [f"t{n}" for n in range(1, 6)]
+    asked: list[list[str]] = []
+
+    async def page(after: str, limit: int) -> list[dict[str, Any]]:
+        later = [i for i in ids if i > after][:limit]
+        return [{"id": i, "orgs": ["acme"], "map_yaml": ""} for i in later]
+
+    async def indexed_orgs(some: list[str], *, ch: Any) -> dict[str, set[str]]:
+        asked.append(some)
+        if len(asked) == 2:
+            raise RuntimeError("the index read failed")
+        return {i: {"acme"} for i in some}
+
+    monkeypatch.setattr(pg_transfers, "page", page)
+    monkeypatch.setattr(store, "indexed_orgs", indexed_orgs)
+    monkeypatch.setattr(transfers_restore, "_PAGE", 2)
+    with pytest.raises(RuntimeError, match="the index read failed"):
+        await transfers_restore.unindexed(object())
+    assert asked == [ids[:2], ids[2:4]]
+
+
+async def test_the_job_page_reads_every_transfer_job_in_id_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under the store's org and kind, whatever the job's state, from the first id and then
+    after the last one read; a row holds its map and no result."""
+    from server.core import pg
+    from server.identity.domain.transfer_jobs import KIND, ORG
+
+    row = store.new_row("import", "done", "user:admin", 24, orgs=["acme"], map_yaml="orgs: {}")
+    sent: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        sent.append((sql, args))
+        return [{"id": uuid.UUID(int=7), "payload": pg_transfers.payload(row)}]
+
+    monkeypatch.setattr(pg, "fetch", fetch)
+    [read] = await pg_transfers.page("", 50)
+    assert read == {**{f: row[f] for f in pg_transfers.FIELDS}, "id": str(uuid.UUID(int=7))}
+    await pg_transfers.page(read["id"], 50)
+    assert [args for _, args in sent] == [
+        (ORG, KIND, uuid.UUID(int=0), 50),
+        (ORG, KIND, uuid.UUID(int=7), 50),
+    ]
+    sql = sent[0][0]
+    assert "WHERE org = $1 AND kind = $2 AND id > $3 ORDER BY id LIMIT $4" in sql
+    assert "state" not in sql and "jsonb_build_object('result', '')" in sql
+
+
+async def test_the_index_read_takes_its_transfers_in_parts_that_each_fit_a_field() -> None:
+    """Each read binds what one form field carries, and the orgs of every part are merged
+    by transfer; a transfer the index names no org for has no entry."""
+
+    class _Ch:
+        def __init__(self) -> None:
+            self.parts: list[list[str]] = []
+
+        async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            assert (
+                "FROM loom.instance_transfer_orgs WHERE transfer_id IN {ids:Array(String)}" in sql
+            )
+            self.parts.append(params["ids"])
+            first = params["ids"][0]
+            return [{"transfer_id": first, "org": o} for o in ("acme", f"org-{len(self.parts)}")]
+
+    ch = _Ch()
+    ids = [f"{i:05d}-" + "x" * 40 for i in range(3000)]  # about 150 KB
+    named = await store.indexed_orgs(ids, ch=ch)  # type: ignore[arg-type]
+    assert len(ch.parts) > 1 and [i for part in ch.parts for i in part] == ids
+    assert all(len(format_bind_value(part).encode()) <= FIELD_BYTES for part in ch.parts)
+    assert named == {part[0]: {"acme", f"org-{n}"} for n, part in enumerate(ch.parts, 1)}
+
+
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse not installed")
 async def test_session_delete_refuses_running_bundle(tmp_path: Path) -> None:
     """A session delete fails a running transfer as any erasure does, named by its
@@ -1231,6 +1365,17 @@ async def test_an_import_whose_index_write_failed_is_named_and_ended_by_the_work
     assert (row["status"], row["map_yaml"], row["result"]) == ("failed", "", "")
     assert ("a", tid) in ledger.orgs and ledger.pruned[tid] == row["version"]
     assert ("t", bundle) not in ledger.orgs  # ended unapplied: nothing of it landed in t
+
+
+async def test_a_windows_transfer_is_refused_on_the_first_attempt(
+    ledger: _Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t = await h.handle_export(InstanceExportInput(orgs=["acme"]))
+    monkeypatch.setattr(instance_jobs, "os", SimpleNamespace(name="nt"))
+    await _pass()
+    row = ledger.rows[t.id]
+    assert (row["status"], row["attempts"]) == ("failed", 1)
+    assert "POSIX scratch" in row["error"]
 
 
 async def test_a_transfer_that_keeps_stopping_fails_after_three_runs(

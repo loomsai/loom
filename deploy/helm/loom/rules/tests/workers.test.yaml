@@ -252,6 +252,104 @@ tests:
               severity: warning
               job: loom/loom.loom
             exp_annotations:
-              summary: "A Slack source has not followed Slack's deletions and edits for more than 26 hours"
-              description: "knowledge.source.list names it: slack_changes_reflected_at or slack_reply_edits_reflected_at in its sync block is older than 26 hours. Its turns may be rate limited, failing, or larger than their share of the pass (raise knowledge_source_sync_max_pass_seconds). The deployment may hold more Slack sources than one pass turns: about 5 typical sources per Slack app token and 80 in all at the defaults; split a token's sources over more Slack apps, or raise knowledge_source_sync_max_pass_seconds (each 600 s adds about 5 sources per token). Its daily walk lists every message since each channel was added and grows with the source's age: lower knowledge_source_sync_full_interval_seconds so walks start sooner (every source then lists in full more often)."
+              summary: "A Slack source is behind: Slack's deletions and edits are not followed within 26 hours, or a followed channel waits for its notice past the incident bound"
+              description: "knowledge.source.list names it: slack_changes_reflected_at or slack_reply_edits_reflected_at in its sync block is older than 26 hours. Its turns may be rate limited, failing, or larger than their share of the pass (raise knowledge_source_sync_max_pass_seconds). The deployment may hold more Slack sources than one pass turns: about 5 typical sources per Slack app token and 80 in all at the defaults; split a token's sources over more Slack apps, or raise knowledge_source_sync_max_pass_seconds (each 600 s adds about 5 sources per token). Its daily walk lists every message since each channel was added and grows with the source's age: lower knowledge_source_sync_full_interval_seconds so walks start sooner (every source then lists in full more often). A followed channel waits for its notice past knowledge_source_pending_notice_incident_days: ops.incidents names the source (notice_waiting_sample); a namespace admin posts the notice and confirms the channel; a channel not to be read is settled by removing the app from it (its entry leaves after two syncs, nothing read) or by an exclude pattern."
               runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomslackfollowbehind
+  - name: a followed channel inside its notice bound for two hours stays quiet
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="notice_overdue"}
+        values: 0x120
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: LoomSlackFollowBehind
+        exp_alerts: []
+  - name: a walk 93,000 s behind with no channel past its notice bound stays quiet
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="walk"}
+        values: 93000x120
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="notice_overdue"}
+        values: 0x120
+    alert_rule_test:
+      - eval_time: 1h30m
+        alertname: LoomSlackFollowBehind
+        exp_alerts: []
+  - name: a followed channel 600 s past its notice bound for an hour
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="notice_overdue"}
+        values: 600x120
+      - series: loom_knowledge_slack_follow_lag_seconds{job="loom/loom.loom",instance="loom-workers-0:7",check="walk"}
+        values: 3600x120
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: LoomSlackFollowBehind
+        exp_alerts: []
+      - eval_time: 1h30m
+        alertname: LoomSlackFollowBehind
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "A Slack source is behind: Slack's deletions and edits are not followed within 26 hours, or a followed channel waits for its notice past the incident bound"
+              description: "knowledge.source.list names it: slack_changes_reflected_at or slack_reply_edits_reflected_at in its sync block is older than 26 hours. Its turns may be rate limited, failing, or larger than their share of the pass (raise knowledge_source_sync_max_pass_seconds). The deployment may hold more Slack sources than one pass turns: about 5 typical sources per Slack app token and 80 in all at the defaults; split a token's sources over more Slack apps, or raise knowledge_source_sync_max_pass_seconds (each 600 s adds about 5 sources per token). Its daily walk lists every message since each channel was added and grows with the source's age: lower knowledge_source_sync_full_interval_seconds so walks start sooner (every source then lists in full more often). A followed channel waits for its notice past knowledge_source_pending_notice_incident_days: ops.incidents names the source (notice_waiting_sample); a namespace admin posts the notice and confirms the channel; a channel not to be read is settled by removing the app from it (its entry leaves after two syncs, nothing read) or by an exclude pattern."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomslackfollowbehind
+  - name: an audio job waits past an hour while no transcriber route answers
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_stt_queue_age_seconds{job="loom/loom.loom",instance="web-1",format="audio",route="down"}
+        values: 3700+60x15
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomTranscriberQueueOld
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomTranscriberQueueOld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              format: audio
+            exp_annotations:
+              summary: An audio or video job has waited over an hour while no transcriber answers
+              description: "The oldest job of the alert's format (audio or video) waiting for its transcript was queued over an hour ago, and no route the format can go to declares it. Check the format's route (its key in document_extractors_json, or the keys of its media types) and the transcriber's readiness. knowledge.formats reads the format's own key alone: it answers the format available null while that route cannot be read, and false while it does not declare the format or no such key is set; a route set by media type alone is read at its own /v1/capabilities. Jobs wait and are never dropped."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtranscriberqueueold
+  - name: a video job waits past an hour on its own route while the audio route answers
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_stt_queue_age_seconds{job="loom/loom.loom",instance="web-1",format="audio",route="up"}
+        values: 10000+60x15
+      - series: loom_knowledge_stt_queue_age_seconds{job="loom/loom.loom",instance="web-1",format="video",route="down"}
+        values: 3700+60x15
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LoomTranscriberQueueOld
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              format: video
+            exp_annotations:
+              summary: An audio or video job has waited over an hour while no transcriber answers
+              description: "The oldest job of the alert's format (audio or video) waiting for its transcript was queued over an hour ago, and no route the format can go to declares it. Check the format's route (its key in document_extractors_json, or the keys of its media types) and the transcriber's readiness. knowledge.formats reads the format's own key alone: it answers the format available null while that route cannot be read, and false while it does not declare the format or no such key is set; a route set by media type alone is read at its own /v1/capabilities. Jobs wait and are never dropped."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomtranscriberqueueold
+  - name: an old audio job while the route answers waits on its quota, and pages no one
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_stt_queue_age_seconds{job="loom/loom.loom",instance="web-1",format="audio",route="up"}
+        values: 10000+60x20
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomTranscriberQueueOld
+        exp_alerts: []
+  - name: an audio job under an hour old while the route is down
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_stt_queue_age_seconds{job="loom/loom.loom",instance="web-1",format="audio",route="down"}
+        values: 3000x20
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomTranscriberQueueOld
+        exp_alerts: []

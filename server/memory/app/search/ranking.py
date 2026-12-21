@@ -9,6 +9,7 @@ from typing import cast
 
 from server.core.ch import get_client
 from server.core.datetimes import parse_iso_dt
+from server.llm import endpoint_posture
 from server.memory.api.models_search import _MemorySearchHit
 from server.memory.app.search.context import SearchContext
 from server.memory.app.search.knobs import _mention_boost_weight, _resolve_prior_cap
@@ -181,13 +182,16 @@ async def _run_external_rerank(ctx: SearchContext) -> None:
         )
         for h in rest
     ]
-    reranked = await rerank(
-        endpoint=ctx.endpoint,
-        prompt_template=ctx.prompt_template,
-        query=input.query,
-        candidates=candidates,
-        timeout_s=settings.memory_search_rerank_timeout_s,
-    )
+    # Judged by every namespace the candidates come from, in the searched org, not the
+    # request's alone: a search for a bound index may be another org's.
+    with endpoint_posture.carrying((input.org, c.namespace) for c in candidates):
+        reranked = await rerank(
+            endpoint=ctx.endpoint,
+            prompt_template=ctx.prompt_template,
+            query=input.query,
+            candidates=candidates,
+            timeout_s=settings.memory_search_rerank_timeout_s,
+        )
     # Candidates map back to their hits by identity: extraction writes a key once per
     # session, so a key names several hits.
     hit_of = {id(c): h for c, h in zip(candidates, rest, strict=True)}

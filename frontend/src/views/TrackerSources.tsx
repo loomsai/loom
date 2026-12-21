@@ -37,13 +37,14 @@ import {
   namespaceState,
   operatorOwned,
   sortSources,
+  templatesLine,
   trackerAnchor,
   trackerStatus,
   type TrackerSource,
   type TrackerSourceNamespace,
 } from "../lib/trackerSources";
 
-import { MetaList, MetaRow, TextClamp } from "../components/ui";
+import { MetaList, MetaRow, Summary, TextClamp } from "../components/ui";
 import { ListTime } from "../components/ui/ListTime";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast } from "../components/Toast";
@@ -267,6 +268,32 @@ function FeedRows({ feed }: { feed: TrackerSource["feed"] }) {
   );
 }
 
+/** How many answer templates the tracker provides, opening to each one it does not and
+ *  the inputs it needs. Nothing while unchecked, or from a server a release behind. */
+function TemplatesRow({ readiness }: { readiness: TrackerSource["contract"]["readiness"] }) {
+  if (!readiness) return null;
+  const line = templatesLine(readiness.ready, readiness.not_provided.length);
+  return (
+    <MetaRow label="templates">
+      {readiness.not_provided.length === 0 ? (
+        line
+      ) : (
+        <details>
+          <Summary>{line}</Summary>
+          <ul className="mt-1 space-y-0.5" aria-label="Templates not provided">
+            {readiness.not_provided.map((n) => (
+              <li key={n.template} className="break-words">
+                <span className="font-mono">{n.template}</span> needs{" "}
+                <span className="font-mono">{n.missing.join(", ")}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </MetaRow>
+  );
+}
+
 /**
  * A tracker's diagnostics in the card's Details disclosure: name, host, database, origin
  * and its state in plain words. Its verbs (Check now, and for its admin Edit mapping /
@@ -310,6 +337,7 @@ export function RecordSourceDetails({
         >
           {status.label} — {status.detail}
         </MetaRow>
+        <TemplatesRow readiness={s.contract.readiness} />
         <FeedRows feed={s.feed} />
       </MetaList>
       {manageable && (

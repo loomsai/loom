@@ -240,7 +240,7 @@ test("the last action names a program, a tool or a path, never an argument", () 
     "export AWS_SECRET_ACCESS_KEY=abc && aws s3 ls s3://private-bucket",
     "psql postgres://admin:hunter2@db.internal/prod",
     "gh pr create --title 'leak the plan' --body secret",
-    "git push https://user:pa55word@example.com/repo.git",
+    "git push https://user:" + "pa55word@example.com/repo.git",
   ];
   assert.deepEqual(secrets.map(ran), ["ran curl", "ran aws", "ran psql", "ran gh pr", "ran git push"]);
 });

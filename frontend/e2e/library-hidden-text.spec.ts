@@ -3,8 +3,9 @@ import { violations } from "./axe";
 import { installApi, LOADED_ROW } from "./fixtures";
 
 // The Library's Holds hidden text filter beside a document whose original hid text: drawn
-// once, inside the page, and leaving the search and the first row where the list rules put
-// them, on a desktop and on a phone.
+// once, inside the page (in the Filters menu under the title, on a phone in the View menu), and
+// leaving the search and the first row where the list rules put them, on a desktop and on a
+// phone.
 
 const ROWS = Array.from({ length: 6 }, (_, i) => ({
   source_uri: `docs/runbooks/handbook-${String(i).padStart(3, "0")}.md`,
@@ -27,11 +28,11 @@ async function open(page: Page) {
   await page.route("**/v1/knowledge.list", (route) =>
     route.fulfill({ json: { rows: ROWS, total: ROWS.length, next_cursor: null } }),
   );
-  await page.goto("/library");
+  await page.goto("/documents");
   await expect(page.locator(LOADED_ROW).first()).toBeVisible();
 }
 
-async function inside(page: Page, name: string, role: "checkbox" | "button") {
+async function inside(page: Page, name: string, role: "menuitemcheckbox" | "button") {
   const main = (await page.locator("main").boundingBox())!;
   const box = (await page.getByRole(role, { name, exact: true }).boundingBox())!;
   expect(box.x, `${name} starts inside the page`).toBeGreaterThanOrEqual(main.x);
@@ -50,14 +51,16 @@ for (const { width, height, touch, top } of [
     }) => {
       await open(page);
       await expect(page.locator(LOADED_ROW).first().getByText("Hidden text", { exact: true })).toBeVisible();
+      await page.getByRole("button", { name: touch ? "View" : "Filters", exact: true }).click();
       await expect(page.getByText("Holds hidden text", { exact: true })).toHaveCount(1);
-      await expect(page.getByRole("checkbox", { name: "Holds hidden text" })).toHaveCount(1);
-      await inside(page, "Holds hidden text", "checkbox");
+      await expect(page.getByRole("menuitemcheckbox", { name: "Holds hidden text" })).toHaveCount(1);
+      await inside(page, "Holds hidden text", "menuitemcheckbox");
+      await page.keyboard.press("Escape");
       await inside(page, "Find a passage", "button");
       if (width > 640) {
-        expect((await page.getByLabel("Search library").boundingBox())!.width).toBeGreaterThanOrEqual(250);
+        expect((await page.getByLabel("Search documents").boundingBox())!.width).toBeGreaterThanOrEqual(250);
       }
-      const fit = await page.getByLabel("Search library").evaluate((el) => {
+      const fit = await page.getByLabel("Search documents").evaluate((el) => {
         const input = el as HTMLInputElement;
         const css = getComputedStyle(input);
         const ctx = document.createElement("canvas").getContext("2d")!;

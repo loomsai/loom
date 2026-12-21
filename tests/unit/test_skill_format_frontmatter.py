@@ -176,6 +176,21 @@ def test_a_value_of_the_wrong_kind_is_refused(frontmatter: str) -> None:
     assert _codes(frontmatter) == {"frontmatter_value"}
 
 
+def test_a_key_written_with_no_value_is_empty_not_mistyped() -> None:
+    """Fails when `name:` or `description:` with nothing after it, the editor's starter
+    text, or another string key written so, is told to quote a value it does not have,
+    or when an empty string, which is a value, is refused under `license`."""
+    report = sf.check_package([("SKILL.md", "---\nname:\ndescription:\n---\n\n")])
+    assert [r.message for r in report.refusals] == [
+        "SKILL.md line 2: `name` is empty",
+        "SKILL.md line 3: `description` is empty",
+    ]
+    # Any string key written with no value; an empty string is still a string there.
+    blank = sf.check_package([("SKILL.md", f"---\n{HEAD}license:\n---\n\n")])
+    assert [r.message for r in blank.refusals] == ["SKILL.md line 4: `license` is empty"]
+    assert _codes(HEAD + 'license: ""\n') == set()
+
+
 def test_values_at_their_bounds_are_accepted() -> None:
     at_bound = HEAD.replace("Use when deploying.", "x" * sf.DESCRIPTION_CHARS_MAX)
     assert _codes(at_bound) == set()

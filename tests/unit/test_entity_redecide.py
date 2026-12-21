@@ -61,22 +61,22 @@ def test_cursor_round_trips_and_ignores_text_it_did_not_write() -> None:
 
 def test_a_cursor_too_long_to_keep_drops_its_place_not_its_pass() -> None:
     long = replace(WALKING, org="o" * 63, namespace="ñ" * 128, table="memory")
-    at = replace(long, after=("é" * 256, "u", "s", "k"), counts=(4, 5, 6))
+    at = replace(long, after=("é" * MAX_CURSOR, "u", "s", "k"), counts=(4, 5, 6))
     assert not at.fits()
     kept = Cursor.parse(at.text())
     assert len(at.text()) <= MAX_CURSOR
     # The residue walk restarts its table, so its count restarts too; the rest stays.
     assert kept == replace(at, after=(), counts=(4, 5, 0))
-    flatten_at = replace(long, step="sweep", table="", after=("é" * 256,), counts=(4, 5, 6))
+    flatten_at = replace(long, step="sweep", table="", after=("é" * MAX_CURSOR,), counts=(4, 5, 6))
     assert Cursor.parse(flatten_at.text()).counts == (4, 5, 6)
 
 
 def test_a_page_ends_at_its_last_key_whose_cursor_fits() -> None:
     at = replace(WALKING, org="o" * 63, namespace="n" * 128, step="sweep")
-    keys = [("a",), ("b" * 100,), ("c" * 400,), ("d",)]
+    keys = [("a",), ("b" * 100,), ("c" * MAX_CURSOR,), ("d",)]
     assert fitting(at, keys) == 4
     assert fitting(at, keys[:3]) == 2
-    assert fitting(at, [("x" * 400,)]) == 1  # none fits: the page keeps all its keys
+    assert fitting(at, [("x" * MAX_CURSOR,)]) == 1  # none fits: the page keeps all its keys
 
 
 def test_place_orders_the_walk_then_each_catch_up() -> None:

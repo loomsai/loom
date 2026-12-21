@@ -496,6 +496,8 @@ _CATALOGUE = frozenset(
         "checkout.still_names",
         "checkout.predates",
         "documents_enable_effects",
+        "documents_enable_effects.collection",
+        "documents_enable_effects.unnamed",
         "documents_off_notice",
         "documents_off.can_enable",
         "documents_off.ask_admin",
@@ -687,6 +689,7 @@ _CATALOGUE = frozenset(
         "conflict_own_draft",
         "conflict_unnumbered",
         "derived_from_unknown",
+        "derived_from_limit",
         "document_protected",
         "document_protected_no_actor",
         "draft_decided",
@@ -701,7 +704,6 @@ _CATALOGUE = frozenset(
         "download_hidden",
         "include_hidden_person_only",
         "hidden_visible_person_only",
-        "rollout_incomplete",
         "hidden_passage_unknown",
         "hidden_visible_too_many",
         "upload_or_recheck",
@@ -712,6 +714,7 @@ _CATALOGUE = frozenset(
         "replaces_protected",
         "replaces_protected_no_actor",
         "replaces_unknown",
+        "replaces_limit",
         "namespace_protected",
         "namespace_protected_no_actor",
         "person_token_rules",
@@ -795,6 +798,23 @@ def test_enable_effects_are_the_notices_effects_without_also() -> None:
     assert effects.replace("Turning it on ", "Turning it on also ") in notice
 
 
+def test_effects_of_a_collection_name_its_readers_and_no_file_hook() -> None:
+    """Fails when documents written into a collection are said to reach the repository's
+    readers or the file hook, or when a person not told the collection's name reads it."""
+    named = mark_notes.documents_enable_effects("widgets", collection="col-handbook")
+    assert named == (
+        "Turning it on puts widgets' Markdown in loom_search for everyone who reads "
+        "col-handbook, and makes Loom's copies read-only (you edit the file and commit)."
+    )
+    unnamed = mark_notes.documents_enable_effects("widgets", collection="col-handbook", named=False)
+    assert "col-handbook" not in unnamed
+    assert "everyone who reads the collection the documents go to," in unnamed
+    notice = mark_notes.documents_off_notice(
+        "widgets", can_enable=True, collection="col-handbook", named=False
+    )
+    assert unnamed.replace("Turning it on ", "Turning it on also ") in notice
+
+
 def test_mirrored_refusal_is_prd_text() -> None:
     text = mark_notes.refusal_text(
         "mirrored_from_repository",
@@ -838,7 +858,9 @@ def test_an_erased_writer_is_named_as_no_one() -> None:
 def test_every_refusal_formats_and_names_no_person_tool() -> None:
     for key, template in mark_notes.REFUSALS.items():
         assert "loom docs" not in template, key
-        assert template.replace("in the Library", "").count("Library") == 0, key
+        # A person's tool is named once, as "on the Documents page", and by no other wording.
+        rest = template.replace("on the Documents page", "", 1)
+        assert "Documents page" not in rest and "in Documents" not in rest, key
         assert _filled(template).endswith("."), key
     with pytest.raises(KeyError):
         mark_notes.refusal_text("mirrored_from_repository", uri="u")

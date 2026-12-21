@@ -2,11 +2,12 @@
 same credentials and the same config mounts as the bundled `clickhouse`
 service of compose.yaml, so CI validates what `make dev` and the installer run. The
 intended differences: CI omits named_collections.xml (gitignored, built from
-an operator secret, only used by SQL ai* functions), and adds two files from
-dev/clickhouse-ci/ that run its ClickHouse as ClickHouse Cloud runs:
+an operator secret, only used by SQL ai* functions), and adds three files from
+dev/clickhouse-ci/: two that run its ClickHouse as ClickHouse Cloud runs,
 log_queries_readonly.xml, which pins query logging for every user on the
 default profile, and custom_settings_prefixes.xml, which takes custom
-settings under `custom_`."""
+settings under `custom_`; and backups.xml, the local disk
+tests/integration/test_backup_patch_parts.py backs up to and restores from."""
 
 from __future__ import annotations
 
@@ -56,15 +57,16 @@ def test_same_config_mounts_except_the_intended_differences() -> None:
     named = "/etc/clickhouse-server/config.d/named_collections.xml"
     assert named in dev and named not in ci
     dev.pop(named)
-    cloud_like = {
+    ci_only = {
         "/etc/clickhouse-server/users.d/log_queries_readonly.xml": (
             "dev/clickhouse-ci/log_queries_readonly.xml"
         ),
         "/etc/clickhouse-server/config.d/custom_settings_prefixes.xml": (
             "dev/clickhouse-ci/custom_settings_prefixes.xml"
         ),
+        "/etc/clickhouse-server/config.d/backups.xml": "dev/clickhouse-ci/backups.xml",
     }
-    for target, source in cloud_like.items():
+    for target, source in ci_only.items():
         assert ci.pop(target) == source
         assert target not in dev
     assert ci == dev

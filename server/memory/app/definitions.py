@@ -12,7 +12,6 @@ from server.core.ch import caller_shaped, sequential_reads
 from server.core.datetimes import naive_utc_now, to_naive_utc, utc_now
 from server.core.hashing import served_content_sha256
 from server.core.past_time import (
-    Coverage,
     Gap,
     Instants,
     bound_time,
@@ -20,6 +19,7 @@ from server.core.past_time import (
     kind_coverage,
     resolve_instants,
 )
+from server.core.read_envelope import Coverage
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_lifecycle import (
     DefinitionEntry,
@@ -173,6 +173,8 @@ def _coverage_at(
     memory = kind_coverage("memory")
     retention_days = None
     if sources is not None:
+        # a read of the memory history names the memory kind first
+        assert sources.coverage.kinds
         memory = sources.coverage.kinds[0]
         gaps += [gap for gap in sources.coverage.gaps if gap.kind == "memory"]
         retention_days = sources.coverage.retention_days

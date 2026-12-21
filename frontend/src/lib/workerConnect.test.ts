@@ -38,9 +38,9 @@ describe("the values a worker profile's authorization server returns", () => {
 
   // Fails when a page that is not the callback loses its query, or its `code` is held.
   it("another path is left untouched", () => {
-    history.replaceState(null, "", "/library?state=st-3&code=not-a-return");
+    history.replaceState(null, "", "/documents?state=st-3&code=not-a-return");
     takeWorkerConnectReturn();
-    expect(window.location.pathname + window.location.search).toBe("/library?state=st-3&code=not-a-return");
+    expect(window.location.pathname + window.location.search).toBe("/documents?state=st-3&code=not-a-return");
     expect(consumeWorkerConnectReturn()).toBeNull();
   });
 });

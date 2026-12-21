@@ -7,7 +7,7 @@ description: Connect a Go service to self-hosted Loom to save, retrieve, search,
 
 The Go SDK stores and retrieves agent memory from a running Loom server over HTTP. Use it to persist facts and decisions from a Go service and recall them in another session. It needs Go 1.26 or later and uses `github.com/google/uuid` to generate request IDs and idempotency keys.
 
-This page describes the SDK in this source checkout. The module selected by `go get` can have fewer methods and retry options.
+This page describes the SDK in this source checkout. The module selected by `go get` can have fewer methods and retry options. The server does not gate on the module's version, but an op it removed answers as unknown: `decision.chain` is removed, so an older module's `client.Decision.Chain` returns a `*loom.Error` with `Status` 404 against a server without it; upgrade the module to one that has `client.Memory.Chain` and call it instead.
 
 ## Install
 
@@ -70,12 +70,12 @@ func main() {
 | ------------------------------- | ---------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `Set(ctx, key, value, options)` | [`memory.set`](operations/memory.md#memoryset)       | Memory ID, version, and write status. Accepts JSON objects, arrays, strings, numbers, and booleans. |
 | `Get(ctx, key)`                 | [`memory.get`](operations/memory.md#memoryget)       | `Found` and the current value as `json.RawMessage`. A missing key returns `Found: false`.           |
-| `Search(ctx, query, options)`   | [`memory.search`](operations/memory.md#memorysearch) | Ranked memory excerpts. `SearchOptions` can limit the results by count, memory type, or tags.       |
+| `Search(ctx, query, options)`   | [`memory.search`](operations/memory.md#memorysearch) | Ranked excerpts of every agent's rows. `SearchOptions` limits them by count, type, tags or agent.   |
 | `Delete(ctx, key)`              | [`memory.delete`](operations/memory.md#memorydelete) | `Found` and `Tombstoned` describe whether the operation found and retired a live value.             |
 
 ## Connect to a team server
 
-Set `LOOM_BASE_URL` to the server URL and load the bearer token into `LOOM_API_KEY` from your secret store. Set `Org`, `Namespace`, and `Agent` for your application in `loom.Config`. Access comes from the token's [grants](../guides/tokens-and-grants.md). Use a writer grant on that namespace for the example's `Set` call.
+Set `LOOM_BASE_URL` to the server URL and load the bearer token into `LOOM_API_KEY` from your secret store. Set `Org`, `Namespace`, and `Agent` for your application in `loom.Config`. Access comes from the token's [grants](../guides/tokens-and-grants.md). Use a writer grant on that namespace for the example's `Set` call. A read whose `agent` defaults to every agent's rows (`Search`, `client.Memory.Search`, `client.Memory.Ask`) is sent `"*"` there, not `Agent`, unless the call names one.
 
 | `loom.Config` field         | When empty                                                                                                                            |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -89,9 +89,9 @@ Set `LOOM_BASE_URL` to the server URL and load the bearer token into `LOOM_API_K
 | `SessionProtection`         | No store: the client observes nothing.                                                                                                |
 | `DeclareSessionProtection`  | No header is sent.                                                                                                                    |
 
-The SDK returns a redirect as `*loom.Error` when the HTTP client has no custom `CheckRedirect` policy. Use the server's final URL for a request carrying a token or memory body.
+The SDK returns a redirect as `*loom.Error` when the HTTP client has no custom `CheckRedirect` policy. For an answer with status 301, 302, 303, 307, or 308, the error keeps the status, is not retryable, and its `Message` is one fixed sentence that names `Config.BaseURL`: no `Code`, category, or retry hint is read from the answer's body, and no part of the body or of the `Location` header is in the error. Use the server's final URL for a request carrying a token or memory body.
 
-The server address is an `http` or `https` URL with a host. With any other address, every call returns an error before a request is sent. The error is not a `*loom.Error`; its text names `Config.BaseURL` and `LOOM_BASE_URL` and holds no part of the address. On an address with user information, a client with no key and no session sends that user information as `Authorization: Basic` credentials.
+The server address is an `http` or `https` URL with a host and no `@`: it carries no `user:password@`, and an `@` in its path is written `%40`. With any other address, every call returns an error before a request is sent, and no token is read or renewed for an address that holds an `@`. The error is not a `*loom.Error`; its text names `Config.BaseURL` and `LOOM_BASE_URL` and holds no part of the address.
 
 ## Use a CLI session
 
@@ -106,9 +106,11 @@ The SDK reads `~/.loom/credentials`. An explicit `Profile` uses the saved server
 
 A missing or mismatched implicit profile leaves the client anonymous. An unavailable home directory also permits anonymous or explicit-key requests, but an explicit profile fails. Malformed credentials fail rather than silently selecting another identity. The SDK never reads `~/.loom/token`; to use that legacy token, load it yourself and pass it as `APIKey`.
 
+A credential error that tells you to sign in names the whole command in its text, such as `loom login --server https://loom.example.com --profile work`: the server of the session, or the one the client is built for, and the profile the client reads. A client built with `Profile` and no `BaseURL` that finds no session it can read when it is built holds no server, and the command names the profile alone. The address is shown as every other error shows one, and `<server-url>` stands for one that cannot be shown that way or that is no `http` or `https` address. Match on `Code` (`AUTH_INVALID`, `AUTH_UNAVAILABLE`), not on the text.
+
 Sessions refresh when their access token has less than 60 seconds remaining or a request receives HTTP 401. JSON calls, uploads, downloads, and clients returned by `WithRun` use the same credential handling. Concurrent refreshes take the credentials-file lock and reread the selected profile. Credential replacements preserve other profiles, unknown fields, and restrictive file permissions.
 
-Before sending a refresh, the SDK clears the stored refresh token. A valid response replaces both tokens. A connection failure proven to occur before sending, a marked HTTP 503 session response with `temporarily_unavailable`, or a previous build's refusal restores the old refresh token. Once a session has received `Loom-Sessions`, a later HTTP 4xx refresh response without that header identifies a previous build and permits retry. A lost, incomplete, invalid, or ambiguous response leaves the profile requiring `loom login`; later calls cannot reuse the old refresh token or access token. This protects against process exit after sending; file replacement does not guarantee durability across a host power failure. A marked `invalid_grant` removes only the selected profile.
+Before sending a refresh, the SDK clears the stored refresh token. A valid response replaces both tokens. A connection failure proven to occur before sending, a marked HTTP 503 session response with `temporarily_unavailable`, a marked HTTP 403 `access_denied`, or a previous build's refusal restores the old refresh token. A renewal the server refuses with `access_denied`, as for a suspended org, returns `AUTH_INVALID` with the server's reason and names no sign-in, since a new sign-in is refused too; the session renews once the refusal ends. Once a session has received `Loom-Sessions`, a later HTTP 4xx refresh response without that header identifies a previous build and permits retry. A lost, incomplete, invalid, or ambiguous response leaves the profile requiring `loom login`; later calls cannot reuse the old refresh token or access token. This protects against process exit after sending; file replacement does not guarantee durability across a host power failure. A marked `invalid_grant` removes only the selected profile.
 
 Caller cancellation returns promptly. An exchange already started continues with a bounded deadline so it can save rotated credentials. A request retried after HTTP 401 retains its caller-supplied request ID.
 
@@ -116,11 +118,21 @@ Caller cancellation returns promptly. An exchange already started continues with
 
 The SDK automatically retries selected transient errors. For an HTTP error, use `errors.As` to read `*loom.Error` and match on `Code`. When present, `RequestID` identifies the request in server logs.
 
-An operation request that got no answer while the caller's context is live returns `*loom.Error` with `Status` 0 and `Code` `NETWORK`, and `errors.As` also reaches the HTTP client's `*url.Error`. Both name the request address by scheme, host, port, and path, without user information, query, or fragment. `<server-url>` stands for an address that cannot be shown that way. A call that fails because a session renewal got no answer returns `*loom.Error` with `Code` `AUTH_UNAVAILABLE`, and the `*url.Error` under it names the renewal endpoint the same way.
+An operation request that got no answer while the caller's context is live returns `*loom.Error` with `Status` 0 and `Code` `NETWORK`, and `errors.As` also reaches the HTTP client's `*url.Error`. Both name the request address by scheme, host, port, and path, without user information, query, or fragment. A host name with a character outside ASCII is named in its ASCII (`xn--`) form, the name the client connects to. `<server-url>` stands for an address that cannot be shown that way. A call that fails because a session renewal got no answer returns `*loom.Error` with `Code` `AUTH_UNAVAILABLE`, and the `*url.Error` under it names the renewal endpoint the same way.
+
+A 2xx answer that shows the server did not apply a request field the operation checks returns `*loom.Error` with `Code` `loom.CodeNotApplied` (`NOT_APPLIED`), `Category` `dependency`, the HTTP status and `RequestID`. A server a release behind answers a call whose field it does not know without that field: it names the field in `ignored_args`, or answers without the field only a server that applied it sends. The `Fields` method names the fields, in the order the operation lists them. `Stored` reports whether a write was stored without them, so another call writes it again, and `Retryable` is true only when nothing was stored. `Error()` returns the `Message` alone, which names the operation and the fields. For an operation whose checked fields include `audience`, an answer that does not echo the audience the request sent, in the body or in an `X-Loom-Audience` request header, is not applied either.
+
+```go
+_, err := client.Erasure.List(ctx, loom.WithInput(loom.ErasureListInput{PersonEmail: loom.Ptr("ada@example.com")}))
+var e *loom.Error
+if errors.As(err, &e) && e.Code == loom.CodeNotApplied {
+	log.Printf("not applied: %v (stored: %v)", e.Fields(), e.Stored())
+}
+```
 
 The default policy permits three ordinary attempts, with jittered backoff starting at 100 ms and capped at 5 seconds. Ordinary retry waits and HTTP 429 waits have separate 15-second total budgets. A 429 does not consume an ordinary attempt. Each 429 wait is at most 5 seconds. These budgets exclude request execution time; a context deadline bounds the whole call.
 
-Failed connections can be retried before a request is sent. After an ambiguous failure, automatic retries are limited to replayable writes such as `Set`. Each such call generates one idempotency key and reuses its body and request ID across attempts. Reads and append operations are not resent after an ambiguous failure by default. `RetryTimeoutAlways` explicitly permits these resends and can duplicate writes.
+Failed connections can be retried before a request is sent. After an ambiguous failure, automatic retries are limited to idempotent operations that are not read-only, such as `Set`. Each such call generates one idempotency key and reuses its body and request ID across attempts. Reads and append operations are not resent after an ambiguous failure by default. `RetryTimeoutAlways` explicitly permits these resends and can duplicate writes.
 
 Start with `loom.DefaultRetryPolicy()` and pass a modified policy in `loom.Config.Retry`, or use `loom.WithRetryPolicy(ctx, policy)` for one call:
 
@@ -134,7 +146,7 @@ memory, err := client.Get(ctx, "release_window")
 
 Both fields are needed to disable ordinary retries and automatic 429 waiting. Proactive pacing uses rate-limit headers before a request and waits at most 5 seconds per call. `DisablePacing: true` disables pacing and automatic 429 waiting.
 
-A timeout does not tell you whether a write took effect. To recover across separate calls, supply and reuse a key with `loom.WithIdempotencyKey(ctx, key)` on an operation covered by the [HTTP idempotency contract](http-api.md#idempotency). When a call with an automatically generated key returns `*loom.Error` after an uncertain write result, that error has `Retryable: false`: another call would generate a different key and might repeat the write. Context cancellation and deadline errors wrap `context.Canceled` or `context.DeadlineExceeded` and have no SDK retry metadata. `Retryable` describes whether another call can recover; it does not mean the SDK has more attempts left.
+A timeout does not tell you whether a write took effect. To recover across separate calls, supply and reuse a key with `loom.WithIdempotencyKey(ctx, key)` on an operation covered by the [HTTP idempotency contract](http-api.md#idempotency). When a call with an automatically generated key returns `*loom.Error` after an uncertain write result, that error has `Retryable: false`: another call would generate a different key and might repeat the write. An operation of kind `idempotent, no replay` in the [operations reference](operations.md#reading-the-table) keeps the server's `Retryable`: the server stores no answer of it, so any resend runs it again, which an idempotent operation allows. Context cancellation and deadline errors wrap `context.Canceled` or `context.DeadlineExceeded` and have no SDK retry metadata. `Retryable` describes whether another call can recover; it does not mean the SDK has more attempts left.
 
 The client also exposes grouped methods for the operation registry, such as `client.Context.Pack` and `client.Code.Repos`. See the [Go source](https://github.com/ClickHouse/loom/tree/main/sdk/go) for method signatures, request types, and tests.
 

@@ -103,7 +103,7 @@ const WAIT = { timeout: 10_000 };
 async function preview(title: string) {
   fireEvent.click(await screen.findByRole("button", { name: `Preview ${title}` }, WAIT));
   const dialog = await screen.findByRole("dialog", { name: title }, WAIT);
-  await within(dialog).findByText("No original file preserved", {}, WAIT);
+  await within(dialog).findByRole("button", { name: "Text (what your agents search)", expanded: true }, WAIT);
   return dialog;
 }
 
@@ -130,7 +130,7 @@ describe("Schema check in the document preview", () => {
       identity: { org: "acme", namespace: "team", agent: "loom-ui" },
       view: "knowledge",
     });
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
   });
   afterEach(() => {
     cleanup();
@@ -196,8 +196,8 @@ describe("Schema check in the document preview", () => {
   // time or of a picked revision: the check's newest result is of the content of now, and
   // "Report this result…" would cite it in a report that names the revision on screen.
   it.each([
-    ["at a record time", `/library?known_as_of=${THEN}`],
-    ["on a picked revision", "/library"],
+    ["at a record time", `/documents?known_as_of=${THEN}`],
+    ["on a picked revision", "/documents"],
   ])("%s the section and its report are out of reach", async (_name, url) => {
     api.getKnowledge.mockResolvedValue(EARLIER);
     vi.mocked(getSchemaCheck).mockResolvedValue(DRIFTED);

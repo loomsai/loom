@@ -56,6 +56,32 @@ async def test_a_failed_read_leaves_the_subject_alone_and_is_not_cached() -> Non
 
 
 @pytest.mark.asyncio
+async def test_under_postgres_spellings_read_on_the_caller_s_connection(monkeypatch) -> None:
+    """A caller inside a transaction passes its connection: the read takes no second
+    pooled connection, and a subject no row can hold sends nothing."""
+    from server.core import pg
+
+    class Conn:
+        def __init__(self) -> None:
+            self.sent: list[tuple[Any, ...]] = []
+
+        async def fetch(self, sql: str, *args: Any) -> list[dict[str, str]]:
+            assert "FROM loom.namespaces" in sql
+            self.sent.append(args)
+            return [{"owner_email": "jdoe", "contact_email": "Avery@Example.com"}]
+
+    async def pooled(*_: Any) -> list[Any]:
+        raise AssertionError("a second pooled connection")
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "fetch", pooled)
+    conn = Conn()
+    assert await al.spellings("acme", "jdoe", conn=conn) == ["jdoe", "Avery@Example.com"]
+    assert await al.spellings("acme", "jd\x00oe", conn=conn) == ["jd\x00oe"]
+    assert conn.sent == [("acme", "jdoe")]
+
+
+@pytest.mark.asyncio
 async def test_aliases_of_raises_on_a_failed_read_and_caches_a_good_one() -> None:
     """A caller that matches a person by their verified emails is told the read failed,
     never handed the subject alone as if nothing were tied to it."""
@@ -191,6 +217,57 @@ async def test_restricted_gate_reads_the_pair(monkeypatch) -> None:
     assert role is not None and role.name.lower() == "admin"
     params = client.query_one.await_args.kwargs["params"]
     assert params["subs"] == ["jdoe", "avery@example.com"]
+
+
+# The Postgres statement of the unverified read (`aliases._rows_in_postgres`), whole: each
+# side matched on its index key, then whole (`pg_registry.equals`).
+_UNVERIFIED_TIES = (
+    "SELECT n.owner_email, n.contact_email FROM loom.namespaces AS n"
+    " WHERE n.org = $1 AND n.active AND n.contact_email <> ''"
+    ' AND ((loom.email_key(lower(n.owner_email COLLATE "C"))'
+    ' = loom.email_key(lower($2::text COLLATE "C"))'
+    ' AND lower(n.owner_email COLLATE "C") = lower($2::text COLLATE "C"))'
+    ' OR (loom.email_key(lower(n.contact_email COLLATE "C"))'
+    ' = loom.email_key(lower($2::text COLLATE "C"))'
+    ' AND lower(n.contact_email COLLATE "C") = lower($2::text COLLATE "C"))) LIMIT 8'
+)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_the_spellings_a_revocation_reaches_are_one_head_statement(
+    monkeypatch,
+) -> None:
+    """Under the Postgres authority `spellings` asks the registry head once, for the org and
+    the subject as given, by the whole predicate: active accounts with an address, the
+    handle or the address folded on both sides, an unverified address too. It sends
+    ClickHouse nothing, and a head read that fails raises: a revocation or an erasure
+    reaches no spelling on a guess."""
+    from server.core import pg
+
+    asked: list[tuple[str, tuple[Any, ...]]] = []
+
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        asked.append((" ".join(sql.split()), args))
+        return [{"owner_email": "jdoe", "contact_email": "Avery@Example.com"}]
+
+    async def down(sql: str, *args: Any) -> list[dict[str, Any]]:
+        raise ConnectionError("no head")
+
+    ch = _ch([])
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg, "fetch", fetch)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    assert await al.spellings("acme", "Avery@example.com") == [
+        "Avery@example.com",
+        "avery@example.com",
+        "jdoe",
+        "Avery@Example.com",
+    ]
+    assert asked == [(_UNVERIFIED_TIES, ("acme", "Avery@example.com"))]
+    monkeypatch.setattr(pg, "fetch", down)
+    with pytest.raises(ConnectionError):
+        await al.spellings("acme", "jdoe")
+    ch.query_all.assert_not_awaited()
 
 
 # ---- every grant read the dashboard and the MCP identity make ----------------

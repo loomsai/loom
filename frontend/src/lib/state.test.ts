@@ -3,6 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readPlace } from "./place";
 import { closeEntryThread } from "../views/conversationsEntry";
 import {
+  loadHref,
+  loadPath,
+  missingPage,
   navigationHref,
   pathnameView,
   pathToView,
@@ -31,8 +34,15 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
 
   it("a view that owns no key gets a bare URL", () => {
     expect(navigationHref("memories")).toBe("/memories");
-    expect(navigationHref("admin:health")).toBe("/admin/health");
+    expect(navigationHref("admin:guardrails")).toBe("/admin/guardrails");
     expect(navigationHref("browse")).toBe("/spaces");
+  });
+
+  // Fails when a link to a part of Health loses it as the page boots.
+  it("Health keeps its tab, or the section it names", () => {
+    setLocation("/admin/health?tab=projections&seed=alpha");
+    expect(navigationHref("admin:health")).toBe("/admin/health?tab=projections");
+    expect(navigationHref("memories")).toBe("/memories");
   });
 
   it("carries nothing when the owned key is absent", () => {
@@ -121,6 +131,14 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
     expect(navigationHref("memories")).toBe("/memories");
   });
 
+  // Fails when a worklist link to a possibly stale term loses its filter or term as the
+  // page boots, or the term rides into another page's address.
+  it("Settings keeps the vocabulary's filter and the term a link opens at", () => {
+    setLocation("/settings?tab=structure&filter=stale&term=entity_type%2FCustomer&seed=alpha");
+    expect(navigationHref("setup")).toBe("/settings?tab=structure&filter=stale&term=entity_type%2FCustomer");
+    expect(navigationHref("memories")).toBe("/memories");
+  });
+
   // Fails when a reload of the Schema checks tab loses the states it is filtered to (boot
   // rebuilds the address from the view's own keys), a link to the filtered tab drops them,
   // or they ride into another page's address.
@@ -167,7 +185,7 @@ describe("navigationHref keeps only the query keys the target view owns", () => 
     setLocation("/admin/suites?suites_of=col-handbook&suite=finance&collection=col-other");
     expect(navigationHref("admin:suites")).toBe("/admin/suites?suite=finance&suites_of=col-handbook");
     expect(navigationHref("admin:suites", { suites_of: "col-handbook" })).toBe("/admin/suites?suites_of=col-handbook");
-    expect(navigationHref("knowledge")).toBe("/library?collection=col-other");
+    expect(navigationHref("knowledge")).toBe("/documents?collection=col-other");
     useStore.getState().bootView("admin:suites");
     expect(window.location.pathname + window.location.search).toBe(
       "/admin/suites?suite=finance&suites_of=col-handbook",
@@ -188,7 +206,7 @@ describe("view ↔ path", () => {
   });
 
   it("a page's path reads like its label, and only that path resolves", () => {
-    expect(viewHref("knowledge")).toBe("/library");
+    expect(viewHref("knowledge")).toBe("/documents");
     expect(viewHref("sessions")).toBe("/conversations");
     expect(viewHref("sharing")).toBe("/flow");
     expect(viewHref("setup")).toBe("/settings");
@@ -196,9 +214,69 @@ describe("view ↔ path", () => {
     window.history.replaceState(null, "", "/settings?tab=memory&repo=x");
     expect(navigationHref("setup")).toBe("/settings?tab=memory");
     window.history.replaceState(null, "", "/settings");
-    for (const old of ["knowledge", "sessions", "sharing", "setup", "discover", "browse", "code"]) {
+    for (const old of ["knowledge", "library", "sessions", "sharing", "setup", "discover", "browse", "code"]) {
       expect(pathToView(old), `old path /${old}`).toBeNull();
     }
+  });
+
+  // Fails when a /library link (every link the server builds) stops opening Documents,
+  // keeps the address it came with, adds a history entry, or loses its query or hash.
+  it("a /library link opens Documents at /documents with its query and hash, in its history entry", () => {
+    for (const path of ["/library", "/library/"]) {
+      setLocation(`${path}?collection=col-x&doc=a.md#s`);
+      const entries = window.history.length;
+      expect(pathnameView(), path).toBe("knowledge");
+      expect(window.history.length, path).toBe(entries);
+      expect(window.location.pathname + window.location.search + window.location.hash).toBe(
+        "/documents?collection=col-x&doc=a.md#s",
+      );
+    }
+    setLocation("/library/x");
+    expect(pathnameView()).toBeNull();
+  });
+
+  // Fails when an address no page answers opens a view silently, or when the root, the
+  // sign-in landing or the assistant's address reads as a missing page.
+  it("names a missing page by its address alone", () => {
+    for (const path of ["/sharing", "/admin/nonexistent", "/admin/legal_holds", "/memories/m-1", "/me/tokens"]) {
+      setLocation(path);
+      expect(missingPage(pathnameView()), path).toBe(true);
+    }
+    for (const path of [
+      "/",
+      "/?view=admin/health",
+      "/me",
+      "/me?n=x",
+      "/assistant",
+      "/assistant/",
+      "/flow",
+      "/library",
+    ]) {
+      setLocation(path);
+      expect(missingPage(pathnameView()), path).toBe(false);
+    }
+  });
+
+  // Fails when the boot rewrites a missing page's address to the landing view's, so a
+  // reload opens that view and the typo is gone, or when a navigation leaves the page
+  // marked missing.
+  it("a missing page keeps its address at boot, and a navigation leaves it", () => {
+    setLocation("/sharing?x=1");
+    useStore.setState({ pageMissing: true });
+    useStore.getState().bootView("memories");
+    expect(window.location.pathname + window.location.search).toBe("/sharing?x=1");
+    useStore.getState().setView("memories");
+    expect(useStore.getState().pageMissing).toBe(false);
+    expect(window.location.pathname).toBe("/memories");
+  });
+
+  // Fails when a link the browser may load names /documents, which the earlier build's
+  // router answers with a 404, or names another page by anything but its path.
+  it("a link the browser may load gives Documents as /library, and every other page its path", () => {
+    expect(loadPath("knowledge")).toBe("/library");
+    expect(loadPath("sessions")).toBe("/conversations");
+    expect(loadHref("knowledge", { doc: "a.md" }, "team")).toBe("/library?namespace=team&doc=a.md");
+    expect(loadHref("memories", { memory: "k" }, "team")).toBe("/memories?namespace=team&memory=k");
   });
 
   it("maps browse to /spaces and admin views to a slash", () => {
@@ -303,7 +381,7 @@ describe("the object a page shows is in its URL", () => {
   it("Memories, Library and Conversations own ?memory=, ?doc= and ?thread=", () => {
     setLocation("/memories?memory=a%2Fb&doc=x&thread=t");
     expect(navigationHref("memories")).toBe("/memories?namespace=team&memory=a%2Fb");
-    expect(navigationHref("knowledge")).toBe("/library?namespace=team&doc=x");
+    expect(navigationHref("knowledge")).toBe("/documents?namespace=team&doc=x");
     expect(navigationHref("sessions")).toBe("/conversations?namespace=team&thread=t");
     expect(navigationHref("graph")).toBe("/graph?namespace=team");
   });
@@ -361,7 +439,7 @@ describe("the object a page shows is in its URL", () => {
     expect(window.location.pathname + window.location.search).toBe(
       "/memories?namespace=team&known_as_of=2030-03-01T10%3A00%3A00Z&as_of=2030-02-25",
     );
-    expect(navigationHref("knowledge")).toBe("/library?namespace=team");
+    expect(navigationHref("knowledge")).toBe("/documents?namespace=team");
   });
 
   it("inspecting on Memories writes ?memory= into the entry, without a new one; closing drops it", () => {
@@ -390,7 +468,7 @@ describe("the object a page shows is in its URL", () => {
     // No remembered writer: every agent's row, as Runs opens a key it knows by name.
     expect(useStore.getState()).toMatchObject({ inspectedMemoryKey: "api/rate-limit", inspectedAgent: "*" });
     expect(window.location.search).toBe("?namespace=team&memory=api%2Frate-limit");
-    setLocation("/library?doc=docs%2Fa.md");
+    setLocation("/documents?doc=docs%2Fa.md");
     useStore.getState().bootView("knowledge");
     expect(useStore.getState().pendingDocSourceUri).toBe("docs/a.md");
     setLocation("/conversations?thread=t-1");
@@ -440,7 +518,7 @@ describe("the object a page shows is in its URL", () => {
   it("opening a document or a thread from elsewhere pushes its URL", () => {
     setLocation("/memories");
     useStore.getState().openDocument("docs/a.md");
-    expect(window.location.pathname + window.location.search).toBe("/library?namespace=team&doc=docs%2Fa.md");
+    expect(window.location.pathname + window.location.search).toBe("/documents?namespace=team&doc=docs%2Fa.md");
     useStore.getState().openConversationThread("t-1");
     expect(window.location.pathname + window.location.search).toBe("/conversations?namespace=team&thread=t-1");
   });
@@ -712,18 +790,70 @@ describe("a navigation leaves a place for Back to restore", () => {
     expect(left.get("namespace")).toBe("other");
   });
 
-  // Fails when the Library of another namespace opens its Sources section because the
-  // namespace left had it open: the key says which section one namespace's page shows.
-  it("a namespace switch drops the sources key", () => {
+  // Fails when a namespace switch closes the Library's Sources panel or leaves its tab:
+  // the panel lists the new namespace's sources, on the tab that was open.
+  it("a namespace switch keeps the Sources panel and its tab", () => {
     useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
-    history.replaceState(null, "", "/library?sources=open");
-    // The Library owns the key: a navigation to it keeps it, and one elsewhere drops it.
-    const carried = (href: string) => new URL(href, window.location.origin).searchParams.get("sources");
-    expect(carried(navigationHref("knowledge"))).toBe("open");
-    expect(carried(navigationHref("knowledge", { sources: "open" }))).toBe("open");
-    expect(carried(navigationHref("memories"))).toBeNull();
+    history.replaceState(null, "", "/library?sources=open&sources_tab=live");
+    // The Library owns both keys: a navigation to it keeps them, and one elsewhere drops them.
+    const carried = (href: string) => {
+      const params = new URL(href, window.location.origin).searchParams;
+      return [params.get("sources"), params.get("sources_tab")];
+    };
+    expect(carried(navigationHref("knowledge"))).toEqual(["open", "live"]);
+    expect(carried(navigationHref("memories"))).toEqual([null, null]);
     useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
-    expect(window.location.search).toBe("?namespace=other");
+    expect(window.location.search).toBe("?namespace=other&sources=open&sources_tab=live");
+  });
+
+  // Fails when a change of the Library's own keys drops another key it owns, keeps a key
+  // another view owns, or leaves a key set to null in the address.
+  it("a navigation's changes apply over the keys its view owns", () => {
+    useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(null, "", "/documents?namespace=team&doc=d1&sources=open&sources_tab=live&run=r1");
+    const query = (href: string) => Object.fromEntries(new URL(href, window.location.origin).searchParams);
+    expect(query(navigationHref("knowledge", undefined, undefined, [], { sources_tab: "catalogue" }))).toEqual({
+      doc: "d1",
+      sources: "open",
+      sources_tab: "catalogue",
+      namespace: "team",
+    });
+    expect(query(navigationHref("knowledge", undefined, undefined, [], { sources: null, sources_tab: null }))).toEqual({
+      doc: "d1",
+      namespace: "team",
+    });
+  });
+
+  // Fails when a page that changes its own keys opens its document again: the Library
+  // reads a pending document and resets its preview.
+  it("a navigation with changes keeps the open document and pends none", () => {
+    useStore.setState({
+      view: "knowledge",
+      identity: { org: "dev", namespace: "team", agent: "loom-ui" },
+      pendingDocSourceUri: null,
+    });
+    history.replaceState(null, "", "/documents?namespace=team&doc=d1");
+    useStore.getState().navigate("knowledge", { changes: { sources: "open" } });
+    expect(window.location.search).toBe("?namespace=team&doc=d1&sources=open");
+    expect(useStore.getState().pendingDocSourceUri).toBeNull();
+  });
+
+  // Fails when a page that changes its own keys drops a read of the past: the Library's
+  // Sources toggle would show today's list and offer writes again.
+  it("a navigation with changes keeps the times of a read of the past", () => {
+    useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
+    history.replaceState(null, "", "/library?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z&as_of=2025-12-01");
+    useStore.getState().navigate("knowledge", { changes: { sources: "open" } });
+    expect(window.location.search).toBe(
+      "?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z&as_of=2025-12-01&sources=open",
+    );
+    useStore.getState().navigate("knowledge", { changes: { sources: null } });
+    expect(window.location.search).toBe("?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z&as_of=2025-12-01");
+    // From another page, the same navigation starts on today.
+    useStore.setState({ view: "memories" });
+    history.replaceState(null, "", "/memories?namespace=team&known_as_of=2026-01-01T00%3A00%3A00Z");
+    useStore.getState().navigate("knowledge", { changes: { sources: null } });
+    expect(window.location.pathname + window.location.search).toBe("/documents?namespace=team");
   });
 
   // Fails when the Sources section of another namespace says how a connection in the
@@ -731,7 +861,7 @@ describe("a navigation leaves a place for Back to restore", () => {
   // (All documents, a namespace the link's reader cannot open) and the next list reads it.
   it("a namespace switch drops how a worker account's connection ended", () => {
     useStore.setState({ view: "knowledge", identity: { org: "dev", namespace: "team", agent: "loom-ui" } });
-    history.replaceState(null, "", "/library?place=all&worker_account=connected");
+    history.replaceState(null, "", "/documents?place=all&worker_account=connected");
     useStore.getState().setIdentity({ org: "dev", namespace: "other", agent: "loom-ui" });
     const left = new URLSearchParams(window.location.search);
     expect(left.get("worker_account")).toBeNull();

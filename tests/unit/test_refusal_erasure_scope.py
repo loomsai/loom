@@ -4,7 +4,8 @@ A namespace erasure waits out writes to its own namespaces: its policy read, its
 locks and its ClickHouse stripes name that scope. A user erasure's policy read and
 ClickHouse stripes hold the whole organization, since its refusals also bind writers its
 capture finds only as it runs (`erased_identity`); a page of its Postgres step holds back
-only the writes of its user and of the namespaces of its cut.
+only the writes of its user and of the namespaces of its cut. A user erasure's status step
+writes past that erasure and the erasures of other users than the rows' (`within_erasure`).
 """
 
 from __future__ import annotations
@@ -85,8 +86,39 @@ def test_only_session_erasures_refuse_part_of_a_namespace(
     every row of the namespace."""
     rows = [{"units": -1, "erasure_type": t, "erasure_value": v} for t, v in erasures]
     with pytest.raises(refusals.ErasureUnfinished) as refused:
-        refusals._wait_for_erasures(rows, "n", frozenset({"s1", "s2"}))
+        refusals._wait_for_erasures(rows, "n", "x", frozenset({"s1", "s2"}))
     assert refused.value.whole_namespace is whole
+
+
+def test_a_step_of_an_erasure_waits_for_erasures_that_may_reach_its_rows() -> None:
+    """Inside `within_erasure`, a user erasure's step writes status-only versions of user
+    x's rows past its own erasure and the erasures of users other than x: two such steps
+    never wait on each other. An erasure of x, of the namespace, or a full page still
+    holds it back."""
+
+    def erasure(scope_type: str, value: str) -> dict[str, Any]:
+        return {"units": -1, "erasure_type": scope_type, "erasure_value": value}
+
+    def waits(rows: list[dict[str, Any]], user_id: str = "x") -> bool:
+        try:
+            refusals._wait_for_erasures(rows, "n", user_id, frozenset())
+        except refusals.ErasureUnfinished:
+            return True
+        return False
+
+    own, other = erasure("user_id", "u"), erasure("user_id", "v")
+    assert waits([own]) and waits([other])
+    with refusals.within_erasure("user_id", "u"):
+        assert not waits([own, other])
+        assert not waits([own], user_id="u")
+        assert waits([own, other], user_id="v")
+        assert waits([own, erasure("namespace", "n")])
+        page = [own] + [
+            erasure("namespace_list", f'["other-{i}"]') for i in range(refusals._ERASURE_ROWS - 1)
+        ]
+        assert waits(page)
+    # Outside it again, every erasure that may reach the rows holds the write back.
+    assert waits([own]) and waits([other])
 
 
 class _Locks:

@@ -31,7 +31,7 @@ def _hit(key: str, score: float, session: str = "s1") -> _MemorySearchHit:
 def _ctx(hits: list[_MemorySearchHit]) -> Any:
     return SimpleNamespace(
         input=SimpleNamespace(
-            query="where does the user live now?", namespace="n", search_mode="semantic"
+            org="o", query="where does the user live now?", namespace="n", search_mode="semantic"
         ),
         endpoint="builtin:openai",
         prompt_template="",
@@ -166,7 +166,7 @@ async def test_the_retry_gate_reads_the_fused_rank_one(monkeypatch: pytest.Monke
         note_llm_call=lambda _n: None,
     )
     ctx = SimpleNamespace(
-        input=SimpleNamespace(query="q", recipe="quality", _pass_depth=0),
+        input=SimpleNamespace(org="o", namespace="n", query="q", recipe="quality", _pass_depth=0),
         final_hits=[pick, fused_top],
         chronological_intent=None,
         llm_free=False,

@@ -8,7 +8,15 @@ import { type CollectionCreated, createCollection, type CollectionEntry } from "
 import { toast } from "../components/Toast";
 import { Modal, ModalFooter } from "../components/ui/Modal";
 import { Alert, fieldError } from "../components/ui";
-import { distinctTitle, MAX_TITLE, placeholderName, plainName, repeatedTitles, titleTooLong } from "../lib/collections";
+import {
+  distinctTitle,
+  MAX_TITLE,
+  newCollectionReaders,
+  placeholderName,
+  plainName,
+  repeatedTitles,
+  titleTooLong,
+} from "../lib/collections";
 import { ApiError } from "../lib/errors";
 import { humanizeError } from "../lib/errorWords";
 import { COLLECTION_PREFIX, isPersonalCollection, NAMESPACE_NAME, PERSONAL_COLLECTION_PREFIX } from "../lib/namespace";
@@ -238,10 +246,8 @@ export function CreateCollectionDialog({
             ))}
           </Select>
           <p id="create-collection-parent-hint" className="mt-1 text-xs text-text-muted">
-            {parent === TOP_LEVEL
-              ? `A top-level collection belongs to the org${headerNamespace ? `, not to ${headerNamespace}` : ""}: only the members you add read it.`
-              : "A collection inside another inherits its grants."}{" "}
-            Only collections you can write are listed.
+            {newCollectionReaders(parent !== TOP_LEVEL, headerNamespace ?? "")} Only collections you can write are
+            listed.
           </p>
           {audience && (
             <div id="create-collection-parent-audience" className="mt-1 text-xs text-text-muted">

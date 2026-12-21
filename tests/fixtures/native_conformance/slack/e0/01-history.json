@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/conversations.history",
+    "query": {
+      "channel": "C0ACME0001",
+      "oldest": "1767225600.000000",
+      "limit": "999"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"ok\":true,\"messages\":[{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"Design review on Friday\",\"ts\":\"1767862800.000400\",\"thread_ts\":\"1767862800.000400\",\"reply_count\":2,\"reply_users_count\":1,\"latest_reply\":\"1767864000.000400\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false},{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"Staging feels slow this morning\",\"ts\":\"1767776400.000300\",\"thread_ts\":\"1767776400.000300\",\"reply_count\":1,\"reply_users_count\":1,\"latest_reply\":\"1767777000.000300\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false}],\"has_more\":true,\"pin_count\":0,\"response_metadata\":{\"next_cursor\":\"dHM62\"}}"
+  }
+}

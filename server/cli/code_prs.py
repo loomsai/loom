@@ -4,12 +4,19 @@ history backfills: reviews, items and assignees."""
 from __future__ import annotations
 
 import argparse
+import getpass
 import sys
 from typing import Any
 
 from server.cli._ch import connect_code_plane
 from server.cli.code_run import _note, _repo_cfg
 from server.core.datetimes import naive_utc_now
+
+
+def _cli_actor() -> str:
+    """What the audit rows of a history backfill name as their writer: the operator who
+    ran it."""
+    return f"cli:{getpass.getuser()}"
 
 
 async def _backfill_prs(args: argparse.Namespace) -> int:
@@ -48,6 +55,7 @@ async def _backfill_prs(args: argparse.Namespace) -> int:
         months=args.months or settings.code_pr_backfill_months,
         max_prs=args.max_prs,
         progress=print,
+        actor=_cli_actor(),
     )
     if isinstance(step.error, RateLimited):
         print(f"{step.error}; resume later — cursor kept at {step.resume_day}", file=sys.stderr)
@@ -130,7 +138,8 @@ async def _backfill_prs_forgejo(args: argparse.Namespace, cfg: Any) -> int:
             print(f"forgejo error at page {page}: {e}", file=sys.stderr)
             return 1
         if prs:
-            await repo.insert_rows("code_pr_history", await pr_rows(repo, org, ns, prs))
+            rows = await pr_rows(repo, org, ns, prs, repository=cfg.repo)
+            await repo.insert_rows("code_pr_history", rows)
             total += len(prs)
         print(f"  from page {page}: {len(prs)} merged PRs (total {total})")
         closed = before.isoformat() if nxt and before else ""
@@ -146,6 +155,7 @@ async def _backfill_prs_forgejo(args: argparse.Namespace, cfg: Any) -> int:
 
 async def _backfill_reviews(args: argparse.Namespace) -> int:
     from server.clients.github import GitHubError, RateLimited, pr_review_comments
+    from server.code.app.pr_keep_out import KeepOut
     from server.code.store.index import CodeRepo
     from server.code.store.pr_reviews_rows import review_rows
     from server.core.ch import get_client
@@ -178,6 +188,8 @@ async def _backfill_reviews(args: argparse.Namespace) -> int:
         {"org": org, "ns": ns, "n": args.prs},
     )
     todo = [int(r["pr_number"]) for r in rows]
+    # A kept-out author's comments are stored without their text.
+    keep = KeepOut(cfg, _cli_actor())
     fetched = written = empty = 0
     for n in todo:
         try:
@@ -191,7 +203,10 @@ async def _backfill_reviews(args: argparse.Namespace) -> int:
         fetched += 1
         # The marker row for an empty fetch is what makes this command
         # resumable: without it every comment-less PR came back "pending".
-        await repo.insert_rows("code_pr_reviews", review_rows(org, ns, n, comments))
+        fetched_rows = review_rows(org, ns, n, comments)
+        await keep.blank("code_pr_reviews", fetched_rows)
+        await repo.insert_rows("code_pr_reviews", fetched_rows)
+        await keep.audit()
         written += len(comments)
         if not comments:
             empty += 1
@@ -206,6 +221,7 @@ async def _backfill_items(args: argparse.Namespace) -> int:
     from datetime import datetime, timedelta
 
     from server.clients.github import GitHubError, RateLimited, github_items_since, items_cursor
+    from server.code.app.pr_keep_out import KeepOut
     from server.code.store.index import CodeRepo, build_row
     from server.core.ch import get_client
     from server.settings import settings
@@ -259,8 +275,11 @@ async def _backfill_items(args: argparse.Namespace) -> int:
         )
         for it in items
     ]
+    keep = KeepOut(cfg, _cli_actor())
+    await keep.blank("code_gh_items", rows)  # a kept-out author's items are stored without a title
     for i in range(0, len(rows), 1000):
         await repo.insert_rows("code_gh_items", rows[i : i + 1000])
+    await keep.audit()
     newest = items_cursor(items) or since
     await repo.set_state(org, ns, "gh_items_cursor", newest.isoformat())
     prs = sum(1 for it in items if it.is_pr)

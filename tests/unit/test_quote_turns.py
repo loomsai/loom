@@ -10,6 +10,7 @@ import pytest
 from server.knowledge.domain.discussion import Turn, TurnMap
 from server.memory.domain import lineage
 from server.memory.domain.quote_turns import (
+    flag_quote,
     locate_quotes,
     precision_of,
     quote_link,
@@ -266,3 +267,49 @@ def test_turn_labels_escape_and_print_each_part_with_its_value():
 )
 def test_turn_labels_name_the_recording_file_of_several(ms, file, files, offset):
     assert offset in _labels(offset_ms=ms, file=file, files=files)
+
+
+def _quote_n(n: int) -> lineage.Quote:
+    return lineage.Quote(
+        text=f"quote {n}",
+        turn_id=n,
+        speaker="Ben",
+        offset_start_ms=n * 1_000,
+        offset_end_ms=None,
+        said_at=None,
+        permalink="",
+    )
+
+
+def _flag_on(field: str, quote_index: int | None) -> lineage.CheckFlag:
+    return lineage.CheckFlag(
+        category="number",
+        text="18",
+        field=field,
+        quote_index=quote_index,
+        char_start=0,
+        char_end=2,
+        offset_ms=None,
+        said_at=None,
+        suggestion="",
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "index", "taken"),
+    [
+        ("quote", 3, 3),
+        ("quote", 0, 0),
+        ("quote", 4, 0),  # past the quotes
+        ("quote", None, 0),
+        ("outcome", 3, 0),  # another field names the outcome quote's time
+        ("reasoning", None, 0),
+    ],
+)
+def test_a_flag_takes_its_own_quote_else_the_outcome_quote(field, index, taken):
+    quotes = [_quote_n(n) for n in range(4)]
+    assert flag_quote(_flag_on(field, index), quotes) is quotes[taken]
+
+
+def test_a_flag_without_quotes_has_none():
+    assert flag_quote(_flag_on("quote", 0), []) is None

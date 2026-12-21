@@ -77,7 +77,7 @@ async def test_get_by_key_wildcard_agent_keeps_non_key_filters_in_where() -> Non
     assert "agent = {" not in pre and "session_id = {" not in pre  # wildcard: namespace-wide
     assert "expires_at" in where, where
     assert "tombstoned_at" not in sql.split("LIMIT", 1)[0].split("PREWHERE", 1)[1].split("WHERE")[0]
-    assert "ORDER BY version DESC" in sql
+    assert f"ORDER BY {memory_repo.reads.WILDCARD_KEY_ORDER}" in sql
 
 
 @pytest.mark.asyncio

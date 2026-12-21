@@ -10,7 +10,9 @@ canonical), so every reader that already understands duplicates understands a mo
 
 The upstream notes (`server.memory.app.upstream`) read across a move. The watched edges
 out of the old key, what the moved row rests on, are copied to the new key with their
-write times and declaring authors, and leave the old key only with its last live row. The
+write times and declaring authors, every author's row of an edge, and leave the old key
+only with its last live row. An edge into the new key itself is not copied, since a key
+never links to itself, and still leaves the old key with the others. The
 edges into the old key belong to the rows resting on it and stay: the rule follows the
 source's `duplicate_of` to the destination. When either kind of edge exists, or a marked
 move wrote the source (a later version of it no longer carries the marker), the
@@ -22,7 +24,13 @@ key, so it carries no edge.
 
 A requirement, hypothesis, experiment or decision row's kind status and set-aside tags go
 with it: the destination holds the source's, never the caller's nor those of a row its
-writer already holds at the new key.
+writer already holds at the new key. A set-aside decision's destination trace carries
+memory.set_aside's prefix (`delete_marks.SET_ASIDE_TRACE`), which marks a version where a
+decision's set-aside state changes. An experiment's live evidence edges move as its
+watched edges do, unlisted in the answer, so the hypotheses it assessed keep their
+status, now naming the new key: the source's retirement, written after the copies,
+recomputes them (`lifecycle`'s hook). The edges into a moved hypothesis stay at the old
+key.
 """
 
 from __future__ import annotations
@@ -37,10 +45,10 @@ from typing import TYPE_CHECKING, Any
 from fastapi import HTTPException
 
 import server.memory.store as memory_repo
-from server.core import org_quota
+from server.core import governance_journal, org_quota
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now
-from server.core.errors import ChecksRequiredError, LoomServerError
+from server.core.errors import ChecksRequiredError, LoomServerError, ValidationError
 from server.core.hashing import served_content_sha256
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import WHOLE_NAMESPACE, row_in_read_scope
@@ -48,23 +56,34 @@ from server.memory.api.models_crud import MemorySetInput
 from server.memory.api.models_move import CarriedEdge, MemoryMoveInput, MemoryMoveOutput
 from server.memory.app import conflicts as _conflicts
 from server.memory.app import handlers as _mem
+from server.memory.app import kind_status, upstream, webhooks
 from server.memory.app import ops as _ops
 from server.memory.app import set_chunks as _set_chunks
-from server.memory.app import upstream, webhooks
 from server.memory.app import write as write_mod
 from server.memory.app.kind_records import require_kinds_open
 from server.memory.domain import lock as _lock
 from server.memory.domain import provenance as _prov
 from server.memory.domain import review_policy
-from server.memory.domain.delete_marks import carried_trace, move_trace, moved_from
+from server.memory.domain.delete_marks import (
+    carried_trace,
+    move_trace,
+    moved_from,
+    set_aside_trace,
+)
 from server.memory.domain.memory_types import KIND_TYPES, is_searchable_type
-from server.memory.domain.record_kinds import RESERVED, holds_reserved, is_reserved, state_writer
+from server.memory.domain.record_kinds import (
+    EVIDENCE_RELATIONS,
+    RESERVED,
+    SET_ASIDE,
+    holds_reserved,
+    is_reserved,
+    state_writer,
+)
 from server.memory.domain.resolved_head import stale_hash_refusal
-from server.memory.domain.upstream import counted
+from server.memory.domain.upstream import WATCHED, counted
 from server.memory.domain.webhook_events import memory_change
 from server.memory.store import operator_edges, upstream_reads
 from server.memory.store.rows import serves_unread_text, version_over
-from server.observability.budget_shape import note_budget_shape
 
 if TYPE_CHECKING:
     from server.memory.store import MemoryRow
@@ -118,8 +137,16 @@ async def _load_source(input: MemoryMoveInput) -> MemoryRow:
 
 
 def _carries_state(source: MemoryRow) -> bool:
-    """A kind row holding kind status or set-aside tags, which its destination keeps."""
+    """A kind row holding reserved tags (kind status, set-aside and decision people), which
+    its destination keeps."""
     return source.memory_type in KIND_TYPES and holds_reserved(source.tags or ())
+
+
+def _set_aside_decision(set_input: MemorySetInput) -> bool:
+    """The destination is a decision that carries set-aside tags."""
+    return set_input.memory_type == "decision" and any(
+        t.startswith(SET_ASIDE) for t in set_input.tags
+    )
 
 
 def _destination_input(input: MemoryMoveInput, source: MemoryRow) -> Any:
@@ -128,10 +155,10 @@ def _destination_input(input: MemoryMoveInput, source: MemoryRow) -> Any:
     (a rename stays with the row's writer). `source_class` is carried only
     when the source's class is one a caller may declare (external / imported
     / derived); the server stamps every other class from the token and the
-    op, so an `asserted` source lands `asserted` again. The status and set-aside tags are
-    the source's own when it is a kind row (`_carries_state`), else none; never the
-    caller's. Raises the 422 of a write where the value to carry is a string the source
-    does not hold (`serves_unread_text`)."""
+    op, so an `asserted` source lands `asserted` again. The reserved tags (kind status,
+    set-aside and decision people) are the source's own when it is a kind row
+    (`_carries_state`), else none; never the caller's. Raises the 422 of a write where
+    the value to carry is a string the source does not hold (`serves_unread_text`)."""
     from server.core.errors import AuthInsufficientError
     from server.memory.domain.proposal_review import pending_review
 
@@ -188,22 +215,31 @@ class _EdgeMove:
 
 async def _edge_move(source: MemoryRow, to_key: str, ch: Any) -> _EdgeMove:
     """The edges' part of the move, read before the destination is written: the counted
-    edges out of the old key and, with them, the edges the new key stores and the rows of
-    both keys. With no other live row left at the old key, the edges it carries are
-    removed from it. With no edge out of it, the destination is marked only to keep a
-    chain the rule follows (`_keeps_chain`)."""
+    edges out of the old key and an experiment's live evidence edges, with them the edges
+    the new key stores and the rows of both keys. With no other live row left at the old
+    key, the edges it carries are removed from it. With no counted edge out of it, the
+    destination is marked only to keep a chain the rule follows (`_keeps_chain`). The
+    answer lists the counted edges alone."""
     org, namespace, from_key = source.org, source.namespace, source.memory_key
-    out_rows = await operator_edges.watched_edge_rows(org, namespace, from_key, ch=ch)
+    relations = WATCHED | EVIDENCE_RELATIONS if source.memory_type == "experiment" else WATCHED
+    out_rows = await operator_edges.watched_edge_rows(
+        org, namespace, from_key, relations=relations, ch=ch
+    )
     # `watched_edge_rows` reads every column `ops.edge_row` writes but these two.
     head = {"org": org, "namespace": namespace}
-    out = [{**head, **r} for r in out_rows if counted(operator_edges.as_edge(r))]
-    if not out:
+    rows = [{**head, **r} for r in out_rows]
+    out = [r for r in rows if counted(operator_edges.as_edge(r))]
+    # The hypotheses an experiment assessed keep their status under its new key.
+    evidence = [
+        r for r in rows if r["relation"] in EVIDENCE_RELATIONS and r["tombstoned_at"] is None
+    ]
+    if not out and not evidence:
         return _EdgeMove(marked=await _keeps_chain(source, ch))
     stored, read = await asyncio.gather(
-        operator_edges.watched_edge_rows(org, namespace, to_key, ch=ch),
+        operator_edges.watched_edge_rows(org, namespace, to_key, relations=relations, ch=ch),
         upstream.read_keys(org, namespace, [from_key, to_key], scope=WHOLE_NAMESPACE),
     )
-    copies, carried, refreshed = _copies(out, stored, to_key)
+    copies, carried, refreshed = _copies([*out, *evidence], stored, to_key)
     now = datetime.now(UTC)
     writer = (source.agent, source.user_id, source.session_id)
     # An edge belongs to the key pair, so every writer's row at the old key keeps it; the
@@ -216,15 +252,19 @@ async def _edge_move(source: MemoryRow, to_key: str, ch: Any) -> _EdgeMove:
         if i[:3] != writer and row_in_read_scope(scope, i[1], i[2])
     )
     removed = naive_utc_now()
-    removals = [] if kept else [{**r, "created_at": removed, "tombstoned_at": removed} for r in out]
+    removals = (
+        []
+        if kept
+        else [{**r, "created_at": removed, "tombstoned_at": removed} for r in (*out, *evidence)]
+    )
     return _EdgeMove(
-        marked=True,
+        marked=bool(out) or await _keeps_chain(source, ch),
         copies=copies,
         removals=tuple(removals),
         edges_carried=carried,
         edges_refreshed=refreshed,
-        old_edges_kept=kept,
-        rows_sharing_edges=sharing,
+        old_edges_kept=kept and bool(out),
+        rows_sharing_edges=sharing if out else 0,
     )
 
 
@@ -235,9 +275,12 @@ async def _keeps_chain(source: MemoryRow, ch: Any) -> bool:
     if moved_from(source.source_trace) is not None:
         return True
     org, namespace, key = source.org, source.namespace, source.memory_key
+    # Only the versions' move markers are read: no state.
     into, (versions, _) = await asyncio.gather(
         operator_edges.edges_into(org, namespace, [key], ch=ch),
-        upstream_reads.ladder_versions(org, namespace, [key], scope=WHOLE_NAMESPACE, ch=ch),
+        upstream_reads.ladder_versions(
+            org, namespace, [key], scope=WHOLE_NAMESPACE, states=False, ch=ch
+        ),
     )
     mine = str(source.memory_id)
     return any(map(counted, into)) or any(
@@ -248,30 +291,40 @@ async def _keeps_chain(source: MemoryRow, ch: Any) -> bool:
 def _copies(
     out: list[dict[str, Any]], stored: list[dict[str, Any]], to_key: str
 ) -> tuple[tuple[dict[str, Any], ...], tuple[CarriedEdge, ...], tuple[CarriedEdge, ...]]:
-    """The old key's edge rows `out` copied to `to_key`, each with its write time and
-    author; every edge as the answer lists it; and the copies written later than their
-    own write time. An edge live at the new key is left as it is. Where the new key
-    stores a newer row of the edge (a removal), the copy is written one second after it,
-    or the removal would outrank it."""
-    at_new = {(str(r["to_key"]), str(r["relation"])): r for r in stored}
-    copies, carried, refreshed = [], [], []
+    """The old key's edge rows `out`, every author's, copied to `to_key`, each with its
+    write time and author; every watched edge as the answer lists it, once; and those of
+    them written later than their own write time. An edge any author holds live at the new
+    key is left as it is. One into `to_key` is neither copied nor listed: a key never
+    links to itself. Where the new key stores a newer row of the same author (a removal),
+    the copy is written one second after it, or the removal would outrank it."""
+    at_new = {(str(r["to_key"]), str(r["relation"]), str(r["author"])): r for r in stored}
+    live_at_new = {(t, rel) for (t, rel, _), r in at_new.items() if r["tombstoned_at"] is None}
+    copies = []
+    carried: dict[tuple[str, str], CarriedEdge] = {}
+    refreshed: dict[tuple[str, str], CarriedEdge] = {}
     for r in out:
-        there = at_new.get((str(r["to_key"]), str(r["relation"])))
-        edge = CarriedEdge(
-            from_key=to_key,
-            to_key=str(r["to_key"]),
-            relation=r["relation"],
-            already_present=there is not None and there["tombstoned_at"] is None,
-        )
-        carried.append(edge)
-        if edge.already_present:
+        edge = (str(r["to_key"]), str(r["relation"]))
+        if edge[0] == to_key:
+            continue
+        present = edge in live_at_new
+        listed = None
+        if r["relation"] in WATCHED:
+            listed = carried.setdefault(
+                edge,
+                CarriedEdge(
+                    from_key=to_key, to_key=edge[0], relation=r["relation"], already_present=present
+                ),
+            )
+        if present:
             continue
         written = r["created_at"]
+        there = at_new.get((*edge, str(r["author"])))
         if there is not None and there["created_at"] >= written:
             written = there["created_at"] + _SECOND
-            refreshed.append(edge)
+            if listed is not None:
+                refreshed.setdefault(edge, listed)
         copies.append({**r, "from_key": to_key, "created_at": written})
-    return tuple(copies), tuple(carried), tuple(refreshed)
+    return tuple(copies), tuple(carried.values()), tuple(refreshed.values())
 
 
 async def _redirect_source(source: MemoryRow, dest_id: str, ch: Any) -> None:
@@ -319,12 +372,14 @@ async def _tombstone_source(source: MemoryRow, dest_id: str) -> None:
     `duplicate_of`, as the redirect does, so the upstream rule follows the row
     to its new key."""
     version = version_over(source)
-    await _mem._write_tombstone_row(source, version=version, exact=True, moved_to=dest_id)
+    with governance_journal.not_journalled("memory.move"):
+        await _mem._write_tombstone_row(source, version=version, exact=True, moved_to=dest_id)
     try:
-        await _mem._retire_derived(source, version=version, op="memory.move")
+        with governance_journal.not_journalled("memory.move"):
+            await _mem._retire_derived(source, version=version, op="memory.move")
     finally:
         if await webhooks.announce([("memory.tombstoned", memory_change(source, version))]):
-            note_budget_shape("webhook")
+            _mem.note_webhook_shape()
 
 
 async def _destination_id(set_out: Any, set_input: Any, source: MemoryRow) -> str:
@@ -361,6 +416,8 @@ async def _destination_id(set_out: Any, set_input: Any, source: MemoryRow) -> st
 
 
 async def handle_memory_move(input: MemoryMoveInput) -> MemoryMoveOutput:
+    if input.agent == "*":
+        raise ValidationError("memory.move needs a concrete agent, not '*'")
     source = await _load_source(input)
     # A redirect changes the source row's lifecycle, not its value; a
     # `no_delete` lock permits it, `read_only` does not. The delete path
@@ -389,10 +446,15 @@ async def handle_memory_move(input: MemoryMoveInput) -> MemoryMoveOutput:
         await require_kinds_open()
     ch = get_client()
     edges = await _edge_move(source, input.to_key, ch)
+    trace = set_input.source_trace
     if edges.marked:
-        set_input._trace = move_trace(
-            set_input.source_trace, str(source.memory_id), source.memory_key
-        )
+        trace = move_trace(trace, str(source.memory_id), source.memory_key)
+    if _set_aside_decision(set_input):
+        # The destination sets the decision aside at the new key, so it carries the prefix
+        # that marks such a version (`SET_ASIDE_TRACE`).
+        trace = set_aside_trace(trace)
+    if trace != set_input.source_trace:
+        set_input._trace = trace
     try:
         # Without a redirect the source is deleted next: the move adds no head, so it
         # is admitted whatever the org holds.
@@ -405,6 +467,8 @@ async def handle_memory_move(input: MemoryMoveInput) -> MemoryMoveOutput:
             review_policy.replacing(),
             _conflicts.renaming(source.memory_key),
             state_writer(RESERVED),
+            # A moved hypothesis keeps the status it carries.
+            kind_status.caller_sets_status(),
         ):
             set_out = await write_mod.handle_memory_set(set_input)
     except ChecksRequiredError as e:

@@ -7,7 +7,6 @@ d = await agent.decision.record(
     caused_by=["ci:flaky-runner"], run_id=run["run_id"],
 )
 prior = await agent.decision.precedents("rollback vs hotfix on a bad image", category="deploy")
-chain = await agent.decision.chain(d["memory_key"])
 await agent.decision.outcome(d["memory_key"], "rollback took 90s; no user impact", success=True)
 await agent.decision.review(memory_id, "confirm", if_match_sha256=content_sha256)
 waiting = await agent.decision.review_queue(origin="meeting", participant_mine=True)
@@ -150,24 +149,6 @@ class DecisionClient:
         if namespaces:
             payload["namespaces"] = list(namespaces)
         return await self._agent.transport.post("/v1/decision.precedents", payload)
-
-    async def chain(
-        self,
-        memory_key: str,
-        *,
-        direction: Literal["upstream", "downstream", "both"] = "both",
-        max_hops: int = 3,
-    ) -> dict[str, Any]:
-        return await self._agent.transport.post(
-            "/v1/decision.chain",
-            {
-                "org": self._agent.org,
-                "namespace": self._agent.namespace,
-                "memory_key": memory_key,
-                "direction": direction,
-                "max_hops": max_hops,
-            },
-        )
 
     async def outcome(
         self,

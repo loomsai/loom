@@ -12,6 +12,17 @@ revoked.
 
 Leases are always taken in this order: the user's, then a userName's it takes
 (create, rename), then one per subject the user reaches, in sorted order.
+
+Under the Postgres authority the users are rows of the Postgres table
+(`server.auth.pg_scim`, schemas/pg_migrations/104_scim_users.sql), copied from ClickHouse
+by the upgrade's one-time boot step (`STEP`); ClickHouse-only keeps the ClickHouse table.
+
+There an org's own SCIM token (`server.auth.org_scim_tokens`) provisions the org's people
+too: its users are rows under the org, each id the org's (`user_id`), and every read and
+write of a request it makes keeps to them. Its deactivation revokes the subjects the email
+reaches in that org alone (`revocation.org_scim_key`) and stops their connections there; the
+cell's token keeps its users under org '' and reaches every org. A decision for one org
+reads the cell's users and that org's (`any_deactivated`, `scim_people`).
 """
 
 from __future__ import annotations
@@ -27,14 +38,23 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from server.auth import login, revocation, service_accounts
+from server.auth import login, pg_scim, pg_sso_links, revocation, service_accounts
 from server.auth.scim_people import refuses_subject as refuses_subject
 from server.auth.scim_people import requires_provisioning as requires_provisioning
-from server.core import ch_params, leases, scim_tokens, shielded
-from server.core.ch import get_client, own_write_reads
+from server.core import (
+    ch_params,
+    governance_journal,
+    leases,
+    mode_steps,
+    pg,
+    scim_tokens,
+    shielded,
+)
+from server.core.ch import decision_reads, get_client, own_write_reads
 from server.core.datetimes import as_aware_utc
 from server.core.grant_sql import LIVE_GRANT
 from server.core.logging_config import log_value
+from server.core.pg_registry import equals
 from server.core.scim_tokens import tokens as tokens
 from server.core.versions import next_version
 from server.observability import audit
@@ -45,7 +65,9 @@ if TYPE_CHECKING:
 
 
 async def refuses_auth(auth: AuthorizationClaims, *, org: str | None = None) -> bool:
-    """Check the effective person and every bearer, creator and parent behind it."""
+    """Check the effective person and every bearer, creator and parent behind it. Their
+    names are names of the token's own org, whichever org is asked, and another org
+    decides them by the token's issue time (`refuses_subject`)."""
     from server.auth.gateway import is_end_user
     from server.auth.scim_people import MAX_ITEMS
 
@@ -63,7 +85,13 @@ async def refuses_auth(auth: AuthorizationClaims, *, org: str | None = None) -> 
         extra += (auth.creator,)
     if auth.impersonated_by:
         extra += (auth.impersonated_by,)
-    return await refuses_subject(auth.subject, org=auth.org if org is None else org, also=extra)
+    return await refuses_subject(
+        auth.subject,
+        org=auth.org if org is None else org,
+        also=extra,
+        home=auth.org,
+        issued_at=auth.issued_at,
+    )
 
 
 log = logging.getLogger(__name__)
@@ -89,8 +117,9 @@ Patch = Callable[[dict[str, Any]], tuple[str | None, list[dict[str, Any]] | None
 DEACTIVATED = "scim: deactivated"
 REACTIVATED = "scim: reactivated"
 _BY = "scim"
-# SCIM ids are uuid5 of the email: the same across replicas, retries and a
-# root-secret rotation (docs/architecture/security.md says why it is unkeyed).
+# SCIM ids are uuid5 of the email: the same across replicas, retries and a root-secret
+# rotation (docs/architecture/security.md says why it is unkeyed). An org's own users take
+# uuid5 of the email under a namespace of the org's.
 _ID_NAMESPACE = uuid.UUID("6f1c3e0a-5b7d-4c2e-9a41-2d8f0b6e7c13")
 _LEASE_TTL_S = 60.0
 _LEASE_WAIT_S = 10.0
@@ -140,18 +169,23 @@ def normalized(address: str) -> str:
     return address.strip().lower()
 
 
-def user_id(email: str) -> str:
-    return str(uuid.uuid5(_ID_NAMESPACE, normalized(email)))
+def user_id(email: str, org: str = "") -> str:
+    """The SCIM id of `email`: the cell's, or with `org` the org's own."""
+    namespace = uuid.uuid5(_ID_NAMESPACE, org) if org else _ID_NAMESPACE
+    return str(uuid.uuid5(namespace, normalized(email)))
 
 
-async def get(uid: str) -> dict[str, Any] | None:
-    """The SCIM user `uid`, unless absent or deleted."""
-    row = await _row(uid)
+async def get(uid: str, *, org: str = "") -> dict[str, Any] | None:
+    """The SCIM user `uid` of `org` ('' the cell's), unless absent or deleted."""
+    row = await _row(uid, org)
     return None if row is None or row["deleted"] else row
 
 
-async def find(user_name: str) -> dict[str, Any] | None:
-    """The live SCIM user whose userName is `user_name`, in any case (RFC 7643 §4.1.1)."""
+async def find(user_name: str, *, org: str = "") -> dict[str, Any] | None:
+    """The live SCIM user of `org` ('' the cell's) whose userName is `user_name`, in any
+    case (RFC 7643 §4.1.1)."""
+    if pg.enabled():
+        return await pg_scim.find(user_name.strip(), org=org)
     row = await get_client().query_one(
         f"SELECT * FROM {TABLE} FINAL "
         "WHERE lowerUTF8(user_name) = lowerUTF8({n:String}) AND deleted = 0 LIMIT 1",
@@ -161,11 +195,14 @@ async def find(user_name: str) -> dict[str, Any] | None:
 
 
 async def page(
-    start: int, count: int, *, email: str | None = None, work: bool = False
+    start: int, count: int, *, email: str | None = None, work: bool = False, org: str = ""
 ) -> tuple[int, list[dict[str, Any]]]:
-    """The total of live SCIM users, with `email` among their `emails` entries
-    when given (their work entries when `work`), and those from `start`
+    """The total of live SCIM users of `org` ('' the cell's), with `email` among their
+    `emails` entries when given (their work entries when `work`), and those from `start`
     (1-based), at most `count`."""
+    if pg.enabled():
+        address = None if email is None else normalized(email)
+        return await pg_scim.page(max(0, start - 1), count, address=address, work=work, org=org)
     ch = get_client()
     where = "deleted = 0"
     params: dict[str, Any] = {"count": count, "skip": max(0, start - 1)}
@@ -185,36 +222,66 @@ async def page(
     return int((total or {}).get("n") or 0), [dict(r) for r in rows]
 
 
-async def deactivated(email: str) -> bool:
+async def deactivated(email: str, *, org: str) -> bool:
     """One address's `any_deactivated`: the sign-in check."""
-    return await any_deactivated([email])
+    return await any_deactivated([email], org=org)
 
 
-async def any_deactivated(emails: list[str]) -> bool:
-    """Whether SCIM has deactivated any of `emails`, deleted users included, also once
-    SCIM is turned off: a deactivated email with no account has no revocation, only
-    this row, to keep it out. Reads at most `_IDS_PER_READ` ids per statement and stops
-    at the first hit. Raises `SignInUnavailable` when it cannot read: a sign-in must not
-    pass unchecked."""
+async def remembered_deactivated(email: str, org: str) -> bool:
+    """`deactivated` for `org`, kept as `authz` keeps its person checks, so the checks
+    side by side join one read."""
+    from server.auth import authz
+
+    scope = revocation.scim_org(org)
+    return await authz._remembered(
+        ("scim", scope, email), lambda address: deactivated(address, org=scope)
+    )
+
+
+async def any_deactivated(emails: list[str], *, org: str) -> bool:
+    """Whether SCIM has deactivated any of `emails` for `org`, deleted users included,
+    also once SCIM is turned off: a deactivated email with no account has no revocation,
+    only this row, to keep it out. The cell's users decide in every org, and under the
+    Postgres authority `org`'s own users decide in it too (`revocation.scim_org`). Reads at
+    most `_IDS_PER_READ` emails per statement and stops at the first hit. Raises
+    `SignInUnavailable` when it cannot read: a sign-in must not pass unchecked."""
+    scope = revocation.scim_org(org)
     ids = sorted({user_id(email) for email in emails})
+    own = sorted({user_id(email, scope) for email in emails}) if scope else []
     for start in range(0, len(ids), _IDS_PER_READ):
+        part = ids[start : start + _IDS_PER_READ]
         try:
-            with own_write_reads():  # a deactivation may have landed a moment ago elsewhere
-                row = await get_client().query_one(
-                    f"SELECT 1 AS x FROM {TABLE} FINAL WHERE id IN {{ids:Array(String)}} "
-                    "AND active = 0 LIMIT 1",
-                    params={"ids": ids[start : start + _IDS_PER_READ]},
+            if pg.enabled():
+                found = await pg_scim.any_deactivated(
+                    part, scope, own[start : start + _IDS_PER_READ]
                 )
+            else:
+                # A deactivation may have landed a moment ago elsewhere, and the answer
+                # refuses a sign-in: a decision statement.
+                with own_write_reads(), decision_reads():
+                    row = await get_client().query_one(
+                        f"SELECT 1 AS x FROM {TABLE} FINAL WHERE id IN {{ids:Array(String)}} "
+                        "AND active = 0 LIMIT 1",
+                        params={"ids": part},
+                    )
+                found = row is not None
         except Exception as e:  # a read that failed or ran out of time: retryable
             raise login.SignInUnavailable from e
-        if row is not None:
+        if found:
             return True
     return False
 
 
-async def deleted_subjects(subjects: Sequence[str]) -> set[str]:
-    """Those of `subjects` a deleted SCIM user's row names."""
+async def deleted_subjects(subjects: Sequence[str], *, org: str) -> set[str]:
+    """Those of `subjects` a deleted SCIM user's row names: a cell's user, or for `org`
+    under the Postgres authority one of the org's own too."""
     named: set[str] = set()
+    if pg.enabled():
+        wanted = sorted(set(subjects))
+        for start in range(0, len(wanted), _IDS_PER_READ):
+            part = wanted[start : start + _IDS_PER_READ]
+            named |= await pg_scim.deleted_subjects(part, revocation.scim_org(org))
+        return named
     with own_write_reads():  # a delete may have landed a moment ago on another replica
         for part in ch_params.chunks(sorted(set(subjects))):
             rows = await get_client().query_all(
@@ -228,20 +295,21 @@ async def deleted_subjects(subjects: Sequence[str]) -> set[str]:
 
 
 async def create(
-    user_name: str, email: str, *, active: bool, emails: list[dict[str, Any]]
+    user_name: str, email: str, *, active: bool, emails: list[dict[str, Any]], org: str = ""
 ) -> dict[str, Any]:
-    """Record the SCIM user for `email`. Raises Exists when one is live,
-    once a retried re-create has waited out its cutoff. A deleted one comes
-    back, still deactivated unless `active`. `emails` is the provider's list
-    the email was keyed from."""
-    uid = user_id(email)
+    """Record the SCIM user for `email`, the cell's or with `org` the org's own. Raises
+    Exists when one is live, once a retried re-create has waited out its cutoff. A deleted
+    one comes back, still deactivated unless `active`. `emails` is the provider's list the
+    email was keyed from."""
+    uid = user_id(email, org)
     cleanup_row: dict[str, Any] | None = None
     try:
-        async with _held(_user_lease(uid)), _held(_name_lease(user_name)):
-            row = await _row(uid)
+        async with _held(_user_lease(uid)), _held(_name_lease(user_name, org)):
+            row = await _row(uid, org)
             exists = row is not None and not row["deleted"]
             if row is None:
                 row = {
+                    "org": org,
                     "id": uid,
                     "email": normalized(email),
                     "emails": "[]",
@@ -259,7 +327,7 @@ async def create(
                     cleanup_row = row if not active else None
                     row, cutoff = await _set_active(row, active)
             else:
-                await _refuse_taken(user_name, uid)
+                await _refuse_taken(user_name, uid, org)
                 _note_another_name(uid, user_name, email)
                 changes = {
                     "user_name": user_name.strip(),
@@ -287,15 +355,16 @@ async def update(
     user_name: str | None = None,
     emails: list[dict[str, Any]] | None = None,
     patched: Patch | None = None,
+    org: str = "",
 ) -> dict[str, Any] | None:
-    """Set `active`, rename the userName (it is not the key) and/or replace
-    the provider's `emails` list; None when there is no such user. `patched`
-    computes the userName and list from the row read under the user's lease,
-    so two PATCHes at once each apply to what the other left."""
+    """Set `active`, rename the userName (it is not the key) and/or replace the provider's
+    `emails` list of `org`'s user `uid` ('' the cell's); None when there is no such user.
+    `patched` computes the userName and list from the row read under the user's lease, so
+    two PATCHes at once each apply to what the other left."""
     cleanup_row: dict[str, Any] | None = None
     try:
         async with _held(_user_lease(uid)):
-            row = await get(uid)
+            row = await get(uid, org=org)
             if row is None:
                 return None
             previous_subjects = list(row["subjects"])
@@ -308,8 +377,8 @@ async def update(
                 )
                 new, cutoff = await _set_active(row, active, **changes)
             else:
-                async with _held(_name_lease(user_name)):
-                    await _refuse_taken(user_name, uid)
+                async with _held(_name_lease(user_name, org)):
+                    await _refuse_taken(user_name, uid, org)
                     renamed = user_name.strip()  # kept as sent, matched in any case
                     _note_another_name(uid, renamed, row["email"])
                     cleanup_row = (
@@ -347,13 +416,14 @@ def is_primary(value: Any) -> bool:
     return value is True or value == 1
 
 
-async def delete(uid: str) -> bool:
-    """A SCIM DELETE: the user is deactivated and answers 404 from now on.
-    A retry of one whose token step failed finishes it, and still answers 404."""
+async def delete(uid: str, *, org: str = "") -> bool:
+    """A SCIM DELETE of `org`'s user `uid` ('' the cell's): the user is deactivated and
+    answers 404 from now on. A retry of one whose token step failed finishes it, and still
+    answers 404."""
     cleanup_row: dict[str, Any] | None = None
     try:
         async with _held(_user_lease(uid)):
-            row = await _row(uid)
+            row = await _row(uid, org)
             if row is None:
                 return False
             previous_subjects = list(row["subjects"])
@@ -369,11 +439,11 @@ async def delete(uid: str) -> bool:
     return not deleted
 
 
-async def _refuse_taken(user_name: str, uid: str) -> None:
-    """Raise Exists when another live user holds `user_name`: a filter must
+async def _refuse_taken(user_name: str, uid: str, org: str) -> None:
+    """Raise Exists when another live user of `org` holds `user_name`: a filter must
     find one. Run under the userName's lease, so two creates cannot both pass."""
     with own_write_reads():
-        other = await find(user_name)
+        other = await find(user_name, org=org)
     if other is not None and other["id"] != uid:
         raise Exists
 
@@ -382,9 +452,9 @@ def _user_lease(uid: str) -> str:
     return f"scim-user:{uid}"
 
 
-def _name_lease(user_name: str) -> str:
+def _name_lease(user_name: str, org: str = "") -> str:
     # Hashed like the id: the lease store is no place for an address.
-    return f"scim-username:{user_id(user_name)}"
+    return f"scim-username:{user_id(user_name, org)}"
 
 
 def _subject_lease(subject: str) -> str:
@@ -415,12 +485,20 @@ async def subject_leases(subjects: list[str]) -> AsyncIterator[None]:
         yield
 
 
-async def _row(uid: str) -> dict[str, Any] | None:
+async def _row(uid: str, org: str = "") -> dict[str, Any] | None:
+    """The row of `org`'s user `uid` ('' the cell's), deleted or not, with its `org`."""
+    if pg.enabled():
+        return await pg_scim.get(uid, org=org)
     with own_write_reads():
         row = await get_client().query_one(
             f"SELECT * FROM {TABLE} FINAL WHERE id = {{id:String}}", params={"id": uid}
         )
     return None if row is None else dict(row)
+
+
+def _org(row: dict[str, Any]) -> str:
+    """The org whose own user `row` is; '' for the cell's, as every ClickHouse row is."""
+    return str(row.get("org") or "")
 
 
 async def _revoke_tokens(row: dict[str, Any], *, previous_subjects: Sequence[str] = ()) -> None:
@@ -429,16 +507,20 @@ async def _revoke_tokens(row: dict[str, Any], *, previous_subjects: Sequence[str
     # reactivation's or an operator's cutoff stays live.
     from server.auth.account_lifecycle import stop_connections
 
+    # An org's own user's connections and service accounts are stopped in that org alone,
+    # the connections whatever their age, as no token of the subject's there is live.
+    org = _org(row)
     try:
         await stop_connections(
             sorted(set(row["subjects"]) | set(previous_subjects)),
             erase_owner=bool(row["deleted"]),
-            respect_cutoff=True,
+            respect_cutoff=not org,
+            org=org or None,
         )
     finally:
         # Service accounts are revoked even when the connection stop or an owner's
         # erasure fails.
-        await service_accounts.revoke_created_by(row["subjects"], revoked_by=_BY)
+        await service_accounts.revoke_created_by(row["subjects"], revoked_by=_BY, org=org)
 
 
 async def _repair_failed_connections(row: dict[str, Any], *, erase_owner: bool) -> None:
@@ -446,11 +528,17 @@ async def _repair_failed_connections(row: dict[str, Any], *, erase_owner: bool) 
     from server.auth.account_lifecycle import stop_connections
 
     async def repair() -> None:
+        org = _org(row)
         async with asyncio.timeout(settings.knowledge_connected_stop_timeout_s):
-            subjects = sorted(set(row["subjects"]) | set(await _subjects(row["email"])))
+            subjects = sorted(set(row["subjects"]) | set(await _subjects(row["email"], org)))
         # stop_subjects bounds the stop and the owner erasure in a window each; an outer
         # bound here could spend the erasure's time on the stop.
-        await stop_connections(subjects, revoke=False, erase_owner=erase_owner, respect_cutoff=True)
+        if org:
+            await stop_connections(subjects, revoke=False, erase_owner=erase_owner, org=org)
+        else:
+            await stop_connections(
+                subjects, revoke=False, erase_owner=erase_owner, respect_cutoff=True
+            )
 
     try:
         await shielded.to_its_end(repair(), name="SCIM connection cleanup")
@@ -478,9 +566,10 @@ async def _set_active(
 
 
 async def _deactivate(row: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    org = _org(row)
     while True:
         new = {**row, **changes, "active": 0}
-        found = await _subjects(row["email"])
+        found = await _subjects(row["email"], org)
         known = set(row["subjects"])
         async with subject_leases([*known, *found]):
             # Going inactive revokes, and records, what the email reaches now: an
@@ -491,18 +580,19 @@ async def _deactivate(row: dict[str, Any], **changes: Any) -> dict[str, Any]:
                 # A repeat also re-revokes what a reactivation let go while out of
                 # reach; an operator's give-back of a subject this user knew stays.
                 new["subjects"] = sorted(known | set(found))
-                rows = await revocation.scim_revocations(sorted(found))
+                rows = await revocation.scim_revocations(sorted(found), org=org)
                 given_back = {s for s in known if s in rows and rows[s]["revoked_by"] != _BY}
                 subjects = sorted(set(found) - _outright(rows) - given_back)
             for subject in subjects:
                 await revocation.scim_revoke(
-                    subject, reason=DEACTIVATED, revoked_by=_BY, reread=False
+                    subject, reason=DEACTIVATED, revoked_by=_BY, reread=False, org=org
                 )
-                await _flag_collateral(new["id"], subject, found.get(subject, set()))
+                if not org:  # an org's own revocation reaches nothing beyond the org
+                    await _flag_collateral(new["id"], subject, found.get(subject, set()))
             await _write_audited(row, new)
         # The snapshot re-read each revocation would make, once and past the leases.
         await revocation.refresh()
-        if not set(await _subjects(row["email"])) - set(new["subjects"]):
+        if not set(await _subjects(row["email"], org)) - set(new["subjects"]):
             return new
         # An account made before the row said inactive (a first sign-in's JIT):
         # revoke it too, with the sessions and tokens it made meanwhile.
@@ -516,9 +606,10 @@ async def _converge_active(
     revokes outright of every subject the email reaches, whatever a failed
     request left. The cutoff is for the caller to wait out: what this call
     lifted, and for a reactivation (or its retry) the newest SCIM narrowed to."""
+    org = _org(row)
     new = {**row, **changes, "active": 1}
-    subjects = sorted(set(row["subjects"]) | set(await _subjects(row["email"])))
-    rows = await revocation.scim_revocations(subjects)
+    subjects = sorted(set(row["subjects"]) | set(await _subjects(row["email"], org)))
+    rows = await revocation.scim_revocations(subjects, org=org)
     if not _outright(rows):  # nothing to lift, as on most pushes: no subject lease
         await _write_audited(row, new)
         return new, _newest_cutoff(rows) if reactivating else None
@@ -552,11 +643,11 @@ async def _write_audited(row: dict[str, Any], new: dict[str, Any]) -> None:
 
     forget_ended("scim", row["email"])
     try:
-        if new != row or "version" not in row:  # a change, or a user not yet written
+        if new != row or "updated_at" not in row:  # a change, or a user not yet written
             await _write(new)
     except Exception:  # re-raised: what landed is audited before the error goes on
         try:
-            landed = await _row(row["id"])
+            landed = await _row(row["id"], _org(row))
         except Exception:  # noqa: BLE001 — the write's own error is the one to raise
             landed = None
         if landed is not None:
@@ -574,22 +665,27 @@ async def _audit_transition(row: dict[str, Any], new: dict[str, Any]) -> None:
         await _audit("auth.scim_deleted", new)
 
 
-async def _subjects(email: str) -> dict[str, set[str]]:
-    """Every subject an SSO sign-in with `email` could reach, in any org, and
-    the orgs it is reached in. Unlike sign-in, several are no reason to stop:
-    each is revoked."""
-    with own_write_reads():
-        rows = await get_client().query_all(
-            """
-            SELECT DISTINCT owner_email, org FROM loom.namespaces FINAL
-            WHERE contact_email = {email:String} AND active = 1 AND owner_email != ''
-              AND (password_hash = '' OR (org, namespace) IN (
-                  SELECT org, namespace FROM loom.sso_links FINAL
-                  WHERE email = {email:String} AND linked = 1
-              ))
-            """,
-            params={"email": email},
-        )
+async def _subjects(email: str, org: str = "") -> dict[str, set[str]]:
+    """Every subject an SSO sign-in with `email` could reach, in any org (in `org` alone
+    for an org's own user), and the orgs it is reached in. Unlike sign-in, several are no
+    reason to stop: each is revoked. Under Postgres from the registry's and the links'
+    heads."""
+    if pg.enabled():
+        reached = await pg_sso_links.reaching(email, pg_sso_links.Reach(org=org))
+        rows = [r for r in reached if r["owner_email"]]
+    else:
+        with own_write_reads():
+            rows = await get_client().query_all(
+                """
+                SELECT DISTINCT owner_email, org FROM loom.namespaces FINAL
+                WHERE contact_email = {email:String} AND active = 1 AND owner_email != ''
+                  AND (password_hash = '' OR (org, namespace) IN (
+                      SELECT org, namespace FROM loom.sso_links FINAL
+                      WHERE email = {email:String} AND linked = 1
+                  ))
+                """,
+                params={"email": email},
+            )
     found: dict[str, set[str]] = {}
     for r in rows:
         found.setdefault(r["owner_email"], set()).add(r["org"])
@@ -622,6 +718,11 @@ async def _flag_collateral(uid: str, subject: str, orgs: set[str]) -> None:
 
 async def _orgs_beyond(subject: str, orgs: set[str]) -> list[str]:
     """The orgs other than `orgs` where `subject` owns an account or holds a grant."""
+    if pg.enabled():
+        if pg.unstorable(subject):
+            return []
+        rows = await pg.fetch(_PG_ORGS_BEYOND, subject, sorted(orgs))
+        return [str(r["org"]) for r in rows]
     rows = await get_client().query_all(
         f"""
         SELECT DISTINCT org FROM (
@@ -638,14 +739,29 @@ async def _orgs_beyond(subject: str, orgs: set[str]) -> list[str]:
     return [r["org"] for r in rows]
 
 
+# `_orgs_beyond` on the Postgres heads, on `namespaces_owner_active` and
+# `namespace_grants_by_subject`.
+_PG_ORGS_BEYOND = f"""
+SELECT DISTINCT org FROM (
+    SELECT org FROM loom.namespaces WHERE {equals("owner_email", "$1")} AND active
+    UNION ALL
+    SELECT org FROM loom.namespace_grants
+    WHERE lower(subject) = lower($1::text COLLATE "C") AND {LIVE_GRANT}
+) AS held
+WHERE NOT (org = ANY($2::text[]))
+ORDER BY org
+"""
+
+
 async def _lift(row: dict[str, Any], subjects: list[str], cutoff: datetime) -> bool:
     """Narrow SCIM's outright revocations of `subjects` to the tokens issued
     before `cutoff`; whether it narrowed any. A subject another deactivated (or
     deleted) user also reaches stays revoked: lifting it would let that one back in."""
-    rows = await revocation.scim_revocations(subjects)  # again, under the leases
+    org = _org(row)
+    rows = await revocation.scim_revocations(subjects, org=org)  # again, under the leases
     lifted = False
     for subject in sorted(_outright(rows)):
-        if await _held_by_another_inactive(row["id"], subject):
+        if await _held_by_another_inactive(row["id"], subject, org):
             if not row["active"]:  # said as the user comes back, not on every push
                 log.warning(
                     "scim: reactivating %s leaves a subject revoked that another "
@@ -654,7 +770,12 @@ async def _lift(row: dict[str, Any], subjects: list[str], cutoff: datetime) -> b
                 )
             continue
         await revocation.scim_revoke(
-            subject, issued_before=cutoff, reason=REACTIVATED, revoked_by=_BY, reread=False
+            subject,
+            issued_before=cutoff,
+            reason=REACTIVATED,
+            revoked_by=_BY,
+            reread=False,
+            org=org,
         )
         lifted = True
     return lifted
@@ -676,9 +797,12 @@ def _newest_cutoff(rows: dict[str, dict[str, Any]]) -> datetime | None:
     return as_aware_utc(max(cutoffs))
 
 
-async def _held_by_another_inactive(uid: str, subject: str) -> bool:
+async def _held_by_another_inactive(uid: str, subject: str, org: str = "") -> bool:
     """Whether another deactivated (or deleted) user's email reaches `subject`
-    now, by `_subjects`' rules."""
+    now, by `_subjects`' rules; for an org's own user, another of the org's that reaches
+    it in the org. Under Postgres one statement on the heads."""
+    if pg.enabled():
+        return await pg_scim.inactive_reaching(uid, subject, org=org)
     with own_write_reads():
         row = await get_client().query_one(
             f"""
@@ -699,16 +823,28 @@ async def _held_by_another_inactive(uid: str, subject: str) -> bool:
 
 
 async def _write(row: dict[str, Any]) -> None:
-    ch = get_client()
-    version = await next_version(ch, TABLE, {"id": row["id"]})
     entries = [e for e in emails_of(row) if normalized(e["value"])]
     row.update(
         addresses=[normalized(e["value"]) for e in entries],
         work_addresses=[normalized(e["value"]) for e in entries if normalized(e["type"]) == "work"],
-        updated_at=datetime.now(UTC),
-        version=version,
     )
-    await ch.insert(TABLE, [{c: row[c] for c in COLUMNS}])
+
+    async def write() -> None:
+        if pg.enabled():
+            row["created_at"], row["updated_at"] = await pg_scim.upsert(row)
+            return
+        ch = get_client()
+        version = await next_version(ch, TABLE, {"id": row["id"]})
+        row.update(updated_at=datetime.now(UTC), version=version)
+        await ch.insert(TABLE, [{c: row[c] for c in COLUMNS}])
+
+    # Postgres keys a user by its org too: an org's own user is compared with its stored
+    # row in that org, and its records are filed under the org.
+    org = _org(row)
+    rows = [{c: row[c] for c in COLUMNS if c in row} | {"org": org}]
+    await governance_journal.governed_write(
+        TABLE, rows, write, stored=lambda: governance_journal.one_row(_row(row["id"], org))
+    )
 
 
 def _keyed(subject: str) -> str:
@@ -723,8 +859,49 @@ async def _audit(event: str, row: dict[str, Any]) -> None:
     # holds with the email) and keyed hashes of the subjects.
     await audit.emit(
         event,
-        org="-",
+        org=_org(row) or "-",
         namespace="-",
         actor=_BY,
         subject={"id": row["id"], "subjects": [_keyed(s) for s in row["subjects"]]},
     )
+
+
+# -- the one-time step of the upgrade's boot (`boot.MODE_STEPS`) ---------------------------
+
+STEP = "table_copied:scim_users"
+_COPY_PAGE = 5000  # not a setting: one read and one transaction of a step run once
+
+
+def copy_step(ch: Any) -> mode_steps.Step:
+    """The one-time step that copies every SCIM user from ClickHouse into Postgres, a page
+    of ids at a time from the last id copied. No erasure reaches a SCIM user, which holds no
+    memory content, so it leaves no saga's scope out. It clears nothing: no build reads
+    ClickHouse's rows under the Postgres authority."""
+
+    async def page(after: str | None) -> mode_steps.Page:
+        rows = await _copy_page(ch, after, _COPY_PAGE)
+        if not rows:
+            return mode_steps.Page(None, None)
+        last = rows[-1]["id"] if len(rows) == _COPY_PAGE else None
+        return mode_steps.Page(lambda conn: pg_scim.copy_rows(conn, rows), last)
+
+    return mode_steps.Step(page)
+
+
+async def _copy_page(ch: Any, after: str | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` users after the id `after`, in id order: every row, deactivated and
+    deleted ones too, since none lapses. An id is `user_id`'s uuid, so it is a cursor."""
+    rows: list[dict[str, Any]] = await ch.query_all(
+        f"SELECT * FROM {TABLE} FINAL WHERE id > {{after:String}} "
+        "ORDER BY id LIMIT {limit:UInt32}",
+        params={"after": after or "", "limit": limit},
+    )
+    return rows
+
+
+async def require_copied() -> None:
+    """Under the Postgres authority, raise mode_steps.StepOpen until the upgrade's copy of
+    the SCIM users has passed: a command reading them before would find no deactivated
+    person's row. Nothing under ClickHouse-only."""
+    if pg.enabled():
+        await mode_steps.require_passed(STEP)

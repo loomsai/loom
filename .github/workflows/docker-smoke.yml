@@ -16,6 +16,7 @@ on:
         "frontend/**",
         "tests/fixtures/docker_provider_app.py",
         "tests/fixtures/scip_jvm/**",
+        "tests/fixtures/media/**",
         "scripts/install-code-toolchains.sh",
         "scripts/install-jvm-toolchain.sh",
         "scripts/code-toolchains/**",
@@ -58,6 +59,7 @@ on:
         "frontend/**",
         "tests/fixtures/docker_provider_app.py",
         "tests/fixtures/scip_jvm/**",
+        "tests/fixtures/media/**",
         "scripts/install-code-toolchains.sh",
         "scripts/install-jvm-toolchain.sh",
         "scripts/code-toolchains/**",
@@ -243,6 +245,54 @@ jobs:
           ignore-unfixed: true
           exit-code: "1"
 
+  transcriber:
+    # The extractor image's transcriber target on its real models: no format declared without a
+    # qualification record, then with a test record the startup check, a dialogue, music, a clip
+    # over its bound and a video (scripts/gates/docker_transcriber_smoke.py).
+    name: Transcriber image (${{ matrix.arch }})
+    needs: clickhouse
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ needs.clickhouse.outputs.gates_release == 'true' && 75 || 50 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the transcriber image
+        id: transcriber
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: extractor/Dockerfile
+          target: stt
+          load: true
+          tags: loom-transcriber:docker-smoke
+          no-cache: ${{ needs.clickhouse.outputs.gates_release == 'true' }}
+          platforms: linux/${{ matrix.arch }}
+          cache-from: type=gha,scope=docker-smoke-transcriber-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-smoke-transcriber-${{ matrix.arch }},ignore-error=true
+      - name: Transcribe the media fixtures in the image
+        run: python3 scripts/gates/docker_transcriber_smoke.py loom-transcriber:docker-smoke
+      - name: Scan the transcriber image with the release's scan settings
+        if: ${{ !cancelled() && steps.transcriber.outcome == 'success' }}
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        continue-on-error: ${{ needs.clickhouse.outputs.gates_release == 'false' }}
+        env:
+          TRIVY_PLATFORM: linux/${{ matrix.arch }}
+        with:
+          image-ref: loom-transcriber:docker-smoke
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
   sandbox-profile:
     # Where the shipped AppArmor profile first runs: the colours' security
     # options (dev/docker-compose.colour.yml) on Ubuntu 24.04 with its
@@ -294,9 +344,9 @@ jobs:
             -v "$RUNNER_TEMP/pylib:/pylib:ro" -e PYTHONPATH=/pylib -e PYTHONDONTWRITEBYTECODE=1 \
             -e LOOM_ENV_FILE= -e LOOM_TEST_REQUIRE_OWNER_CHECK=1 --entrypoint python loom:sandbox-ci \
             -m pytest -q -p no:cacheprovider tests/unit/test_scip_checkout_fetch_ref.py
-      # The worker's own steps on a Maven reactor: a full pass, the checkout's move and
-      # clean, a one-file window. The default bridge network: the egress relay needs a
-      # route to Maven Central.
+      # The worker's own steps on each fixture, Maven and Gradle: a full pass, the
+      # checkout's move and clean, a one-file window. The default bridge network: the
+      # egress relay needs a route to Maven Central and the Gradle distributions.
       - name: JVM tier under the profile
         run: |
           docker run --rm --user loom --pids-limit 8192 \

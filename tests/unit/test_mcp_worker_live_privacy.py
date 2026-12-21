@@ -18,7 +18,9 @@ def test_the_ops_that_retain_no_payload() -> None:
     # carries a document's text; a worker account's listing answers ids and titles of a
     # private source; an instance transfer's parts carry whole orgs' rows; an org's
     # create, and an update that reissues it, answer its owner claim, a secret; an org's
-    # sign-in connection is set with its client secret.
+    # sign-in connection is set with its client secret; an org's SCIM token is answered
+    # once; an access explanation's arguments name a person's address and an item; a live
+    # query answers an upstream system's rows, read under the caller's access now.
     assert {op.name for op in ALL_OPERATIONS if op.retains_no_payload} == {
         KNOWLEDGE_SOURCE_LIVE,
         "knowledge.source.worker_resources",
@@ -28,7 +30,10 @@ def test_the_ops_that_retain_no_payload() -> None:
         "instance.bundle.get_part",
         "org.create",
         "org.update",
+        "org.scim.issue",
         "org.sso.set",
+        "knowledge.access.explain",
+        "live.query",
     }
     assert retains_no_payload(KNOWLEDGE_SOURCE_LIVE)
     assert not retains_no_payload("knowledge.search")
@@ -340,6 +345,7 @@ async def test_live_refuses_an_escaped_lone_surrogate_argument_name(monkeypatch)
 def test_live_reports_ignored_names_only_to_the_caller(monkeypatch, caplog, transport) -> None:
     from fastapi.responses import JSONResponse
 
+    from server.core.listed_names import names_fit
     from server.transport import arg_check, lean_results
 
     monkeypatch.setattr(arg_check, "_NOTED", set())
@@ -348,7 +354,7 @@ def test_live_reports_ignored_names_only_to_the_caller(monkeypatch, caplog, tran
     name = "private-note\n東京"
     arguments = {name: True}
     result = {"status": "unavailable"}
-    assert arg_check.names_fit(arg_check.unknown_args(op.input_model, arguments))
+    assert names_fit(arg_check.unknown_args(op.input_model, arguments))
     if transport == "http":
         body = arg_check.response_body(op, arguments, result)
         assert arg_check.header_value(op, arguments, result) == "private-note%0A%E6%9D%B1%E4%BA%AC"

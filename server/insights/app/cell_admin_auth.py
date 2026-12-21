@@ -18,6 +18,7 @@ from fastapi import HTTPException, Request
 
 from server.auth import keyring, machines, revocation
 from server.auth.jwt import AuthInfo
+from server.clients._http import new_client
 from server.core import cell, cell_router
 from server.core.cell_identity import IDENTITY_BYTES, is_text, is_thumbprint
 from server.core.ch import set_query_tag
@@ -208,7 +209,7 @@ async def _authority(context: CellTargetContext, deadline: float) -> AutomationB
     }
     url = f"{base}/cells/v1/cells/{quote(settings.cell, safe='')}/administration"
     async with asyncio.timeout(remaining):
-        async with httpx.AsyncClient(
+        async with new_client(
             verify=ssl.create_default_context(),
             trust_env=False,
             follow_redirects=False,
@@ -277,9 +278,11 @@ async def verify_registered_bot(auth: AuthInfo | None) -> RegisteredBot:
     try:
         thumbprint = _registered(await machines.get(name), name, auth)
         subjects = [auth.subject, auth.token_id]
-        if await revocation.subjects_revoked(subjects, issued_at=cast(int, auth.issued_at)) or any(
-            [await revocation.revoked_outright(subject) for subject in subjects]
-        ):
+        # A cell admin bot is no person an org's own SCIM token provisions.
+        revoked = await revocation.subjects_revoked(
+            subjects, issued_at=cast(int, auth.issued_at), org=""
+        )
+        if revoked or any([await revocation.revoked_outright(subject) for subject in subjects]):
             raise _refuse("automation_revoked")
     except (
         UnicodeError,

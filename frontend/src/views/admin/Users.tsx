@@ -9,10 +9,13 @@ import { Table } from "@clickhouse/click-ui/Table";
 import { TextField } from "@clickhouse/click-ui/TextField";
 import { useStore, useIdentity } from "../../lib/state";
 import { ListPager, usePageSize } from "../../components/ui/ListPager";
-import { hasOrgAdminClaim } from "../../lib/role";
-import { adminListUsers, claimRelease, type AdminUserRow, type AdminUsersResult } from "../../api";
+import { administersOrg, hasOrgAdminClaim } from "../../lib/role";
+import { canChangeOrgAdmins } from "../../lib/namespaceUpdate";
+import { adminListUsers, changeOrgAdmin, claimRelease, type AdminUserRow, type AdminUsersResult } from "../../api";
+import { addAlias, removeAlias, type PersonAlias } from "../../api/aliases";
 import { EmptyState } from "../../components/EmptyState";
 import { parseChTime } from "../../lib/chTime";
+import { DegradedNotes } from "../../components/ui/DegradedNotes";
 import { ListState } from "../../components/ui/ListState";
 import { ListTime } from "../../components/ui/ListTime";
 import { ListToolbar } from "../../components/ui/ListToolbar";
@@ -24,7 +27,7 @@ import { confirmAction } from "../../components/ConfirmDialog";
 import { PageContainer } from "../../layout/PageContainer";
 import { ScopeBadge } from "../../components/ScopeBadge";
 import { TableSkeleton } from "../../components/Skeleton";
-import { Alert, PageHeader, PathSteps, TipTarget } from "../../components/ui";
+import { Alert, PageHeader, PathSteps, TipTarget, Unavailable } from "../../components/ui";
 import { isCollectionName } from "../../lib/namespace";
 import {
   collectionPlace,
@@ -39,9 +42,10 @@ import {
 type Filter = "all" | "pending" | "active7d";
 
 /**
- * Users — org-admin view. Aggregates every subject in the
- * org with the set of namespaces they hold + role on each + last
- * activity. Service accounts hidden by default; toggle to surface.
+ * Users — org-admin view. Aggregates every subject with a grant or an owned
+ * namespace outside the restricted namespaces the caller cannot read, with those
+ * namespaces, the role on each and the last activity. Service accounts hidden by
+ * default; toggle to surface.
  *
  * Gated server-side via Role.ORG_ADMIN on the admin.users op. The
  * Sidebar gates the visibility client-side as a UX hint, but the
@@ -52,8 +56,10 @@ export function Users() {
   const whoami = useStore((s) => s.whoami);
   const phone = useMedia(PHONE_QUERY);
   const [data, setData] = useState<AdminUsersResult | null>(null);
-  // Whether those accounts were read with service accounts (null before the first read):
-  // under the other setting they are not the list's to page.
+  // Whether those accounts were read with service accounts: under the other setting they
+  // are not the list's to page. Null before the first read, and after an answer that could
+  // not be read: the accounts held are then no current answer, so a read in flight draws
+  // the loading state.
   const [dataWithServiceAccounts, setDataWithServiceAccounts] = useState<boolean | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [includeServiceAccounts, setIncludeServiceAccounts] = useState(false);
@@ -64,8 +70,8 @@ export function Users() {
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
 
-  // admin.users requires ORG_ADMIN: without it the page says so and reads nothing.
-  const operator = hasOrgAdminClaim(whoami);
+  // admin.users requires ORG_ADMIN of the org: without it the page says so and reads nothing.
+  const operator = administersOrg(whoami);
   // Refresh and Retry read again through the effect, so a newer read drops an older one.
   const [reads, setReads] = useState(0);
   const load = (signal: AbortSignal, live: () => boolean) => {
@@ -83,6 +89,12 @@ export function Users() {
     )
       .then((d) => {
         if (!live()) return;
+        // An answer that lists nobody because the listing could not be read is a failed read.
+        if (listingUnread(d)) {
+          setDataWithServiceAccounts(null);
+          setError(UNREAD);
+          return;
+        }
         setData(d);
         setDataWithServiceAccounts(includeServiceAccounts);
       })
@@ -105,13 +117,22 @@ export function Users() {
       .then((d) => {
         // A server a release behind answers the first accounts again: none are added.
         if (d.ignored_args?.includes("cursor")) throw new Error("This server does not page accounts yet.");
-        setData((cur) => (cur && cur.next_cursor === sent ? { ...d, users: [...cur.users, ...d.users] } : cur));
+        // A page that could not be read adds nothing: the next press sends its cursor again.
+        if (listingUnread(d)) throw new Error(UNREAD_MORE);
+        // The notes of every page loaded stay with the accounts.
+        setData((cur) =>
+          cur && cur.next_cursor === sent
+            ? { ...d, users: [...cur.users, ...d.users], degraded: [...(cur.degraded ?? []), ...(d.degraded ?? [])] }
+            : cur,
+        );
       })
       .catch((e) => toastError("Loading more accounts failed", e, { read: true }))
       .finally(() => setLoadingMore(false));
   };
 
   const rows = useMemo(() => filtered(data, filter), [data, filter]);
+  // Where the server keeps no org admin rows it says so with a null on every account.
+  const orgAdminsKept = data?.users.some((u) => u.is_org_admin != null) ?? false;
 
   if (!identity) return null;
 
@@ -121,7 +142,11 @@ export function Users() {
         <EmptyState
           icon="secure"
           title="Operators only"
-          description="The Users view shows every account in the org. It's gated to platform / org admins — the operators running this Loom. Your token doesn't carry that role."
+          description={
+            hasOrgAdminClaim(whoami)
+              ? "A token of org * administers no org: sign in, or use a token, of the org you administer."
+              : "The Users view lists the accounts with a grant or a namespace of their own in the org, outside the restricted namespaces an admin cannot read. It's gated to platform / org admins — the operators running this Loom. Your token doesn't carry that role."
+          }
         />
       </PageContainer>
     );
@@ -171,7 +196,7 @@ export function Users() {
       <div className="mb-6">
         <PageHeader
           title="Users"
-          description="See who can access the organization, what they can reach, and when they were last active."
+          description="See the accounts with a grant or a namespace of their own in the organization, outside the restricted namespaces you cannot read, what they can reach, and when they were last active."
           actions={
             <BusyButton
               type="secondary"
@@ -224,6 +249,7 @@ export function Users() {
       {data && phone && <div className="mb-3">{serviceAccounts}</div>}
 
       {!!error && <ListState kind="error" things="users" error={error} onRetry={() => setReads((n) => n + 1)} />}
+      {!error && data !== null && dataCurrent && <DegradedNotes notes={data.degraded ?? []} className="mb-3" />}
       {!error && (data === null || !dataCurrent) && (
         <Table
           aria-label="Users"
@@ -238,8 +264,8 @@ export function Users() {
         <ListState
           kind="empty"
           icon="users"
-          title="No accounts yet"
-          description="When users sign up in the dashboard or get granted on a namespace, they'll appear here."
+          title="No accounts to show"
+          description="People who own or are granted on a namespace you can read appear here."
         />
       )}
       {!error && data !== null && dataCurrent && data.users.length > 0 && (
@@ -256,7 +282,14 @@ export function Users() {
             </div>
           )}
 
-          <UserListTable rows={pageRows} filter={filter} />
+          <UserListTable
+            rows={pageRows}
+            filter={filter}
+            adminsOf={canChangeOrgAdmins(whoami, identity.org) ? identity.org : null}
+            orgAdminCount={data?.org_admin_count ?? null}
+            onUsersChanged={() => setReads((n) => n + 1)}
+            aliasesOf={hasOrgAdminClaim(whoami) ? identity.org : null}
+          />
           <ListPager
             label="Users pages"
             page={page}
@@ -284,6 +317,12 @@ export function Users() {
             <code className="code-inline text-xs">LOOM_OIDC_PLATFORM_ADMIN_GROUP</code> sign in as platform admins too;
             Loom does not record who is in that group, so they carry no badge here.
           </div>
+          <div className="text-xs text-text-muted">
+            An org admin administers every standard namespace of this org, its accounts and its settings. Restricted
+            namespaces and repositories stay out of their reach unless they hold a grant there.
+            {orgAdminsKept && " A platform admin or an org admin of this org makes one here."} Members of the admin
+            group of the org's own single sign-on sign in as org admins too, and carry no badge.
+          </div>
         </div>
       )}
 
@@ -293,6 +332,15 @@ export function Users() {
 }
 
 const SEVEN_DAYS_MS = 7 * 24 * 3600 * 1000;
+
+/** The note of a listing that could not check which restricted namespaces the caller may
+ *  read: it lists nobody, so the page draws the answer as a read that failed. */
+const UNREAD_NOTE = "identity: restricted_unread";
+const UNREAD = "Loom couldn't check which namespaces you can read just now, so it listed no account. Try again.";
+const UNREAD_MORE = "Loom couldn't check which namespaces you can read just now. Try again.";
+
+/** Whether the answer says the listing could not be read. */
+const listingUnread = (d: AdminUsersResult): boolean => (d.degraded ?? []).some((n) => n.startsWith(UNREAD_NOTE));
 
 /** The loaded accounts the filter keeps; the pages are cut here. */
 function filtered(data: AdminUsersResult | null, filter: Filter): AdminUserRow[] {
@@ -395,14 +443,101 @@ function FilterLabel({ label, count, icon }: { label: string; count: number | nu
 }
 
 const USER_HEADERS = [{ label: "Subject" }, { label: "Grants" }, { label: "Auth" }, { label: "Last active" }];
+const ADMIN_HEADERS = [...USER_HEADERS, { label: <span className="sr-only">Actions</span> }];
+
+/** Make an account an org admin of `org`, or remove one, after a confirm that says what the
+ *  role does. True when the server took it. */
+async function changeAdmin(org: string, u: AdminUserRow): Promise<boolean> {
+  const add = !u.is_org_admin;
+  const confirmed = await confirmAction(
+    add
+      ? {
+          title: `Make ${u.subject} an org admin?`,
+          message: `From their next sign-in they administer every standard namespace of ${org}: its grants, settings and memories, with the org's accounts and settings. Restricted namespaces and repositories stay out of their reach unless they hold a grant there.`,
+          confirmLabel: "Make org admin",
+        }
+      : {
+          title: `Remove ${u.subject} as org admin?`,
+          message: `Their sessions that carry the role stop working at once on the server that takes the change, and on the others at their next revocation check (30 seconds unless an operator changed it). Their next sign-in carries only their own grants. The last org admin of ${org} can't be removed here.`,
+          confirmLabel: "Remove org admin",
+          danger: true,
+        },
+  );
+  if (!confirmed) return false;
+  try {
+    await changeOrgAdmin(org, u.subject, add);
+    return true;
+  } catch (e) {
+    toastError(add ? "Making an org admin failed" : "Removing an org admin failed", e);
+    return false;
+  }
+}
+
+/** The row's Make org admin or Remove org admin; none from a server that does not say, or
+ *  that keeps no org admins. Remove is unavailable on the org's one org admin, whom the
+ *  server never removes. */
+function OrgAdminAction({
+  org,
+  user,
+  orgAdminCount,
+  onChanged,
+}: {
+  org: string;
+  user: AdminUserRow;
+  orgAdminCount: number | null;
+  onChanged: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  if (user.is_org_admin == null) return null;
+  const label = user.is_org_admin ? "Remove org admin" : "Make org admin";
+  const last = user.is_org_admin && orgAdminCount === 1;
+  return (
+    <Unavailable reason={last ? `The last org admin of ${org} can't be removed: make another one first.` : null}>
+      <BusyButton
+        type="secondary"
+        htmlType="button"
+        aria-label={`${label}: ${user.subject}`}
+        busy={busy}
+        onClick={() => {
+          setBusy(true);
+          void changeAdmin(org, user)
+            .then((changed) => changed && onChanged())
+            .finally(() => setBusy(false));
+        }}
+      >
+        {label}
+      </BusyButton>
+    </Unavailable>
+  );
+}
 
 // A new page scrolls to the table and gives it focus.
-function UserListTable({ rows, filter }: { rows: AdminUserRow[]; filter: Filter }) {
+function UserListTable({
+  rows,
+  filter,
+  adminsOf,
+  orgAdminCount,
+  onUsersChanged,
+  aliasesOf,
+}: {
+  rows: AdminUserRow[];
+  filter: Filter;
+  /** The org whose org admins the reader may change, or null. */
+  adminsOf: string | null;
+  /** How many org admins the org has, or null where the server does not say. */
+  orgAdminCount: number | null;
+  onUsersChanged: () => void;
+  /** The org whose people's email aliases the reader may enter and remove, or null. */
+  aliasesOf: string | null;
+}) {
   // A grant on a collection is tagged as one, by title where the viewer can read it.
   const org = useStore((s) => s.identity?.org);
   const collectionsRead = useSharedCollectionsRead(
     rows.some((u) => u.grants.some((g) => isCollectionName(g.namespace))) ? org : null,
   );
+  // A person's aliases are on the row of their login handle, the one naming their email; a
+  // row granted under that email points there.
+  const handleOf = new Map(rows.filter((u) => u.contact_email).map((u) => [u.contact_email.toLowerCase(), u.subject]));
   return (
     <Table
       id="users-list"
@@ -416,7 +551,7 @@ function UserListTable({ rows, filter }: { rows: AdminUserRow[]; filter: Filter 
             ? "No users active in the last 7 days."
             : "No users to show."
       }
-      headers={USER_HEADERS}
+      headers={adminsOf ? ADMIN_HEADERS : USER_HEADERS}
       rows={rows.map((u: AdminUserRow) => ({
         id: u.subject,
         items: [
@@ -426,6 +561,7 @@ function UserListTable({ rows, filter }: { rows: AdminUserRow[]; filter: Filter 
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="font-mono text-sm">{u.subject}</span>
                   {u.is_platform_admin && <Badge text="Platform admin" state="info" size="sm" />}
+                  {u.is_org_admin && <Badge text="Org admin" state="info" size="sm" />}
                   {u.grants.some((g) => g.pending_role) && (
                     <Badge
                       text={
@@ -439,6 +575,14 @@ function UserListTable({ rows, filter }: { rows: AdminUserRow[]; filter: Filter 
                   )}
                 </div>
                 {u.contact_email && <div className="text-xs text-text-muted mt-0.5">{u.contact_email}</div>}
+                {aliasesOf && u.is_service_account !== true && (
+                  <AliasesOf
+                    org={aliasesOf}
+                    user={u}
+                    handle={handleOf.get(u.subject.toLowerCase())}
+                    onChanged={onUsersChanged}
+                  />
+                )}
               </div>
             ),
             overflowMode: "wrap",
@@ -447,7 +591,19 @@ function UserListTable({ rows, filter }: { rows: AdminUserRow[]; filter: Filter 
             label: <GrantBadges grants={u.grants} read={collectionsRead} />,
             overflowMode: "wrap",
           },
-          { label: <span className="text-xs text-text-muted">{u.has_password_auth ? "password" : "token / SA"}</span> },
+          {
+            label: (
+              <span className="text-xs text-text-muted">
+                {u.has_password_auth
+                  ? "password"
+                  : u.is_service_account === true
+                    ? "service account"
+                    : u.is_service_account === false
+                      ? "token or SSO"
+                      : "token / SA"}
+              </span>
+            ),
+          },
           {
             label: (
               <span className="text-xs text-text-muted">
@@ -455,9 +611,147 @@ function UserListTable({ rows, filter }: { rows: AdminUserRow[]; filter: Filter 
               </span>
             ),
           },
+          ...(adminsOf
+            ? [
+                {
+                  label: (
+                    <OrgAdminAction org={adminsOf} user={u} orgAdminCount={orgAdminCount} onChanged={onUsersChanged} />
+                  ),
+                },
+              ]
+            : []),
         ],
       }))}
     />
+  );
+}
+
+/** The aliases control on an account's login-handle row (one naming an email, or holding
+ *  aliases already), where the server lists and writes them. A row granted under the
+ *  person's email names that row instead; any other row has no account to hold one. */
+function AliasesOf({
+  org,
+  user,
+  handle,
+  onChanged,
+}: {
+  org: string;
+  user: AdminUserRow;
+  handle: string | undefined;
+  onChanged: () => void;
+}) {
+  if (user.contact_email || (user.aliases?.length ?? 0) > 0) {
+    return <UserAliases org={org} user={user} onChanged={onChanged} />;
+  }
+  return handle ? <div className="text-xs text-text-muted mt-0.5">Aliases: on the row of {handle}</div> : null;
+}
+
+/** A person's email aliases, for an org admin to enter and remove. A pending alias admits
+ *  nothing until the person confirms it themselves, so the row says where they do. */
+function UserAliases({ org, user, onChanged }: { org: string; user: AdminUserRow; onChanged: () => void }) {
+  const aliases = user.aliases ?? [];
+  const [open, setOpen] = useState(false);
+  const [address, setAddress] = useState("");
+  const [busy, setBusy] = useState(false);
+  const panel = `aliases-${user.subject}`;
+
+  const add = async () => {
+    const entered = address.trim();
+    if (!entered || busy) return;
+    setBusy(true);
+    try {
+      await addAlias(org, user.subject, entered);
+      setAddress("");
+      onChanged();
+    } catch (e) {
+      toastError("Couldn't add the alias", e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const remove = async (alias: PersonAlias) => {
+    if (busy) return;
+    const confirmed = await confirmAction({
+      title: `Remove ${alias.address}?`,
+      message:
+        "Documents whose access lists name this address stop reaching this person. Grants made to it while it was confirmed are the person's and stay.",
+      confirmLabel: "Remove",
+      danger: true,
+    });
+    if (!confirmed) return;
+    setBusy(true);
+    try {
+      await removeAlias(org, user.subject, alias.address);
+      onChanged();
+    } catch (e) {
+      toastError("Couldn't remove the alias", e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="mt-1">
+      <Button
+        type="secondary"
+        htmlType="button"
+        aria-expanded={open}
+        aria-controls={panel}
+        onClick={() => setOpen((o) => !o)}
+      >
+        Aliases ({aliases.length})
+      </Button>
+      {open && (
+        <fieldset
+          id={panel}
+          aria-label={`Aliases of ${user.subject}`}
+          className="mx-0 mt-2 min-w-0 space-y-2 border-0 p-0"
+        >
+          {aliases.length === 0 && <p className="m-0 text-xs text-text-muted">No aliases.</p>}
+          {aliases.length > 0 && (
+            <ul className="m-0 space-y-1 p-0">
+              {aliases.map((alias) => (
+                <li key={alias.alias_id} className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-mono">{alias.address}</span>
+                  <span className="text-text-muted">
+                    {alias.state === "verified"
+                      ? "Confirmed"
+                      : "Waiting for the person to confirm it in Settings → Connected accounts"}
+                  </span>
+                  <Button
+                    type="danger"
+                    htmlType="button"
+                    disabled={busy}
+                    aria-label={`Remove alias ${alias.address}`}
+                    onClick={() => void remove(alias)}
+                  >
+                    Remove
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <form
+            className="flex flex-wrap items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void add();
+            }}
+          >
+            <TextField
+              aria-label={`New alias of ${user.subject}`}
+              value={address}
+              onChange={(value) => setAddress(value)}
+              placeholder="name@example.com"
+            />
+            <BusyButton type="secondary" htmlType="submit" busy={busy} disabled={!address.trim()}>
+              Add alias
+            </BusyButton>
+          </form>
+        </fieldset>
+      )}
+    </div>
   );
 }
 

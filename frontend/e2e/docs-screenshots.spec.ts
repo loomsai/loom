@@ -1149,6 +1149,16 @@ async function installDemoApi(page: Page): Promise<void> {
           epistemic: "exact",
           truncated: false,
         });
+      case "/v1/code.repo_group.list":
+        return json({ groups: [] });
+      case "/v1/knowledge.covering":
+        return json({
+          repo: "",
+          code_namespace: CODE_NS,
+          rows: [],
+          total: 0,
+          checked: { state: "checked", reason: "", note: "" },
+        });
       case "/v1/code.callees":
         return json({
           edges: [],
@@ -1156,6 +1166,9 @@ async function installDemoApi(page: Page): Promise<void> {
           epistemic: "exact",
           truncated: false,
         });
+      // A deployment that checks history policies, so the admin drawer lists Policies.
+      case "/v1/health":
+        return json({ status: "ok", policy_mode: "shadow" });
       case "/v1/health/ready":
         return json({ ready: true, checks: { assistant: { ok: true, required: false } } });
       case "/v1/assistant/chat/completions":
@@ -1223,7 +1236,7 @@ const steps = {
     await expect(page.getByRole("dialog").getByText("Linked code")).toBeVisible();
   },
   async documentSearch(page: Page) {
-    await page.goto("/library");
+    await page.goto("/documents");
     await expect(page.getByText("Refunds policy").first()).toBeVisible();
     await page.getByRole("button", { name: "Find a passage" }).click();
     const field = page.getByRole("textbox", { name: "Passage to find" });
@@ -1268,7 +1281,7 @@ test.describe("docs screenshots", () => {
     await page.goto("/memories");
     await expect(page.getByText("deploys/policy/windows").first()).toBeVisible();
     // The list, not the audit and mentor panels above it, is the subject.
-    await page.getByPlaceholder(/Search memories/).evaluate((el) => {
+    await page.getByLabel("Search memories").evaluate((el) => {
       // A little air between the header and the search box.
       (el as HTMLElement).style.scrollMarginTop = "14px";
       el.scrollIntoView({ block: "start" });

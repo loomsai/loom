@@ -11,11 +11,17 @@ test.beforeAll(({ browser }, testInfo) => warmUp(browser, testInfo));
 
 const LCP_BUDGET_MS = 2000;
 const LONG_TASK_BUDGET_MS = 1500;
-// The most a route reads is 15 times, the sidebar's Auto-resolved probe, its count of the
-// skill drafts that wait and the Runs rail badge's read included: Library, Review queue,
-// Guardrails and Usage read that many. The budget is that ceiling, so one more read on any
-// of those routes fails here.
-const CALL_BUDGET = 15;
+// Every route makes 12 reads besides its own: the shell's health, whoami, the caller's
+// namespaces and, for an org or platform admin, the org's namespaces (`namespace.list`),
+// the header's grants and task counts, and the sidebar's badges (the review counts, two
+// calls since one names at most 20 kinds, the budget, the new clients, whether the namespace
+// holds a watched edge, and the Runs badge). The most a route reads is 16 times, four of
+// them its own: Usage reads that many. The budget is that ceiling, so one more read on it
+// fails here.
+const CALL_BUDGET = 16;
+// An empty Documents page reads 17 times: it also reads the kinds of file the server takes
+// (`knowledge.formats`), which its text names.
+const ROUTE_CALL_BUDGET: Record<string, number> = { "/documents": 17 };
 
 // A read a route makes exactly once on load: none means the page did not read what it
 // shows, and a second is a duplicate read.
@@ -37,7 +43,7 @@ const ROUTES: Array<[string, string]> = [
   ["Connected accounts", "/settings/connected-accounts"],
   ["Repositories", "/repositories"],
   ["Flow", "/flow"],
-  ["Library", "/library"],
+  ["Documents", "/documents"],
   ["Skills", "/skills"],
   ["Conversations", "/conversations"],
   ["Graph", "/graph"],
@@ -53,7 +59,7 @@ const ROUTES: Array<[string, string]> = [
   ["Regression suites", "/admin/suites"],
   ["Audit log", "/admin/activity"],
   ["Usage", "/admin/usage"],
-  ["Agents", "/admin/agents"],
+  ["Usage: Clients", "/admin/usage?tab=clients"],
   ["Users", "/admin/users"],
 ];
 
@@ -109,10 +115,10 @@ for (const [name, path] of ROUTES) {
     expect(lt, `${name}: ${Math.round(lt)} ms of long tasks over ${LONG_TASK_BUDGET_MS}`).toBeLessThanOrEqual(
       LONG_TASK_BUDGET_MS,
     );
-    expect(
-      calls.length,
-      `${name}: ${calls.length} reads (${calls.join(", ")}) over ${CALL_BUDGET}`,
-    ).toBeLessThanOrEqual(CALL_BUDGET);
+    const budget = ROUTE_CALL_BUDGET[path] ?? CALL_BUDGET;
+    expect(calls.length, `${name}: ${calls.length} reads (${calls.join(", ")}) over ${budget}`).toBeLessThanOrEqual(
+      budget,
+    );
     const once = ONE_READ[path];
     if (once)
       expect(

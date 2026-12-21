@@ -543,6 +543,7 @@ def child_stubs(monkeypatch) -> SimpleNamespace:
     from server.core import runtime_overrides
     from server.core.ch import current_query_tag
     from server.insights.app import provider_barrier, provider_runtime
+    from server.live.app import egress_hosts
     from server.tracker.app import registry_sources
 
     tags: list[str] = []
@@ -567,6 +568,7 @@ def child_stubs(monkeypatch) -> SimpleNamespace:
     monkeypatch.setattr(provider_runtime, "refresh_loop", lambda: asyncio.sleep(3600))
     monkeypatch.setattr(registry_sources, "refresh_db_sources", _refresh)
     monkeypatch.setattr(repo_registry, "start_refresher", _refresher)
+    monkeypatch.setattr(egress_hosts, "start_refresher", _refresher)
     monkeypatch.setattr(boot, "calibrate_similarity_gates", _noop)
     monkeypatch.setattr("server.observability.get_emitter", lambda: SimpleNamespace(start=_noop))
     monkeypatch.setattr(runtime_overrides, "load", _no_overrides)

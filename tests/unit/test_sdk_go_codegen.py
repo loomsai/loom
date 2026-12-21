@@ -175,13 +175,15 @@ def test_a_write_addressed_by_key_does_not_take_the_clients_agent(op: str) -> No
 def test_retry_metadata_matches_every_registered_operation() -> None:
     _, client = build_sources()
     policies = {
-        name: (idempotent == "true", read_only == "true")
-        for name, idempotent, read_only in re.findall(
-            r'"([^"]+)":\s*\{idempotent: (true|false), readOnly: (true|false)\}', client
+        name: (idempotent == "true", read_only == "true", replays == "true")
+        for name, idempotent, read_only, replays in re.findall(
+            r'"([^"]+)":\s*\{idempotent: (true|false), readOnly: (true|false), '
+            r"replays: (true|false)\}",
+            client,
         )
     }
     assert policies == {
-        name: (op.idempotent, op.read_only) for name, op in OPERATIONS_BY_NAME.items()
+        name: (op.idempotent, op.read_only, op.replays) for name, op in OPERATIONS_BY_NAME.items()
     }
 
 
@@ -196,6 +198,23 @@ def test_session_content_table_matches_every_registered_operation() -> None:
     assert marked
     assert len(names) == len(set(names))
     assert set(names) == marked
+
+
+def test_applied_fields_table_is_the_servers_in_order() -> None:
+    # Fails when the table the client checks answers by drifts from the server's: the
+    # client would then miss a field an older server dropped, or name its fields in
+    # another order than every other SDK, which a Go map would not keep.
+    from scripts.codegen.common import applied_fields
+
+    _, client = build_sources()
+    block = client.split("var appliedFieldOperations = map[string][]appliedField{", 1)[1]
+    emitted = {
+        name: re.findall(r'\{"([^"]+)", "([^"]*)"\}', pairs)
+        for name, pairs in re.findall(
+            r'^\s*"([^"]+)":\s*\{(.*)\},$', block.split("\n}", 1)[0], re.M
+        )
+    }
+    assert emitted == {name: list(fields.items()) for name, fields in applied_fields().items()}
 
 
 def test_check_reports_stale_client_without_rewriting(

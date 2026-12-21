@@ -21,7 +21,7 @@ from typing import Any
 from server.core import pg
 from server.core.datetimes import to_naive_utc
 from server.core.repo_base import _CHClient
-from server.knowledge.domain.suites import PG_TABLES
+from server.knowledge.domain.suites import PG_TABLES, Case, parse_case
 from server.knowledge.store import pg_suites, suite_drafts, suite_results
 from server.knowledge.store import suites as suites_repo
 
@@ -92,6 +92,20 @@ async def head(
     return rows[0]
 
 
+async def pinned_cases(
+    org: str, namespace: str, revisions: dict[str, int], *, ch: _CHClient | None = None
+) -> dict[str, list[Case]]:
+    """`suites.pinned_cases` in the store that holds the suites, each case parsed: its
+    `case_id` and `pins` alone. No read when no revision is named."""
+    if not revisions:
+        return {}
+    if pg.enabled():
+        held = await pg_suites.pinned_cases(org, namespace, revisions)
+    else:
+        held = await suites_repo.pinned_cases(org, namespace, revisions, ch=ch)
+    return {suite: [parse_case(c) for c in cases] for suite, cases in held.items()}
+
+
 # --- result sets ----------------------------------------------------------------------
 
 
@@ -101,16 +115,17 @@ async def newest_counts(
     keys: Sequence[str],
     *,
     target_kind: str,
+    cases: bool = False,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """`suite_results.newest_counts` in the store that holds the sets."""
     if not pg.enabled():
         return await suite_results.newest_counts(
-            org, namespace, keys, target_kind=target_kind, ch=ch
+            org, namespace, keys, target_kind=target_kind, cases=cases, ch=ch
         )
 
     async def read(part: list[str], lim: int) -> list[dict[str, Any]]:
-        rows = await pg_suites.newest_counts(org, namespace, part, target_kind, lim)
+        rows = await pg_suites.newest_counts(org, namespace, part, target_kind, lim, cases=cases)
         return [_plain(r) for r in rows]
 
     return await suite_results.in_slices(keys, read)

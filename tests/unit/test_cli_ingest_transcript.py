@@ -10,14 +10,13 @@ import io
 import json
 import os
 import urllib.error
-import urllib.request
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from server.cli import _ingest_sessions, shell
+from server.cli import _client, _ingest_sessions, shell
 from tests.unit.cli_notes import NOTED, run_notes_of
 from tests.unit.transcript_fakes import Server as _ImportServer
 from tests.unit.transcript_source_fixtures import clean_client_env
@@ -76,7 +75,7 @@ def test_reingesting_an_edited_file_adds_only_the_new_turns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     server = _Server()
-    monkeypatch.setattr(urllib.request, "urlopen", server.urlopen)
+    monkeypatch.setattr(_client, "open_request", server.urlopen)
     src = tmp_path / "chat.json"
     _write(src, [("user", "hi"), ("assistant", "ok"), ("user", "bye"), ("assistant", "ok")])
     assert shell._cmd_ingest_transcript(_args(src)) == 0
@@ -111,7 +110,7 @@ def test_an_appended_file_names_the_turns_whose_embed_failed_as_found_by_words_o
     re-sent conversation.append never does."""
     server = _ImportServer()
     server.not_indexed = {"assistant": "embed_failed", "user": "high_sensitivity"}
-    monkeypatch.setattr(urllib.request, "urlopen", server.urlopen)
+    monkeypatch.setattr(_client, "open_request", server.urlopen)
     src = tmp_path / "chat.json"
     _write(src, [("user", "hi"), ("assistant", "ok")])
     assert shell._cmd_ingest_transcript(_args(src)) == 0
@@ -128,7 +127,7 @@ def test_the_default_thread_is_the_resolved_path_and_the_flag_wins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     server = _Server()
-    monkeypatch.setattr(urllib.request, "urlopen", server.urlopen)
+    monkeypatch.setattr(_client, "open_request", server.urlopen)
     monkeypatch.chdir(tmp_path)
     src = tmp_path / "chat.json"
     _write(src, [("user", "hi")])
@@ -146,7 +145,7 @@ def test_dry_run_prints_counts_and_sizes_never_the_text(
     def _no_call(*a: Any, **k: Any) -> Any:
         raise AssertionError("dry run wrote")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _no_call)
+    monkeypatch.setattr(_client, "open_request", _no_call)
     src = tmp_path / "chat.md"
     src.write_text("# user\nsecret-plan-alpha\n# assistant\nnoted é\n")
     assert shell._cmd_ingest_transcript(_args(src, dry_run=True)) == 0
@@ -179,7 +178,7 @@ def test_an_http_error_prints_the_loom_code_and_message_not_the_body(
     def _urlopen(req: Any, timeout: float = 0) -> Any:
         raise urllib.error.HTTPError("http://x", 403, "Forbidden", {}, io.BytesIO(raw))  # type: ignore[arg-type]
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(_client, "open_request", _urlopen)
     src = tmp_path / "chat.json"
     _write(src, [("user", "hi")])
     assert shell._cmd_ingest_transcript(_args(src)) == 6
@@ -202,7 +201,7 @@ def test_an_unparseable_error_body_prints_the_status_only(
             io.BytesIO(b"<html>upstream secret-plan-alpha</html>"),
         )
 
-    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    monkeypatch.setattr(_client, "open_request", _urlopen)
     src = tmp_path / "chat.json"
     _write(src, [("user", "hi")])
     assert shell._cmd_ingest_transcript(_args(src)) == 6
@@ -228,7 +227,7 @@ def test_claude_jsonl_parsing_and_dry_run(
     def _no_call(*a: Any, **k: Any) -> Any:
         raise AssertionError("dry run wrote")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _no_call)
+    monkeypatch.setattr(_client, "open_request", _no_call)
     src = tmp_path / "sess.jsonl"
     _write_jsonl(
         src,
@@ -316,7 +315,7 @@ def test_codex_jsonl_parsing_and_dry_run(
     def _no_call(*a: Any, **k: Any) -> Any:
         raise AssertionError("dry run wrote")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _no_call)
+    monkeypatch.setattr(_client, "open_request", _no_call)
     src = tmp_path / "rollout-1.jsonl"
     _write_jsonl(
         src,
@@ -372,7 +371,7 @@ def test_discover_lists_claude_and_codex_sessions_by_project(
     def _no_call(*a: Any, **k: Any) -> Any:
         raise AssertionError("discover must not call network")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _no_call)
+    monkeypatch.setattr(_client, "open_request", _no_call)
     _private_home(monkeypatch, tmp_path)
 
     claude_file = tmp_path / ".claude" / "projects" / "proj-a" / "s1.jsonl"
@@ -442,7 +441,7 @@ def test_project_import_redacts_dedups_and_respects_retention(
     from datetime import UTC, datetime, timedelta
 
     srv = _ImportServer(recording=True, retention_days=30)
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     now = datetime.now(UTC)
@@ -535,7 +534,7 @@ def test_project_import_aborts_when_policy_lookup_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     srv = _ImportServer(fail_policy=True)
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     f = tmp_path / ".claude" / "projects" / "gamma" / "s1.jsonl"
@@ -576,7 +575,7 @@ def test_project_import_cli_retention_cannot_widen_namespace_retention(
     from datetime import UTC, datetime, timedelta
 
     srv = _ImportServer(recording=True, retention_days=30)
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     old_ts = (datetime.now(UTC) - timedelta(days=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -615,7 +614,7 @@ def test_project_import_after_rewind_skips_discarded_turns(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     srv = _ImportServer(recording=True, retention_days=0)
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     _write_jsonl(
@@ -663,7 +662,7 @@ def test_project_import_skips_when_recording_disabled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     srv = _ImportServer(recording=False)
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     f = tmp_path / ".claude" / "projects" / "beta" / "s1.jsonl"
@@ -704,7 +703,7 @@ def test_injected_tags_stripped_without_dropping_real_prompts_or_xml_replies(
     def _no_call(*a: Any, **k: Any) -> Any:
         raise AssertionError("dry run wrote")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _no_call)
+    monkeypatch.setattr(_client, "open_request", _no_call)
     src = tmp_path / "mixed.jsonl"
     _write_jsonl(
         src,
@@ -884,7 +883,7 @@ def test_jsonl_file_ingest_redacts_secrets_in_outgoing_body(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     srv = _ImportServer()
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     src = tmp_path / "secret.jsonl"
     _write_jsonl(
         src,
@@ -941,7 +940,7 @@ def test_jsonl_upload_omits_values_split_from_their_key_or_cut_at_a_backslash(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, content: str
 ) -> None:
     srv = _ImportServer()
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     src = tmp_path / "secret.jsonl"
     _write_jsonl(
         src,
@@ -1210,7 +1209,7 @@ def test_project_import_newest_sorts_chronologically_and_applies_after_retention
     from datetime import UTC, datetime, timedelta, timezone
 
     srv = _ImportServer(recording=True, retention_days=7)
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     now = datetime.now(UTC)
@@ -1355,7 +1354,7 @@ def test_project_import_inherits_deployment_retention_when_namespace_retention_z
         retention_days=0,
         effective_retention_conversations_days=30,
     )
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     now = datetime.now(UTC)
@@ -1451,7 +1450,7 @@ def test_project_import_aborts_when_effective_retention_missing_on_older_server(
         retention_days=0,
         effective_retention_conversations_days=None,
     )
-    monkeypatch.setattr(urllib.request, "urlopen", srv.urlopen)
+    monkeypatch.setattr(_client, "open_request", srv.urlopen)
     _private_home(monkeypatch, tmp_path)
 
     _write_jsonl(
@@ -1555,7 +1554,7 @@ def test_ingest_transcript_rejects_conflicting_file_and_project(
         raise AssertionError("should exit before reading sessions or uploading")
 
     monkeypatch.setattr(_ingest_sessions, "scan_sessions", _fail)
-    monkeypatch.setattr(urllib.request, "urlopen", _fail)
+    monkeypatch.setattr(_client, "open_request", _fail)
 
     src = tmp_path / "chat.md"
     src.write_text("# user\nhi\n", encoding="utf-8")
@@ -1587,7 +1586,7 @@ def test_ingest_transcript_cli_rejects_negative_newest(
         raise AssertionError("should exit at argument parsing before discovery or upload")
 
     monkeypatch.setattr(_ingest_sessions, "scan_sessions", _fail)
-    monkeypatch.setattr(urllib.request, "urlopen", _fail)
+    monkeypatch.setattr(_client, "open_request", _fail)
 
     parser = argparse.ArgumentParser(prog="loom")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1615,7 +1614,7 @@ def test_ingest_transcript_rejects_thread_id_with_project(
         raise AssertionError("should exit before reading sessions or making append requests")
 
     monkeypatch.setattr(_ingest_sessions, "scan_sessions", _fail)
-    monkeypatch.setattr(urllib.request, "urlopen", _fail)
+    monkeypatch.setattr(_client, "open_request", _fail)
 
     ns = argparse.Namespace(
         discover=False,
@@ -1645,7 +1644,7 @@ def test_ingest_transcript_rejects_retention_days_outside_project_mode(
     def _fail(*a: Any, **k: Any) -> Any:
         raise AssertionError("should exit before making append requests")
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fail)
+    monkeypatch.setattr(_client, "open_request", _fail)
 
     src = tmp_path / "archive.json"
     src.write_text('[{"role": "user", "content": "old"}]', encoding="utf-8")
@@ -1677,7 +1676,7 @@ def test_ingest_transcript_rejects_export_only_flags_with_project(
         raise AssertionError("should exit before discovery or network requests")
 
     monkeypatch.setattr(_ingest_sessions, "scan_sessions", _fail)
-    monkeypatch.setattr(urllib.request, "urlopen", _fail)
+    monkeypatch.setattr(_client, "open_request", _fail)
 
     ns = argparse.Namespace(
         discover=False,
@@ -1712,7 +1711,7 @@ def test_a_file_import_ends_with_the_notes_of_its_answers(
         server = _ImportServer()
         if noted:
             server.ignored_args, server.degraded = NOTED["ignored_args"], NOTED["degraded"]
-        monkeypatch.setattr(urllib.request, "urlopen", server.urlopen)
+        monkeypatch.setattr(_client, "open_request", server.urlopen)
         assert shell._cmd_ingest_transcript(_args(src)) == 0
         printed.append(capsys.readouterr())
     assert printed[0].err == "" and printed[1].out == printed[0].out
@@ -1736,7 +1735,7 @@ def test_an_undo_ends_with_the_notes_of_its_answers(
             (200, {}, {"turns_removed": 1000, "threads": 3, "more": True, **keys}),
             (200, {}, {"turns_removed": 2, "threads": 1, "more": False, **keys}),
         ]
-        monkeypatch.setattr(urllib.request, "urlopen", server.urlopen)
+        monkeypatch.setattr(_client, "open_request", server.urlopen)
         assert args.func(args) == 0
         printed.append(capsys.readouterr())
     assert printed[0].err == "" and printed[1].out == printed[0].out

@@ -14,7 +14,10 @@ Write a nonsecret settings file:
 ```yaml
 version: 1
 settings:
-  tracker_org: operations
+  tracker_sources_json: >-
+    {"sources": {"ops": {"host": "ops.example.com", "database": "tracker"}},
+     "namespaces": {"tracker-ops": {"org": "operations", "source": "ops",
+                                    "repos": ["acme/ops"]}}}
 ```
 
 ```bash

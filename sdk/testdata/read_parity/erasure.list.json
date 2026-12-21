@@ -1,0 +1,13 @@
+{
+  "op": "erasure.list",
+  "request": {
+    "org": "acme",
+    "limit": 5
+  },
+  "answer": {
+    "rows": [],
+    "next_cursor": null,
+    "truncated": false
+  },
+  "volatile": []
+}

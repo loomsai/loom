@@ -5,10 +5,11 @@ configuration, and no memory key or part of one.
 read in a session and how many numbered writes share one prefix. A response's hint, the
 `mentor` section of `context.pack` and the MCP handshake line tell those sentences as
 they are. `mentor.brief` names the key and the prefix in a hint's `evidence`, from the
-request ledger at each brief, and the hot-key read leaves out a key a user erasure
-scrubbed.
+request ledger at each brief and only while a live row holds the key, or a numbered key
+under the prefix. The two hints count calls that returned without an error, and the
+hot-key read leaves out a key a user erasure scrubbed.
 
-The first cases run against the fake store of `tests.unit.test_mentor`; the last two run
+The first cases run against the fake store of `tests.unit.test_mentor`; the last ones run
 the statements on clickhouse-local and skip without the binary."""
 
 from __future__ import annotations
@@ -117,7 +118,7 @@ def _pack(agent: str = "a") -> str:
 
 
 def _handshake(agent: str = "a") -> str:
-    return m.top_hint_line("o", "ns", agent)
+    return m.top_hint_line("o", "ns", agent, auth=None)
 
 
 _OUTLETS: dict[str, Callable[..., str]] = {
@@ -169,7 +170,7 @@ def test_every_profile_fact_is_a_number_a_flag_or_a_named_list(
 ) -> None:
     """A fact a later read keeps as text fails here, also when the fake answers it empty."""
     # Hint codes, and names from the server's configuration.
-    named_lists = ("shown_codes", "tracker_sources", "repo_names")
+    named_lists = ("shown_codes", "tracker_sources")
     _wired(monkeypatch, repos=2)
     profile = tm._profile()
     assert profile is not None and "coordination_loop" in tm._codes(profile)
@@ -201,13 +202,43 @@ def test_the_brief_names_the_key_and_the_prefix_from_its_own_read(
         profile_read, brief_read = _sent(ch, marker)
         assert {k: profile_read[k] for k in scope} == scope
         assert {k: brief_read[k] for k in scope} == scope
-    # The hint fired on writes, so the brief reads no value's length.
-    assert len(_sent(ch, tm.M_HOTCHARS)) == 1
+    # The brief asks once whether a live row holds the written key, and once whether one
+    # holds a numbered key under the prefix; the profile read asked for the read key.
+    assert [sent["hot_key"] for sent in _sent(ch, tm.M_HOTCHARS)] == [_POINTER, _LEASE]
+    (live_prefix,) = _sent(ch, tm.M_LIVEPREFIX)
+    assert {k: live_prefix[k] for k in ("org", "ns", "top_prefix")} == {
+        "org": "o",
+        "ns": "ns",
+        "top_prefix": _PREFIX,
+    }
     # A hint the profile does not hold costs the brief no read.
     m.reset_cache()
     quiet = _wired(monkeypatch, tm._store(tm._usage(memory__set=10), 3))
     assert not (_KEYED & {h.code for h in _brief().hints})
     assert (len(_sent(quiet, tm.M_HOT)), len(_sent(quiet, tm.M_PREFIX))) == (1, 1)
+    assert (len(_sent(quiet, tm.M_HOTCHARS)), len(_sent(quiet, tm.M_LIVEPREFIX))) == (0, 0)
+
+
+@pytest.mark.parametrize(
+    ("gone", "named"),
+    [
+        (tm.M_HOTCHARS, {"records_for_identities": _PREFIX}),
+        (tm.M_LIVEPREFIX, {"coordination_loop": _LEASE}),
+    ],
+    ids=["key", "prefix"],
+)
+def test_the_brief_names_no_key_and_no_prefix_that_no_live_row_holds(
+    monkeypatch: pytest.MonkeyPatch, gone: str, named: dict[str, str]
+) -> None:
+    """The ledger still holds the writes; the hint keeps its counts and its text."""
+    ch = _wired(monkeypatch)
+    assert tm._codes(tm._profile()) >= _KEYED
+    ch.by_marker[gone] = []
+    out = _brief()
+    told = {h.code: h.evidence.get("key") or h.evidence.get("top_prefix") for h in out.hints}
+    assert {code: name for code, name in told.items() if code in _KEYED and name} == named
+    assert _evidence(out, "coordination_loop")["max_sets_one_key"] == 12
+    assert _evidence(out, "records_for_identities")["top_prefix_sets"] == 30
 
 
 def test_the_brief_names_no_key_the_ledger_no_longer_holds(
@@ -315,11 +346,16 @@ def test_a_failed_key_read_is_noted_and_names_none(monkeypatch: pytest.MonkeyPat
     assert len(_sent(ch, tm.M_PREFIX)) == 1
 
 
-@pytest.mark.parametrize("marker", [tm.M_HOTCHARS, tm.M_PREFIX], ids=["length", "prefix"])
+@pytest.mark.parametrize(
+    "marker",
+    [tm.M_HOTCHARS, tm.M_PREFIX, tm.M_LIVEPREFIX],
+    ids=["length", "prefix", "live_prefix"],
+)
 def test_a_read_that_fails_after_the_hot_key_read_found_a_key_names_none(
     monkeypatch: pytest.MonkeyPatch, marker: str
 ) -> None:
-    # The hint fired on reads, so the brief reads the read key's length, then the prefix.
+    # The brief reads the hot key's length, then the prefix, then whether a live row
+    # holds a numbered key under it.
     ch = _wired(monkeypatch, _ledger(max_sets_one_key=3))
     assert tm._codes(tm._profile()) >= _KEYED
     ch.by_marker[marker] = RuntimeError("down")
@@ -334,18 +370,61 @@ def test_a_read_that_fails_after_the_hot_key_read_found_a_key_names_none(
 # --- the statements, on clickhouse-local -------------------------------------------------
 
 
-def _inserted(agent: str, calls: list[tuple[str, str, str, str]]) -> str:
-    """One insert of `agent`'s calls into the ledger, each (user, session, operation,
-    memory key)."""
+def _inserted(
+    agent: str,
+    calls: list[tuple[str, str, str, str]],
+    *,
+    success: int = 1,
+    table: str = "agent_events",
+) -> str:
+    """One insert of `agent`'s calls into a table of the ledger, each (user, session,
+    operation, memory key): calls that returned without an error, or with `success` 0
+    refused ones. A row of `agent_events_private` is a marked one, which the other table
+    does not take."""
+    marked = int(table == "agent_events_private")
     values = ", ".join(
-        f"('o', 'ns', '{agent}', '{user}', '{session}', '{operation}', '{key}', 'request', 1, "
-        "generateUUIDv4(), now())"
+        f"('o', 'ns', '{agent}', '{user}', '{session}', '{operation}', '{key}', 'request', "
+        f"{success}, {marked}, generateUUIDv4(), now())"
         for user, session, operation, key in calls
     )
     return (
-        "INSERT INTO loom.agent_events (org, namespace, agent, user_id, session_id, operation, "
-        f"memory_key, kind, success, request_id, ts) VALUES {values}"
+        f"INSERT INTO loom.{table} (org, namespace, agent, user_id, session_id, operation, "
+        f"memory_key, kind, success, mirror_marked, request_id, ts) VALUES {values}"
     )
+
+
+def _rows(keys: list[str], *, deleted: bool = False, org: str = "o", namespace: str = "ns") -> str:
+    """One insert into the memory table of `namespace` in `org`: a live row under each of
+    `keys`, or with `deleted` the tombstone that replaces it."""
+    version, tombstoned_at = (2, "now()") if deleted else (1, "NULL")
+    values = ", ".join(
+        f"('{org}', '{namespace}', 'bot', 'user-b', '-', '{key}', 'held', {version}, "
+        f"{tombstoned_at})"
+        for key in keys
+    )
+    return (
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+        f"value, version, tombstoned_at) VALUES {values}"
+    )
+
+
+def _kept_store(monkeypatch: pytest.MonkeyPatch, path: Path, *inserts: str) -> KeptCH:
+    """The ledger's two tables and the memory table on clickhouse-local, holding
+    `inserts`, behind the profile read and the reads `mentor.brief` makes. The server
+    indexes no repository and has no tracker source."""
+    ch = KeptCH(path, ddl("agent_events"), ddl("agent_events_private"), ddl("memory"))
+    run(list(inserts), "SELECT 1", path=path)
+    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+    monkeypatch.setattr(handler, "get_client", lambda: ch)
+    monkeypatch.setattr("server.code.domain.index.repos.configured_repos", list)
+    tm.gate_lists(monkeypatch)
+    monkeypatch.setattr("server.tracker.domain.sources.endpoints", dict)
+
+    async def _no_backlog(*_a: Any, **_k: Any) -> dict[str, dict[str, int]]:
+        return {}
+
+    monkeypatch.setattr(handler, "_conflict_backlog", _no_backlog)
+    return ch
 
 
 @pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -358,6 +437,132 @@ def test_the_hot_key_read_leaves_out_a_key_an_erasure_scrubbed() -> None:
     reads = tm._ledger_reads([_inserted("claude-code", calls)], sets=mentor_rules.SETS)
     hot = asyncio.run(reads.hot_keys())
     assert (hot["max_sets_one_key"], hot["hot_set_key"]) == (1, "user-a/note")
+
+
+# One user's calls under the agent `bot`: 12 sets of one key in one session, 30 numbered
+# writes under one prefix in another, 40 gets of one key; and another user's few calls.
+_B_LEASE, _B_POINTER = "user-b/visa-appointment/lease", "user-b/visa-appointment/pointer"
+_B_CLAIM = "user-b-claim"
+_B_SETS = [("user-b", "session-b", "memory.set", _B_LEASE)] * 12
+_B_NUMBERED = [("user-b", "session-b2", "memory.set", f"{_B_CLAIM}-{n}") for n in range(1001, 1031)]
+_B_GETS = [("user-b", "session-b", "memory.get", _B_POINTER)] * 40
+_B_WRITTEN = [_B_LEASE, *(key for *_, key in _B_NUMBERED)]
+_A_CALLS = [
+    ("user-a", "session-a", "memory.set", "user-a/note"),
+    *[("user-a", "session-a", "memory.search", "")] * 2,
+]
+# The ledger's inserts, then what the store's reads answer: the most sets of one key in
+# one session, the numbered writes under the most common prefix, the numbered writes.
+_COUNTED = {
+    "refused": (
+        [_inserted("bot", [*_B_SETS, *_B_NUMBERED], success=0), _inserted("bot", _A_CALLS)],
+        (1, 0, 0),
+    ),
+    "half_of_the_numbered_writes_refused": (
+        [_inserted("bot", _B_NUMBERED[:15]), _inserted("bot", _B_NUMBERED[15:], success=0)],
+        (1, 15, 15),
+    ),
+    "marked": (
+        [_inserted("bot", [*_B_SETS, *_B_NUMBERED], table="agent_events_private")],
+        (0, 0, 0),
+    ),
+}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.parametrize("case", sorted(_COUNTED))
+def test_the_hot_key_and_the_shared_prefix_count_calls_that_returned_without_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    """A refused write is no write of its key, and a marked call's outcome is not read,
+    so neither is counted; both numbers of the `records_for_identities` sentence count
+    the same calls."""
+    inserts, counted = _COUNTED[case]
+    _kept_store(monkeypatch, tmp_path, *inserts)
+    reads = m._profile_reads("o", "ns", "bot", m.WINDOW_SECONDS_DEFAULT)
+    hot = asyncio.run(reads.hot_keys())
+    top = asyncio.run(reads.top_id_prefix())
+    numbered = asyncio.run(reads.outcomes())["id_keyed_sets"]
+    assert (hot["max_sets_one_key"], top["top_prefix_sets"], numbered) == counted
+    if case == "refused":
+        assert (hot["hot_set_key"], top["top_prefix"]) == ("user-a/note", "")
+
+
+# Live rows of the written key, the read key and one numbered key under the prefix, held
+# outside the brief's namespace: in another namespace of its org, and in a namespace of
+# the same name in another org.
+_HELD_ELSEWHERE = [
+    _rows([_B_LEASE, _B_POINTER, f"{_B_CLAIM}-1001"], namespace="ns-2"),
+    _rows([_B_LEASE, _B_POINTER, f"{_B_CLAIM}-1001"], org="o-2"),
+]
+# A prefix that holds the two characters a LIKE pattern reads as wildcards, and a numbered
+# key under another prefix that the first matches only when it is read as such a pattern.
+_B_RATE = "user-b/rate_50%"
+_B_RATE_NUMBERED = [
+    ("user-b", "session-b2", "memory.set", f"{_B_RATE}-{n}") for n in range(1001, 1031)
+]
+_B_RATE_AS_A_PATTERN = "user-b/rate-50-plans-1001"
+# The ledger's and the memory table's inserts, then for each of the two hints the brief
+# tells: the name it gives (None: none) and the count the hint fired on.
+_BRIEFS: dict[str, tuple[list[str], dict[str, tuple[str | None, int]]]] = {
+    "refused_writes": ([_inserted("bot", [*_B_SETS, *_B_NUMBERED], success=0)], {}),
+    "written_then_deleted": (
+        [
+            _inserted("bot", [*_B_SETS, *_B_NUMBERED]),
+            _rows(_B_WRITTEN),
+            _rows(_B_WRITTEN, deleted=True),
+            *_HELD_ELSEWHERE,
+        ],
+        {"coordination_loop": (None, 12), "records_for_identities": (None, 30)},
+    ),
+    "read_and_held_by_no_row": (
+        [_inserted("bot", _B_GETS), *_HELD_ELSEWHERE],
+        {"coordination_loop": (None, 40)},
+    ),
+    "live_rows": (
+        [_inserted("bot", [*_B_SETS, *_B_NUMBERED]), _rows(_B_WRITTEN)],
+        {"coordination_loop": (_B_LEASE, 12), "records_for_identities": (_B_CLAIM, 30)},
+    ),
+    "live_rows_under_a_prefix_with_a_percent_sign_and_an_underscore": (
+        [_inserted("bot", _B_RATE_NUMBERED), _rows([f"{_B_RATE}-1001", _B_RATE_AS_A_PATTERN])],
+        {"records_for_identities": (_B_RATE, 30)},
+    ),
+    "a_live_key_the_prefix_matches_only_as_a_pattern": (
+        [_inserted("bot", _B_RATE_NUMBERED), _rows([_B_RATE_AS_A_PATTERN])],
+        {"records_for_identities": (None, 30)},
+    ),
+}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.parametrize("case", sorted(_BRIEFS))
+def test_a_brief_names_a_key_or_a_prefix_only_while_a_live_row_holds_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str
+) -> None:
+    """Writes that were all refused fire neither hint. A key whose row was deleted, and a
+    key that was read and that no row holds, keep their hint and its count and have no
+    name, whatever another namespace or another org holds under the same keys. Live rows
+    are named. A prefix is compared as text: one that holds `%` and `_` is named while a
+    row is under it, and not for a key it matches only as a pattern."""
+    inserts, told = _BRIEFS[case]
+    _kept_store(monkeypatch, tmp_path, *inserts, _inserted("bot", _A_CALLS), _rows(["user-a/note"]))
+    out = _brief("bot")
+    got = {
+        h.code: (
+            h.evidence.get("key") or h.evidence.get("top_prefix"),
+            max(
+                h.evidence.get("max_sets_one_key", 0),
+                h.evidence.get("max_gets_one_key", 0),
+                h.evidence.get("top_prefix_sets", 0),
+            ),
+        )
+        for h in out.hints
+        if h.code in _KEYED
+    }
+    assert got == told
+    names = sorted(name for name, _ in told.values() if name)
+    every = (_B_LEASE, _B_POINTER, _B_CLAIM, _B_RATE)
+    assert sorted(_named(out.model_dump_json(), every)) == names
 
 
 def _scrub_user(ch: KeptCH, user: str) -> None:
@@ -380,31 +585,21 @@ def test_no_outlet_names_a_key_once_its_ledger_rows_are_scrubbed(
 ) -> None:
     """One profile lifetime over real statements: the profile is read, a user erasure
     scrubs the ledger, and every outlet is asked while the profile is still cached."""
-    lease, prefix = "user-b/visa-appointment/lease", "user-b-claim"
-    ch = KeptCH(tmp_path, ddl("agent_events"), ddl("agent_events_private"))
-    calls = [
-        *[("user-b", "session-b", "memory.set", lease)] * 12,
-        *[("user-b", "session-b2", "memory.set", f"{prefix}-{n}") for n in range(1001, 1031)],
-        ("user-a", "session-a", "memory.set", "user-a/note"),
-        *[("user-a", "session-a", "memory.search", "")] * 2,
-    ]
-    run([_inserted("bot", calls)], "SELECT 1", path=tmp_path)
-    monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
-    monkeypatch.setattr(handler, "get_client", lambda: ch)
-    monkeypatch.setattr("server.code.domain.index.repos.configured_repos", list)
-    monkeypatch.setattr("server.tracker.domain.sources.endpoints", dict)
-
-    async def _no_backlog(*_a: Any, **_k: Any) -> dict[str, dict[str, int]]:
-        return {}
-
-    monkeypatch.setattr(handler, "_conflict_backlog", _no_backlog)
+    lease, prefix = _B_LEASE, _B_CLAIM
+    # The memory table holds a live row under the key and under one numbered key.
+    ch = _kept_store(
+        monkeypatch,
+        tmp_path,
+        _inserted("bot", [*_B_SETS, *_B_NUMBERED, *_A_CALLS]),
+        _rows([lease, f"{prefix}-1001"]),
+    )
     # A clock that moves only when the case moves it.
     clock = [1000.0]
     frozen = SimpleNamespace(monotonic=lambda: clock[0])
     monkeypatch.setattr(ttl_cache, "time", frozen)
     monkeypatch.setattr(m, "time", frozen)
 
-    profile = asyncio.run(m.mentor_profile("o", "ns", "bot"))
+    profile = asyncio.run(m.mentor_profile("o", "ns", "bot", auth=None))
     assert tm._codes(profile) >= _KEYED
     # While the ledger holds them, the brief names the key and the prefix.
     before = _brief("bot")
@@ -413,7 +608,7 @@ def test_no_outlet_names_a_key_once_its_ledger_rows_are_scrubbed(
 
     _scrub_user(ch, "user-b")
     clock[0] += settings.mentor_ttl_seconds - 1
-    assert m.cached_profile("o", "ns", "bot") is profile
+    assert m.cached_profile("o", "ns", "bot", auth=None) is profile
     told = {name: outlet("bot") for name, outlet in _OUTLETS.items()}
     told["brief"] = _brief("bot").model_dump_json()
     # The key the ledger now holds most was written once, under the rule's count: the
@@ -423,6 +618,6 @@ def test_no_outlet_names_a_key_once_its_ledger_rows_are_scrubbed(
         assert _named(text, (lease, prefix, ERASED, "user-a/note")) == [], (outlet, text)
 
     clock[0] += 2
-    again = asyncio.run(m.mentor_profile("o", "ns", "bot"))
+    again = asyncio.run(m.mentor_profile("o", "ns", "bot", auth=None))
     assert again is not None and again is not profile
     assert again.facts["max_sets_one_key"] == 1 and not (_KEYED & tm._codes(again))

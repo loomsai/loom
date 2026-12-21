@@ -229,7 +229,7 @@ async def test_source_scan_uses_closed_at_when_no_versions(monkeypatch) -> None:
 
     monkeypatch.setattr(src, "_rows", _rows)
     monkeypatch.setattr(src, "repos", lambda: ["ClickHouse/ClickHouse"])
-    monkeypatch.setattr(src, "_privacy", lambda: "")
+    monkeypatch.setattr(src, "_item_scope", lambda alias="": "")
     await src.merged_prs_touching(
         ORG, QA, ["src/a.cpp"], [], before=datetime(2026, 9, 15, 14, 7), after=datetime(2026, 9, 1)
     )

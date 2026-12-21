@@ -13,6 +13,11 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import pytest
+
+# The harness reads the project file lists with the TypeScript compiler.
+pytestmark = pytest.mark.usefixtures("ts_compiler")
+
 _SCRIPT = (
     Path(__file__).resolve().parents[2] / "scripts" / "scip_harness" / "run_typescript_delta.sh"
 )

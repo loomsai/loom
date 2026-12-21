@@ -32,15 +32,20 @@ from server.knowledge.api.models_reports import (
     KnowledgeReportsGetOutput,
     KnowledgeReportsListInput,
     KnowledgeReportsListOutput,
+    KnowledgeReportsRequestRemovalInput,
+    KnowledgeReportsRequestRemovalOutput,
     KnowledgeReportsSubmitInput,
     KnowledgeReportsSubmitOutput,
     KnowledgeReportsUpdateInput,
     KnowledgeReportsUpdateOutput,
     KnowledgeReportTarget,
+    RemoveWhatWire,
     ReportActionWire,
     ReportKindWire,
     ReportStateWire,
+    ResolutionActionKindWire,
     ResolutionKindWire,
+    SubmitKindWire,
     TargetKindWire,
 )
 from tests.unit.cli_commands import parsed
@@ -58,6 +63,7 @@ SCOPE = {"org": "acme", "namespace": "team"}
 SESSION = {"agent": "loom-cli", "user_id": "-", "session_id": "-", "run_id": "-"}
 LIST, GET = cli_reports.LIST_OP, cli_reports.GET_OP
 UPDATE, EVIDENCE, SUBMIT = cli_reports.UPDATE_OP, cli_reports.EVIDENCE_OP, cli_reports.SUBMIT_OP
+REMOVAL = cli_reports.REQUEST_REMOVAL_OP
 # The state each wire action leaves a report in.
 MOVES = {
     "take": "taken",
@@ -145,6 +151,9 @@ class _Server:
             return KnowledgeReportsEvidenceOutput(
                 report_id=added.report_id, state="taken", version=4
             )
+        if op == REMOVAL:
+            KnowledgeReportsRequestRemovalInput.model_validate(body)
+            return KnowledgeReportsRequestRemovalOutput(report_id="rep-rm", state="open")
         assert op == SUBMIT, op
         KnowledgeReportsSubmitInput.model_validate(body)
         return KnowledgeReportsSubmitOutput(report_id="rep-new", state="open", version=1)
@@ -714,6 +723,296 @@ def test_notes_go_to_standard_error_and_json_is_the_answer_unchanged(
 def test_the_flag_choices_are_the_wire_models_values() -> None:
     assert cli_reports.STATES == get_args(ReportStateWire)
     assert cli_reports.KINDS == get_args(ReportKindWire)
+    assert cli_reports.FILE_KINDS == get_args(SubmitKindWire)
+    assert cli_reports.REMOVE_WHAT == get_args(RemoveWhatWire)
+    # `dismiss` sends the one kind `--removal` leaves out.
+    removals = (*cli_reports.REMOVALS, "declined")
+    assert removals == get_args(ResolutionActionKindWire)
     assert set(cli_reports.ACTIONS.values()) == set(get_args(ReportActionWire)) == set(MOVES)
     assert cli_reports.TARGET_KINDS == tuple(k for k in get_args(TargetKindWire) if k)
     assert cli_reports.RESOLUTION_KINDS == tuple(k for k in get_args(ResolutionKindWire) if k)
+
+
+# ============================================================
+# Removal requests
+# ============================================================
+
+FOLLOW_UP = (
+    "Your request goes to this namespace's admins with your name and email. See what they"
+    " do with: loom reports show rep-rm --namespace team --org acme"
+)
+
+
+def _removal(report_id: str = RID, **more: Any) -> dict[str, Any]:
+    """A removal request about a transcript, as `knowledge.reports.get` serves it."""
+    fields = {
+        "kind": "remove",
+        "target_kind": "document",
+        "target_key": "zoom://acme/abc",
+        "target_version": 0,
+        "problem": "",
+        "remove_what": "item",
+        **more,
+    }
+    return _report(report_id, **fields)
+
+
+def test_request_removal_sends_the_target_and_prints_the_follow_up(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server())
+    asked = ("request-removal", "--document", "zoom://acme/abc", "--remove", "my_words")
+    code, out, err = _run(capsys, *asked)
+    assert (code, err) == (0, "")
+    assert out.split("\n") == ["open: rep-rm", FOLLOW_UP, ""]
+    target = {"source_uri": "zoom://acme/abc"}
+    # No note was given, so none is sent.
+    assert server.calls == [(REMOVAL, {**SCOPE, "target": target, "remove_what": "my_words"})]
+    # A link is sent as typed: the server resolves it to the thread's address.
+    link = "https://acme.slack.com/archives/C0123/p1700000000123456"
+    code, _, _ = _run(capsys, "request-removal", "--document", link, "--remove", "item")
+    assert code == 0
+    assert server.calls[-1] == (
+        REMOVAL,
+        {**SCOPE, "target": {"source_uri": link}, "remove_what": "item"},
+    )
+    code, _, _ = _run(capsys, "request-removal", "--memory-id", "m-9", "--remove", "item")
+    assert code == 0
+    assert server.calls[-1][1]["target"] == {"memory_id": "m-9"}
+    code, out, _ = _run(capsys, *asked, "--json")
+    assert code == 0 and json.loads(out) == {"report_id": "rep-rm", "state": "open"}
+
+
+def test_request_removal_reads_the_note_from_standard_input(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server())
+    monkeypatch.setattr("sys.stdin", __import__("io").StringIO("Not the merger part.\n"))
+    code, _, err = _run(
+        capsys, "request-removal", "--memory-id", "m-9", "--remove", "item", "--note", "@-"
+    )
+    assert (code, err) == (0, "")
+    assert server.calls[-1][1]["note"] == "Not the merger part."
+
+
+def test_request_removal_needs_one_target_and_says_one_line_for_an_unreadable_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server())
+    both = ("--document", "zoom://a", "--memory-id", "m-9", "--remove", "item")
+    assert "not allowed with" in _usage(capsys, "request-removal", *both)
+    assert "--document --memory-id" in _usage(capsys, "request-removal", "--remove", "item")
+    assert "--remove" in _usage(capsys, "request-removal", "--document", "zoom://a")
+    assert server.calls == []
+    server.refusals[REMOVAL] = (404, {"code": "RESOURCE_NOT_FOUND", "message": "not found"})
+    code, out, err = _run(capsys, "request-removal", "--document", "zoom://a", "--remove", "item")
+    assert (code, out) == (1, "")
+    assert err == (
+        "loom reports request-removal: no meeting, thread or decision you can read has this"
+        " address or id\n"
+    )
+
+
+def test_resolve_with_a_removal_sends_the_action_and_no_revision(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server([_removal()]))
+    update = {**SCOPE, "report_id": RID, "action": "resolve", "expected_version": 3}
+    code, out, err = _run(
+        capsys, "resolve", RID, "--removal", "rule_added", "--removal-ref", "r_12"
+    )
+    assert (code, out, err) == (0, f"resolved: {RID} (was open)\n", "")
+    sent = {"resolution_action": {"kind": "rule_added", "ref": "r_12"}}
+    assert server.calls[-1] == (UPDATE, {**update, **sent})
+    code, _, _ = _run(capsys, "resolve", RID, "--removal", "excluded")
+    assert code == 0
+    assert server.calls[-1] == (UPDATE, {**update, "resolution_action": {"kind": "excluded"}})
+
+
+@pytest.mark.parametrize(
+    ("flags", "said"),
+    [
+        (
+            ("--removal", "excluded", "--revision", "9"),
+            "--removal is not given with --revision or --resolution-kind",
+        ),
+        (
+            ("--removal", "excluded", "--resolution-kind", "memory"),
+            "--removal is not given with --revision or --resolution-kind",
+        ),
+        (
+            ("--removal", "excluded", "--removal-ref", "X"),
+            "--removal excluded takes no --removal-ref: the server knows the item",
+        ),
+        (("--removal", "rule_added"), "--removal rule_added needs --removal-ref"),
+        (("--removal", "speaker_erasure"), "--removal speaker_erasure needs --removal-ref"),
+        (("--removal-ref", "r_1"), "--removal-ref goes with --removal"),
+    ],
+)
+def test_resolve_refuses_removal_flags_that_do_not_go_together_before_any_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    flags: tuple[str, ...],
+    said: str,
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server([_removal()]))
+    code, out, err = _run(capsys, "resolve", RID, *flags)
+    assert (code, out, err) == (2, "", f"loom reports resolve: {said}\n")
+    assert server.calls == []
+
+
+@pytest.mark.parametrize(
+    ("removal", "line"),
+    [
+        ("speaker_erasure", "the erasure resolves it when it finishes"),
+        ("rule_added", "it resolves when Loom has removed the item"),
+        ("deleted_for_good", "it resolves when Loom has removed the item"),
+    ],
+)
+def test_a_removal_answered_taken_says_what_resolves_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    removal: str,
+    line: str,
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server([_removal()]))
+    server.extra[UPDATE] = {"state": "taken"}
+    code, out, _ = _run(capsys, "resolve", RID, "--removal", removal, "--removal-ref", "r_1")
+    assert (code, out) == (0, f"taken ({line}): {RID} (was open)\n")
+
+
+def test_a_removal_not_recorded_prints_the_servers_message_and_exits_1(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server([_removal()]))
+    message = "Loom has not removed or excluded this item; do that first, then resolve."
+    refused = {"code": "VALIDATION_FAILED", "message": message, "reason": "removal_not_recorded"}
+    server.refusals[UPDATE] = (422, refused)
+    code, out, err = _run(capsys, "resolve", RID, "--removal", "excluded")
+    assert (code, out) == (1, "")
+    assert err.splitlines() == [
+        f"loom reports: [VALIDATION_FAILED] {message}",
+        "  reason: removal_not_recorded",
+    ]
+
+
+def test_dismiss_declines_a_removal_request_with_the_reason(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server([_removal(), _report("r-inc")]))
+    code, out, _ = _run(capsys, "dismiss", RID, "--reason", "kept for the audit")
+    assert (code, out) == (0, f"dismissed: {RID} (was open)\n")
+    declined = {"kind": "declined", "reason": "kept for the audit"}
+    update = {**SCOPE, "report_id": RID, "action": "dismiss", "expected_version": 3}
+    assert server.calls[-1] == (
+        UPDATE,
+        {**update, "reason": "kept for the audit", "resolution_action": declined},
+    )
+    # A report of another kind is dismissed with its reason alone.
+    code, _, _ = _run(capsys, "dismiss", "r-inc", "--reason", "dup")
+    assert code == 0
+    assert "resolution_action" not in server.calls[-1][1]
+
+
+def test_list_lists_removal_requests_and_file_files_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = _wired(monkeypatch, tmp_path, _Server([_removal()]))
+    code, _, _ = _run(capsys, "list", "--kind", "remove")
+    assert code == 0 and server.calls[-1] == (LIST, {**SCOPE, "kinds": ["remove"]})
+    assert "invalid choice: 'remove'" in _usage(
+        capsys, "file", "--kind", "remove", "--problem", "Take it out."
+    )
+    assert len(server.calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("more", "lines"),
+    [
+        (
+            {"state": "taken", "resolution_action": {"kind": "rule_added", "ref": "r_12"}},
+            ["  asks to remove  the meeting", "  action          Being removed (rule r_12)"],
+        ),
+        (
+            {"state": "resolved", "resolution_action": {"kind": "rule_added", "ref": "r_12"}},
+            ["  asks to remove  the meeting", "  action          Done: rule added r_12"],
+        ),
+        (
+            {"state": "taken", "resolution_action": {"kind": "deleted_for_good"}},
+            ["  asks to remove  the meeting", "  action          Being removed (deleted for good)"],
+        ),
+        (
+            {"state": "resolved", "resolution_action": {"kind": "deleted_for_good"}},
+            ["  asks to remove  the meeting", "  action          Done: deleted for good"],
+        ),
+        (
+            {
+                "state": "resolved",
+                "target_key": "slack://T1/C1/1700000000.000100",
+                "resolution_action": {"kind": "excluded"},
+            },
+            [
+                "  asks to remove  the thread",
+                "  action          Done: out of search and agents (excluded, restorable)",
+            ],
+        ),
+        (
+            {
+                "state": "taken",
+                "remove_what": "my_words",
+                "resolution_action": {"kind": "speaker_erasure", "ref": "3f1c"},
+            },
+            ["  asks to remove  my words", "  action          Being removed by erasure 3f1c"],
+        ),
+        (
+            {
+                "state": "dismissed",
+                "resolution_action": {"kind": "declined", "reason": "kept for the audit"},
+            },
+            ["  asks to remove  the meeting", "  action          Declined: kept for the audit"],
+        ),
+        # Taken with no action: a removal that was cancelled says nothing was done.
+        ({"state": "taken"}, ["  asks to remove  the meeting"]),
+    ],
+)
+def test_show_prints_what_a_removal_request_asks_and_what_was_done(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    more: dict[str, Any],
+    lines: list[str],
+) -> None:
+    _wired(monkeypatch, tmp_path, _Server([_removal(**more)]))
+    code, out, _ = _run(capsys, "show", RID)
+    shown = out.split("\n")
+    at = shown.index("  last change     2027-01-15T09:00:00 (3h ago)") + 1
+    # No note: no problem block and no line saying words were withheld.
+    assert code == 0 and shown[at:] == [*lines, ""]
+
+
+def test_show_gives_an_admin_the_requesters_email_and_the_cited_document(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    asked = _removal(
+        target_kind="memory",
+        target_key="decisions/pricing",
+        target_agent="support",
+        remove_what="item",
+        problem="Please.",
+        requester_email="ana@acme.com",
+        cited_document="slack://T1/C1/1700000000.000100",
+    )
+    _wired(monkeypatch, tmp_path, _Server([asked]))
+    code, out, _ = _run(capsys, "show", RID)
+    shown = out.split("\n")
+    at = shown.index("  last change     2027-01-15T09:00:00 (3h ago)") + 1
+    assert code == 0 and shown[at:] == [
+        "  asks to remove  the thread",
+        "  requester email ana@acme.com",
+        "  cited document  slack://T1/C1/1700000000.000100",
+        "  note",
+        "    Please.",
+        "",
+    ]

@@ -1,0 +1,225 @@
+{
+  "op": "tracker.contract",
+  "request": {
+    "org": "acme"
+  },
+  "answer": {
+    "database": "<database>",
+    "tables": [
+      {
+        "table": "github_issues",
+        "required": true,
+        "note": "one row per issue",
+        "columns": [
+          {
+            "name": "id",
+            "family": "UUID",
+            "type": "UUID",
+            "must_map": true,
+            "note": "derived from upstream_id when the view has it, else source_id; the template's expression is exact, keep it"
+          },
+          {
+            "name": "source_id",
+            "family": "String",
+            "type": "String",
+            "must_map": true,
+            "note": "'Org/repo#number' — the repository must be one the tracker lists"
+          },
+          {
+            "name": "number",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": true,
+            "note": "the issue or PR number"
+          },
+          {
+            "name": "url",
+            "family": "String",
+            "type": "String",
+            "must_map": true,
+            "note": "a link a person can open"
+          },
+          {
+            "name": "title",
+            "family": "String",
+            "type": "String",
+            "must_map": true,
+            "note": "the item's title — every search reads it"
+          },
+          {
+            "name": "body",
+            "family": "String",
+            "type": "String",
+            "must_map": true,
+            "note": "the item's text — the duplicate check reads it"
+          },
+          {
+            "name": "author",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "who opened it"
+          },
+          {
+            "name": "primary_component",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "your team's component taxonomy; '' when none"
+          },
+          {
+            "name": "severity_level",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "your severity scale; '' when none"
+          },
+          {
+            "name": "is_private",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": false,
+            "note": "1 for a private-repository row"
+          },
+          {
+            "name": "created_at",
+            "family": "DateTime",
+            "type": "DateTime64(3)",
+            "must_map": true,
+            "note": "when it was opened"
+          },
+          {
+            "name": "updated_at",
+            "family": "DateTime",
+            "type": "DateTime64(3)",
+            "must_map": false,
+            "note": "when it last changed"
+          },
+          {
+            "name": "closed_at",
+            "family": "DateTime",
+            "type": "DateTime64(3)",
+            "must_map": false,
+            "note": "when it closed; epoch 0 while open"
+          },
+          {
+            "name": "labels",
+            "family": "Array(String)",
+            "type": "Array(String)",
+            "must_map": false,
+            "note": "the item's labels"
+          },
+          {
+            "name": "assignees",
+            "family": "Array(String)",
+            "type": "Array(String)",
+            "must_map": false,
+            "note": "who it is assigned to"
+          },
+          {
+            "name": "state_reason",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "completed / not_planned / duplicate / ''"
+          },
+          {
+            "name": "affected_versions",
+            "family": "Array(String)",
+            "type": "Array(String)",
+            "must_map": false,
+            "note": "versions the issue affects"
+          },
+          {
+            "name": "fix_versions",
+            "family": "Array(String)",
+            "type": "Array(String)",
+            "must_map": false,
+            "note": "versions that carry the fix"
+          },
+          {
+            "name": "is_flaky_test",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": false,
+            "note": "0/1; 0 when unknown"
+          },
+          {
+            "name": "is_crash_ci",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": false,
+            "note": "0/1; 0 when unknown"
+          },
+          {
+            "name": "is_performance",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": false,
+            "note": "0/1; 0 when unknown"
+          },
+          {
+            "name": "error_code",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": false,
+            "note": "the server error code the report names; 0 when none"
+          },
+          {
+            "name": "has_test",
+            "family": "UInt",
+            "type": "UInt64",
+            "must_map": false,
+            "note": "a linked test exists; NULL when unknown"
+          },
+          {
+            "name": "triage_bisect_outcome",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "a triage-bot column; keep the default without one"
+          },
+          {
+            "name": "triage_reproduces_on",
+            "family": "Array(String)",
+            "type": "Array(String)",
+            "must_map": false,
+            "note": "a triage-bot column; keep the default without one"
+          },
+          {
+            "name": "triage_clean_on",
+            "family": "Array(String)",
+            "type": "Array(String)",
+            "must_map": false,
+            "note": "a triage-bot column; keep the default without one"
+          },
+          {
+            "name": "triage_introduced_commit",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "a triage-bot column; keep the default without one"
+          },
+          {
+            "name": "triage_component",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "a triage-bot column; keep the default without one"
+          },
+          {
+            "name": "triage_confidence",
+            "family": "String",
+            "type": "String",
+            "must_map": false,
+            "note": "a triage-bot column; keep the default without one"
+          }
+        ]
+      }
+    ],
+    "templates": {
+      "github_issues": "-- ids: loom derives them locally; loom_item_id makes the same ones\nCREATE FUNCTION IF NOT EXISTS loom_item_id AS (family, key) -> toUUID(UUIDNumToString(toFixedString(concat(substring(SHA1(concat(unhex('09891ca37e0051e5a5cc5cdee0d90e71'), concat(family, ':', key))), 1, 6), char(bitOr(bitAnd(reinterpretAsUInt8(substring(SHA1(concat(unhex('09891ca37e0051e5a5cc5cdee0d90e71'), concat(family, ':', key))), 7, 1)), 15), 80)), substring(SHA1(concat(unhex('09891ca37e0051e5a5cc5cdee0d90e71'), concat(family, ':', key))), 8, 1), char(bitOr(bitAnd(reinterpretAsUInt8(substring(SHA1(concat(unhex('09891ca37e0051e5a5cc5cdee0d90e71'), concat(family, ':', key))), 9, 1)), 63), 128)), substring(SHA1(concat(unhex('09891ca37e0051e5a5cc5cdee0d90e71'), concat(family, ':', key))), 10, 7)), 16)));\n\n-- <your_table>: the table the record lives in, never <database>.github_issues\nCREATE OR REPLACE VIEW <database>.github_issues\nDEFINER = CURRENT_USER SQL SECURITY DEFINER AS\nSELECT\n    loom_item_id('issue', source_id) AS id,  -- derived from source_id — keep as is\n    '' AS source_id,  -- MUST map: a default makes the row wrong\n    toUInt64(0) AS number,  -- MUST map: a default makes the row wrong\n    '' AS url,  -- MUST map: a default makes the row wrong\n    '' AS title,  -- MUST map: a default makes the row wrong\n    '' AS body,  -- MUST map: a default makes the row wrong\n    '' AS author,  -- map it, or keep the default\n    '' AS primary_component,  -- map it, or keep the default\n    '' AS severity_level,  -- map it, or keep the default\n    toUInt64(0) AS is_private,  -- map it, or keep the default\n    toDateTime64(0, 3) AS created_at,  -- MUST map: a default makes the row wrong\n    toDateTime64(0, 3) AS updated_at,  -- map it, or keep the default\n    toDateTime64(0, 3) AS closed_at,  -- map it, or keep the default\n    CAST([] AS Array(String)) AS labels,  -- map it, or keep the default\n    CAST([] AS Array(String)) AS assignees,  -- map it, or keep the default\n    '' AS state_reason,  -- map it, or keep the default\n    CAST([] AS Array(String)) AS affected_versions,  -- map it, or keep the default\n    CAST([] AS Array(String)) AS fix_versions,  -- map it, or keep the default\n    toUInt64(0) AS is_flaky_test,  -- map it, or keep the default\n    toUInt64(0) AS is_crash_ci,  -- map it, or keep the default\n    toUInt64(0) AS is_performance,  -- map it, or keep the default\n    toUInt64(0) AS error_code,  -- map it, or keep the default\n    toUInt64(0) AS has_test,  -- map it, or keep the default\n    '' AS triage_bisect_outcome,  -- map it, or keep the default\n    CAST([] AS Array(String)) AS triage_reproduces_on,  -- map it, or keep the default\n    CAST([] AS Array(String)) AS triage_clean_on,  -- map it, or keep the default\n    '' AS triage_introduced_commit,  -- map it, or keep the default\n    '' AS triage_component,  -- map it, or keep the default\n    '' AS triage_confidence  -- map it, or keep the default\nFROM <your_table>;"
+    }
+  },
+  "volatile": []
+}

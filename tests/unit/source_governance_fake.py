@@ -1,5 +1,5 @@
 """In-memory stores for the per-source governance legs (`source_governance.run_once`):
-sources, controls, change and exclusion rule rows by version, governance rows, sync
+sources, controls, change, exclusion rule and profile rows by version, governance rows, sync
 states, the documents of each source with their heads and turn-map headers, legal holds,
 leases and the removal funnel.
 Every statement a fake answers is logged in `GovWorld.sent`, with the source or
@@ -9,10 +9,11 @@ each take of the sources lease, so a test can count what a write sends while it 
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -31,8 +32,10 @@ from server.knowledge.app.document_removals import RemoveResult
 from server.knowledge.app.document_state import HeadFacts
 from server.knowledge.domain import source_controls as domain
 from server.knowledge.domain.legal_holds import HeldSet, HoldsUnreadable
+from server.knowledge.domain.removals import Removal
 from server.knowledge.domain.source_controls import Change, Controls, Item, StateDelta
-from server.knowledge.domain.source_rules import Rule, TurnHeader, parse_rule
+from server.knowledge.domain.source_profile import is_profile_kind
+from server.knowledge.domain.source_rules import Rule, TurnHeader, parse_rule, rule_number
 from server.knowledge.domain.sources import KnowledgeSource, source_tag
 from server.knowledge.store import source_controls as store_controls
 from server.knowledge.store import source_governance as gov_store
@@ -65,6 +68,7 @@ class Doc:
     metadata: dict[str, Any] = field(default_factory=dict)
     revision: int = 1
     content_cut: bool = False  # the page statement read only the head of its content
+    chars: int | None = None  # the content's length, read only for a length rule
 
     def seen_at(self) -> datetime | None:
         return self.page_time or self.item_time
@@ -91,6 +95,8 @@ class GovWorld:
     busy: set[str] = field(default_factory=set)  # turn leases another holder keeps
     failing: set[str] = field(default_factory=set)  # sources whose page read raises
     candidates: dict[str, int] = field(default_factory=dict)  # change id -> open candidates
+    # `store_deleted` removal records, as a store check and the follow sweeps write them
+    store: list[Removal] = field(default_factory=list)
     sent: list[tuple[str, str]] = field(default_factory=list)  # (statement, what it read)
     leased: list[list[str]] = field(default_factory=list)  # statements, per lease take
     lease_held: bool = False
@@ -160,16 +166,26 @@ class GovWorld:
         rule_id: str = "",
         note: str = "",
         created_ago: timedelta = timedelta(hours=1),
+        reason: str = "",
     ) -> str:
-        """An active rule row of the live source id, as `set_rules` writes it."""
+        """An active rule row of the live source id, as `set_rules` writes it; `reason`: a
+        `document` rule's, '' as a row written before reasons were recorded holds it."""
         rule_kind, stored, keys = parse_rule(src.kind, kind, value, note)
-        numbers = [int(r["rule_id"][2:]) for r in self.rules if r["source_name"] == src.name]
+        numbers = [rule_number(r["rule_id"]) for r in self.rules if r["source_name"] == src.name]
         rule_id = rule_id or f"r_{max(numbers, default=0) + 1}"
-        rule = Rule(rule_id, rule_kind, stored, keys, note, "", self.now - created_ago)
+        rule = Rule(rule_id, rule_kind, stored, keys, note, "", self.now - created_ago, reason)
         self.rules.append(
             store_rules.rule_row(src, rule, actor="human:ana@acme.com", version=self.version())
         )
         return rule_id
+
+    def profile_row(self, src: KnowledgeSource, kind: str, rule_id: str) -> None:
+        """An active profile row of the live source id in the rules table: a JSON value,
+        no match keys."""
+        rule = Rule(rule_id, kind, {"pattern": "ACME-[0-9]+"}, (), "", "", self.now)
+        self.rules.append(
+            store_rules.rule_row(src, rule, actor="human:ana@acme.com", version=self.version())
+        )
 
     def remove_rule(self, rule_id: str) -> None:
         """The rule's row written again removed, as `set_rules` removes it."""
@@ -181,12 +197,15 @@ class GovWorld:
         rows = [*self.controls, *self.changes, *self.rules]
         return max((int(r["version"]) for r in rows), default=0) + 1
 
-    def active_rules(self, org: str, ns: str, name: str) -> list[dict[str, Any]]:
+    def active_rules(
+        self, org: str, ns: str, name: str, *, with_profile: bool = False
+    ) -> list[dict[str, Any]]:
         return sorted(
             (
                 r
                 for (o, n, _), r in self.newest(self.rules, "rule_id").items()
                 if (o, n) == (org, ns) and r["source_name"] == name and r["state"] == "active"
+                if with_profile or not is_profile_kind(r["kind"])
             ),
             key=lambda r: r["rule_id"],
         )
@@ -221,6 +240,33 @@ class GovWorld:
     def docs_of(self, src: KnowledgeSource, count: int, days_old: float, prefix: str = "") -> None:
         for i in range(count):
             self.doc(src, f"zoom://{prefix or src.name}/{i:05}", days_old)
+
+    def store_candidate(
+        self, src: KnowledgeSource, uri: str, change_id: str, *, doc_id: str | None = None
+    ) -> Removal:
+        """A `store_deleted` candidate of `change_id` at `uri`, naming the document its head
+        holds now (`d-<uri>`) unless `doc_id` says another."""
+        record = Removal(
+            removal_id=f"r-{change_id}-{uri}",
+            kind="privacy",
+            cause="store_deleted",
+            state="candidate",
+            source_name=src.name,
+            item_type="meeting_transcript",
+            item_time=None,
+            hold_ids=(),
+            pass_id="",
+            source_uri=uri,
+            address_sha256=hashlib.sha256(uri.encode()).hexdigest(),
+            change_id=change_id,
+            doc_id=f"d-{uri}" if doc_id is None else doc_id,
+        )
+        self.store.append(record)
+        return record
+
+    def store_states(self, change_id: str) -> dict[str, str]:
+        """{address: state} of the `store_deleted` records of `change_id`."""
+        return {r.source_uri: r.state for r in self.store if r.change_id == change_id}
 
     def row(self, src: KnowledgeSource, **detail: Any) -> None:
         """The source's governance row, as an earlier pass left it."""
@@ -293,6 +339,7 @@ class GovWorld:
                     len(domain.unsettled_of(detail)),
                     detail.get("more") is True,
                     len(detail.get("blocked") or []),
+                    len(domain.purge_owed(detail)),
                 )
             return out
 
@@ -447,12 +494,54 @@ class GovWorld:
             w.removals.append(
                 {"uris": list(uris), **kw, "removed": result.removed, "deferred": result.deferred}
             )
+            if kw["cause"] == "store_deleted":  # the open record of the cause is written over
+                done = {**dict.fromkeys(result.removed, "removed")}
+                done |= dict.fromkeys(result.deferred, "deferred")
+                w.store = [
+                    replace(r, state=done[r.source_uri])
+                    if r.source_uri in done and r.state == "candidate"
+                    else r
+                    for r in w.store
+                ]
             return result
 
         async def cancel_candidates(org: str, ns: str, change_id: str) -> int:
             w._log("cancel candidates", change_id)
             w.cancelled.append(change_id)
-            return w.candidates.pop(change_id, 0)
+            open_ = [r for r in w.store if r.change_id == change_id and r.state == "candidate"]
+            w.store = [
+                replace(r, state="cancelled")
+                if r.change_id == change_id and r.state == "candidate"
+                else r
+                for r in w.store
+            ]
+            return w.candidates.pop(change_id, 0) + len(open_)
+
+        async def removals_where(org: str, ns: str, *, limit: int, **kw: Any) -> list[Removal]:
+            w._log("removals where", f"{kw.get('change_id', '')}|{kw.get('source_name', '')}")
+            after = kw.get("after", ("", ""))
+            found = sorted(
+                (
+                    r
+                    for r in w.store
+                    if r.state == kw["state"]
+                    and all(
+                        not kw.get(k) or getattr(r, k) == kw[k]
+                        for k in ("kind", "cause", "change_id", "source_name")
+                    )
+                    and (r.address_sha256, r.removal_id) > after
+                ),
+                key=lambda r: (r.address_sha256, r.removal_id),
+            )
+            return found[:limit]
+
+        async def set_state(
+            org: str, ns: str, removals: Any, state: str, **_: Any
+        ) -> list[Removal]:
+            w._log("set state", state)
+            ids = {r.removal_id for r in removals}
+            w.store = [replace(r, state=state) if r.removal_id in ids else r for r in w.store]
+            return [r for r in w.store if r.removal_id in ids]
 
         @asynccontextmanager
         async def cluster_lease(name: str, **_: Any) -> AsyncIterator[None]:
@@ -484,11 +573,17 @@ class GovWorld:
         def record(**kw: Any) -> None:
             w.recorded.append(kw)
 
-        async def read_active(org: str, ns: str, names: Any, **_: Any) -> list[dict[str, Any]]:
+        async def read_active(
+            org: str, ns: str, names: Any, *, with_profile: bool = False, **_: Any
+        ) -> list[dict[str, Any]]:
             w._log("read rules", ns)
             if w.rules_fail:
                 raise RuntimeError("the rules table did not answer")
-            return [dict(r) for n in sorted(set(names)) for r in w.active_rules(org, ns, n)]
+            return [
+                dict(r)
+                for n in sorted(set(names))
+                for r in w.active_rules(org, ns, n, with_profile=with_profile)
+            ]
 
         async def rules_version(org: str, ns: str, name: str, **_: Any) -> int:
             w._log("rules version", name)
@@ -498,6 +593,7 @@ class GovWorld:
                 int(r["version"])
                 for r in w.rules
                 if (r["org"], r["namespace"], r["source_name"]) == (org, ns, name)
+                and not is_profile_kind(r["kind"])
             ]
             return max(own, default=0)
 
@@ -506,13 +602,13 @@ class GovWorld:
             return {
                 (o, n, r["source_name"], str(r["source_id"]))
                 for (o, n, _), r in w.newest(w.rules, "rule_id").items()
-                if r["state"] == "active"
+                if r["state"] == "active" and not is_profile_kind(r["kind"])
             }
 
         async def next_rule_no(org: str, ns: str, name: str, **_: Any) -> int:
             w._log("next rule number", name)
             own = [
-                int(r["rule_id"][2:])
+                rule_number(r["rule_id"])
                 for r in w.rules
                 if (r["org"], r["namespace"], r["source_name"]) == (org, ns, name)
             ]
@@ -556,16 +652,19 @@ class GovWorld:
                 ),
                 key=lambda d: d.uri,
             )
-            return [stored(d) for d in found[: kw["page"]]]
+            return [stored(d, kw.get("with_chars", False)) for d in found[: kw["page"]]]
 
-        def stored(d: Doc) -> gov_store.StoredItem:
+        def stored(d: Doc, with_chars: bool = False) -> gov_store.StoredItem:
             md = {"source_item_type": d.item_type, **d.metadata}
-            return gov_store.StoredItem(d.uri, d.title, d.revision, md, "", d.content_cut)
+            chars = d.chars if with_chars else None
+            return gov_store.StoredItem(d.uri, d.title, d.revision, md, "", d.content_cut, chars)
 
-        async def stored_copies(org: str, ns: str, tag: str, uris: Any, **_: Any) -> dict[str, Any]:
+        async def stored_copies(
+            org: str, ns: str, tag: str, uris: Any, **kw: Any
+        ) -> dict[str, Any]:
             w._log("stored copies", tag)
             return {
-                u: stored(d)
+                u: stored(d, kw.get("with_chars", False))
                 for u in uris
                 if (d := w.docs.get(u)) is not None
                 and d.namespace == ns
@@ -625,6 +724,8 @@ class GovWorld:
             (document_state, "head_facts", head_facts),
             (document_removals, "privacy_remove", privacy_remove),
             (document_removals, "cancel_candidates", cancel_candidates),
+            (document_removals, "removals_where", removals_where),
+            (document_removals, "set_state", set_state),
             (leases, "cluster_lease", cluster_lease),
             (source_ops, "sources_lease", sources_lease),
             (source_ops, "_read_state", read_sync),

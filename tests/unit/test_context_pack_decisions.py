@@ -48,14 +48,14 @@ _DECISION = NS(
 _INDEXED = code_change.compared(["changed"])
 
 
-def _search_stub(hits: list[Any]) -> Any:
+def _search_stub(hits: list[Any], *, abstain: bool = False, confidence: float = 0.9) -> Any:
     async def _h(*a: Any, **k: Any) -> Any:
         return MemorySearchOutput.model_construct(
             results=hits,
-            abstain=False,
-            abstain_reason="",
-            retrieval_confidence=0.9,
-            retrieval_risk="low",
+            abstain=abstain,
+            abstain_reason="low_confidence" if abstain else "",
+            retrieval_confidence=confidence,
+            retrieval_risk="abstain" if abstain else "low",
             route_agreement=1.0,
         )
 
@@ -145,6 +145,32 @@ def test_record_fetch_failure_falls_back_to_the_excerpt(monkeypatch: pytest.Monk
     )
     assert out.sections["decisions"] == "- [ns/d1 by=unknown] we chose clickhouse"
     assert "memories" not in out.sections  # the only hit was a decision
+
+
+@pytest.mark.parametrize(("abstain", "confidence"), [(True, 0.1), (False, 0.9)])
+def test_a_decisions_section_carries_its_search_verdict(
+    monkeypatch: pytest.MonkeyPatch, abstain: bool, confidence: float
+) -> None:
+    """When every hit is a decision the pack has no memories section, whose meta
+    otherwise carries the search's verdict: the decisions meta carries it too, so a
+    client that drops an abstaining answer drops these lines."""
+    _dead_other_sections(monkeypatch)
+    monkeypatch.setattr(
+        "server.memory.app.search.handle_memory_search",
+        _search_stub([_DECISION], abstain=abstain, confidence=confidence),
+    )
+
+    async def _records(ch: Any, org: str, ns: str, keys: list[str]) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr("server.memory.app.decision._decision_records", _records)
+    out = asyncio.run(
+        handle_context_pack(ContextPackInput(org="o", namespace="ns", agent="a", query="q"))
+    )
+    assert "memories" not in out.section_meta
+    meta = out.section_meta["decisions"]
+    verdict = (meta["abstain"], meta["retrieval_confidence"], meta["retrieval_risk"])
+    assert verdict == (abstain, confidence, "abstain" if abstain else "low")
 
 
 def test_a_decision_line_names_its_writer_also_when_the_reader_wrote_it(
@@ -584,7 +610,9 @@ _MINED = NS(
 _RECORDED_AT = "2026-11-05T09:00:00"
 
 
-def _mined_world(monkeypatch: pytest.MonkeyPatch, quote: Any, files: int) -> None:
+def _mined_world(
+    monkeypatch: pytest.MonkeyPatch, quote: Any, files: int, check_flags: tuple[Any, ...] = ()
+) -> None:
     """d1, mined from a meeting whose outcome quote is `quote`, with the meeting's facts."""
     from datetime import UTC, datetime
 
@@ -619,7 +647,7 @@ def _mined_world(monkeypatch: pytest.MonkeyPatch, quote: Any, files: int) -> Non
         item_time=None,
         quotes=(quote,),
         outcome_quote_sha256="",
-        check_flags=(),
+        check_flags=check_flags,
         state="live",
         cause="",
         kept_by="",
@@ -866,3 +894,122 @@ def test_a_cut_from_the_end_keeps_the_source_gone_bracket(
     ).sections["decisions"]
     assert cut.endswith("[truncated]") and len(cut) < len(whole)
     assert " source_gone=true] (unconfirmed meeting)" in cut
+
+
+# ------------------------------------------------------------------ check lines
+
+_CHECK_NUMBER = "Check the number 18% at 12:34 into the recording"
+_CHECK_NAME = "Check the name Russia at 12:34 into the recording, it may be Rusk"
+
+
+def _flagged_world(monkeypatch: pytest.MonkeyPatch, *, flagged: bool = True) -> None:
+    """d0, a recorded decision, then d1, mined from a meeting, whose outcome has a number,
+    a name and a near-term flag unless `flagged` is False."""
+    from server.memory.domain.lineage import CheckFlag
+
+    def flag(category: str, text: str, start: int, suggestion: str = "") -> CheckFlag:
+        return CheckFlag(
+            category=category,
+            text=text,
+            field="outcome",
+            quote_index=None,
+            char_start=start,
+            char_end=start + len(text),
+            offset_ms=754_000,
+            said_at=None,
+            suggestion=suggestion,
+        )
+
+    flags = (
+        flag("number", "18%", 30),
+        flag("name", "Russia", 20),
+        flag("term_near", "Russia", 20, "Rusk"),
+    )
+    _mined_world(monkeypatch, _quote(), files=1, check_flags=flags if flagged else ())
+    first = NS(**{**vars(_DECISION), "memory_key": "d0", "rank_score": 0.95})
+    monkeypatch.setattr(
+        "server.memory.app.search.handle_memory_search", _search_stub([first, _MINED])
+    )
+
+
+def _decisions(**budget: Any) -> Any:
+    return asyncio.run(
+        handle_context_pack(
+            ContextPackInput(org="o", namespace="ns", agent="a", query="store", **budget)
+        )
+    )
+
+
+def _assert_no_line_without_its_checks(text: str) -> None:
+    """Every printed line of d1 is followed, past its continuation lines, by its two
+    check lines; d0's line prints whole."""
+    lines = text.splitlines()
+    assert any(line.startswith("- [ns/d0 by=unknown]") for line in lines)
+    assert "we chose clickhouse" in text
+    for i, line in enumerate(lines):
+        if line.startswith("- [ns/d1"):
+            rest = [ln for ln in lines[i + 1 :] if not ln.startswith("  ")]
+            assert rest[:2] == [_CHECK_NUMBER, _CHECK_NAME], text
+
+
+def test_a_flagged_decision_prints_its_check_lines_under_its_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _flagged_world(monkeypatch)
+    dec = _decisions().sections["decisions"]
+    lines = dec.splitlines()
+    at = next(i for i, line in enumerate(lines) if line.startswith("- [ns/d1"))
+    assert lines[at + 1 : at + 3] == [_CHECK_NUMBER, _CHECK_NAME]
+    _assert_no_line_without_its_checks(dec)
+
+
+@pytest.mark.parametrize(
+    ("where", "offset"),
+    [
+        ("holding the line but not its check lines", lambda dec: dec.index(_CHECK_NUMBER) - 2),
+        ("ending inside the second check line", lambda dec: dec.index(_CHECK_NAME) + 30),
+    ],
+)
+def test_a_section_cut_drops_a_flagged_line_with_its_check_lines(
+    monkeypatch: pytest.MonkeyPatch, where: str, offset: Any
+) -> None:
+    _flagged_world(monkeypatch)
+    whole = _decisions(section_token_budgets={"decisions": 3000}).sections["decisions"]
+    tokens = (offset(whole) + 16) // 4  # the cut keeps the budget less its marker
+    out = _decisions(section_token_budgets={"decisions": tokens})
+    cut = out.sections["decisions"]
+    assert cut.endswith("[truncated]"), where
+    assert "ns/d1" not in cut and _CHECK_NUMBER not in cut and _CHECK_NAME not in cut, where
+    _assert_no_line_without_its_checks(cut)
+    assert out.section_meta["decisions"]["truncated"]
+
+
+def test_an_unflagged_decisions_line_is_cut_as_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    _flagged_world(monkeypatch, flagged=False)
+    whole = _decisions(section_token_budgets={"decisions": 3000}).sections["decisions"]
+    assert "Check the " not in whole
+    inside = whole.index("pick a store") + 4
+    tokens = (inside + 16) // 4
+    cut = _decisions(section_token_budgets={"decisions": tokens}).sections["decisions"]
+    assert cut.endswith("[truncated]")
+    assert "- [ns/d1" in cut
+
+
+def test_a_pack_cut_in_a_decisions_check_lines_drops_it_from_the_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.domain.context_layout import served_item_counts
+
+    _flagged_world(monkeypatch)
+    big = {"section_token_budgets": {"decisions": 3000}}
+    whole = _decisions(**big, token_budget=4000).rendered
+    assert served_item_counts(whole, ["decisions"])["decisions"] == 2
+    cut_at = whole.index(_CHECK_NAME) + 20
+    # The pack's budget ends inside d1's second check line; the section's holds it all.
+    tokens = (cut_at + 16) // 4
+    assert tokens >= 200
+    out = _decisions(**big, token_budget=tokens)
+    assert out.truncated and out.rendered.endswith("[truncated]")
+    assert "ns/d1" not in out.rendered and "Check the " not in out.rendered
+    _assert_no_line_without_its_checks(out.rendered)
+    assert served_item_counts(out.rendered, ["decisions"])["decisions"] == 1

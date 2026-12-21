@@ -20,9 +20,11 @@ if TYPE_CHECKING:
 class NamespaceRows(list[dict[str, Any]]):
     """One page of `NamespaceClient.list`: the registry rows in namespace-name order
     (it IS a ``list`` of rows), plus ``next_cursor``, which reads the next page and
-    is None when this page is the last."""
+    is None when this page is the last, and ``degraded``, what the listing left out
+    or could not read; empty when nothing was noted."""
 
     next_cursor: str | None = None
+    degraded: tuple[str, ...] = ()
 
 
 class NamespaceClient:
@@ -61,16 +63,20 @@ class NamespaceClient:
 
         A setting left None keeps the stored value, and a new namespace
         takes the server's default (private, active, no endpoints,
-        `auto_reinforce`, the server-wide conflict threshold). `tags` are
-        the exception: the list is replaced whole, so pass every tag the
-        row should keep. `active=True` reactivates a soft-deleted namespace.
+        `auto_reinforce`, the server-wide conflict threshold). A `tags`
+        list replaces the stored one whole, so pass every tag the row
+        should keep. `active=True` reactivates a soft-deleted namespace.
         To return `conflict_threshold`, `capture_generation_io` or
         `coverage_sweep` to the server's default, send an explicit null:
         `agent.call("namespace.register", owner_email=...,
         conflict_threshold=None)`. The settings this
         method does not take (consolidation_enabled, daily_cost_cap_usd,
         requires_approval, join_policy, conversation logging) go through
-        `agent.call("namespace.register", ...)` the same way.
+        `agent.call("namespace.register", ...)` the same way, and so does
+        the attribution opt-out change (`attribution_opt_out_add`,
+        `attribution_opt_out_remove`, `dry_run`, `preview_sha256`): a
+        preview, then a confirm, as the op's field descriptions say and
+        `loom namespace set` drives.
 
         `retrieval_defaults` — what an unpinned memory.search on this
         namespace runs ({search_mode, top_k, auto_touch, include_tags,
@@ -99,10 +105,10 @@ class NamespaceClient:
             "org": self._agent.org,
             "namespace": namespace or self._agent.namespace,
             "owner_email": owner_email,
-            "tags": tags or [],
             "tag_registry": tag_registry or [],
         }
         optional = {
+            "tags": tags,
             "description": description,
             "active": active,
             "conflict_threshold": conflict_threshold,
@@ -174,7 +180,9 @@ class NamespaceClient:
         """One page of the org's registry rows, `limit` at most. While the answer's
         `next_cursor` is set, call again with the same filters and
         `cursor=rows.next_cursor`. Raises `LoomError` when the server names `cursor`
-        in `ignored_args`: it answered the first page."""
+        in `ignored_args`: it answered the first page. A page whose `degraded` names
+        `identity: restricted_unread` holds no row because the restricted set could
+        not be read: it is not an empty org and not the end of a walk."""
         payload: dict[str, Any] = {
             "org": self._agent.org,
             "active_only": active_only,
@@ -188,6 +196,7 @@ class NamespaceClient:
             raise LoomError("namespace.list: this server does not page; it answered the first page")
         rows = NamespaceRows(result["rows"])
         rows.next_cursor = result.get("next_cursor")
+        rows.degraded = tuple(str(x) for x in (result.get("degraded") or ()))
         return rows
 
     async def delete(self, *, namespace: str | None = None) -> dict[str, Any]:

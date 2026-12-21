@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from server.core import pg, pg_cursors
+from server.core import mode_steps, pg, pg_cursors
 from server.core.ch import sequential_reads_active
 from server.knowledge.app import source_states_boot
 from server.knowledge.domain.sources import SYNC_STATE_CONSUMER, SYNC_STATE_COPY
@@ -61,7 +61,7 @@ class CH:
         )
         if "length(detail) AS size" in sql:
             after = (p["org"], p["ns"], p["key"])
-            found = [r for r in rows if self._key(r) > after][: copies.PAGE_ROWS]
+            found = [r for r in rows if self._key(r) > after][: mode_steps.PAGE_ROWS]
             return [{**r, "size": len(r["detail"])} for r in found]
         if "FROM loom.code_index_state" in sql:
             low, high = (p["o1"], p["n1"], p["k1"]), (p["o2"], p["n2"], p["k2"])
@@ -210,13 +210,16 @@ async def test_a_head_postgres_holds_is_kept_with_its_members(boot: tuple[CH, Po
 
 
 def test_a_page_ends_at_its_bytes_and_a_larger_row_is_a_page_alone() -> None:
-    def key(size: int) -> copies.StateKey:
-        return copies.StateKey(ORG, "docs", "knowledge_source:x", size)
+    def page(*sizes: int, limit: int = mode_steps.PAGE_BYTES) -> list[int]:
+        return mode_steps.page_of(((i, size) for i, size in enumerate(sizes)), limit)
 
-    half = copies.PAGE_BYTES // 2
-    assert len(copies.page_of([key(half), key(half), key(1)])) == 2
-    assert len(copies.page_of([key(copies.PAGE_BYTES * 2), key(1)])) == 1
-    assert len(copies.page_of([key(10)] * copies.PAGE_ROWS)) == copies.PAGE_ROWS
+    half = mode_steps.PAGE_BYTES // 2
+    assert page(half, half, 1) == [0, 1]
+    assert page(mode_steps.PAGE_BYTES * 2, 1) == [0]
+    assert len(page(*[10] * mode_steps.PAGE_ROWS)) == mode_steps.PAGE_ROWS
+    # The bound is the caller's: a smaller one cuts sooner.
+    assert page(3, 3, 3, limit=6) == [0, 1]
+    assert page(7, 1, limit=6) == [0]
 
 
 async def test_a_cut_copy_goes_on_after_its_record_and_ends_once(boot: tuple[CH, Postgres]) -> None:
@@ -265,7 +268,7 @@ def test_loom_migrate_runs_the_copy_once_its_files_applied(monkeypatch: pytest.M
     copied: list[bool] = []
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(migrate, "main", lambda *a, **k: 0)
-    monkeypatch.setattr(_ch, "run_source_states_copy", lambda: copied.append(True) or 0)
+    monkeypatch.setattr(_ch, "run_postgres_copies", lambda **_: copied.append(True) or 0)
 
     def args(**kw: Any) -> argparse.Namespace:
         base = {

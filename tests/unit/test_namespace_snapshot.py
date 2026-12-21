@@ -204,3 +204,103 @@ def test_snapshot_audits_each_high_row_it_carries(monkeypatch) -> None:
         ns_handlers.handle_namespace_snapshot(NamespaceSnapshotInput(org="o", namespace="n"))
     )
     assert len(out.memories) == 2 and audited == [["vault"]]
+
+
+def test_a_copys_source_is_kept_only_for_a_reader_of_it_and_a_blank_lineage_restores(
+    monkeypatch,
+) -> None:
+    """A row copied from `notes`, which the caller reads, keeps its lineage; one copied
+    from `vault`, which it does not, carries none, and the audit tail follows the same
+    rule. Fails when the snapshot names `vault` or keeps the id of a memory there, drops
+    a source the caller reads, checks a source twice, or when a row without lineage does
+    not restore as an uncopied row."""
+    import asyncio
+    import json
+    from datetime import UTC, datetime
+
+    import server.identity.app.namespace as registry
+    import server.identity.app.namespace_snapshot as ns_handlers
+    import server.memory.app.namespace_types as types
+    from server.auth import authz
+    from server.identity.api.models import NamespaceSnapshotInput
+    from server.memory.app import snapshot_rows
+
+    source_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "source"))
+
+    def row(key: str, source: str) -> dict:
+        return {
+            "memory_id": str(uuid.uuid5(uuid.NAMESPACE_URL, key)),
+            "agent": "a",
+            "user_id": "-",
+            "session_id": "-",
+            "run_id": "-",
+            "memory_key": key,
+            "memory_type": "semantic",
+            "value": '"v"',
+            "confidence": 1.0,
+            "source_trace": "",
+            "pinned": 0,
+            "sensitivity": "",
+            "cross_promoted_from_namespace": source,
+            "cross_promoted_from_memory_id": source_id if source else None,
+        }
+
+    def copied(source: str) -> dict:
+        subject = {"from_namespace": source, "from_memory_id": source_id, "to_namespace": "n"}
+        return {
+            "ts": datetime.now(UTC),
+            "event_type": "memory.cross_promote",
+            "actor": "a",
+            "subject_json": json.dumps(subject),
+        }
+
+    class _CH:
+        async def query_all(self, sql, params=None):
+            return [copied("notes"), copied("vault")] if "loom.audit_log" in sql else []
+
+        async def query_one(self, sql, params=None):
+            return None
+
+        async def insert(self, *a, **k):
+            return None
+
+    async def _rows(*_a, **_k):
+        return [row("shared", "notes"), row("sealed", "vault"), row("own", "")]
+
+    async def _no_types(org, namespace):
+        return []
+
+    asked: list[str] = []
+
+    async def row_in_scope(org, namespace, *_a, **_k):
+        asked.append(namespace)
+        return namespace == "notes"
+
+    monkeypatch.setattr(ns_handlers, "get_client", lambda: _CH())
+    monkeypatch.setattr(snapshot_rows, "read_namespace", _rows)
+    monkeypatch.setattr(types, "list_type_configs", _no_types)
+    monkeypatch.setattr(registry, "resolve_subject", lambda *a: "alice")
+    monkeypatch.setattr(authz, "row_in_scope", row_in_scope)
+    out = asyncio.run(
+        ns_handlers.handle_namespace_snapshot(NamespaceSnapshotInput(org="o", namespace="n"))
+    )
+    lineage = {
+        m.memory_key: (m.cross_promoted_from_namespace, m.cross_promoted_from_memory_id)
+        for m in out.memories
+    }
+    assert lineage == {"shared": ("notes", source_id), "sealed": ("", ""), "own": ("", "")}
+    tail = [json.loads(a.subject_json) for a in out.audit_tail]
+    assert [(t["from_namespace"], t["from_memory_id"]) for t in tail] == [
+        ("notes", source_id),
+        ("", ""),
+    ]
+    assert sorted(asked) == ["notes", "vault"]
+    # The withheld row restores as an uncopied one.
+    sealed = next(m for m in out.memories if m.memory_key == "sealed")
+    [restored] = snapshot_rows.checked_rows(
+        snapshot_rows.restore_rows(
+            [sealed], org="o", target_namespace="t", rebind_agent=None, version_base=1, actor="h"
+        )
+    )
+    assert restored["cross_promoted_from_namespace"] == ""
+    assert not restored["cross_promoted_from_memory_id"]

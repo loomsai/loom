@@ -9,14 +9,15 @@ import { heat, pct, trendGlyph, type Board as BoardModel, type BoardRow } from "
  * Board — the component × severity heat table. One `grid` with roving focus: the arrow
  * keys move between cells, Home/End along a row, PageUp/PageDown between rows' first
  * cells, ↵ or Space selects the focused cell (or clears it when it is selected). A cell
- * shows its open count and, smaller, the untested share; its heat is one hue at an alpha
- * over the surface so the tail of ones and twos stays legible against a 236.
+ * shows its open count and, smaller, the untested share when the tracker records linked
+ * tests; its heat is one hue at an alpha over the surface so the tail of ones and twos
+ * stays legible against a 236.
  * The row header carries the component, its open total, and — when the `test_gaps`
  * snapshot names it — the gap ratio and a trend arrow, with a tooltip that spells the
  * numbers out.
  *
- * The stated results (empty, `tracker_unavailable`, `restricted_required`, an
- * HTTP error) render in the same box as an `EmptyState`, never a blank.
+ * The stated results (empty, `tracker_unavailable`, `restricted_required`,
+ * `not_provided`, an HTTP error) render in the same box as an `EmptyState`, never a blank.
  */
 
 export type BoardStatus =
@@ -25,6 +26,7 @@ export type BoardStatus =
   | "empty"
   | "tracker_unavailable"
   | "restricted_required"
+  | "not_provided"
   | "error"
   | "unplanned";
 
@@ -64,10 +66,11 @@ const TREND_ICON: Record<string, IconName> = { worse: "arrow-up", better: "arrow
 function RowHeader({ row }: { row: BoardRow }) {
   const g = row.gap;
   const t = g ? trendGlyph(g.trend_delta) : null;
+  const counts = `${row.label}: ${row.open} open${row.untested === null ? "" : ` · ${row.untested} without a linked test`}.`;
   const tip =
     g && t
-      ? `${row.label}: ${row.open} open · ${row.untested} without a linked test. Snapshot ${g.snapshot_date}: gap ratio ${pct(g.gap_ratio)} (${g.bugs_without_test} of ${g.total_bugs} bugs without a test), trend ${g.trend_delta >= 0 ? "+" : ""}${g.trend_delta.toFixed(2)} (${t.word} than the previous snapshot), risk score ${Math.round(g.risk_score)}.`
-      : `${row.label}: ${row.open} open · ${row.untested} without a linked test. No risk snapshot names this component.`;
+      ? `${counts} Snapshot ${g.snapshot_date}: gap ratio ${pct(g.gap_ratio)} (${g.bugs_without_test} of ${g.total_bugs} bugs without a test), trend ${g.trend_delta >= 0 ? "+" : ""}${g.trend_delta.toFixed(2)} (${t.word} than the previous snapshot), risk score ${Math.round(g.risk_score)}.`
+      : `${counts} No risk snapshot names this component.`;
   return (
     <Tip content={tip}>
       {/* biome-ignore lint/a11y/useSemanticElements: the row header of the div data grid in Board */}
@@ -264,6 +267,17 @@ export function Board({
       </div>
     );
   }
+  if (status === "not_provided") {
+    return (
+      <div className={`${frame} grid place-items-center`}>
+        <EmptyState
+          icon="services"
+          title="The tracker does not record this"
+          description={`The source behind ${trackerNamespace} lacks the table or column the board reads.`}
+        />
+      </div>
+    );
+  }
   if (status === "unplanned") {
     return (
       <div className={`${frame} grid place-items-center`}>
@@ -296,6 +310,8 @@ export function Board({
   }
 
   const cols = `minmax(180px,260px) repeat(${board.severities.length}, minmax(72px, 1fr))`;
+  // a tracker that records no linked tests has no untested share to show
+  const shareLegend = board.rows.some((r) => r.untested !== null) ? " · untested share" : "";
   return (
     <div className={frame} aria-busy={refreshing || undefined}>
       <div className="overflow-auto overscroll-contain flex-1 min-h-0">
@@ -356,14 +372,16 @@ export function Board({
                     data-cell={id}
                     tabIndex={focusId.current === id ? 0 : -1}
                     aria-selected={isSel}
-                    aria-label={`${r.label} ${s}: ${c.open} open, ${c.untested} untested${c.flaky ? `, ${c.flaky} flaky` : ""}${c.bisected ? `, ${c.bisected} bisected` : ""}`}
+                    aria-label={`${r.label} ${s}: ${c.open} open${c.untested === null ? "" : `, ${c.untested} untested`}${c.flaky ? `, ${c.flaky} flaky` : ""}${c.bisected ? `, ${c.bisected} bisected` : ""}`}
                     style={HEAT_STYLE(share)}
                     className={`board-cell border-b border-border/60 px-2 py-1 text-center cursor-pointer select-none ${isSel ? "ring-2 ring-inset ring-text" : ""}`}
                   >
                     <span className="tabular-nums font-medium">{c.open}</span>
-                    <span className="tabular-nums text-text-muted ml-1 text-xs" aria-hidden="true">
-                      {c.open ? Math.round((c.untested / c.open) * 100) : 0}%
-                    </span>
+                    {c.untested !== null && (
+                      <span className="tabular-nums text-text-muted ml-1 text-xs" aria-hidden="true">
+                        {c.open ? Math.round((c.untested / c.open) * 100) : 0}%
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -379,7 +397,7 @@ export function Board({
           {totalRows && totalRows !== board.rows.length ? ` of ${totalRows}` : ""} components ·{" "}
           <span className="tabular-nums text-text">{board.totalOpen}</span> open · {daysLabel}
         </span>
-        <span>cell = open · untested share; row = component · open · gap ratio and trend</span>
+        <span>cell = open{shareLegend}; row = component · open · gap ratio and trend</span>
         <span className="inline-flex items-center gap-1">
           <span
             className="inline-block w-3 h-3 rounded-sm border border-border"

@@ -153,6 +153,10 @@ class WavePlan:
     parses: list[ParseRow] = field(default_factory=list)
     touched: set[tuple[str, str]] = field(default_factory=set)  # (org, code namespace) to stamp
     links: list[LinkRow] = field(default_factory=list)
+    # Rows rewritten as they are, beside the transitions: the scrubbed versions of closed
+    # episodes and of tombstoned open rows (a tombstoned row keeps its tombstoned_at).
+    episodes: list[MarkRow] = field(default_factory=list)
+    open_rows: list[OpenMarkRow] = field(default_factory=list)
 
     def extend(self, other: WavePlan) -> None:
         self.marks.extend(other.marks)
@@ -160,6 +164,8 @@ class WavePlan:
         self.parses += other.parses
         self.links += other.links
         self.touched |= other.touched
+        self.episodes += other.episodes
+        self.open_rows += other.open_rows
 
 
 @dataclass
@@ -289,8 +295,8 @@ async def write_wave(plan: WavePlan, *, at: datetime | None = None) -> None:
     floors = await _floors(_unread_keys(plan.marks)) if plan.marks else {}
     options = await _wave_body_marks(plan.marks)
     rows = _rows(plan.marks, options, at or naive_utc_now_ms(), floors)
-    await document_marks.insert(document_marks.EPISODES, rows.episodes)
-    await document_marks.insert(document_marks.OPEN, rows.open_rows)
+    await document_marks.insert(document_marks.EPISODES, rows.episodes + plan.episodes)
+    await document_marks.insert(document_marks.OPEN, rows.open_rows + plan.open_rows)
     stamps = _stamps(plan)
     await gather_or_cancel(
         document_anchors.insert(plan.anchors),

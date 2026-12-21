@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require "logger"
+require "stringio"
+
 require_relative "test_helper"
 
 class ClientTest < LoomTest
@@ -71,8 +74,65 @@ class ClientTest < LoomTest
     assert_includes error.message, "coverage"
   end
 
+  def test_a_person_filter_an_older_server_ignored_raises_not_applied
+    respond_json(200, { rows: [], ignored_args: %w[person_email] })
+
+    error = assert_raises(Loom::NotAppliedError) { client.erasure.list(person_email: "ada@example.com") }
+
+    assert_equal [%w[person_email], false, true, "NOT_APPLIED", "dependency", 200],
+                 [error.fields, error.stored, error.retryable, error.code, error.category, error.status]
+    assert_equal sent.headers["x-request-id"], error.request_id
+    assert_equal "erasure.list: this server does not support person_email; it answered without it", error.message
+  end
+
+  def test_a_guard_an_older_server_dropped_raises_not_applied_with_the_write_stored
+    respond_json(200, { deleted: true, chunks_tombstoned: 1, ignored_args: %w[expected_revision] })
+
+    error = assert_raises(Loom::NotAppliedError) do
+      client.knowledge.delete(source_uri: "https://example.com/a", expected_revision: 6)
+    end
+
+    assert_equal [%w[expected_revision], true, false], [error.fields, error.stored, error.retryable]
+    assert_equal "knowledge.delete: this server does not support expected_revision; it stored the write without it",
+                 error.message
+  end
+
+  def test_an_applied_answer_and_an_unsent_ignored_field_are_returned
+    respond_json(200, { rows: [] })
+    assert_equal({ "rows" => [] }, client.erasure.list(person_email: "ada@example.com"))
+
+    respond_json(200, { rows: [], ignored_args: %w[person_email] })
+    assert_equal %w[person_email], client.erasure.list(status: "done")["ignored_args"]
+
+    respond_json(200, { deleted: true, outcome: "deleted", revision: 7 })
+    assert_equal "deleted", client.knowledge.delete(source_uri: "https://example.com/a", expected_revision: 6)["outcome"]
+  end
+
+  def test_not_applied_is_logged_with_its_fields
+    io = StringIO.new
+    respond_json(200, { rows: [], ignored_args: %w[person_email] })
+
+    assert_raises(Loom::NotAppliedError) do
+      client(logger: Logger.new(io), log_level: :error).erasure.list(person_email: "ada@example.com")
+    end
+
+    assert_match(/erasure\.list not_applied fields=person_email rid=\S+/, io.string)
+    refute_includes io.string, "ada@example.com"
+  end
+
+  def test_a_present_time_block_does_not_answer_a_time_field
+    # search.query answers a coverage block on every request; with no clock it is today's.
+    respond_json(200, { results: [], coverage: { complete: true, summary: "Searched memory." } })
+
+    error = assert_raises(Loom::PastTimeNotAnswered) do
+      client.call("search.query", { query: "q", as_of: "2030-01-01T00:00:00Z" })
+    end
+
+    assert_equal %w[as_of], error.fields
+  end
+
   def test_an_answer_with_coverage_is_returned
-    respond_json(200, { found: false, verdict: "no_recorded_assertion", coverage: { complete: true } })
+    respond_json(200, { found: false, verdict: "no_recorded_assertion", coverage: { clock: "record", complete: true } })
 
     out = client.call("memory.get", { memory_key: "deploy_window", version: 7 })
 
@@ -97,11 +157,15 @@ class ClientTest < LoomTest
     out = client.search("deploy window", top_k: 2, memory_type: "semantic", tags: %w[ops])
 
     assert_equal "/v1/memory.search", sent.path
-    assert_equal({ "org" => "dev", "namespace" => "local", "agent" => "assistant", "query" => "deploy window",
+    # Every agent's rows, as the server's default reads them, not the bound agent's.
+    assert_equal({ "org" => "dev", "namespace" => "local", "agent" => "*", "query" => "deploy window",
                    "top_k" => 2, "memory_type" => "semantic", "tags" => %w[ops] }, sent_body)
     assert_equal %w[a b], out.results.map(&:memory_key)
     assert_equal "first", out.results.first.content_excerpt
     assert_in_delta 0.91, out.results.first.similarity
+    respond_json(200, { results: [] })
+    client.search("deploy window", agent: "planner")
+    assert_equal "planner", sent_body["agent"]
   end
 
   def test_search_maps_a_decisions_origin_confirmation_and_check_flags
@@ -388,24 +452,70 @@ class ClientTest < LoomTest
   end
 
   def test_a_base_url_whose_path_writes_an_at_sign_as_percent_40_builds_a_client
-    ["https://loom.example/%40team", "https://ci:made-up@loom.example/base"].each do |given|
+    given = "https://loom.example/%40team"
+
+    assert_equal given, Loom::Client.new(base_url: given).base_url
+  end
+
+  def test_a_base_url_with_a_query_or_an_underscore_in_its_host_builds_a_client
+    ["http://127.0.0.1:7777/base?key=word", "http://loom_server:7777"].each do |given|
       assert_equal given, Loom::Client.new(base_url: given).base_url
     end
   end
 
-  def test_a_base_url_with_user_information_or_a_query_or_an_underscore_in_its_host_builds_a_client
-    ["http://ci:made-up@127.0.0.1:7777", "http://127.0.0.1:7777/base?key=word", "http://loom_server:7777"].each do |given|
-      assert_equal given, Loom::Client.new(base_url: given).base_url
+  # Made-up addresses with user information, the empty one included.
+  WITH_USER_INFORMATION = ["https://ci:made-up@loom.example/base", "http://ci:made-up@127.0.0.1:7777",
+                           "https://made-up@loom.example", "HTTPS://ci:made-up@loom.example/base?key=word#frag",
+                           "http://@loom.example", "http://:@loom.example"].freeze
+
+  def test_a_base_url_with_user_information_builds_no_client_and_is_not_repeated
+    WITH_USER_INFORMATION.each do |given|
+      build = [-> { Loom::Client.new(base_url: given) },
+               lambda {
+                 Loom.reset_configuration!
+                 ENV["LOOM_BASE_URL"] = given
+                 Loom::Client.new
+               },
+               lambda {
+                 Loom.configure { |c| c.base_url = given }
+                 Loom::Client.new
+               }]
+      build.each do |new_client|
+        error = assert_raises(ArgumentError, given, &new_client)
+
+        assert_equal "Client: base_url must be an http(s) URL without user:password@", error.message
+        assert_nil error.cause, given
+      end
     end
   end
 
-  def test_a_client_on_a_base_url_with_user_information_sends_its_calls_to_the_server
+  def test_a_base_url_with_an_escaped_at_sign_in_its_host_part_builds_no_client_and_is_not_repeated
+    ["http://ci%40127.0.0.1:7777", "https://ci%40loom.example/base"].each do |given|
+      error = assert_raises(ArgumentError, given) { Loom::Client.new(base_url: given) }
+
+      assert_equal "Client: base_url must be an http(s) URL with a host", error.message
+      assert_nil error.cause, given
+    end
+  end
+
+  def test_a_client_is_not_built_on_the_server_s_address_with_user_information_and_sends_nothing
     respond_json(200, { found: false })
 
-    client(base_url: @server.base_url.sub("://", "://ci:made-up@")).get("k")
+    [{ api_key: "tok" }, {}].each do |credential|
+      error = assert_raises(ArgumentError) do
+        client(base_url: @server.base_url.sub("://", "://ci:made-up@"), **credential)
+      end
 
+      assert_equal "Client: base_url must be an http(s) URL without user:password@", error.message
+    end
+    assert_empty @server.requests
+
+    # The address alone is sent to, with the same request line and bearer.
+    client(api_key: "tok").get("k")
+
+    assert_equal "POST", sent.method
     assert_equal "/v1/memory.get", sent.path
-    assert_nil sent.headers["authorization"]
+    assert_equal "Bearer tok", sent.headers["authorization"]
   end
 
   def test_a_client_on_a_base_url_whose_path_writes_an_at_sign_as_percent_40_sends_its_calls_there
@@ -417,12 +527,65 @@ class ClientTest < LoomTest
   end
 
   def test_an_op_name_no_request_can_carry_is_an_argument_error_that_names_no_part_of_the_base_url
-    loom = client(base_url: @server.base_url.sub("://", "://ci:made-up@"))
+    loom = client(base_url: "#{@server.base_url}/base?key=word#frag")
 
     error = assert_raises(ArgumentError) { loom.call("memory get") }
 
     assert_equal "memory get: not an op name a request can carry", error.message
     assert_nil error.cause
     assert_empty @server.requests
+  end
+
+  # Made-up idempotency keys no header carries. A key is sent as its text, unstripped.
+  UNSENDABLE_KEYS = { "a line feed inside" => "job-7\nof-9", "a tab inside" => "job-7\tof-9",
+                      "U+00E9 inside" => "job-7éof-9", "a NUL inside" => "job-7\0of-9",
+                      "a byte that is no text inside" => "job-7\xFFof-9",
+                      "a space first" => " job-7-of-9", "a space last" => "job-7-of-9 " }.freeze
+
+  # An application's store that reads clean and counts its reads.
+  class CountingStore
+    attr_reader :reads
+
+    def initialize
+      @reads = 0
+    end
+
+    def read
+      @reads += 1
+      :clean
+    end
+
+    def mark; end
+  end
+
+  def test_an_idempotency_key_no_header_carries_is_an_argument_error_and_nothing_is_sent
+    store = CountingStore.new
+    loom = client(session_protection: store)
+    UNSENDABLE_KEYS.each do |name, key|
+      # A call the application sends on its own reads the store before each attempt.
+      options = { idempotency_key: key, automatic_capture: true }
+      calls = { "call" => -> { loom.call("memory.set", { memory_key: "k", value: "v" }, **options) },
+                "a generated method" => -> { loom.memory.set(memory_key: "k", value: "v", request_options: options) } }
+      calls.each do |through, send_it|
+        error = assert_raises(ArgumentError, "#{name} through #{through}", &send_it)
+
+        # The whole text, so it holds no part of the key.
+        assert_equal "memory.set: not sent: idempotency_key must be printable ASCII text with no space at either end",
+                     error.message, name
+        assert_nil error.cause, name
+      end
+    end
+    assert_empty @server.requests
+    assert_equal 0, store.reads
+  end
+
+  def test_an_idempotency_key_of_printable_ascii_is_sent_as_its_text
+    { "job 7 of 9" => "job 7 of 9", 42 => "42", "" => "" }.each do |key, header|
+      respond_json(200, { memory_id: "m1" })
+
+      client.call("memory.set", { memory_key: "k", value: "v" }, idempotency_key: key)
+
+      assert_equal header, sent.headers["idempotency-key"], key.inspect
+    end
   end
 end

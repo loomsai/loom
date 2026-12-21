@@ -16,7 +16,7 @@ from urllib.parse import quote, urlencode, urlsplit
 
 from server.auth import machines
 from server.clients import gdrive, gdrive_push, linear, notion
-from server.core import leases
+from server.core import leases, source_context
 from server.core.ch import get_client, sequential_reads
 from server.core.errors import (
     BadConfigError,
@@ -33,7 +33,7 @@ from server.knowledge.api.models_source_push import (
     PushStatusInput,
     PushStatusOutput,
 )
-from server.knowledge.app import sources
+from server.knowledge.app import source_draw, sources
 from server.knowledge.domain import source_push as domain
 from server.knowledge.domain.source_push import DeliveryRefused, PushRegistration
 from server.knowledge.domain.sources import KnowledgeSource, is_worker_source, json_object
@@ -107,6 +107,8 @@ async def _source(input: PushSourceInput) -> KnowledgeSource:
     sources._require_native(src)
     sources._require_served(src)
     await sources._require_source_namespace(src.org, src.namespace)
+    # The call's ledger row books to the source it set up or read.
+    source_context.note(src.source_id)
     return src
 
 
@@ -225,10 +227,12 @@ async def handle_configure(input: PushConfigureInput) -> PushStatusOutput:
     callback_url(reg)
     credential = sources.credential_of(src)
     async with asyncio.timeout(settings.knowledge_source_push_provider_timeout_s):
-        if src.kind == "notion":
-            reg = dataclasses.replace(reg, provider_id=await notion.workspace_id(credential))
-        elif src.kind == "linear":
-            reg = dataclasses.replace(reg, provider_id=await linear.organization_id(credential))
+        with source_draw.live_scope(src):
+            if src.kind == "notion":
+                reg = dataclasses.replace(reg, provider_id=await notion.workspace_id(credential))
+            elif src.kind == "linear":
+                provider_id = await linear.organization_id(credential)
+                reg = dataclasses.replace(reg, provider_id=provider_id)
     reg = dataclasses.replace(reg, secret_enc=_sealed({}))
     async with sources.sources_lease(src.org, src.namespace):
         with sequential_reads():
@@ -414,32 +418,40 @@ def _relevant(
     raise DeliveryRefused("unverifiable delivery")
 
 
-async def request_sync(src: KnowledgeSource) -> None:
+async def request_sync(src: KnowledgeSource, *, delivered: bool = True) -> None:
     """Record a proven delivery about `src`'s documents as a sync request and mark it for
     the request worker (`sources.start_soon`, whose refusals apply). The caller holds
     `sources_lease`. While the source's marker reads pending a request already waits on
     that worker: the sync state, which can be a megabyte, is neither read nor written.
     A delivery that finds a request no marker waits on (a turn is running on it, or it
     was left to the sync worker's pass) joins it with no state write, and the marker it
-    writes renews the request when that turn ends (`source_sync._write_state`)."""
+    writes renews the request when that turn ends (`source_sync._write_state`). A request
+    that is no delivery (`delivered=False`, from `ask_sync`) stamps no delivery time."""
     with sequential_reads():
         if await request_markers.read(src.org, src.namespace, src.name):
             return
         state = await sources._read_state(src)
     if not json_object(state.get("detail", "")).get("requested_at"):
+        changes: dict[str, Any] = {"requested_at": sources._request_stamp(), "full": False}
+        if delivered:
+            changes["push_delivered_at"] = sources._now_iso()
         async with fenced(domain.writer_lease_name(src.org, src.namespace)) as uncertain:
             uncertain(True)
-            await sources._update_state(
-                src,
-                state,
-                {
-                    "requested_at": sources._request_stamp(),
-                    "full": False,
-                    "push_delivered_at": sources._now_iso(),
-                },
-            )
+            await sources._update_state(src, state, changes)
             uncertain(False)
     await sources.start_soon(src, state)
+
+
+async def ask_sync(src: KnowledgeSource) -> None:
+    """Request a sync of `src` that no delivery proves, such as a fresh read's of an item
+    it found gone, moved or changed: under the namespace's sources lease, while the
+    source is still the active native one under the same id. No delivery time is
+    stamped."""
+    async with sources.sources_lease(src.org, src.namespace):
+        with sequential_reads():
+            current = await sources.current_native_source(src)
+        if current is not None:
+            await request_sync(current, delivered=False)
 
 
 async def _stop_channels(token: str, channels: list[dict[str, Any]]) -> None:
@@ -462,10 +474,15 @@ async def renew_drive(reg: PushRegistration, *, initial: bool = False) -> None:
 
 
 async def _renew_drive(reg: PushRegistration, *, initial: bool) -> None:
+    """Watch the drive's changes again. Its requests draw from the source's budget as the
+    `push` principal, waiting for it only within the timeout they run under, so a refusal
+    that outlasts it is the client's rate-limit error rather than that timeout."""
     created: list[dict[str, Any]] = []
     publication_attempted = False
     token = ""
-    async with asyncio.timeout(settings.knowledge_source_push_provider_timeout_s):
+    limit = settings.knowledge_source_push_provider_timeout_s
+    deadline = time.monotonic() + limit
+    async with asyncio.timeout(limit):
         async with sources.sources_lease(reg.org, reg.namespace):
             with sequential_reads():
                 src = await _fresh(reg)
@@ -480,52 +497,63 @@ async def _renew_drive(reg: PushRegistration, *, initial: bool) -> None:
                     and min(float(c["expiration"]) for c in old) > time.time() + 86400
                 ):
                     return
-        token = await gdrive.access_token(gdrive.parse_service_account(sources.credential_of(src)))
-        drives = await gdrive_push.member_drives(token)
-        corpora = ["", *sorted(drives)]
-        pending = [
-            {"id": str(uuid.uuid4()), "token": secrets.token_urlsafe(32), "drive_id": d}
-            for d in corpora
-        ]
-        async with sources.sources_lease(reg.org, reg.namespace):
-            with sequential_reads():
-                await _fresh(reg)
-                await _put(
-                    dataclasses.replace(
-                        current, secret_enc=_sealed({**data, "pending_channels": pending})
-                    )
-                )
-        try:
-            for channel in pending:
-                created.append(
-                    await gdrive_push.watch(
-                        token,
-                        channel_id=channel["id"],
-                        channel_token=channel["token"],
-                        address=callback_url(reg),
-                        drive_id=channel["drive_id"],
-                    )
-                )
+        with source_draw.sync_scope(src, deadline=deadline, principal="push"):
+            credential = gdrive.parse_service_account(sources.credential_of(src))
+            token = await gdrive.access_token(credential)
+            drives = await gdrive_push.member_drives(token)
+            corpora = ["", *sorted(drives)]
+            pending = [
+                {"id": str(uuid.uuid4()), "token": secrets.token_urlsafe(32), "drive_id": d}
+                for d in corpora
+            ]
             async with sources.sources_lease(reg.org, reg.namespace):
                 with sequential_reads():
                     await _fresh(reg)
-                    publication_attempted = True
                     await _put(
                         dataclasses.replace(
-                            current, status="active", secret_enc=_sealed({"channels": created})
+                            current, secret_enc=_sealed({**data, "pending_channels": pending})
                         )
                     )
-        except BaseException:
-            # Cancellation can follow a successful provider request; stop every
-            # known channel without publishing a response to a retired generation.
-            if token and created and not publication_attempted:
-                with contextlib.suppress(TimeoutError):
-                    async with asyncio.timeout(settings.knowledge_source_push_cleanup_timeout_s):
-                        await _stop_channels(token, created)
-            raise
-    with contextlib.suppress(TimeoutError):
-        async with asyncio.timeout(settings.knowledge_source_push_cleanup_timeout_s):
-            await _stop_channels(token, old)
+            try:
+                for channel in pending:
+                    created.append(
+                        await gdrive_push.watch(
+                            token,
+                            channel_id=channel["id"],
+                            channel_token=channel["token"],
+                            address=callback_url(reg),
+                            drive_id=channel["drive_id"],
+                        )
+                    )
+                async with sources.sources_lease(reg.org, reg.namespace):
+                    with sequential_reads():
+                        await _fresh(reg)
+                        publication_attempted = True
+                        await _put(
+                            dataclasses.replace(
+                                current, status="active", secret_enc=_sealed({"channels": created})
+                            )
+                        )
+            except BaseException:
+                # Cancellation can follow a successful provider request; stop every
+                # known channel without publishing a response to a retired generation.
+                if token and created and not publication_attempted:
+                    await _clean_up(src, token, created)
+                raise
+    await _clean_up(src, token, old)
+
+
+async def _clean_up(src: KnowledgeSource, token: str, channels: list[dict[str, Any]]) -> None:
+    """Stop `channels` within the cleanup timeout, drawing from `src`'s budget within it
+    too; expiry and polling recover a channel left running."""
+    limit = settings.knowledge_source_push_cleanup_timeout_s
+    deadline = time.monotonic() + limit
+    with (
+        contextlib.suppress(TimeoutError),
+        source_draw.sync_scope(src, deadline=deadline, principal="push"),
+    ):
+        async with asyncio.timeout(limit):
+            await _stop_channels(token, channels)
 
 
 def audit_subject(input: Any, response: Any) -> dict[str, str]:

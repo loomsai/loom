@@ -154,7 +154,8 @@ async def test_the_list_statement_binds_the_pairs_and_reads_no_text() -> None:
     assert (call.params["parsed_org"], call.params["parsed_ns"]) == ("acme", ["docs"])
     assert call.sql.count("mapContains(properties") == 4  # two pairs, in each arm
     selected = call.sql.split("FROM loom.documents")[0]
-    assert "version, content_sha256" in selected and " content," not in selected
+    items = {item.strip() for item in selected.split("SELECT", 1)[1].split(",")}
+    assert {"version", "content_sha256"} <= items and "content" not in items
     assert "content" not in call.sql.split("WHERE", 1)[1].replace("content_sha256", "")
 
 

@@ -40,6 +40,7 @@ from loom.cli_docs import (
     line,
     refuse_not_applied,
     say,
+    sent_reference,
     warn,
 )
 from loom.cli_output import print_notes, session_words, shell_command
@@ -109,7 +110,7 @@ async def run_covering(args: argparse.Namespace, agent: Agent) -> int:
     if sum(named) != 1:
         warn("cli.covering_usage")
         return EXIT_FAILED
-    repo = args.repo or _checkout.origin_repo()
+    repo = sent_reference(args.repo or _checkout.origin_repo(), cmd="covering")
     if not repo:
         warn("cli.repo_needed", cmd="covering")
         return EXIT_FAILED
@@ -216,10 +217,11 @@ def _anchor_phrase(anchor: Mapping[str, Any]) -> str:
 
 def _more_command(args: argparse.Namespace, query: Mapping[str, str]) -> str:
     """The command that lists every row of the file or symbol in the scope and from the
-    server just listed, as one shell line."""
+    server just listed, as one shell line; a `--repo` as it was sent."""
     argv = ["loom", "docs", "covering"]
     argv += ["--symbol", query["symbol"]] if "symbol" in query else [query["path"]]
-    for flag, value in (("--repo", args.repo), ("--namespace", args.namespace)):
+    repo = _checkout.repo_sent(args.repo or "")
+    for flag, value in (("--repo", repo), ("--namespace", args.namespace)):
         if value:
             argv += [flag, value]
     after = [word for ns in args.namespaces or [] for word in ("--in", ns)]

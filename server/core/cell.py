@@ -90,7 +90,11 @@ def named_org(value: Any) -> str | None:
 
 def org_name_refusal(org: str) -> str:
     """Why a cell neither records nor places `org` ('' when its name fits)."""
-    size = len(org.encode())
+    return org_size_refusal(len(org.encode()))
+
+
+def org_size_refusal(size: int) -> str:
+    """Why an org name of `size` UTF-8 bytes is not taken ('' when it fits)."""
     if size <= ORG_MAX_BYTES:
         return ""
     return f"org name is {size} bytes, longer than the {ORG_MAX_BYTES} bytes an org name may have"
@@ -163,39 +167,38 @@ def normalise_host(value: str) -> str:
     return host if port in (None, default) else f"{host}:{port}"
 
 
-# The orgs the operator's code entries name (`repos.operator_orgs`), which attach places
-# since the code workers write them. Handed in at boot (`boot.require_storage_authority`,
-# `boot.start_cell_state`) and by a CLI (`server.cli._ch.check_orgs`): `server.core` may
-# not import the code plane. None counts none.
-_code_orgs: Callable[[], set[str]] | None = None
+# The orgs the operator's code and tracker entries name (`boot.operator_orgs`), which
+# attach places since the code and tracker workers write them. Handed in at boot
+# (`boot.require_storage_authority`, `boot.start_cell_state`) and by a CLI
+# (`server.cli._ch.check_orgs`): `server.core` may import neither plane. None counts none.
+_operator_orgs: Callable[[], set[str]] | None = None
 
 
-def set_code_orgs(reader: Callable[[], set[str]]) -> None:
-    global _code_orgs
-    _code_orgs = reader
+def set_operator_orgs(reader: Callable[[], set[str]]) -> None:
+    global _operator_orgs
+    _operator_orgs = reader
 
 
-def _code_repo_orgs() -> set[str]:
-    return _code_orgs() if _code_orgs is not None else set()
+def _operator_entry_orgs() -> set[str]:
+    return _operator_orgs() if _operator_orgs is not None else set()
 
 
 def fingerprint(deployment_id: str) -> dict[str, Any]:
     """This process's fingerprint: what the cell accepts, which the directory checks
     against every other cell, and the stores it serves from."""
-    return fingerprint_for(settings, deployment_id, _code_repo_orgs())
+    return fingerprint_for(settings, deployment_id, _operator_entry_orgs())
 
 
-def configured_orgs(config: Settings, code_orgs: set[str]) -> set[str]:
-    """The orgs a configuration names: where sign-ins and sign-ups land, and the code and
-    tracker orgs."""
+def configured_orgs(config: Settings, operator_orgs: set[str]) -> set[str]:
+    """The orgs a configuration names: where sign-ins and sign-ups land, the code org,
+    and the orgs the operator's code and tracker entries name."""
     return {
         o
         for o in (
             config.oidc_jit_org,
             config.self_signup_org if config.self_signup == "open" else "",
             config.code_org,
-            config.tracker_org,
-            *code_orgs,
+            *operator_orgs,
         )
         if o
     }
@@ -203,14 +206,16 @@ def configured_orgs(config: Settings, code_orgs: set[str]) -> set[str]:
 
 def configured_orgs_here() -> set[str]:
     """`configured_orgs` of this process."""
-    return configured_orgs(settings, _code_repo_orgs())
+    return configured_orgs(settings, _operator_entry_orgs())
 
 
-def fingerprint_for(config: Settings, deployment_id: str, code_orgs: set[str]) -> dict[str, Any]:
+def fingerprint_for(
+    config: Settings, deployment_id: str, operator_orgs: set[str]
+) -> dict[str, Any]:
     """The same fingerprint for an explicit, validated configuration."""
     public = config.public_base_url
     bucket = config.document_s3_bucket
-    configured = configured_orgs(config, code_orgs)
+    configured = configured_orgs(config, operator_orgs)
     return {
         "public_host": normalise_host(public),
         "oauth_issuer_host": normalise_host(config.oauth_issuer or public),

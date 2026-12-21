@@ -57,6 +57,15 @@ async def active_after(
     )
 
 
+async def sealed_keys(*, ch: _CHClient | None = None) -> list[dict[str, Any]]:
+    """The key of every registration that holds a sealed password, for `loom secrets
+    reseal`; a removed one holds none."""
+    return await (ch or _default_client()).query_all(
+        f"SELECT org, namespace, name FROM {TABLE} FINAL WHERE password_enc != '' "
+        "ORDER BY org, namespace, name"
+    )
+
+
 async def insert(row: dict[str, Any], *, ch: _CHClient | None = None) -> None:
     await (ch or _default_client()).insert(
         TABLE,

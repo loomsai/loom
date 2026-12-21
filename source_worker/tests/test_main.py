@@ -31,6 +31,7 @@ from loom_source_worker.main import (
     _vault_tls,
     main,
     profile_digests,
+    profile_fields,
 )
 from loom_source_worker.mcp_client import MCPSourceConfig
 from loom_source_worker.protocol import AccountGrant, ReadBinding
@@ -312,6 +313,42 @@ def test_mapped_read_profile_is_validated_at_startup(config):
         _parse_settings(json.dumps(config).encode())
 
 
+def test_a_read_profile_states_its_fields_and_keeps_its_digest_without_them(config):
+    source = config["profiles"][0]["config"]
+    source["read"] = {
+        "name": "read_document",
+        "argument_name": "id",
+        "input_schema": {
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+        },
+        "output_schema": {"type": "object"},
+    }
+    # The digest a build without field profiles computes: approvals are bound to it.
+    pinned = "e7b6be5beb4290d7ed90e5b894a0af484cdb23849acd29959e610a0c95a99ee3"
+    assert profile_digests(json.dumps(config).encode()) == [pinned]
+    assert profile_fields(json.dumps(config).encode()) == [None]
+    source["read"]["fields"] = None
+    assert profile_digests(json.dumps(config).encode()) == [pinned]
+    source["read"].update(
+        text_path=[],
+        fields={"keep": ["title", "id", "uri", "body"], "redact": {"body": "mask"}},
+    )
+    assert profile_digests(json.dumps(config).encode()) != [pinned]
+    assert profile_fields(json.dumps(config).encode()) == [
+        {"keep": ["body", "id", "title", "uri"], "redact": ["body: mask"]}
+    ]
+    for refused in (
+        {"keep": ["id", "uri"]},  # the title is read outside keep
+        {"keep": ["id", "title", "uri"], "redact": {"id": "mask"}},
+        {"keep": ["id", "title", "uri"], "other": []},
+    ):
+        source["read"]["fields"] = refused
+        with pytest.raises(StartupError, match="^invalid worker configuration$"):
+            profile_fields(json.dumps(config).encode())
+
+
 def test_readme_mapped_read_profile_loads(config):
     readme = (Path(__file__).parents[1] / "README.md").read_text()
     marker = "to read through a `read_document` tool:\n\n```json\n"
@@ -422,6 +459,15 @@ def test_transport_is_required_and_duplicate_profiles_are_refused(config):
     config["profiles"].append(config["profiles"][0])
     with pytest.raises(StartupError, match="^invalid worker configuration$"):
         _parse_settings(json.dumps(config).encode())
+
+
+def test_a_key_written_twice_refuses_start_up(config):
+    """Fails when a configuration that writes a key twice, even with one value, starts."""
+    raw = json.dumps(config)
+    _parse_settings(raw.encode())
+    twice = raw.replace('"mount": ', '"mount": "worker-connections", "mount": ')
+    with pytest.raises(StartupError, match="^invalid worker configuration$"):
+        _parse_settings(twice.encode())
 
 
 @pytest.mark.parametrize(

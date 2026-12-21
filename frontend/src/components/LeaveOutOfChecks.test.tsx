@@ -66,12 +66,12 @@ describe("LeaveOutOfChecks", () => {
     vi.mocked(updateKnowledgeMetadata).mockResolvedValue({ ignored_args: ["check"] } as unknown as Answer);
     const onLeft = show();
     fireEvent.click(button());
-    await waitFor(() =>
-      expect(toast).toHaveBeenCalledWith(
-        "This server does not support check: docs/big.md was not left out of content checks.",
-        "error",
-      ),
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Not applied by this server: Leave out of content checks. Try again after the upgrade.",
     );
+    expect(button()).toBeInTheDocument();
+    expect(toast).not.toHaveBeenCalled();
+    expect(toastError).not.toHaveBeenCalled();
     expect(onLeft).not.toHaveBeenCalled();
   });
 

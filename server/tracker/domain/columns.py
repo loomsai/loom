@@ -11,7 +11,9 @@ statement ever meets a missing column. The contract (`contract.REQUIRED` /
 `tests/unit/test_tracker_mapping.py` keeps this model a superset of it.
 
 The inventory is taken from the `source` package's statements: a column a new statement
-reads must be added here, or a mapped tracker defaults it.
+reads must be added here, or a mapped tracker defaults it. A views-based tracker's
+optional table needs only its `OPTIONAL` minimum: each other column below that it lacks
+reads a default (`contract.diff`).
 """
 
 from __future__ import annotations
@@ -49,6 +51,7 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "triage_confidence": "String",
         "embedding": "Array(Float)",
         "version_affected": "String",
+        "upstream_id": "String",
     },
     "github_prs": {
         "id": "UUID",
@@ -91,6 +94,7 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "is_reverted": "UInt",
         "backport_required": "UInt",
         "changelog_entry": "String",
+        "upstream_id": "String",
     },
     "edges": {
         "from_id": "UUID",
@@ -126,6 +130,7 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "rca_same_root_cause": "Array(String)",
         "rca_duplicates_of": "Array(String)",
         "rca_notes": "String",
+        "audience": "String",
     },
     "support_cases": {
         "id": "UUID",
@@ -148,6 +153,7 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "closed_at": "DateTime",
         "first_response_days": "Float",
         "author": "String",
+        "audience": "String",
     },
     "slack_threads": {
         "source_id": "String",
@@ -161,6 +167,7 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "severity_level": "String",
         "created_at": "DateTime",
         "is_bot": "UInt",
+        "audience": "String",
     },
     "component_risk_snapshot": {
         "computed_at": "DateTime",
@@ -235,6 +242,11 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "version_limit_reason": "String",
         "version_limit_max": "String",
         "has_version_limit": "UInt",
+        "audience": "String",
+        # 1 for an instance that no longer runs (`current.CURRENT` leaves it out)
+        "is_retired": "UInt",
+        # the deployment tier, such as `production`; '' counts as any
+        "environment": "String",
     },
     "rel_instance_mentions": {
         "from_id": "UUID",
@@ -256,6 +268,7 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "affected_instances": "Array(String)",
         "rca_status": "String",
         "url": "String",
+        "audience": "String",
     },
     "qa_bugs": {
         "source_id": "String",
@@ -273,8 +286,20 @@ COLUMNS_READ: dict[str, dict[str, str]] = {
         "closed_at": "DateTime",
         "error_type": "String",
         "top_function": "String",
+        "audience": "String",
+    },
+    "item_aliases": {
+        "source_id": "String",
+        "earlier_source_id": "String",
+        "moved_at": "DateTime",
     },
 }
+
+# The instance snapshot table (which release each instance runs), named once above:
+# the one table whose first column is `instance_id`.
+(INSTANCES,) = (t for t, cols in COLUMNS_READ.items() if next(iter(cols)) == "instance_id")
+# its version column: the release an instance runs
+INSTANCE_VERSION = "clickhouse_version"
 
 LOGICAL_TABLES: frozenset[str] = frozenset(COLUMNS_READ)
 
@@ -287,14 +312,16 @@ CORE: dict[str, tuple[str, ...]] = {
     "core_incidents": ("source_id", "title", "created_at"),
 }
 
-# Tables whose `id` loom derives from `source_id` (namespaces.doc_id): kind,
-# and whether a private twin kind exists (`<kind>_private`).
-DERIVED_IDS: dict[str, tuple[str, bool]] = {
-    "github_issues": ("github_issue", True),
-    "github_prs": ("github_pr", True),
-    "core_incidents": ("core_incident", False),
-    "support_cases": ("support_case", False),
+# Tables whose `id` loom derives (`mapping.table_sql`), each with the edge type its rows
+# are: an issue's or PR's id is `item_ids.item_id`, the others' the older formula
+# (`item_ids.legacy_id`).
+DERIVED_IDS: dict[str, str] = {
+    "github_issues": "github_issue",
+    "github_prs": "github_pr",
+    "core_incidents": "core_incident",
+    "support_cases": "support_case",
 }
+
 
 # Edge columns a mapping names that the statements never read: the two ends'
 # references ('Org/repo#number'), from which loom derives from_id / to_id.
@@ -302,9 +329,9 @@ EDGE_REFS: dict[str, str] = {"from_ref": "String", "to_ref": "String"}
 
 
 def mappable_columns(table: str) -> dict[str, str]:
-    """The columns a person maps for `table` (derived ids left out, an edge's
-    end references added)."""
-    cols = {c: f for c, f in COLUMNS_READ.get(table, {}).items()}
+    """The columns a person maps for `table` (derived ids left out, an edge's end
+    references added)."""
+    cols = dict(COLUMNS_READ.get(table, {}))
     if table in DERIVED_IDS:
         cols.pop("id", None)
     if table == "edges":

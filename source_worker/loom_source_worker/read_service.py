@@ -16,7 +16,7 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from ._syntax import MAX_METADATA_BYTES, has_cc_control
+from ._syntax import MAX_METADATA_BYTES, has_cc_control, utf8_size
 from .protocol import (
     AccountBinding,
     AccountGrant,
@@ -426,7 +426,5 @@ def _watched_ids(body: bytes, digest: str) -> tuple[str, ...]:
 
 
 def _fits_utf8(value: str, maximum: int) -> bool:
-    try:
-        return len(value.encode("utf-8")) <= maximum
-    except UnicodeError:
-        return False
+    found = utf8_size(value)
+    return found is not None and found <= maximum

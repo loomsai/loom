@@ -220,15 +220,11 @@ async def test_a_commit_on_the_primary_alone_reaches_clickhouse_once_the_standby
             await pg_memory.claim_due(10, scope=(org, ns), refused=[])
         assert in_clickhouse() == 0
     await due_now()  # the cut-off claim leased it
-    # The lanes publish it; a search in the namespace waits for them at its barrier.
-    async with httpx.AsyncClient(base_url=control_plane_url, timeout=120) as c:
-        found = await c.post(
-            "/v1/memory.search",
-            json={"org": org, "namespace": ns, "agent": "a", "query": "the standby"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-    assert found.status_code == 200, found.text
-    assert in_clickhouse() == 1
+
+    async def published() -> bool:
+        return in_clickhouse() == 1
+
+    await eventually(published, description="the lanes published the write")
 
 
 async def test_a_head_copy_on_the_primary_alone_is_read_again_durably(
@@ -244,6 +240,7 @@ async def test_a_head_copy_on_the_primary_alone_is_read_again_durably(
     completion are commits that wait too, so the pass would stop before it."""
     from server.core import pg
     from server.memory.app import pg_delivery
+    from server.memory.domain.head_row import TYPED_HEAD_FIELDS
     from server.memory.store import pg_memory
 
     org, ns = unique_org("pgdur"), f"pg-{uuid.uuid4().hex[:8]}"
@@ -271,12 +268,18 @@ async def test_a_head_copy_on_the_primary_alone_is_read_again_durably(
     await eventually(published, description="the first write published")
     # The first revision's document owed again, under a claim of this test's whose lease
     # keeps the lanes off it, taken while the standby is there.
-    seq, stored = await admin_conn.fetchrow(
-        "SELECT seq, row FROM loom.memory_revisions WHERE org = $1 AND namespace = $2", org, ns
+    stored = await admin_conn.fetchrow(
+        f"SELECT seq, {', '.join(TYPED_HEAD_FIELDS)}, payload->'row' AS row "
+        "FROM loom.memory_journal WHERE org = $1 AND namespace = $2",
+        org,
+        ns,
     )
+    seq = stored["seq"]
     await admin_conn.execute(
         "INSERT INTO loom.memory_deliveries (org, namespace, seq, targets, lease_token, "
-        f"lease_until) VALUES ($1, $2, $3, {pg_memory.SEARCH_DOC}, 2, now() + interval '2 minutes')",
+        f"lease_until, committed_at) SELECT $1, $2, $3, {pg_memory.SEARCH_DOC}, 2, "
+        "now() + interval '2 minutes', max(committed_at) FROM loom.memory_journal "
+        "WHERE (org, namespace, seq) = ($1, $2, $3)",
         org,
         ns,
         seq,
@@ -289,7 +292,7 @@ async def test_a_head_copy_on_the_primary_alone_is_read_again_durably(
             targets=pg_memory.SEARCH_DOC,
             lease_token=2,
             attempts=0,
-            row=pg_memory.decode_row(stored),
+            row=pg_memory.decode_head(dict(stored)),
             audit={},
             deadline=time.monotonic() + 60,
         )

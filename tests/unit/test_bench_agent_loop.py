@@ -8,6 +8,7 @@ so a test reads exactly what was sent.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from bench.agent_loop import (
     CALIBRATION_KEY,
     LoopLimits,
     LoopResult,
+    RequestHead,
     RequestUsage,
     SpendLedger,
     ToolOutcome,
@@ -85,13 +87,16 @@ class _Tools:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
+    async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
         self.calls.append((name, args))
         return ToolOutcome(text=f"result-{len(self.calls)}", is_error=False, op="memory.search")
 
 
 async def _run(
-    api: _Api, dispatcher: agent_loop.Dispatcher | None = None, limits: LoopLimits | None = None
+    api: _Api,
+    dispatcher: agent_loop.Dispatcher | None = None,
+    limits: LoopLimits | None = None,
+    reduce_tool_type: str = "",
 ) -> LoopResult:
     async with httpx.AsyncClient(transport=httpx.MockTransport(api.handle)) as client:
         return await agent_loop.run_loop(
@@ -103,6 +108,7 @@ async def _run(
             dispatcher=dispatcher or _Tools(),
             limits=limits or LoopLimits(),
             model_sem=asyncio.Semaphore(4),
+            reduce_tool_type=reduce_tool_type,
         )
 
 
@@ -176,7 +182,7 @@ async def test_turn_calls_run_concurrently_in_order() -> None:
     started: list[str] = []
 
     class Slow:
-        async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
+        async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
             started.append(args["q"])
             if len(started) == 2:
                 both_started.set()
@@ -319,6 +325,129 @@ async def test_refused_request_raises() -> None:
     api = _Api(httpx.Response(401, json={"error": {"message": "invalid x-api-key"}}))
     with pytest.raises(httpx.HTTPStatusError):
         await _run(api)
+
+
+CODE_TYPE = "code_execution_20260101"
+
+
+def _from_code(use: dict[str, Any]) -> dict[str, Any]:
+    """A tool_use the model's code made, as the provider marks it."""
+    return {**use, "caller": {"type": CODE_TYPE, "tool_id": "srv1"}}
+
+
+def _code_reply(*blocks: dict[str, Any], container: str = "cnt-1") -> httpx.Response:
+    """A reply whose code called tools: it names the container the code runs in."""
+    return httpx.Response(
+        200,
+        json={
+            "content": [{"type": "server_tool_use", "id": "srv1", "name": "code_execution"}]
+            + list(blocks),
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+            "container": {"id": container},
+        },
+    )
+
+
+class _Noted(_Tools):
+    """Every call's result carries a note, as a tool search result does."""
+
+    async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
+        await super().call(name, args, call_id=call_id)
+        return ToolOutcome(text="found", is_error=False, note="Tools loaded.")
+
+
+async def test_calls_keep_their_id_caller_turn_and_arguments() -> None:
+    api = _Api(_reply(_use("a", q="x"), _use("b", q="y")), _reply(_use("c")), _reply(_text("ok")))
+    result = await _run(api)
+    assert [(c.call_id, c.caller, c.turn) for c in result.calls] == [
+        ("a", "direct", 0),
+        ("b", "direct", 0),
+        ("c", "direct", 1),
+    ]
+    assert [c.args for c in result.calls] == [{"q": "x"}, {"q": "y"}, {}]
+    assert all(c.ended_ms >= c.latency_ms for c in result.calls)
+
+
+async def test_each_paid_request_records_its_head() -> None:
+    api = _Api(_reply(_use("a")), _starved(), _reply(_text("Paris.")))
+    result = await _run(api)
+    system_sha256 = hashlib.sha256(b"Answer the question.").hexdigest()
+    # The re-send of a starved reply is paid, so it has its own head.
+    assert result.heads == [
+        RequestHead(system_sha256, ("memory_search",), "", False, 1),
+        RequestHead(system_sha256, ("memory_search",), "", False, 3),
+        RequestHead(system_sha256, ("memory_search",), "", False, 3),
+    ]
+    assert len(result.heads) == len(result.requests)
+    assert all("container" not in b for b in api.bodies)
+    assert all(b["tools"] == TOOLS for b in api.bodies)  # no reduce path, no code tool
+
+
+async def test_reduce_path_offers_code_tool_and_sends_back_the_container() -> None:
+    api = _Api(_code_reply(_from_code(_use("a"))), _reply(_text("Paris.")))
+    result = await _run(api, reduce_tool_type=CODE_TYPE)
+    code_tool = {"type": CODE_TYPE, "name": agent_loop.CODE_EXECUTION}
+    assert [b["tools"] for b in api.bodies] == [[*TOOLS, code_tool]] * 2
+    assert "container" not in api.bodies[0] and api.bodies[1]["container"] == "cnt-1"
+    assert [h.container for h in result.heads] == ["", "cnt-1"]
+    assert result.heads[0].offered == ("memory_search", agent_loop.CODE_EXECUTION)
+    assert result.calls[0].caller == CODE_TYPE and result.answer == "Paris."
+
+
+async def test_code_calls_get_tool_results_alone_and_notes_wait() -> None:
+    api = _Api(_code_reply(_from_code(_use("a"))), _reply(_use("b")), _reply(_text("Paris.")))
+    await _run(api, _Noted(), reduce_tool_type=CODE_TYPE)
+    # The code waits on its call: its tool result goes back with nothing beside it.
+    assert [b["type"] for b in api.bodies[1]["messages"][-1]["content"]] == ["tool_result"]
+    # The next reply's call is the model's own: the held note follows its result, once.
+    after = api.bodies[2]["messages"][-1]["content"]
+    assert [b["type"] for b in after] == ["tool_result", "text"]
+    assert after[1]["text"] == "Tools loaded."
+
+
+async def test_code_waiting_on_calls_is_never_forced_and_ends_past_the_cap() -> None:
+    replies = [_code_reply(_from_code(_use(f"u{n}"))) for n in range(4)]
+    api = _Api(*replies)
+    result = await _run(api, limits=LoopLimits(model_turns=2), reduce_tool_type=CODE_TYPE)
+    assert [b["tool_choice"]["type"] for b in api.bodies] == ["auto"] * 4
+    assert result.error == agent_loop.PENDING_AT_CAP and result.answer == ""
+    assert len(result.calls) == 4 and len(result.requests) == 4
+
+
+def _paused() -> httpx.Response:
+    """A reply whose long code-execution turn the provider paused."""
+    return httpx.Response(
+        200,
+        json={
+            "content": [
+                {"type": "server_tool_use", "id": "srv1", "name": "code_execution", "input": {}}
+            ],
+            "stop_reason": "pause_turn",
+            "usage": {"input_tokens": 100, "output_tokens": 10},
+            "container": {"id": "cnt-1"},
+        },
+    )
+
+
+async def test_a_paused_turn_goes_back_as_it_is_and_the_next_request_resumes_it() -> None:
+    api = _Api(_paused(), _reply(_text("Paris.")))
+    result = await _run(api, reduce_tool_type=CODE_TYPE)
+    resumed = api.bodies[1]
+    # The paused reply is the last message sent: no user message follows it.
+    last = resumed["messages"][-1]
+    assert last["role"] == "assistant" and [b["type"] for b in last["content"]] == [
+        "server_tool_use"
+    ]
+    assert resumed["container"] == "cnt-1" and resumed["tool_choice"] == {"type": "auto"}
+    assert (result.answer, result.error, result.calls) == ("Paris.", "", [])
+
+
+async def test_a_turn_still_paused_past_the_cap_ends_the_loop() -> None:
+    api = _Api(*(_paused() for _ in range(4)))
+    result = await _run(api, limits=LoopLimits(model_turns=2), reduce_tool_type=CODE_TYPE)
+    assert [b["tool_choice"]["type"] for b in api.bodies] == ["auto"] * 4
+    assert result.error == agent_loop.PAUSED_AT_CAP and result.answer == ""
 
 
 def test_fit_result_trims_json_lists() -> None:

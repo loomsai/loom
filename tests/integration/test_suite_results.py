@@ -62,6 +62,7 @@ _NOT_COVERED = {
     "passed": 0,
     "failed": 0,
     "unavailable": 0,
+    "drifted": 0,
     "runner": "",
     "config": {},
     "recorded_at": None,
@@ -219,7 +220,7 @@ def test_a_candidate_that_fixes_one_case_and_breaks_another_reads_failed(
         "old-window": ("pass", "pass"),
     }
     sent = _ok(url, admin, "knowledge.suites.submit_results", {**base, **_run(table, sha)})
-    assert sent == {"state": "failed", "passed": 2, "failed": 1, "unavailable": 0}
+    assert sent == {"state": "failed", "passed": 2, "failed": 1, "unavailable": 0, "drifted": 0}
 
     # the stored row, every column but the server's clock: arrays in case id order
     params = {"org": base["org"], "ns": base["namespace"]}
@@ -300,7 +301,7 @@ def test_one_unavailable_case_is_no_failure_and_no_regression(
     sha = _sha("Refunds are accepted for thirty days.")
     table = {**ALL_PASS, "refund-window": ("pass", "unavailable")}
     sent = _ok(url, admin, "knowledge.suites.submit_results", {**base, **_run(table, sha)})
-    assert sent == {"state": "missing", "passed": 2, "failed": 0, "unavailable": 1}
+    assert sent == {"state": "missing", "passed": 2, "failed": 0, "unavailable": 1, "drifted": 0}
     read = _results(url, admin, base, sha)
     assert (read["state"], read["failed"], read["unavailable"]) == ("missing", 0, 1)
     changes = _changes(read)
@@ -322,7 +323,7 @@ def test_the_rerun_with_the_case_available_is_satisfied(url: str, mint_test_toke
     assert _results(url, admin, base, sha)["state"] == "missing"
 
     sent = _ok(url, admin, "knowledge.suites.submit_results", {**base, **_run(ALL_PASS, sha)})
-    assert sent == {"state": "satisfied", "passed": 3, "failed": 0, "unavailable": 0}
+    assert sent == {"state": "satisfied", "passed": 3, "failed": 0, "unavailable": 0, "drifted": 0}
     read = _results(url, admin, base, sha)
     assert (read["state"], read["passed"]) == ("satisfied", 3)
     assert set(_changes(read).values()) == {"same"}
@@ -533,7 +534,7 @@ def test_results_for_a_document_revision_read_satisfied(
     table = {**ALL_PASS, "refund-window": ("fail", "pass")}
     body = _run(table, sha, source_uri=POLICY)
     sent = _ok(url, admin, "knowledge.suites.submit_results", {**base, **body})
-    assert sent == {"state": "satisfied", "passed": 3, "failed": 0, "unavailable": 0}
+    assert sent == {"state": "satisfied", "passed": 3, "failed": 0, "unavailable": 0, "drifted": 0}
 
     # the stored row, every column but the server's clock: the address where a key goes
     params = {"org": base["org"], "ns": base["namespace"]}

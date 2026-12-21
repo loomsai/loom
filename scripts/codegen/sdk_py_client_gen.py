@@ -108,15 +108,25 @@ def build() -> str:
                 f'        """`{name}`."""',
                 f'        return cast("_ops.{out_name}", await self._agent.call({json.dumps(name)}, body, **options))',  # noqa: E501
             ]
+    # The groups are built from a table, so the constructor stays one loop however many
+    # groups there are; the class annotations keep each attribute's type.
+    out += ["", "", "_GROUPS: dict[str, Any] = {"]
+    out += [f'    "{g}": {pascal(g)}Ops,' for g in sorted(groups)]
     out += [
+        "}",
         "",
         "",
         "class OpsClient:",
         '    """Every served operation as a method: `agent.client.<group>.<method>(...)`."""',
         "",
-        "    def __init__(self, agent: Agent) -> None:",
     ]
-    out += [f"        self.{g}: {pascal(g)}Ops = {pascal(g)}Ops(agent)" for g in sorted(groups)]
+    out += [f"    {g}: {pascal(g)}Ops" for g in sorted(groups)]
+    out += [
+        "",
+        "    def __init__(self, agent: Agent) -> None:",
+        "        for name, group in _GROUPS.items():",
+        "            setattr(self, name, group(agent))",
+    ]
     return _ruff_format("\n".join(out).rstrip("\n") + "\n")
 
 

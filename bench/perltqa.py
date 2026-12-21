@@ -71,6 +71,12 @@ def slug(text: str) -> str:
     return s[:48] or "x"
 
 
+def namespace_of(name: str, run_salt: str) -> str:
+    """The namespace of one character's history: hyphens, as a namespace name takes them."""
+    salt = hashlib.sha1(f"{name}|{run_salt}".encode()).hexdigest()[:8]
+    return f"bench-perltqa-{slug(name)[:24].replace('_', '-')}-{salt}"
+
+
 def normalize(text: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", str(text or "").lower())).strip()
 
@@ -681,8 +687,7 @@ async def main_async(args: argparse.Namespace) -> int:
     build_ms: dict[str, int] = {}
     async with httpx.AsyncClient() as client:
         for name in names:
-            salt = hashlib.sha1(f"{name}|{run_salt}".encode()).hexdigest()[:8]
-            ns = f"bench-perltqa-{slug(name)[:24]}-{salt}"
+            ns = namespace_of(name, run_salt)
             if not args.skip_ingest:
                 t0 = time.perf_counter()
                 ingest_counts[name] = await ingest_character(

@@ -36,7 +36,7 @@ def _lines(*hits: _SearchHit) -> list[str]:
         "profile": {"results": []},
         "conversations": {"results": []},
     }
-    answer = mcp_tools.search_answer(payload, {"query": "margins"}, "team", "")
+    answer = mcp_tools.search_answer(payload, {"query": "margins"}, "team")
     return answer["content"][0]["text"].splitlines()
 
 

@@ -17,6 +17,7 @@ from server.insights.api.models_provider_setup import (
 from server.insights.app import provider_activation as activation
 from server.insights.app import provider_routes as routes
 from server.insights.app import provider_runtime as runtime
+from server.insights.app.provider_credentials import seal_configuration
 from server.insights.domain.provider_rebuild import REBUILD_TABLES
 from server.operations.base import Role
 from server.settings import settings
@@ -122,6 +123,52 @@ def test_status_exposes_only_key_presence(
     assert response.json()["configured_keys"]["openai"] is True
     assert response.json()["version"] == "0"
     assert "test-private-value" not in response.text
+
+
+@pytest.mark.parametrize("provider", ["local", "none"])
+def test_embedding_only_save_keeps_the_environment_llm_on_reload(client, monkeypatch, provider):
+    monkeypatch.setattr(settings, "jwt_secret", "test-signing-secret-at-least-32-chars")
+    model = "custom:3b" if provider == "local" else ""
+    environment = {
+        **routes.environment_settings(),
+        "llm_provider": provider,
+        "llm_model": model,
+    }
+    monkeypatch.setattr(settings, "local_llm_base_url", "http://user:test-secret@localhost/v1")
+    monkeypatch.setattr(routes, "environment_settings", lambda: environment)
+    setup = ProviderSetupInput.model_validate(
+        {"embedding": {"provider": "local", "model": "local"}}
+    )
+    row = {"state": "active", "version": 1, "envelope": seal_configuration(setup, {})}
+    monkeypatch.setattr(routes, "configurations", AsyncMock(return_value=[row]))
+    response = client.get("/v1/admin/models")
+    body = response.json()
+    assert body["source"] == "dashboard" and body["llm_source"] == "environment"
+    assert body["environment_llm_provider"] == provider
+    assert (body["llm_provider"], body["llm_model"]) == (provider, model)
+    assert body["embedding_provider"] == "local" and not body["requires_setup"]
+    assert body["llm_base_url"] == "" and "test-secret" not in response.text
+
+
+def test_status_uses_the_committed_local_server_before_replica_refresh(client, monkeypatch):
+    monkeypatch.setattr(settings, "jwt_secret", "test-signing-secret-at-least-32-chars")
+    root = "http://localhost:8080/v1"
+    setup = ProviderSetupInput.model_validate(
+        {
+            "llm": {"provider": "local", "model": "custom:3b", "base_url": root},
+            "embedding": {"provider": "local", "model": "local"},
+        }
+    )
+    row = {"state": "active", "version": 1, "envelope": seal_configuration(setup, {})}
+    monkeypatch.setattr(routes, "configurations", AsyncMock(return_value=[row]))
+    body = client.get("/v1/admin/models").json()
+    assert body["llm_source"] == "dashboard"
+    assert (body["llm_provider"], body["llm_model"], body["llm_base_url"]) == (
+        "local",
+        "custom:3b",
+        root,
+    )
+    assert not body["requires_setup"]
 
 
 def test_status_allows_embedding_change_on_publishable_storage(client: TestClient) -> None:

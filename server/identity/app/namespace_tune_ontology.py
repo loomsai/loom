@@ -6,11 +6,13 @@ each drafted in the stemmed form triples store it in (`managed by` is stored as
 `manag_by`). Entity types, on request (`draft_entity_types`) and for an admin of the
 namespace only, come from one model call over the entities the most rows state facts about
 that no accepted type labels, each with the relations it takes part in. A drafted name is one
-no entry of the namespace holds at any status, a verb compared in every form a write
-stores it in, so a name an admin rejected is not drafted again. A type's name is no
+no entry of the namespace holds at any status, a verb compared in every form a write stores
+it in, so a name an admin rejected is not drafted again; nor is a seed relation's own name,
+whose rejection would retire the relation for links, nor a name that folds as an accepted
+entry's name or alias (`key_text`), which the register would refuse. A type's name is no
 sampled entity, its members are names from the sample and its definition is ASCII and names
-none of them, so accepting a type draft stores no memory text in `loom.namespace_ontology`. A verb
-draft names a relation as the namespace's triples already store it.
+none of them, so accepting a type draft stores no memory text in `loom.namespace_ontology`.
+A verb draft names a relation as the namespace's triples already store it.
 
 A draft is applied with `namespace.register_ontology` (status `accepted`) and declined
 with the same op (status `tombstoned`), both an admin's write. Nothing is stored until a
@@ -35,10 +37,7 @@ from server.identity.api.models_namespace_tune import (
     TuneEvidence,
     TuneProposal,
 )
-from server.identity.app.namespace_ontology import (
-    DESCRIPTION_CHARS,
-    handle_namespace_list_ontology,
-)
+from server.identity.app.namespace_ontology import handle_namespace_list_ontology
 from server.identity.app.namespace_tune import (
     MAX_CANDIDATES,
     PLAIN_NAME,
@@ -46,6 +45,9 @@ from server.identity.app.namespace_tune import (
     memories_phrase,
     proposal_id,
 )
+from server.identity.domain import relations
+from server.identity.domain.vocabulary import DESCRIPTION_CHARS
+from server.identity.domain.vocabulary_fold import key_text
 from server.identity.store import namespace_tune as store
 from server.llm.traits import is_complete_stop
 from server.memory.app.finding_evidence import IDENTITY
@@ -95,18 +97,28 @@ class _DraftTypes(BaseModel):
     types: list[_DraftType] = Field(default_factory=list)
 
 
-def _register(run: TuneRun, kind: str, name: str, description: str, status: str) -> TuneApply:
+def _register(
+    run: TuneRun,
+    kind: str,
+    name: str,
+    description: str,
+    status: str,
+    code_refs: list[str] | None,
+) -> TuneApply:
     i = run.inp
+    args: dict[str, Any] = {
+        "org": i.org,
+        "namespace": i.namespace,
+        "kind": kind,
+        "name": name,
+        "description": description,
+        "status": status,
+    }
+    if code_refs is not None:
+        args["code_refs"] = code_refs
     return TuneApply(
         op="namespace.register_ontology",
-        args={
-            "org": i.org,
-            "namespace": i.namespace,
-            "kind": kind,
-            "name": name,
-            "description": description,
-            "status": status,
-        },
+        args=args,
         required_role="admin",
         guard=(
             "None: registering a name again replaces its entry, including a decision made "
@@ -115,7 +127,7 @@ def _register(run: TuneRun, kind: str, name: str, description: str, status: str)
     )
 
 
-def _draft(
+def ontology_draft(
     run: TuneRun,
     kind: str,
     name: str,
@@ -126,7 +138,11 @@ def _draft(
     evidence: TuneEvidence,
     limits: str,
     refs: list[str],
+    code_refs: list[str] | None = None,
 ) -> TuneProposal:
+    """One ontology draft: its `apply` registers the name accepted and its `reject`
+    tombstoned, both with the drafted description and code refs, so a rejected draft a
+    person restores comes back as it was drafted."""
     i = run.inp
     return TuneProposal(
         id=proposal_id("namespace.ontology", f"{kind}:{name}"),
@@ -138,8 +154,8 @@ def _draft(
             "Accepting changes no stored row: entities and facts already written keep their "
             "labels and relations, and only memories written after it are extracted with it."
         ),
-        apply=_register(run, kind, name, description, "accepted"),
-        reject=_register(run, kind, name, "", "tombstoned"),
+        apply=_register(run, kind, name, description, "accepted", code_refs),
+        reject=_register(run, kind, name, description, "tombstoned", code_refs),
         refs=refs,
         title=title,
         rationale=rationale,
@@ -161,31 +177,40 @@ async def ontology_drafts(run: TuneRun, out: NamespaceTuneOutput) -> list[TunePr
     listed = await run.guarded(
         "ontology",
         lambda: handle_namespace_list_ontology(
-            NamespaceListOntologyInput(org=i.org, namespace=i.namespace, status=None)
+            NamespaceListOntologyInput(
+                org=i.org, namespace=i.namespace, status=None, origin="namespace"
+            )
         ),
         None,
     )
     if listed is None:
         return []
     taken = {(e.kind, spelled) for e in listed.entries for spelled in _spelled(e.kind, e.name)}
-    drafts = await _verb_drafts(run, taken)
+    # A seed relation's own name: a rejected draft of it would retire the relation for links.
+    taken |= {("relation_verb", d.name) for d in relations.seed()}
+    # The register refuses a new name that folds as an accepted entry's name or alias, of
+    # any kind (`name_taken`, `alias_taken`): such a draft could never be accepted.
+    accepted_keys = {
+        key_text(n) for e in listed.entries if e.status == "accepted" for n in (e.name, *e.aliases)
+    }
+    drafts = await _verb_drafts(run, taken, accepted_keys)
     if i.draft_entity_types:
         accepted = [
             e.name for e in listed.entries if e.kind == "entity_type" and e.status == "accepted"
         ]
         drafts += await run.guarded(
             "ontology.entity_types",
-            lambda: _type_drafts(run, out, taken, accepted),
+            lambda: _type_drafts(run, out, taken, accepted, accepted_keys),
             list[TuneProposal](),
         )
     if drafts:
-        agents, total = await _extraction_agents(run)
+        agents, total = await extraction_agents(run)
         for d in drafts:
             d.affected_agents, d.affected_agents_total = agents, total
     return drafts
 
 
-async def _extraction_agents(run: TuneRun) -> tuple[list[str], int | None]:
+async def extraction_agents(run: TuneRun) -> tuple[list[str], int | None]:
     """The agents whose live rows memory.set_from_messages' extraction wrote, most rows
     first, and how many there are; ([], None) when the read failed."""
     writers = await run.extraction_writers()
@@ -205,7 +230,9 @@ def _spelled(kind: str, name: str) -> set[str]:
     return {canonical_relation(name).verb, once, lemma_relation(once)}
 
 
-async def _verb_drafts(run: TuneRun, taken: set[tuple[str, str]]) -> list[TuneProposal]:
+async def _verb_drafts(
+    run: TuneRun, taken: set[tuple[str, str]], accepted_keys: set[str]
+) -> list[TuneProposal]:
     i = run.inp
     rows = await run.guarded(
         "ontology.verbs",
@@ -226,6 +253,7 @@ async def _verb_drafts(run: TuneRun, taken: set[tuple[str, str]]) -> list[TunePr
         for r in rows
         if PLAIN_NAME.fullmatch(str(r["relation"]))
         and ("relation_verb", str(r["relation"])) not in taken
+        and key_text(str(r["relation"])) not in accepted_keys
     ][: i.max_ontology_proposals]
     ids = [s for r in kept for s in r["sample_ids"]]
     who = await run.guarded(
@@ -241,7 +269,7 @@ async def _verb_drafts(run: TuneRun, taken: set[tuple[str, str]]) -> list[TunePr
             [dict(zip(IDENTITY, who[s], strict=True)) for s in r["sample_ids"] if s in who],
         )
         out.append(
-            _draft(
+            ontology_draft(
                 run,
                 "relation_verb",
                 verb,
@@ -277,6 +305,7 @@ async def _type_drafts(
     out: NamespaceTuneOutput,
     taken: set[tuple[str, str]],
     accepted: list[str],
+    accepted_keys: set[str],
 ) -> list[TuneProposal]:
     i = run.inp
     if reads_llm_free():
@@ -335,7 +364,7 @@ async def _type_drafts(
         run.skipped.append(f"ontology.entity_types: the reply stopped ({result.stop_reason})")
         return []
     reply = _DraftTypes.model_validate_json(result.text)
-    drafts = _types_from_reply(run, reply, entities, taken)
+    drafts = _types_from_reply(run, reply, entities, taken, accepted_keys)
     if reply.types and not drafts:
         run.skipped.append(
             f"ontology.entity_types: none of the model's {len(reply.types)} types was kept"
@@ -368,13 +397,15 @@ def _types_from_reply(
     reply: _DraftTypes,
     entities: list[str],
     taken: set[tuple[str, str]],
+    accepted_keys: set[str],
 ) -> list[TuneProposal]:
-    """The model's types the server keeps: a plain lower-case name that no entry holds and
-    that holds no sampled entity, with at least `min_rows` members from the sample, the
-    first `MAX_MEMBERS` of them listed. A definition that is not printable ASCII, or that
-    names a sampled entity whole or as cut, is left for the admin to write: outside ASCII a
-    word boundary can hide (a prefix joined to a name, a vowel mark, a soft hyphen), and a
-    control character is invisible on the dashboard."""
+    """The model's types the server keeps: a plain lower-case name that no entry holds,
+    that folds as no accepted name or alias and that holds no sampled entity, with at
+    least `min_rows` members from the sample, the first `MAX_MEMBERS` of them listed. A
+    definition that is not printable ASCII, or that names a sampled entity whole or as cut,
+    is left for the admin to write: outside ASCII a word boundary can hide (a prefix joined
+    to a name, a vowel mark, a soft hyphen), and a control character is invisible on the
+    dashboard."""
     i = run.inp
     sample = set(entities)
     spelled = {_words(e) for e in entities if e != SELF_SUBJECT}
@@ -387,6 +418,7 @@ def _types_from_reply(
         if (
             not _TYPE_NAME.fullmatch(name)
             or ("entity_type", _words(name)) in taken
+            or key_text(name) in accepted_keys
             or _names_one(name, spelled)
             or len(grouped) < i.min_rows
         ):
@@ -401,7 +433,7 @@ def _types_from_reply(
         if len(grouped) > len(members):
             named = f"the first {len(members)}, {named}"
         out.append(
-            _draft(
+            ontology_draft(
                 run,
                 "entity_type",
                 name,

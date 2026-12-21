@@ -91,6 +91,7 @@ conversation_import = Operation(
     idempotent=True,  # dedup on msg_id
     required_role=Role.WRITER,
     audit=False,
+    criticality="batch",
 )
 
 conversation_save_message = Operation(

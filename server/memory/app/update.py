@@ -7,23 +7,34 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import logging
+import time
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any, Final
 
 from fastapi import HTTPException
 
+from server.auth.machines import fleet_at
 from server.code.app.member_writes import assert_own_row
-from server.core import pg, pg_lease, request_work
+from server.core import idempotency, pg, pg_lease, request_work
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now
-from server.core.errors import ChecksRequiredError, PreconditionFailedError
+from server.core.error_summary import error_summary
+from server.core.errors import (
+    ChecksRequiredError,
+    IdempotentConflictError,
+    PreconditionFailedError,
+)
 from server.core.hashing import served_content_sha256
 from server.core.hashing import sha256_value as _content_sha256
 from server.core.naming import named
+from server.core.ttl_cache import MISS, TtlCache
 from server.core.vectors import codes_state
 from server.embedding import get_embedder
+from server.identity.app.policy_gate import gate_row
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_crud import (
@@ -77,6 +88,15 @@ if TYPE_CHECKING:
 
     from server.memory.domain.conflicts import WriteConfig
     from server.memory.store import MemoryRow
+
+log = logging.getLogger(__name__)
+
+# The build that answers a resend from a committed memory.update or memory.update_by_id
+# key in the update's own shape (`idempotency._committed_hit`); an earlier one answers it
+# in memory.set's.
+KEYED_UPDATE_MIGRATION: Final = 286
+# one fleet read per minute per process, as knowledge.app.decision_gate.links_open does
+_keyed_fleet: TtlCache[str, bool] = TtlCache(60, name="memory.keyed_update_fleet", maxsize=1)
 
 
 async def _embed_value_and_key(
@@ -209,7 +229,7 @@ async def handle_memory_update_by_id(input: MemoryUpdateByIdInput) -> MemoryUpda
     when memory_id doesn't resolve to a live row.
     """
     import server.memory.store as memory_repo
-    from server.memory.app.id_namespace import namespace_for_id
+    from server.memory.app.id_namespace import namespace_for_id, refuse_wildcard_row
     from server.operations.base import Role
 
     ch = get_client()
@@ -218,6 +238,7 @@ async def handle_memory_update_by_id(input: MemoryUpdateByIdInput) -> MemoryUpda
     namespace = await namespace_for_id(input.org, input.memory_id, Role.WRITER, strong=True)
     if namespace is None:
         return MemoryUpdateByIdOutput(updated=False)
+    refuse_wildcard_row(namespace)
     existing = await memory_repo.get_by_id(
         input.memory_id,
         org=input.org,
@@ -229,6 +250,7 @@ async def handle_memory_update_by_id(input: MemoryUpdateByIdInput) -> MemoryUpda
     )
     if existing is None:
         return _no_live_row()
+    await gate_row("memory.update_by_id")
     with _value_carried(input.value is not None):
         out = await _update_live_row(input, existing, ch, op="memory.update_by_id")
     return out if out.updated else _no_live_row()
@@ -250,6 +272,9 @@ async def revise_fetched_row(
     `if_match_sha256`, conflict check, blacklist, review commit check, audit), refused
     (409 PRECONDITION_FAILED) when the head read under the key's lock is another version.
     `input` carries no value."""
+    from server.memory.app.id_namespace import refuse_wildcard_row
+
+    refuse_wildcard_row(existing.namespace)
     with _value_carried(False):
         return await _update_live_row(input, existing, get_client(), op=op, same_head=True)
 
@@ -291,7 +316,7 @@ async def revise_as_pipeline(
     `owed_ok` (an extraction adopting an undecided memory a user decided) a `clear`
     revision that owes the resolver a judgement is written with its owed mark, so the
     resolver judges it as any decided write. The version stays its writer's row and is
-    never promoted (`_authorship`); the audit row names the enclosing `pipeline_actor`."""
+    never promoted (`_writer_columns`); the audit row names the enclosing `pipeline_actor`."""
     import server.memory.store as memory_repo
 
     existing = await memory_repo.get_by_id(
@@ -366,6 +391,7 @@ async def handle_memory_update(input: MemoryUpdateInput) -> MemoryUpdateOutput:
         conflict_verdict=out.conflict_verdict,
         conflict_peers=out.conflict_peers,
         duplicate_of=out.duplicate_of,
+        idempotent_replay=out.idempotent_replay,
     )
 
 
@@ -651,7 +677,8 @@ def revised_tags(tags: Iterable[Any]) -> list[str]:
 
 def _revised_tags(input: Any, existing: MemoryRow) -> list[str]:
     """The revision's tags; the row's own when the input leaves them None. New tags keep
-    the head's kind status and set-aside tags (`carry_state`), in their case."""
+    the head's reserved tags (kind status, set-aside and decision people, `carry_state`), in
+    their case."""
     if input.tags is None:
         return list(existing.tags or [])
     return carry_state(revised_tags(input.tags), existing.tags or ())
@@ -705,11 +732,42 @@ async def _update_conflict_check(
 ) -> Any:
     """The semantic conflict check memory.set runs, on the revised value and against
     peers of the revised row's scope key (an apply-everywhere is judged against
-    everywhere rows); a pinned contradiction raises before the version is written."""
+    everywhere rows); a pinned contradiction raises before the version is written.
+
+    Under the Postgres authority no commit checks this verdict again, as memory.set's
+    and a batch's commits do, so ClickHouse first holds every revision the namespace
+    committed before the check (`wait_searchable`, PROJECTION_BEHIND past
+    LOOM_PG_PROJECTION_WAIT_MS), read with sequential consistency as memory.set reads
+    its peers: those peers' vectors agree with the heads the check reads, except a parked
+    revision's and, on self-managed replicas, an unconfirmed one's."""
+    from server.core.ch import sequential_reads
+    from server.memory.app import pg_admission
     from server.memory.app.conflicts import check_on_commit
+    from server.memory.domain.conflicts import APPEND_ONLY_POLICY
+    from server.memory.domain.memory_types import judged_alone
     from server.observability.otel import traced
 
-    with traced("conflicts.check_on_commit", memory_type=existing.memory_type, op=op):
+    cfg = await cfg_task
+    # A row with no vector, of a type judged alone or in an append_only namespace reads no
+    # peer.
+    waits = (
+        pg.enabled()
+        and bool(embedding)
+        and not judged_alone(existing)
+        and cfg.policy != APPEND_ONLY_POLICY
+    )
+    if waits:
+        through = await pg_memory.generation(input.org, existing.namespace)
+        try:
+            await pg_admission.wait_searchable(input.org, existing.namespace, through)
+        except pg_admission.ProjectionBehindError as e:
+            # Nothing is written yet: the same call can be sent again.
+            e.extra["retryable"] = True
+            raise
+    with (
+        traced("conflicts.check_on_commit", memory_type=existing.memory_type, op=op),
+        sequential_reads() if waits else nullcontext(),
+    ):
         conflict_result = await check_on_commit(
             org=input.org,
             namespace=existing.namespace,
@@ -720,7 +778,7 @@ async def _update_conflict_check(
             new_embedding=embedding,
             new_user_id=existing.user_id,
             write_scope=fact_scope.scope_key(_revised_tags(input, existing), existing.session_id),
-            **(await cfg_task).check_kwargs(),
+            **cfg.check_kwargs(),
         )
     if conflict_result.verdict == "rejected":
         raise _pinned_conflict(op, existing, conflict_result)
@@ -753,16 +811,21 @@ def _status_columns(conflict_result: Any) -> tuple[str, dict[str, Any]]:
     return duplicate_of_id, status_cols
 
 
-def _authorship(existing: MemoryRow, pipeline: bool) -> dict[str, str]:
-    """The `actor` of a revision of `existing`, and the `source_class` of a pipeline's.
+def _writer_columns(existing: MemoryRow, pipeline: bool) -> dict[str, str]:
+    """The columns that say who wrote a revision of `existing` and under which request:
+    its `actor`, a caller's `client_op_id` and a pipeline's `source_class`.
 
-    A caller's version is the reviser's, not the original writer's, and keeps the row's
-    class. A pipeline's stays its writer's row (a member still revises and deletes the
-    rule they wrote) and is never promoted: what its writer asserted becomes `derived`,
-    since the text is no longer what they stated, and every other class is kept, so an
-    `external` row stays on probation."""
+    A caller's version is the reviser's, not the original writer's, keeps the row's
+    class, and records the request's idempotency key (`idempotency.client_op_id`, "" for
+    none). A pipeline's records no key; it stays its writer's row (a member still revises
+    and deletes the rule they wrote) and is never promoted: what its writer asserted
+    becomes `derived`, since the text is no longer what they stated, and every other
+    class is kept, so an `external` row stays on probation."""
     if not pipeline:
-        return {"actor": app_provenance.writer_actor(fallback=existing.actor)}
+        return {
+            "actor": app_provenance.writer_actor(fallback=existing.actor),
+            "client_op_id": idempotency.client_op_id(),
+        }
     source_class = "derived" if existing.source_class == "asserted" else existing.source_class
     return {"actor": str(existing.actor or ""), "source_class": str(source_class or "")}
 
@@ -897,7 +960,13 @@ async def _update_live_row(
     pipeline's (always conditional) is refused there over a head it may not revise, or
     whose `files` are not `if_match_files`. With `same_head` the update is conditional on
     `existing`'s version: a revision since, of the tags alone included (which keeps the
-    content hash), refuses it. `owed_ok`: as `revise_as_pipeline`'s."""
+    content hash), refuses it. `owed_ok`: as `revise_as_pipeline`'s. A resend of a
+    keyed memory.update or memory.update_by_id answers the revision its key recorded
+    (`_replayed_revision`), before any precondition that revision has since moved."""
+    if (bound := idempotency.row_key()) and not pipeline:
+        replayed = await _replayed_revision(existing, bound, op=op)
+        if replayed is not None:
+            return replayed
     if not (input.if_match_sha256 or same_head):
         return await _write_revision(input, existing, ch, op=op, pipeline=pipeline)
     import server.memory.store as memory_repo
@@ -934,6 +1003,42 @@ async def _update_live_row(
         return await _write_revision(
             input, head, ch, op=op, pipeline=pipeline, files=files, owed_ok=owed_ok
         )
+
+
+async def _replayed_revision(
+    existing: MemoryRow, bound: tuple[str, str], *, op: str
+) -> MemoryUpdateByIdOutput | None:
+    """Under ClickHouse, for a keyed write whose stored answer was not found: the answer
+    of the revision of `existing`'s memory that an earlier send of the key wrote within
+    the key's lifetime (`idempotent_replay: committed`), so the resend writes nothing and
+    is answered as a replay. `bound` is the (key, body hash) this send would record: a
+    revision the key recorded with another body refuses the send (409
+    IDEMPOTENT_CONFLICT). None when the key wrote no revision; a history that cannot
+    answer refuses the send (503 BACKEND_UNAVAILABLE), since the write may have applied."""
+    import server.memory.store as memory_repo
+
+    key, body_hash = bound
+    since = time.time_ns() - idempotency.TTL // timedelta(microseconds=1) * 1_000
+    try:
+        prior = await memory_repo.revision_by_client_op(existing, key, since=since)
+    except Exception as e:  # noqa: BLE001 — an unread history refuses: the write may have applied
+        log.warning("idempotency: the keyed revision could not be read: %s", error_summary(e))
+        idempotency.note(op, "refused")
+        raise idempotency.unanswered() from None
+    if prior is None:
+        return None
+    version, content_sha256, recorded_hash = prior
+    if recorded_hash != body_hash:
+        idempotency.note(op, "conflict")
+        raise IdempotentConflictError(idempotency.CONFLICT_MESSAGE)
+    idempotency.note(op, "committed")
+    request_work.mark_replayed()  # the transports mark the answer a replay; billed once
+    return MemoryUpdateByIdOutput(
+        updated=True,
+        new_version=version,
+        content_sha256=content_sha256,
+        idempotent_replay="committed",
+    )
 
 
 # Its own function: _write_revision is at the function-length gate's 50 statements.
@@ -983,16 +1088,19 @@ async def _land_revision(
     high: bool,
     record: Callable[[], Awaitable[None]],
     op: str,
+    own: bool,
 ) -> pg_lease.PublicationPending | None:
     """Write the revision over `existing`, the head it was built from, record it
     (`record`: its audit row and announcement) and fence a 'high' one. A head another
     write moved since the read refuses it with nothing written (503
     `ADMISSION_CONTENDED`, raised as `ContendedBeforeCommitError`). Under Postgres a
     committed revision whose publication failed returns its PublicationPending, so the
-    caller's follow-ups still run; any other failure raises."""
+    caller's follow-ups still run; any other failure raises. `own`: the revision is the
+    caller's, which the request's idempotency key commits with it under Postgres once the
+    fleet reads such a key (`_commits_key`)."""
     if pg.enabled():
         return await _land_committed(
-            existing, memory_row, emb_rows, policy, ch, high=high, record=record, op=op
+            existing, memory_row, emb_rows, policy, ch, high=high, record=record, op=op, own=own
         )
     await _land_inserted(
         existing,
@@ -1066,6 +1174,7 @@ async def _land_committed(
     high: bool,
     record: Callable[[], Awaitable[None]],
     op: str,
+    own: bool,
 ) -> pg_lease.PublicationPending | None:
     """Under Postgres: a commit refused before it ran raises with nothing in; a committed
     revision is recorded, and the first failure after it is returned as pending. A fence
@@ -1075,13 +1184,29 @@ async def _land_committed(
     def _fence() -> list[tuple[Any, int]]:
         return [(identity_key(existing), int(memory_row["version"]))] if high else []
 
+    keyed = await _commits_key(own)
     async with fenced_once_committed(_fence, op=op, ch=ch) as answer:
-        committed = await _commit_revision(existing, memory_row, emb_rows, policy)
+        committed = await _commit_revision(existing, memory_row, emb_rows, policy, own=keyed)
         answer.mark_committed()
         try:
             return await _publish_revision(committed)
         finally:
             await record()  # the revision is in, whatever its publication did
+
+
+async def _commits_key(own: bool) -> bool:
+    """Whether the caller's revision (`own`) commits the request's idempotency key under
+    Postgres. Only once every replica runs KEYED_UPDATE_MIGRATION: an earlier build
+    answers a resent memory.update_by_id from a committed key in memory.set's shape, so
+    until then the key keeps the stored answer every build reads. The fleet's answer is
+    kept a minute."""
+    if not own or idempotency.bound_key() is None:
+        return False
+    ready = _keyed_fleet.get("fleet", MISS)
+    if ready is MISS:
+        ready = await fleet_at(get_client(), KEYED_UPDATE_MIGRATION)
+        _keyed_fleet.put("fleet", ready)
+    return bool(ready)
 
 
 async def _insert_revision(
@@ -1127,12 +1252,16 @@ async def _commit_revision(
     memory_row: dict[str, Any],
     emb_rows: list[dict[str, Any]],
     policy: dict[tuple[str, str], int] | None,
+    *,
+    own: bool,
 ) -> pg_memory.Committed:
     """Under Postgres: the version row committed over the very head the write read
     (`heads_unchanged`, as `_insert_revision` checks it on ClickHouse) and the policy its
     guard ran at, owing its document (the commit decides the old vectors' retirement from
     the head it replaces). Nothing reaches ClickHouse unless it commits: a head or a
-    policy that moved rolls the commit back and raises `ContendedBeforeCommitError`."""
+    policy that moved rolls the commit back and raises `ContendedBeforeCommitError`.
+    `own`: the caller's revision, which commits the request's idempotency key with it, so
+    a resend whose answer was lost replays it (`idempotency._committed_hit`)."""
     from server.memory.app import pg_admission
     from server.memory.store import pg_publish
 
@@ -1145,6 +1274,7 @@ async def _commit_revision(
                 generations=dict(policy or {}),
                 recheck=pg_memory.heads_unchanged({identity_key(memory_row): existing}),
             ),
+            idempotent=own,
             documents=emb_rows,
         )
     except (pg_memory.AdmissionMoved, pg_memory.HeadMoved):
@@ -1269,8 +1399,7 @@ async def _write_revision(
     new_value, serialized_value, new_sha, new_tags, new_concepts = _revised_fields(input, existing)
     enforce_char_limit(input.char_limit, serialized_value)
 
-    # Blacklist enforcement ("Refuse") — parity with memory.set, else an
-    # edit could smuggle a blacklisted value past the write-time gate.
+    # Refuse a blacklisted value as memory.set does, so an edit cannot smuggle one in.
     policy = await refuse_blacklisted(input.org, existing.namespace, serialized_value)
 
     # The new value meets the namespace the way a memory.set value does — same semantic
@@ -1319,7 +1448,7 @@ async def _write_revision(
         version=new_version,
         updated_at=memory_repo.written_now(),
         run_id=revision_run_id,
-        **_authorship(existing, pipeline),
+        **_writer_columns(existing, pipeline),
         **_revised_trace(existing, new_value),
         **_saved_support(input, existing, pipeline),
         tombstoned_at=None,
@@ -1387,6 +1516,7 @@ async def _write_revision(
             duplicate_of_id=duplicate_of_id,
         ),
         op=op,
+        own=not pipeline,
     )
     follows: list[Follow] = []
 

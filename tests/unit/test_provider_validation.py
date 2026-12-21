@@ -48,7 +48,7 @@ async def test_native_bedrock_uses_deployment_credentials_without_saved_keys(mon
     result = await validation.validate_providers(setup, {})
     assert result.ready
     assert setup.embedding.dimensions == 1536
-    llm.assert_awaited_once_with("bedrock", "bedrock:profile", "")
+    llm.assert_awaited_once_with("bedrock", "bedrock:profile", "", "")
     embed.assert_awaited_once_with("bedrock", "cohere.embed-v4:0", "", 1536, "", False)
     with pytest.raises(ValueError):
         setup_input(keys={"bedrock": "not-a-supported-secret"})
@@ -64,7 +64,7 @@ async def test_keys_are_used_without_mutating_environment(monkeypatch: pytest.Mo
         setup_input(keys={"anthropic": "new-key"}), {"anthropic": "old-key", "openai": "embed-key"}
     )
     assert result.ready
-    llm.assert_awaited_once_with("anthropic", "claude-test", "new-key")
+    llm.assert_awaited_once_with("anthropic", "claude-test", "new-key", "")
     embed.assert_awaited_once_with("openai", "text-embedding-test", "embed-key", 3072, "", False)
     assert dict(os.environ) == before
     assert "new-key" not in result.model_dump_json()
@@ -145,7 +145,7 @@ async def test_one_openai_key_validates_both_roles_without_anthropic(monkeypatch
     result = await validation.validate_providers(config, {})
     assert result.ready
     assert {check.provider for check in result.checks} == {"openai"}
-    llm.assert_awaited_once_with("openai", "gpt-test", "one-test-key")
+    llm.assert_awaited_once_with("openai", "gpt-test", "one-test-key", "")
     embed.assert_awaited_once_with("openai", "text-embedding-test", "one-test-key", 3072, "", False)
 
 
@@ -391,9 +391,97 @@ async def test_a_slow_local_check_has_no_deadline(monkeypatch: pytest.MonkeyPatc
 
 
 @pytest.mark.asyncio
-async def test_a_local_llm_is_not_a_setup_choice() -> None:
-    result = await validation._check("llm", "local", "a-model", "", 0)
-    assert result.code == "unsupported_provider"
+async def test_local_llm_checks_the_proposed_server_without_a_key(monkeypatch):
+    from server.llm import openai
+
+    root = "http://127.0.0.1:8080/v1"
+    original = validation.settings.local_llm_base_url
+    client = Mock()
+    client.post = AsyncMock(
+        return_value=httpx.Response(
+            200,
+            request=httpx.Request("POST", root),
+            json={"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]},
+        )
+    )
+    monkeypatch.setattr(openai, "_http_client", lambda: client)
+    monkeypatch.setattr(validation, "_probe_embedding", AsyncMock())
+    setup = setup_input(
+        llm={
+            "provider": "local",
+            "model": "gpt-oss",
+            "base_url": root + "/",
+            "verification_models": ["gpt-oss", "other"],
+        },
+        embedding={"provider": "local", "model": "local"},
+    )
+    result = await validation.validate_providers(setup, {"openai": "existing-key"})
+    assert result.ready, result.checks
+    assert [call.kwargs["json"]["model"] for call in client.post.await_args_list] == [
+        "gpt-oss",
+        "other",
+    ]
+    for call in client.post.await_args_list:
+        assert call.args[0] == root + "/chat/completions"
+        assert "Authorization" not in call.kwargs["headers"]
+    assert validation.settings.local_llm_base_url == original
+
+
+@pytest.mark.asyncio
+async def test_local_probe_does_not_change_the_live_models_output_limit(monkeypatch):
+    from server.llm import openai
+
+    root = "http://localhost:8080/v1"
+    request = httpx.Request("POST", root)
+    refusal = {"error": {"message": "supports at most 64 completion tokens"}}
+    ok = {"choices": [{"message": {"content": "OK"}}]}
+    client = Mock()
+    client.post = AsyncMock(
+        side_effect=[
+            httpx.Response(400, request=request, json=refusal),
+            httpx.Response(200, request=request, json=ok),
+            httpx.Response(200, request=request, json=ok),
+        ]
+    )
+    monkeypatch.setattr(openai, "_http_client", lambda: client)
+    await validation._probe_llm("local", "shared-name", "", root)
+    await validation.LocalLLMClient("shared-name").complete("s", "u", max_tokens=1024)
+    caps = [call.kwargs["json"]["max_tokens"] for call in client.post.await_args_list]
+    assert caps[1:] == [64, 1024]
+
+
+@pytest.mark.asyncio
+async def test_a_local_llm_requires_an_allowed_host_and_a_deadline(monkeypatch):
+    async def slow(*args):
+        await asyncio.sleep(0.05)
+
+    probe = AsyncMock(side_effect=slow)
+    monkeypatch.setattr(validation, "_probe_llm", probe)
+    monkeypatch.setattr(validation.settings, "provider_check_timeout_s", 0.01)
+    monkeypatch.setattr(validation.settings, "model_endpoint_insecure_allowed", "{}")
+    root = "https://models.example/v1"
+    refused = await validation._check("llm", "local", "test", "", 0, root)
+    assert refused.code == "endpoint_not_allowed"
+    probe.assert_not_called()
+    monkeypatch.setattr(
+        validation.settings, "model_endpoint_insecure_allowed", '{"models.example":"local server"}'
+    )
+    checked = await validation._check("llm", "local", "test", "", 0, root)
+    assert checked.code == "timeout"
+
+
+@pytest.mark.asyncio
+async def test_embedding_only_setup_checks_only_the_embedder(monkeypatch):
+    llm = AsyncMock()
+    monkeypatch.setattr(validation, "_probe_llm", llm)
+    monkeypatch.setattr(validation, "_probe_embedding", AsyncMock())
+    setup = ProviderSetupInput.model_validate(
+        {"embedding": {"provider": "local", "model": "local"}}
+    )
+    result = await validation.validate_providers(setup, {})
+    assert result.ready
+    assert [check.role for check in result.checks] == ["embedding"]
+    llm.assert_not_called()
 
 
 @pytest.mark.asyncio

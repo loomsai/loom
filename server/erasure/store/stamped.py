@@ -17,6 +17,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
+from server.core import governance_journal
 from server.core.repo_base import _CHClient, _default_client
 from server.erasure.store import census, steps_graph, steps_held, steps_ledgers, steps_memory
 from server.erasure.store.mutations import (
@@ -129,17 +130,18 @@ async def delete_stamped(
     """Delete what `count_stamped` counts. Returns the rows deleted. A caller runs it
     beside legal holds (`saga_steps.beside_holds`), whose filter keeps the held rows."""
     ch = ch or _default_client()
-    if scope_type != "namespace":
-        return await _delete_user_stamped(org, str(scope_value), before=before, ch=ch)
-    total = 0
-    for table, stamped in STAMPED.items():
-        total += await delete_scoped(
-            table,
-            org=org,
-            scope_where=f"{NS_EQ} AND {stamped}",
-            params={"ns": namespaces_of(scope_value), "cut": before},
-            ch=ch,
-        )
+    with governance_journal.not_journalled("erasure.fence"):
+        if scope_type != "namespace":
+            return await _delete_user_stamped(org, str(scope_value), before=before, ch=ch)
+        total = 0
+        for table, stamped in STAMPED.items():
+            total += await delete_scoped(
+                table,
+                org=org,
+                scope_where=f"{NS_EQ} AND {stamped}",
+                params={"ns": namespaces_of(scope_value), "cut": before},
+                ch=ch,
+            )
     return total
 
 

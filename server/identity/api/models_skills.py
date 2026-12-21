@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from server.code.domain.index.remote import RepoReference
+from server.core.content_tag import CONTENT
 from server.core.naming import NAMESPACE_MAX_LEN
-from server.core.past_time import Coverage
+from server.core.read_envelope import Coverage
+from server.operations.reply_shape import ReplyChars
 
 # The states of a revision, as `server.identity.domain.skill_state` names them; empty
 # where the answer names no revision.
@@ -48,7 +51,7 @@ class SkillMemoryRef(BaseModel):
     key: str = Field(min_length=1, max_length=1024)
 
 
-class SkillCheckInput(BaseModel):
+class SkillCheckInput(ReplyChars):
     """Report whether a skill folder passes the package rules (not whether its text is
     safe to follow) and which operations it names.
 
@@ -94,7 +97,7 @@ class SkillNote(BaseModel):
     # The rule, such as `file_type`.
     code: str
     # The file the rule names, as sent; empty for a rule about the whole package.
-    path: str = ""
+    path: Annotated[str, CONTENT] = ""
     # The 1-based line in the file; 0 when the rule is about the file or the package.
     line: int = 0
     # The file, the line and the rule in words. It quotes no value of the package, except
@@ -121,7 +124,7 @@ class SkillOperation(BaseModel):
     # for an unknown name and for a tool no op owns.
     toolsets: list[str] = Field(default_factory=list)
     # The first mention: the file and its 1-based line.
-    path: str
+    path: Annotated[str, CONTENT]
     line: int
 
 
@@ -141,12 +144,12 @@ class SkillCheckOutput(BaseModel):
     # refuses the value.
     name: str = ""
     # The frontmatter's `description`; empty when the frontmatter did not load.
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
     # The line a session's context would list this skill by once it is published in
     # `namespace`: `- <namespace>/<name>: ` and the first 96 characters of the
     # description on one line. Empty when the frontmatter sets
     # `disable-model-invocation: true`, and when `name` or `description` is empty.
-    listing_line: str = ""
+    listing_line: Annotated[str, CONTENT] = ""
     # SHA-256 of the manifest `<sha256 of the file's UTF-8 bytes>  <path>\n` over every
     # file, sorted by the path's UTF-8 bytes; empty when a path rule refused or the
     # package is over its byte or file limit.
@@ -162,13 +165,13 @@ class SkillCheckOutput(BaseModel):
     # With `from_memories`: the `SKILL.md` built from the named memories, which the
     # other fields report on. Empty when a memory was refused, and when the text is
     # over the size of one file.
-    draft: str = ""
+    draft: Annotated[str, CONTENT] = ""
     # With `from_memories`: one entry a memory of `draft`, in the order named, for the
     # `evidence` of a `skill.save`. Empty when `draft` is.
     evidence: list[SkillDraftEvidence] = Field(default_factory=list)
 
 
-class SkillListInput(BaseModel):
+class SkillListInput(ReplyChars):
     """List skills: the ones the caller's namespaces hold, then the ones built into the
     server image.
 
@@ -226,7 +229,7 @@ class SkillRow(BaseModel):
     kind: Literal["team", "builtin"]
     # The frontmatter's `description`: the published revision's, or the latest
     # revision's when none is published.
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
     # `published` (a revision is served), `unpublished` (none is, and the skill was not
     # archived) or `archived`; a built-in is `published`.
     state: Literal["published", "unpublished", "archived"] = "published"
@@ -259,15 +262,16 @@ class SkillListOutput(BaseModel):
     total: int = 0
     # Pass as `cursor` for the next page; empty on the last page and with `count_only`.
     next_cursor: str = ""
-    # The caller's namespaces the fan-out's cap left unread.
-    namespaces_skipped: list[str] = Field(default_factory=list)
+    # What the list read: one `skills` leg, partly searched with the readable namespaces
+    # the fan-out's cap left unread, and one sentence.
+    coverage: Coverage | None = None
     # The namespaces read here whose published skills no context pack lists to the
     # caller: the caller may read them and has not taken them up. `namespace.mark_seen`
     # takes them up. Never the addressed namespace; empty with `kind="builtin"`.
     namespaces_not_listed: list[str] = Field(default_factory=list)
 
 
-class SkillGetInput(BaseModel):
+class SkillGetInput(ReplyChars):
     """Read one skill: its `SKILL.md`, its frontmatter and the files beside it.
 
     A skill that does not exist answers `found=false` with every other field empty: an
@@ -309,7 +313,7 @@ class SkillGetInput(BaseModel):
 
 class SkillFileEntry(BaseModel):
     # The file's place in the folder, `/`-separated, relative to the folder.
-    path: str
+    path: Annotated[str, CONTENT]
     # The file's size in UTF-8 bytes.
     bytes: int
     # SHA-256 of the file's UTF-8 bytes, in hex.
@@ -319,10 +323,11 @@ class SkillFileEntry(BaseModel):
 
 
 class SkillSource(BaseModel):
-    # The repository's address; empty for a built-in, whose commit names the release.
-    repo: str = ""
+    # The repository's address, a URL read without its user info; empty for a built-in,
+    # whose commit names the release.
+    repo: RepoReference = ""
     # The folder's path in the repository.
-    path: str = ""
+    path: Annotated[str, CONTENT] = ""
     # The commit the files are from; for a built-in, the serving build's commit.
     commit: str = ""
 
@@ -343,7 +348,7 @@ class SkillHistoryEntry(BaseModel):
     # When the act was recorded.
     at: datetime
     # The note its writer left.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
 
 
 class SkillBinding(BaseModel):
@@ -394,14 +399,14 @@ class SkillGetOutput(BaseModel):
     # `builtin` for a skill the server image holds, `team` for one a namespace holds.
     kind: Literal["", "team", "builtin"] = ""
     # The frontmatter's `description`.
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
     # The line a session's context lists the answered revision by while it is the
     # published one: `- <namespace>/<name>: ` and the first 96 characters of the
     # description on one line. Empty for a revision whose frontmatter sets
     # `disable-model-invocation: true`, which is reached by name only, and for a built-in.
-    listing_line: str = ""
+    listing_line: Annotated[str, CONTENT] = ""
     # The mapping the frontmatter of `SKILL.md` loads to.
-    frontmatter: dict[str, Any] = Field(default_factory=dict)
+    frontmatter: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # What to know before reading the text: for a built-in, the server's version and how
     # this server serves the skill (`mentor.guide`, the MCP skills extension, or not at
     # all while `mcp_skills_enabled` is off), never what a client loaded. For a
@@ -434,7 +439,7 @@ class SkillGetOutput(BaseModel):
     revision_state: RevisionState = ""
     # `SKILL.md` of a revision that is not published. It was not reviewed: read it to
     # review it, never to follow it.
-    unserved_content: str = ""
+    unserved_content: Annotated[str, CONTENT] = ""
     # The other files of a revision that is not published, as `files` lists them.
     unserved_files: list[SkillFileEntry] = Field(default_factory=list)
     # The actor that saved the answered revision; empty when sign-in is off.
@@ -454,12 +459,21 @@ class SkillGetOutput(BaseModel):
     # against this build's registry.
     operations: list[SkillOperation] = Field(default_factory=list)
     # Why the answered draft may have nobody to publish it: `sign_in_off` (the server
-    # runs without sign-in, so no caller is a person) or `no_other_admin` (no admin
-    # grant on the namespace names someone other than `contributors`). Read from grants
-    # only: a token that carries the admin role can still publish. Empty when someone
-    # may publish it and for a revision that is no draft; a later build may answer a
-    # code not named here.
+    # runs without sign-in and this call carries no token, so it is no person) or
+    # `no_other_admin` (you may not publish it, and no admin grant on the namespace other
+    # than a service account's names someone else who may: other than `contributors`
+    # where the namespace's review rule is on, other than you where it is off). Read
+    # from your role, the review rule and the grants: an org administrator, or a person
+    # whose token carries the admin role, can still publish it if they saved no part of
+    # it or the rule is off. Empty when someone may publish it, when the rule could not
+    # be read and for a revision that is no draft; a later build may answer a code not
+    # named here.
     no_publisher: str = ""
+    # True when you may publish the answered draft yourself, also if you contributed to
+    # it: you administer the namespace as a person and its review rule is `off`, so you
+    # publish it signed in as yourself, whatever token this call carries; or you are the
+    # one user of a single-user server. False for a revision that is no draft.
+    self_publish: bool = False
     # Whether the answered revision's text was copied from another namespace's skill
     # by `skill.fork`, or was saved over such a copy; false for a built-in and when no
     # revision is answered.
@@ -573,12 +587,29 @@ class SkillSaveOutput(BaseModel):
     # On a conflict, the skill's latest revision; otherwise None.
     current: SkillCurrent | None = None
     # Why the draft this call stored may have nobody to publish it: `sign_in_off` (the
-    # server runs without sign-in, so no caller is a person) or `no_other_admin` (no
-    # admin grant on the namespace names someone other than the draft's contributors).
-    # Read from grants only: a token that carries the admin role can still publish.
-    # Empty when someone may publish it and when nothing was stored; a later build may
-    # answer a code not named here.
+    # server runs without sign-in and this call carries no token, so it is no person) or
+    # `no_other_admin` (you may not publish it, and no admin grant on the namespace other
+    # than a service account's names someone else who may: other than the draft's
+    # contributors where the namespace's review rule is on, other than you where it is
+    # off). Read from your role, the review rule and the grants: an org administrator,
+    # or a person whose token carries the admin role, can still publish it if they saved
+    # no part of it or the rule is off. Empty when someone may publish it, when the rule
+    # could not be read and when nothing was stored; a later build may answer a code not
+    # named here.
     no_publisher: str = ""
+    # True when you may publish the draft this call stored yourself: you administer the
+    # namespace as a person and its review rule is `off`, or you are the one user of a
+    # single-user server. You publish it signed in as yourself, from the dashboard, the
+    # CLI or an SDK (`skill.decide`), never over an agent's tool connection or with a
+    # token made for another. False when nothing was stored.
+    self_publish: bool = False
+    # Up to 3 subjects of the namespace's admin grants, other than you, who may publish
+    # the draft this call stored; empty when the grants name none or were not read, and
+    # when nothing was stored.
+    publishers: list[str] = Field(default_factory=list)
+    # What happens to the draft this call stored, in words: it is not served until it
+    # is published, and who may publish it. Empty when nothing was stored.
+    next: str = ""
 
 
 class SkillForkInput(BaseModel):
@@ -656,11 +687,14 @@ class SkillDecideInput(BaseModel):
 
     `publish` serves the latest revision to every reader of the namespace. It takes
     `revision` and `approved_sha256`, the `content_sha256` of the text the caller read,
-    and needs an administrator signed in as a person who saved no part of the revision.
-    `reject` records that the open draft is not to be published, with a `note`. `archive`
-    stops the skill being served. A decision the skill is already in writes nothing and
+    and needs an administrator signed in as a person who saved no part of the revision;
+    where the namespace's review rule is `off`, one who saved part of it also publishes
+    it from the dashboard, the CLI or an SDK, recorded as self-published. `reject`
+    records that the open draft is not to be published, with a `note`. `archive` stops
+    the skill being served. A decision the skill is already in writes nothing and
     answers the current state. A skill or a revision that does not exist answers 404, a
-    decision the state of the skill refuses 409, and a caller who may not publish 403."""
+    decision the state of the skill refuses 409, and a caller who may not publish 403.
+    `dry_run` answers the same, or the same refusal, and writes nothing."""
 
     org: str
     namespace: str
@@ -676,6 +710,9 @@ class SkillDecideInput(BaseModel):
     # Why: required to reject, optional to archive, not taken to publish; at most 500
     # characters.
     note: str = ""
+    # True to judge the decision and write nothing: the answer is what it would leave,
+    # and a refusal is the one it would get. Default false.
+    dry_run: bool = False
 
 
 class SkillDecideOutput(BaseModel):
@@ -700,9 +737,16 @@ class SkillDecideOutput(BaseModel):
     # saved, judged against the build that answers; empty for `reject` and `archive`.
     # A stored name has no place in the text: `path` is empty and `line` is 0.
     operations: list[SkillOperation] = Field(default_factory=list)
+    # True when a contributor of the revision published it, which the namespace's review
+    # rule `off` allows on their own call; the audit row records it as self-published.
+    # False for a repeat of a publish that landed: it writes nothing and judges no one.
+    self_published: bool = False
+    # True when the call was a dry run: nothing was written, and the fields above are
+    # what the decision would leave.
+    dry_run: bool = False
 
 
-class SkillUsageInput(BaseModel):
+class SkillUsageInput(ReplyChars):
     """Report which revisions of a namespace's skills were fetched, and which skills
     are stale.
 

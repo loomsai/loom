@@ -17,7 +17,7 @@ token. Either refusal names the code namespaces the caller can read in the org t
 acts in, the ones `code.repos` lists to it as readable: up to 20, sorted, in the message
 and in `detail.namespaces` (`namespaces` in an MCP result). A caller that reads none gets
 an empty list and is pointed to `code.repos`. The names are read within a rate limit of
-the caller's own: each lookup draws the `code` buckets on a slot per token subject, and
+the caller's own: each lookup draws the `code` buckets on a slot per caller, and
 the org's. Past it, or when the listing cannot be read, the refusal points to
 `code.repos` and carries no `namespaces`: a missing list means the names were not read,
 an empty one that the caller reads none.
@@ -31,7 +31,9 @@ On every surface, a code call's `namespace` may name a branch as
 `<repository or namespace>@<branch>` (`ClickHouse/ClickHouse@26.4`). It runs on the
 namespace that indexes that branch of the repository, and authorization runs on that
 namespace as on any other. A branch the repository does not index, or the caller cannot
-read, answers `UNKNOWN_BRANCH` and lists the branches the caller can read.
+read, answers `UNKNOWN_BRANCH` and lists the branches the caller can read. The spelling
+as sent is at most 128 characters, as every namespace a call names is; past that, send
+the namespace that indexes the branch.
 
 Several ops also take `namespaces=[…]` (up to 8) to ask across branch indexes at once.
 `code.search`, and `code.grep` and `code.symbol` in presence mode, also take `repo_group`
@@ -88,7 +90,12 @@ are served over HTTP and the SDKs only: `code.outcome`, `code.changed_paths`,
 `LOOM_MCP_CODE_UPLOAD_TOOLS=true` serves the last two over MCP as well. An op's MCP tool name is `loom_` plus its name with dots as underscores. Toolsets:
 [MCP reference](../../reference/mcp.md#toolsets).
 
-**CLI.** There is no client CLI for the search and read ops; `loom agent-use` prints the
+**CLI.** `loom lookup def <name>`, `loom lookup callers <name>` and
+`loom lookup outline <path>` print the places `code.symbol`, `code.callers` and
+`code.outline` answer, one `path:line` a line, and exit 3 for an ambiguous name and 4 when
+the index holds nothing to print ([CLI reference](../../reference/cli.md#commands));
+`loom call <op>` reaches every other search and read op and prints its answer as JSON.
+`loom agent-use` prints the
 adoption report ([agent-use.md](agent-use.md#compare-repositories-from-the-terminal)).
 `loom code …` (`init`, `backfill`,
 `reconcile`, `compact`, `reembed`, `backfill-prs`, `scip-full`, `scip-delta`, `warm`,
@@ -171,7 +178,9 @@ read only with `lead`. A server older than the field ignores it and names it in
 
 The three answers run at once: in `code.symbol` beside the op's own reads, in
 `code.grep` once the page's reads are done. Each passes the
-[history policy](../tasks-and-decisions.md#history-policies) gate its op has.
+[history policy](../tasks-and-decisions.md#history-policies) gate its op has,
+under the agent, user and session the `code.symbol` or `code.grep` call is
+recorded under.
 The answers write no `agent_events` row of their own, so a rule leaf that reads
 past events (`formerly`, `count_within`, `not_since`) on `code.callers`,
 `code.coverage_claim` or `code.symbol_history` does not count them: a rule meant
@@ -794,7 +803,7 @@ is the repository's trunk code namespace unless `namespace` (`--namespace`) name
 another; on the trunk, writing needs maintainer. An SDK `Agent` sends its own namespace on
 every call, so a call through one sends `namespace: ""` to write to the trunk. Every write
 is a draft, the first version included, whatever the namespace's review policy: no search
-returns it until a person publishes it from the Library or with `loom docs publish`. The
+returns it until a person publishes it from the Documents page or with `loom docs publish`. The
 drafts caps of [agent drafts](../living-documents.md#agent-drafts) apply, counted on the
 caller. With an `X-Loom-Code-Scope` MCP connection, a call that names no `repo` drafts
 from the scope's repository.
@@ -805,13 +814,16 @@ A document has a Purpose, then Entry points (50 at most), Public symbols (60, or
 "None found in the index.". Every fact line ends in its `path:line` or `path:start-end` at
 the indexed head, and is written only once the citation verifier resolves it there; a line
 whose citation fails is dropped and counted in `citations_dropped`. With a repository
-link template (`code.repo.set_documents`) each citation links to the indexed commit.
+link template (`code.repo.set_documents`) each citation links to the indexed commit; a
+template with `{doc_path}` links the documentation site, not a commit, and gives none.
 
 Decisions lists the decided decisions of the trunk whose files or code links touch the
 scope, as a pull request's Loom block shows them: none kept for one person, session or
 branch, none of sensitivity `medium` or `high`, credentials masked. Each is listed with
 its scenario and outcome, and named in the frontmatter's `decisions`. Undecided decisions
-are counted in one sentence that links to the trunk's Memories page, and never named.
+are counted in one sentence that links to the trunk's Memories page, and never named. A
+decision [set aside](../../concepts/memory.md#set-aside-not-refuted) is neither listed nor
+counted until it is restored.
 
 The Purpose is the module's docstring or its README's first paragraph, cited. Without
 either, a model writes it from the facts when `code_draft_doc_model` (or the deployment's
@@ -847,13 +859,14 @@ agent's call before any model is asked: a tree passes it over and reports
 document's `paths` entry cannot hold is passed over with `paths_refused_skipped`, and a
 one-path call on it answers 422.
 
-Refusals: a repository the caller cannot read answers as missing (404); a path that is
-not indexed answers 404 with `reason: path_not_indexed`, the head and the closest indexed
-paths; a repository with no indexed head answers 409 with `reason: index_not_ready`; a
-caller who may not write the target answers 403 with `reason: namespace_role`, in
-maintainer words on a trunk. Until every replica runs a build that reads drafts of new
-documents, the op answers 503 with `retry_after_s`
-([rolling upgrades](../../architecture/rolling-upgrades.md), rule 350).
+Refusals: a repository the caller cannot read answers as missing (404); a path that is not
+indexed answers 404 with `reason: path_not_indexed`, the head and the closest indexed paths;
+a repository with no indexed head answers 409 with `reason: index_not_ready`, and one whose
+index could not be read answers a retryable 503 with `reason: index_unread`; a caller who
+may not write the target answers 403 with `reason: namespace_role`, in maintainer words on a
+trunk. Until every replica runs a build that reads drafts of new documents, the op answers
+503 with `retry_after_s` ([rolling upgrades](../../architecture/rolling-upgrades.md), rule
+350).
 
 `code.draft_targets` is the read behind the dashboard's draft buttons: for one indexed
 file of the repository's trunk it lists the file's directory and, when the file sits

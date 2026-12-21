@@ -1,4 +1,5 @@
-import { act, render, screen, within } from "../test/rtl";
+import { useState } from "react";
+import { act, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 
 /** The badge reads leave after paint + idle. This wait goes through the same `afterPaint`,
@@ -12,18 +13,19 @@ async function painted(): Promise<void> {
   });
 }
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { MyNamespaceEntry, ReviewCounts, WhoAmI } from "../api";
+import type { MyNamespaceEntry, WhoAmI } from "../api";
 import { afterPaint } from "../lib/afterPaint";
 import { DOCS_URL } from "../lib/docsLinks";
-import { useStore, viewHref } from "../lib/state";
+import { readReviewCounts, reviewDecided, useStore, viewHref } from "../lib/state";
+import { SourcesList } from "../views/SourcesList";
 import { Sidebar } from "./Sidebar";
 import { MobileNav } from "./MobileNav";
-import { invalidateShared } from "../lib/sharedReads";
+import { invalidateShared, resetReviewWork } from "../lib/sharedReads";
 
 // The Admin drawer — and the cost.budget_status / agents.connected polls that badge it —
 // exist only for an admin of the current namespace, so a viewer-only token sees no admin
 // entry and draws no AUTH_INSUFFICIENT 403s. The Review queue is a rail entry for every
-// role, with the conflicts.list count for a role that is known.
+// role, with the count of the decisions a writer or an admin settles.
 
 vi.mock("../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api")>();
@@ -31,24 +33,19 @@ vi.mock("../api", async (importOriginal) => {
     ...actual,
     // The membership read the rail falls back to when the store holds none: it fails.
     listMine: vi.fn(async () => Promise.reject(new Error("offline"))),
-    countReview: vi.fn(async () => ({ total: 0, proposals: 0 })),
     getBudgetStatus: vi.fn(async () => ({ over_cap: false })),
     countNewAgents: vi.fn(async () => 0), // The badge asks for a number
   };
 });
-// A writer's badge counts the document drafts that wait: none.
-vi.mock("../api/documentDraftCount", () => ({ countDocumentDrafts: vi.fn(async () => 0) }));
-// The sidebar asks through sharedHasAutoResolved, which calls api/audit.
-vi.mock("../api/audit", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../api/audit")>()),
-  hasAutoResolved: vi.fn(async () => false),
+// The Review queue's count: nothing waits unless a test says so.
+vi.mock("../api/reviewWork", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/reviewWork")>()),
+  readReviewWork: vi.fn(async () => ({ counts: {}, hidden: [], unknown: [] })),
 }));
-// The sidebar asks through sharedSkillDraftCount, which calls api/skillDrafts: no draft waits.
-vi.mock("../api/skillDrafts", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../api/skillDrafts")>()),
-  countSkillDrafts: vi.fn(async () => 0),
-}));
-// The Review queue's dot asks through sharedUpstreamProbe: no note waits.
+// The Review queue's count of pending suggestions, which the page reads and the badge does
+// not: some wait.
+vi.mock("../api/suggestionCount", () => ({ countSuggestions: vi.fn(async () => 5) }));
+// The probe of whether the namespace holds a watched edge: none.
 vi.mock("../api/upstreamProbe", () => ({
   readUpstreamProbe: vi.fn(async () => ({ flagged: 0, lowerBound: false, edges: false })),
 }));
@@ -57,12 +54,48 @@ vi.mock("../api/runsNeedYou", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/runsNeedYou")>()),
   runsNeedingYou: vi.fn(async () => 0),
 }));
-import { getBudgetStatus, countNewAgents, countReview, listMine } from "../api";
-import { readUpstreamProbe } from "../api/upstreamProbe";
-import { hasAutoResolved } from "../api/audit";
-import { countSkillDrafts } from "../api/skillDrafts";
+// The Library's Sources section beside the rail: one source, and no worker account.
+const SOURCE = vi.hoisted(() => ({
+  name: "design-docs",
+  kind: "gdrive",
+  credential_mode: "shared",
+  access: "namespace",
+  config: {},
+  created_by: "alice",
+  created_at: "2026-01-01T00:00:00Z",
+  sync: {
+    requested_at: "",
+    last_synced_at: "2026-01-01T00:10:00Z",
+    status: "ok",
+    documents_seen: 1,
+    changed: 1,
+    removed: 0,
+    unconverted: 0,
+    unconverted_reasons: {},
+    skipped: 0,
+    error: "",
+  },
+}));
+vi.mock("../api/knowledgeSources", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/knowledgeSources")>()),
+  listKnowledgeSources: vi.fn(async () => ({ enabled: true, sources: [SOURCE] })),
+  listWorkerAccounts: vi.fn(async () => ({ status: "unavailable" })),
+}));
+import { getBudgetStatus, countNewAgents, listMine } from "../api";
+import { readReviewWork, type ReviewWork } from "../api/reviewWork";
 import { runsNeedingYou } from "../api/runsNeedYou";
+import { countSuggestions } from "../api/suggestionCount";
 import { ApiError } from "../lib/errors";
+
+/** A worklist answer: each kind's decisions and the role that settles them. */
+const counted = (counts: Record<string, [number, string]>): ReviewWork => ({
+  counts: Object.fromEntries(
+    Object.entries(counts).map(([kind, [n, settleRole]]) => [kind, { n, capped: false, settleRole }]),
+  ),
+  hidden: [],
+  unknown: [],
+});
+const team = { org: "dev", namespace: "team-a" };
 
 const row = (namespace: string, role: MyNamespaceEntry["role"]): MyNamespaceEntry => ({
   namespace,
@@ -94,6 +127,8 @@ const viewer: WhoAmI = {
 
 describe("Sidebar admin drawer", () => {
   beforeEach(() => {
+    useStore.setState({ reviewWork: {} });
+    resetReviewWork();
     invalidateShared(); // the budget read is shared with the Usage page
     // The store's sidebar state reads localStorage at module load; the
     // matchMedia-free jsdom renders the desktop rail (`hidden md:flex` is a
@@ -104,34 +139,32 @@ describe("Sidebar admin drawer", () => {
     useStore.setState({ whoami: null, myNamespaces: null, identity: null });
   });
 
-  // Fails if a viewer gets the drawer, or makes a read that badges only the drawer's entries.
-  it("is hidden for a viewer, and only the review count is read", async () => {
+  // Fails if a viewer gets the drawer, or makes a read that badges only the drawer's
+  // entries or counts decisions it cannot make.
+  it("is hidden for a viewer, and nothing is counted", async () => {
     seed(viewer, [row("team-a", "viewer")]);
     render(<Sidebar />);
     expect(screen.getByText("Memories")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Admin/ })).not.toBeInTheDocument();
     // Let any effect that would have polled run.
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
+    expect(readReviewWork).not.toHaveBeenCalled();
     expect(getBudgetStatus).not.toHaveBeenCalled();
     expect(countNewAgents).not.toHaveBeenCalled();
-    expect(hasAutoResolved).not.toHaveBeenCalled();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
   });
 
-  // Fails if a viewer has no rail entry, if its count is not read or not drawn, or if the
-  // entry opens a tab instead of the page.
-  it("a viewer's entry shows its count", async () => {
+  // Fails if a viewer has no rail entry, if it carries a count of decisions a viewer cannot
+  // make, or if the entry opens a tab instead of the page.
+  it("a viewer's entry shows no count", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 2, proposals: 1 });
     seed(viewer, [row("team-a", "viewer")]);
     render(<Sidebar />);
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
-    expect(countReview).toHaveBeenCalledWith({ org: "dev", namespace: "team-a" }, { fresh: false });
-    const entry = screen.getByRole("link", { name: /Review queue/ });
-    expect(entry).toHaveTextContent("3");
+    const entry = screen.getByRole("link", { name: "Review queue" });
+    expect(entry).not.toHaveTextContent(/\d/);
     expect(entry).toHaveAttribute("href", viewHref("admin:review_queue"));
+    // A new tab loads Documents as /library, which every build serves.
+    expect(screen.getByRole("link", { name: /^Documents/ })).toHaveAttribute("href", "/library");
     expect(entry).toHaveAccessibleDescription(/picked above/);
     await userEvent.setup().click(entry);
     expect(useStore.getState().view).toBe("admin:review_queue");
@@ -140,14 +173,22 @@ describe("Sidebar admin drawer", () => {
     expect(screen.queryByRole("button", { name: /Admin/ })).not.toBeInTheDocument();
   });
 
-  // Fails if a writer keeps a second entry, if the one entry sits outside Context, or if
-  // it carries no count.
-  it("a writer has one entry, in Context, with its count", async () => {
+  // Fails if a writer keeps a second entry, if the one entry sits outside Context, or if its
+  // count holds decisions only an admin makes.
+  it("a writer has one entry, in Context, counting what a writer decides", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 0, proposals: 4 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(
+      counted({
+        conflict: [2, "admin"],
+        proposal: [1, "admin"],
+        document_draft: [3, "writer"],
+        question: [1, "writer"],
+      }),
+    );
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "writer")]);
     render(<Sidebar />);
     await painted();
+    expect(readReviewWork).toHaveBeenCalledWith(team, { fresh: false });
     const entries = screen.getAllByRole("link", { name: /Review queue/ });
     expect(entries).toHaveLength(1);
     expect(entries[0]).toHaveTextContent("4");
@@ -158,8 +199,22 @@ describe("Sidebar admin drawer", () => {
       viewHref("admin:review_queue"),
     ]);
     expect(screen.queryByText("Review")).not.toBeInTheDocument();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
     expect(getBudgetStatus).not.toHaveBeenCalled();
+  });
+
+  // Fails if an admin's count leaves a kind out, or counts conflicted rows where the server
+  // counts the conflicts.
+  it("an admin's entry counts every decision", async () => {
+    sessionStorage.clear();
+    vi.mocked(readReviewWork).mockResolvedValueOnce(
+      counted({ conflict: [3, "admin"], definition_dispute: [1, "writer"], skill_draft: [4, "admin"] }),
+    );
+    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
+    useStore.setState({ view: "admin:health" });
+    render(<Sidebar />);
+    await painted();
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("8");
+    expect(useStore.getState().adminBadges).toMatchObject({ review: 8, conflicts: true });
   });
 
   // Fails if a role that could not be read loses the way to the page, or if the rail reads
@@ -169,15 +224,14 @@ describe("Sidebar admin drawer", () => {
     ["no grant on the namespace", []],
   ] as const)("a role that could not be read shows the entry, no badge, and polls no count: %s", async (_why, mine) => {
     sessionStorage.setItem(
-      "loom_badge_v1:badges:dev/team-a",
-      JSON.stringify({ at: Date.now(), v: { conflicts: 3, autoResolved: false, overCap: false, newAgents: 0 } }),
+      "loom_badge_v1:admin-badges:dev/team-a",
+      JSON.stringify({ at: Date.now(), v: { review: 3, overCap: false, newAgents: 0 } }),
     );
     seed(viewer, mine === null ? null : [...mine]);
     render(<Sidebar />);
     await painted();
     expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
-    expect(countReview).not.toHaveBeenCalled();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
+    expect(readReviewWork).not.toHaveBeenCalled();
     expect(getBudgetStatus).not.toHaveBeenCalled();
   });
 
@@ -190,33 +244,61 @@ describe("Sidebar admin drawer", () => {
     render(<Sidebar />);
     await painted();
     expect(screen.queryByRole("link", { name: /Review queue/ })).not.toBeInTheDocument();
-    expect(countReview).not.toHaveBeenCalled();
+    expect(readReviewWork).not.toHaveBeenCalled();
     await act(async () => answer([{ ...row("team-a", "viewer"), kind: "code" }]));
     await painted();
     expect(screen.queryByRole("link", { name: /Review queue/ })).not.toBeInTheDocument();
-    expect(countReview).not.toHaveBeenCalled();
+    expect(readReviewWork).not.toHaveBeenCalled();
   });
 
   // Fails if a count that could not be read hides the entry or draws a number.
   it("a failed count shows no badge and keeps the entry", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockRejectedValueOnce(new Error("offline"));
-    seed(viewer, [row("team-a", "viewer")]);
+    vi.mocked(readReviewWork).mockRejectedValueOnce(new Error("offline"));
+    seed(viewer, [row("team-a", "writer")]);
     render(<Sidebar />);
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
+    expect(readReviewWork).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
   });
 
   // The collapsed rail shows icons only: the count is part of the link's name.
   it("names the count in the collapsed rail's entry", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 0, proposals: 3 });
-    seed(viewer, [row("team-a", "viewer")]);
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ document_draft: [3, "writer"] }));
+    seed(viewer, [row("team-a", "writer")]);
     useStore.setState({ sidebarCollapsed: true });
     render(<Sidebar />);
     await painted();
-    expect(screen.getByRole("link", { name: "Review queue, 3" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Review queue, 3 items you can decide" })).toBeInTheDocument();
+  });
+
+  // The badge counts the kinds the caller's role settles, where the page's tabs count every
+  // kind: fails when the badge is a bare number, or when only a screen reader is told what
+  // it counts.
+  it("says the badge counts what the caller can decide, in its name and in a tooltip", async () => {
+    sessionStorage.clear();
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ proposal: [1, "writer"], document_draft: [1, "admin"] }));
+    seed(viewer, [row("team-a", "writer")]);
+    render(<Sidebar />);
+    await painted();
+    const entry = screen.getByRole("link", { name: /^Review queue/ });
+    expect(within(entry).getByRole("img", { name: "1 item you can decide" })).toHaveTextContent("1");
+    act(() => entry.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("1 item you can decide");
+  });
+
+  // Fails if the badge counts the pending suggestions: its worklist read leaves them out,
+  // and reading them on every page would be one more request for every page load.
+  it("leaves the pending suggestions out of the badge", async () => {
+    sessionStorage.clear();
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ proposal: [2, "writer"] }));
+    seed(viewer, [row("team-a", "writer")]);
+    render(<Sidebar />);
+    await painted();
+    const entry = screen.getByRole("link", { name: /^Review queue/ });
+    expect(within(entry).getByRole("img", { name: "2 items you can decide" })).toHaveTextContent("2");
+    expect(countSuggestions).not.toHaveBeenCalled();
   });
 
   it("is shown for an admin grant on the current namespace, and the polls run", async () => {
@@ -224,7 +306,7 @@ describe("Sidebar admin drawer", () => {
     render(<Sidebar />);
     expect(screen.getByRole("button", { name: /Admin/ })).toBeInTheDocument();
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
+    expect(readReviewWork).toHaveBeenCalledTimes(1);
     expect(getBudgetStatus).toHaveBeenCalledTimes(1);
   });
 
@@ -242,7 +324,7 @@ describe("Sidebar admin drawer", () => {
     seed(viewer, []);
     render(<Sidebar />);
     await painted();
-    expect(countReview).not.toHaveBeenCalled();
+    expect(readReviewWork).not.toHaveBeenCalled();
     expect(getBudgetStatus).not.toHaveBeenCalled();
     expect(countNewAgents).not.toHaveBeenCalled();
   });
@@ -251,32 +333,97 @@ describe("Sidebar admin drawer", () => {
     seed(viewer, null);
     render(<Sidebar />);
     await painted();
-    expect(countReview).not.toHaveBeenCalled();
+    expect(readReviewWork).not.toHaveBeenCalled();
     expect(getBudgetStatus).not.toHaveBeenCalled();
     expect(countNewAgents).not.toHaveBeenCalled();
+  });
+
+  // Fails if the poll stops reading the deployment's policy mode: Policies would keep the
+  // listing the sign-in read gave it after an operator turns policies on or off.
+  it("lists Policies by the policy mode each poll reads, and keeps it when no answer comes", async () => {
+    let mode = "shadow";
+    let up = true;
+    let reads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (!String(url).endsWith("/v1/health")) return new Response("{}", { status: 500 });
+        reads += 1;
+        return up
+          ? new Response(JSON.stringify({ policy_mode: mode }), { status: 200 })
+          : new Response("{}", { status: 500 });
+      }),
+    );
+    try {
+      seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
+      useStore.setState({ view: "admin:health", policiesOn: false });
+      render(<Sidebar />);
+      await painted();
+      await waitFor(() => expect(screen.getByRole("link", { name: "Policies" })).toBeInTheDocument());
+      // The next poll after the shared minute reads the mode again.
+      mode = "off";
+      invalidateShared("health");
+      act(() => useStore.setState({ whoami: { ...viewer, roles: ["WRITER"] } }));
+      await painted();
+      await waitFor(() => expect(screen.queryByRole("link", { name: "Policies" })).toBeNull());
+      // A failed read keeps the mode as it was.
+      up = false;
+      mode = "enforce";
+      useStore.setState({ policiesOn: true });
+      invalidateShared("health");
+      act(() => useStore.setState({ whoami: { ...viewer, roles: ["WRITER"] } }));
+      await painted();
+      await waitFor(() => expect(reads).toBe(3));
+      await act(async () => {});
+      expect(useStore.getState().policiesOn).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      useStore.setState({ policiesOn: false });
+    }
+  });
+
+  // Fails when the badges wait on the health read, which feeds none of them.
+  it("draws the badges while the health read has not answered", async () => {
+    sessionStorage.clear();
+    invalidateShared("health");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() => new Promise<Response>(() => {})),
+    );
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [1, "admin"] }));
+    try {
+      seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
+      useStore.setState({ view: "admin:health" });
+      render(<Sidebar />);
+      await painted();
+      await waitFor(() => expect(useStore.getState().adminBadges).toMatchObject({ review: 1, conflicts: true }));
+    } finally {
+      vi.unstubAllGlobals();
+      invalidateShared("health");
+    }
   });
 
   it("an admin claim polls even when list_mine failed", async () => {
     seed({ ...viewer, roles: ["ADMIN"] }, null);
     render(<Sidebar />);
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
+    expect(readReviewWork).toHaveBeenCalledTimes(1);
     expect(getBudgetStatus).toHaveBeenCalledTimes(1);
     expect(countNewAgents).toHaveBeenCalledTimes(1);
   });
 
   // A badge belongs to the namespace it was read for: a switch must not carry the previous
   // namespace's numbers onto the new one's entries, nor into its session cache.
-  it("a namespace switch reads the new namespace's agents count on its first read", async () => {
+  it("a namespace switch reads the new namespace's new-clients count on its first read", async () => {
     sessionStorage.clear();
     vi.mocked(countNewAgents).mockResolvedValueOnce(3).mockResolvedValueOnce(1);
     const admin: WhoAmI = { ...viewer, roles: ["WRITER"] };
     seed(admin, [row("team-a", "admin"), row("team-b", "admin")]);
-    useStore.setState({ view: "admin:agents" });
+    useStore.setState({ view: "admin:usage" });
     render(<Sidebar />);
     await painted();
-    expect(screen.getByRole("link", { name: /Agents/ })).toHaveTextContent("3");
-    // Two more reads in team-a; the agents count is asked only every fifth one.
+    expect(screen.getByRole("link", { name: /Usage/ })).toHaveTextContent("3");
+    // Two more reads in team-a; the new-clients count is asked only every fifth one.
     for (let i = 0; i < 2; i++) {
       act(() => useStore.setState({ whoami: { ...admin } }));
       await painted();
@@ -286,14 +433,14 @@ describe("Sidebar admin drawer", () => {
     await painted();
     expect(countNewAgents).toHaveBeenCalledTimes(2);
     expect(countNewAgents).toHaveBeenLastCalledWith(expect.objectContaining({ namespace: "team-b" }));
-    expect(screen.getByRole("link", { name: /Agents/ })).toHaveTextContent("1");
-    const cached: unknown = JSON.parse(sessionStorage.getItem("loom_badge_v1:badges:dev/team-b") ?? "null");
+    expect(screen.getByRole("link", { name: /Usage/ })).toHaveTextContent("1");
+    const cached: unknown = JSON.parse(sessionStorage.getItem("loom_badge_v1:admin-badges:dev/team-b") ?? "null");
     expect(cached).toMatchObject({ v: { newAgents: 1 } });
   });
 
   it("a switch to a namespace that is not polled clears the previous namespace's badges", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 4, proposals: 0 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [4, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
@@ -307,20 +454,7 @@ describe("Sidebar admin drawer", () => {
     await painted();
     expect(screen.getByRole("button", { name: /Admin/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent(/\d/);
-    expect(countReview).toHaveBeenCalledTimes(1);
-  });
-
-  // With no open conflict, the queue's Auto-resolved tab still has something to show:
-  // the entry appears, with no count, so it is reachable without its URL.
-  it("shows the Review queue when Loom recently retired a memory on its own", async () => {
-    sessionStorage.clear();
-    vi.mocked(hasAutoResolved).mockResolvedValueOnce(true);
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ view: "admin:health" });
-    render(<Sidebar />);
-    await painted();
-    expect(hasAutoResolved).toHaveBeenCalledWith({ org: "dev", namespace: "team-a" });
-    expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent(/\d/);
+    expect(readReviewWork).toHaveBeenCalledTimes(1);
   });
 
   // An empty queue stays reachable: the entry is listed with no number.
@@ -330,163 +464,55 @@ describe("Sidebar admin drawer", () => {
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
     await painted();
-    expect(hasAutoResolved).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
   });
 
-  // The count is the review items waiting, open conflicts plus pending proposals, from one read.
-  it("counts pending proposals with the open conflicts", async () => {
-    sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 2, proposals: 3 });
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ view: "admin:health" });
-    render(<Sidebar />);
-    await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
-    expect(countReview).toHaveBeenCalledWith({ org: "dev", namespace: "team-a" }, { fresh: false });
-    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("5");
-  });
-
-  it("shows proposals waiting alone, with no open conflict", async () => {
-    sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 0, proposals: 1 });
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ view: "admin:health" });
-    render(<Sidebar />);
-    await painted();
-    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
-  });
-
-  // A server that does not count proposals answers the conflicts alone.
-  it("counts the open conflicts when the answer has no proposals count", async () => {
-    sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 2 });
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ view: "admin:health" });
-    render(<Sidebar />);
-    await painted();
-    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
-  });
-
-  // The count adds the skill drafts that wait, from a read made only for a role that decides
-  // on them. Fails if the sum leaves them out, if a count that failed is drawn as a number
-  // or kept from the other counts, or if a role below admin makes the call.
-  it("adds waiting drafts to the Review queue badge", async () => {
-    sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 2, proposals: 3 });
-    vi.mocked(countSkillDrafts).mockResolvedValueOnce(4);
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ view: "admin:health" });
-    const counted = render(<Sidebar />);
-    await painted();
-    expect(countSkillDrafts).toHaveBeenCalledTimes(1);
-    expect(countSkillDrafts).toHaveBeenCalledWith({ org: "dev", namespace: "team-a" });
-    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("9");
-    expect(useStore.getState().adminBadges?.skillDrafts).toBe(4);
-    counted.unmount();
-
-    // A count that failed is unknown: the other counts stand, and it is no zero.
-    sessionStorage.clear();
-    invalidateShared();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 2, proposals: 0 });
-    vi.mocked(countSkillDrafts).mockRejectedValueOnce(new Error("refused"));
-    const refused = render(<Sidebar />);
-    await painted();
-    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
-    expect(useStore.getState().adminBadges?.skillDrafts ?? null).toBeNull();
-    refused.unmount();
-
-    // Alone, it draws no number, and neither does a server that answers no count.
-    for (const unknown of [() => Promise.reject(new Error("refused")), async () => null]) {
-      sessionStorage.clear();
-      invalidateShared();
-      vi.mocked(countSkillDrafts).mockImplementationOnce(unknown);
-      const alone = render(<Sidebar />);
-      await painted();
-      expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
-      alone.unmount();
-    }
-
-    // A writer's poll counts no draft: with no conflict or proposal its entry has no number.
-    sessionStorage.clear();
-    invalidateShared();
-    vi.mocked(countSkillDrafts).mockClear();
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "writer")]);
-    render(<Sidebar />);
-    await painted();
-    expect(countSkillDrafts).not.toHaveBeenCalled();
-    expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
-    // Five draws of the sidebar, each with its badge reads.
-  }, 15_000);
-
-  // One upstream change can flag hundreds of memories: the entry says notes wait with a
-  // dot, never a count. Fails if the notes join the number, if no dot shows while notes
-  // wait, or if a count cut short at 0 takes the dot away.
-  it("puts a dot on the Review queue while upstream notes wait", async () => {
-    sessionStorage.clear();
-    vi.mocked(readUpstreamProbe).mockResolvedValueOnce({ flagged: 993, lowerBound: false, edges: true });
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "viewer")]);
-    const first = render(<Sidebar />);
-    await painted();
-    const entry = screen.getByRole("link", { name: /Review queue/ });
-    expect(within(entry).getByRole("img", { name: "upstream changes waiting" })).toBeInTheDocument();
-    expect(entry).not.toHaveTextContent(/\d/);
-    first.unmount();
-
-    // A count cut short at 0 keeps the dot as it was.
-    invalidateShared();
-    vi.mocked(readUpstreamProbe).mockResolvedValueOnce({ flagged: 0, lowerBound: true, edges: true });
-    render(<Sidebar />);
-    await painted();
-    expect(screen.getByRole("img", { name: "upstream changes waiting" })).toBeInTheDocument();
-  });
-
-  // A decision on a skill's page changes how many drafts wait. Fails if the badge keeps
-  // the number it held: the read after a decision goes past the answer the sidebar and
-  // the Review queue page share.
+  // A decision on a skill's page changes how many drafts wait. Fails if the badge keeps the
+  // number it held: the read after a decision goes past the answer the sidebar and the
+  // Review queue page share.
   it("reads the count again after a decision", async () => {
     sessionStorage.clear();
-    vi.mocked(countSkillDrafts).mockResolvedValueOnce(2).mockResolvedValueOnce(1);
+    vi.mocked(readReviewWork)
+      .mockResolvedValueOnce(counted({ skill_draft: [2, "admin"] }))
+      .mockResolvedValueOnce(counted({ skill_draft: [1, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
     await painted();
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
-    act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
+    act(() => reviewDecided());
     await painted();
-    expect(countSkillDrafts).toHaveBeenCalledTimes(2);
+    expect(readReviewWork).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
   });
 
-  // A decision reads the counts again for the namespace shown, and an answer read before
-  // the decision is dropped even when it lands after the new one.
-  it("reads the counts again after a Review queue decision and drops the earlier answer", async () => {
+  // An answer read before a decision is dropped, even when it lands after the new one.
+  it("drops an answer read before a decision", async () => {
     sessionStorage.clear();
-    let before: (r: ReviewCounts) => void = () => {};
-    vi.mocked(countReview)
-      .mockReturnValueOnce(new Promise<ReviewCounts>((r) => (before = r)))
-      .mockResolvedValueOnce({ total: 0, proposals: 1 });
+    let before: (r: ReviewWork) => void = () => {};
+    vi.mocked(readReviewWork)
+      .mockReturnValueOnce(new Promise<ReviewWork>((r) => (before = r)))
+      .mockResolvedValueOnce(counted({ proposal: [1, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
     await painted();
-    act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
+    act(() => reviewDecided());
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(2);
-    expect(countReview).toHaveBeenLastCalledWith({ org: "dev", namespace: "team-a" }, { fresh: true });
+    expect(readReviewWork).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
-    await act(async () => before({ total: 0, proposals: 2 }));
+    await act(async () => before(counted({ proposal: [2, "admin"] })));
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
   });
 
-  // A decision made in team-a that lands after a switch to team-b reads team-b's counts
-  // again and leaves them as read, with nothing taken off.
+  // A decision made in team-a that lands after a switch to team-b reads team-b's count
+  // again and shows it as read.
   it("reads the namespace shown again after a decision made in another one", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview)
-      .mockResolvedValueOnce({ total: 0, proposals: 3 })
-      .mockResolvedValueOnce({ total: 1, proposals: 1 })
-      .mockResolvedValueOnce({ total: 1, proposals: 1 });
+    vi.mocked(readReviewWork)
+      .mockResolvedValueOnce(counted({ proposal: [3, "admin"] }))
+      .mockResolvedValueOnce(counted({ proposal: [2, "admin"] }))
+      .mockResolvedValueOnce(counted({ proposal: [2, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin"), row("team-b", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
@@ -495,98 +521,91 @@ describe("Sidebar admin drawer", () => {
     act(() => useStore.setState({ identity: { org: "dev", namespace: "team-b", agent: "loom-ui" } }));
     await painted();
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
-    act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
+    act(() => reviewDecided());
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(3);
-    expect(countReview).toHaveBeenLastCalledWith({ org: "dev", namespace: "team-b" }, { fresh: true });
+    expect(readReviewWork).toHaveBeenCalledTimes(3);
+    expect(readReviewWork).toHaveBeenLastCalledWith({ org: "dev", namespace: "team-b" }, { fresh: true });
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
   });
 
-  // A decision drops only the deciding replica's cached count: the read it starts counts
-  // fresh, and the minute's polls after it read the cache again.
-  it("counts fresh after a decision and from the cache on the minute's polls", async () => {
+  // The count reads a kind each: it is asked on load, at once after a decision, and on every
+  // fifth minute tick, where the other ticks keep the count held.
+  it("counts on load, after a decision, and every fifth minute", async () => {
     const intervals = vi.spyOn(globalThis, "setInterval");
     try {
       sessionStorage.clear();
+      vi.mocked(readReviewWork).mockResolvedValue(counted({ conflict: [1, "admin"] }));
       seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
       useStore.setState({ view: "admin:health" });
       render(<Sidebar />);
       await painted();
-      act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
+      act(() => reviewDecided());
       await painted();
+      expect(readReviewWork).toHaveBeenCalledTimes(2);
       const [minute] = intervals.mock.calls.filter(([, ms]) => ms === 60_000).pop() ?? [];
-      // A minute later: the count the decision's read shared has expired.
-      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+      // Minutes later: the count the decision's read shared has expired.
+      const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 300_000);
+      for (let tick = 0; tick < 3; tick++) {
+        act(() => (minute as () => void)());
+        await painted();
+      }
+      expect(readReviewWork).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
       act(() => (minute as () => void)());
       await painted();
       now.mockRestore();
-      const id = { org: "dev", namespace: "team-a" };
-      expect(vi.mocked(countReview).mock.calls).toEqual([
-        [id, { fresh: false }],
-        [id, { fresh: true }],
-        [id, { fresh: false }],
-      ]);
+      expect(readReviewWork).toHaveBeenCalledTimes(3);
     } finally {
       intervals.mockRestore();
+      vi.mocked(readReviewWork).mockResolvedValue(counted({}));
     }
   });
 
-  // A fresh read cut off by a re-run never shows its answer, so the next read counts fresh.
-  it("counts fresh again when the read after a decision is cut off", async () => {
+  // A re-run while the read after a decision is out joins that read and shows its answer.
+  it("joins the read after a decision that a re-run cut off", async () => {
     sessionStorage.clear();
-    let cutOff: (r: ReviewCounts) => void = () => {};
+    let cutOff: (r: ReviewWork) => void = () => {};
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
     await painted();
-    vi.mocked(countReview).mockReturnValueOnce(new Promise<ReviewCounts>((r) => (cutOff = r)));
-    act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
+    vi.mocked(readReviewWork).mockReturnValueOnce(new Promise<ReviewWork>((r) => (cutOff = r)));
+    act(() => reviewDecided());
     await painted();
     act(() => useStore.setState((s) => ({ whoami: { ...(s.whoami as WhoAmI) } })));
     await painted();
-    await act(async () => cutOff({ total: 0, proposals: 0 }));
-    const id = { org: "dev", namespace: "team-a" };
-    expect(vi.mocked(countReview).mock.calls).toEqual([
-      [id, { fresh: false }],
-      [id, { fresh: true }],
-      [id, { fresh: true }],
-    ]);
+    await act(async () => cutOff(counted({ report: [2, "admin"] })));
+    await painted();
+    expect(readReviewWork).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("2");
   });
 
-  // A refused fresh read shows no count, so the decision waits for the next fresh read.
-  it("counts fresh again after a refused read until a count is shown", async () => {
+  // A refused read after a decision shows no count, so the next draw reads again.
+  it("reads again after a refused read until a count is shown", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 0, proposals: 1 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ proposal: [1, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
     await painted();
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("1");
-    vi.mocked(countReview).mockRejectedValueOnce(new Error("refused"));
-    act(() => useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 })));
+    vi.mocked(readReviewWork).mockRejectedValueOnce(new Error("refused"));
+    act(() => reviewDecided());
     await painted();
+    expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
     act(() => useStore.setState((s) => ({ whoami: { ...(s.whoami as WhoAmI) } })));
     await painted();
-    expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent("1");
-    // A minute later: the count the last read shared has expired.
-    const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+    // Counted: the draw after it keeps the count held.
     act(() => useStore.setState((s) => ({ whoami: { ...(s.whoami as WhoAmI) } })));
     await painted();
-    now.mockRestore();
-    const id = { org: "dev", namespace: "team-a" };
-    expect(vi.mocked(countReview).mock.calls).toEqual([
-      [id, { fresh: false }],
-      [id, { fresh: true }],
-      [id, { fresh: true }],
-      [id, { fresh: false }],
-    ]);
+    expect(readReviewWork).toHaveBeenCalledTimes(3);
   });
 
   // The count is on the rail's entry. Fails if the Admin button repeats it, in its name or
   // as a badge, or if opening the page opens the drawer.
   it("the Admin button shows no count while its drawer is closed", async () => {
     sessionStorage.clear();
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 0, proposals: 2 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ proposal: [2, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     render(<Sidebar />);
     await painted();
@@ -610,6 +629,8 @@ describe("Sidebar admin drawer", () => {
 
 describe("the admin list on every width", () => {
   beforeEach(() => {
+    useStore.setState({ reviewWork: {} });
+    resetReviewWork();
     sessionStorage.clear();
     invalidateShared();
     vi.clearAllMocks();
@@ -628,7 +649,7 @@ describe("the admin list on every width", () => {
   });
 
   it("is the same on the phone's More sheet: the drawer's entries in its order, and the rail's Review queue with its count", async () => {
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 3, proposals: 0 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [3, "admin"] }));
     seed({ ...viewer, roles: ["PLATFORM_ADMIN"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
@@ -646,7 +667,7 @@ describe("the admin list on every width", () => {
     render(<MobileNav />);
     await userEvent.setup().click(screen.getByRole("button", { name: "More" }));
     const sheet = await screen.findByRole("dialog", { name: "More" });
-    const admin = within(sheet).getAllByRole("navigation", { name: /^(Review|Observe|Access|Deployment)$/ });
+    const admin = within(sheet).getAllByRole("navigation", { name: /^(Rules|Observe|Access|Deployment)$/ });
     expect(admin.flatMap(hrefs)).toEqual(sidebar);
     const context = within(sheet).getByRole("navigation", { name: "Context" });
     expect(within(context).getByRole("link", { name: /Review queue/ })).toHaveTextContent("3");
@@ -654,7 +675,7 @@ describe("the admin list on every width", () => {
   }, 15_000);
 
   it("keeps the sheet's Review queue past the badge cache's minute: the sheet reads the store", async () => {
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 3, proposals: 0 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [3, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     render(<Sidebar />);
     await painted();
@@ -669,33 +690,18 @@ describe("the admin list on every width", () => {
 
   it("redraws the open sheet when a new badge answer lands", async () => {
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ adminBadges: { conflicts: 3, autoResolved: false, overCap: false, newAgents: 0 } });
+    useStore.setState({ adminBadges: { review: 3, overCap: false, newAgents: 0 } });
     render(<MobileNav />);
     await userEvent.setup().click(screen.getByRole("button", { name: "More" }));
     const sheet = await screen.findByRole("dialog", { name: "More" });
     const review = () => within(sheet).getByRole("link", { name: /Review queue/ });
     expect(review()).toHaveTextContent("3");
-    act(() => useStore.setState({ adminBadges: { conflicts: 5, autoResolved: false, overCap: false, newAgents: 0 } }));
+    act(() => useStore.setState({ adminBadges: { review: 5, overCap: false, newAgents: 0 } }));
     expect(review()).toHaveTextContent("5");
   });
 
-  // Fails if the sheet's Review queue count leaves the waiting skill drafts out, or draws
-  // a draft count that is not known as a number.
-  it("draws the same sum on the More sheet, waiting skill drafts included", async () => {
-    const badges = { conflicts: 1, proposals: 1, autoResolved: false, overCap: false, newAgents: 0 };
-    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ adminBadges: { ...badges, skillDrafts: 2 } });
-    render(<MobileNav />);
-    await userEvent.setup().click(screen.getByRole("button", { name: "More" }));
-    const sheet = await screen.findByRole("dialog", { name: "More" });
-    const review = () => within(sheet).getByRole("link", { name: /Review queue/ });
-    expect(review()).toHaveTextContent("4");
-    act(() => useStore.setState({ adminBadges: { ...badges, skillDrafts: null } }));
-    expect(review()).toHaveTextContent("2");
-  });
-
   it("drops the previous namespace's Review queue from the open sheet on a namespace switch", async () => {
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 3, proposals: 0 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [3, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin"), row("team-b", "admin")]);
     render(<Sidebar />);
     await painted();
@@ -711,7 +717,7 @@ describe("the admin list on every width", () => {
   });
 
   it("shows no badge from the other org after an org switch", async () => {
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 3, proposals: 0 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [3, "admin"] }));
     seed({ ...viewer, roles: ["PLATFORM_ADMIN"] }, null);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
@@ -720,41 +726,49 @@ describe("the admin list on every width", () => {
     act(() => useStore.setState({ identity: { org: "other", namespace: "team-a", agent: "loom-ui" } }));
     expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent("3");
     await painted();
-    expect(countReview).toHaveBeenLastCalledWith({ org: "other", namespace: "team-a" }, { fresh: false });
+    expect(readReviewWork).toHaveBeenLastCalledWith({ org: "other", namespace: "team-a" }, { fresh: false });
     expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent("3");
   });
 
-  it("draws Usage's warning dot and the Agents count on the More sheet", async () => {
+  // Over the cap, Usage draws the warning dot; under it, the count of the clients new in the
+  // last 24 hours, with the count's name.
+  it("draws Usage's warning dot or its new-clients count on the More sheet", async () => {
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
-    useStore.setState({ adminBadges: { conflicts: null, autoResolved: false, overCap: true, newAgents: 2 } });
-    render(<MobileNav />);
-    await userEvent.setup().click(screen.getByRole("button", { name: "More" }));
-    const sheet = await screen.findByRole("dialog", { name: "More" });
-    const admin = within(sheet).getByRole("navigation", { name: "Observe" });
-    const usage = within(admin).getByRole("link", { name: /Usage/ });
+    useStore.setState({ adminBadges: { overCap: true, newAgents: 2 } });
+    const { unmount } = render(<MobileNav />);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More" }));
+    const observe = async () =>
+      within(await screen.findByRole("dialog", { name: "More" })).getByRole("navigation", { name: "Observe" });
+    const usage = within(await observe()).getByRole("link", { name: /Usage/ });
     expect(within(usage).getByRole("img", { name: "Attention required" })).toBeInTheDocument();
-    expect(within(admin).getByRole("link", { name: /Agents/ })).toHaveTextContent("2");
+    unmount();
+    useStore.setState({ adminBadges: { overCap: false, newAgents: 2 } });
+    render(<MobileNav />);
+    await user.click(screen.getByRole("button", { name: "More" }));
+    expect(within(await observe()).getByRole("link", { name: /Usage/ })).toHaveTextContent("2");
+    expect(screen.getByRole("img", { name: "2 clients new in the last 24 hours" })).toBeInTheDocument();
   });
 
   it("writes nothing once unmounted while a read is out", async () => {
-    let settle: (r: ReviewCounts) => void = () => {};
-    vi.mocked(countReview).mockReturnValueOnce(new Promise<ReviewCounts>((r) => (settle = r)));
+    let settle: (r: ReviewWork) => void = () => {};
+    vi.mocked(readReviewWork).mockReturnValueOnce(new Promise<ReviewWork>((r) => (settle = r)));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     const { unmount } = render(<Sidebar />);
     await painted();
-    expect(countReview).toHaveBeenCalledTimes(1);
+    expect(readReviewWork).toHaveBeenCalledTimes(1);
     unmount();
-    await act(async () => settle({ total: 3, proposals: 0 }));
+    await act(async () => settle(counted({ conflict: [3, "admin"] })));
     expect(useStore.getState().adminBadges).toBeNull();
-    expect(sessionStorage.getItem("loom_badge_v1:badges:dev/team-a")).toBeNull();
+    expect(sessionStorage.getItem("loom_badge_v1:admin-badges:dev/team-a")).toBeNull();
   });
 
   it("hides a badge whose read fails, though the session remembered one", async () => {
     sessionStorage.setItem(
-      "loom_badge_v1:badges:dev/team-a",
-      JSON.stringify({ at: Date.now(), v: { conflicts: 3, autoResolved: false, overCap: false, newAgents: 0 } }),
+      "loom_badge_v1:admin-badges:dev/team-a",
+      JSON.stringify({ at: Date.now(), v: { review: 3, overCap: false, newAgents: 0 } }),
     );
-    vi.mocked(countReview).mockRejectedValueOnce(new Error("offline"));
+    vi.mocked(readReviewWork).mockRejectedValueOnce(new Error("offline"));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
@@ -763,24 +777,54 @@ describe("the admin list on every width", () => {
     expect(screen.getByRole("link", { name: "Review queue" })).not.toHaveTextContent(/\d/);
   });
 
-  it("shows the reads' answers together, once the slowest settles", async () => {
+  // Fails if the Review queue's count waits for the drawer's slower reads, or a later
+  // answer of those drops it.
+  it("shows the Review queue's count when it is read, and the drawer's once theirs settle", async () => {
     let settle: (n: number) => void = () => {};
     vi.mocked(countNewAgents).mockReturnValueOnce(new Promise<number>((r) => (settle = r)));
-    vi.mocked(countReview).mockResolvedValueOnce({ total: 3, proposals: 0 });
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ conflict: [3, "admin"] }));
     seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
     useStore.setState({ view: "admin:health" });
     render(<Sidebar />);
     await painted();
-    expect(screen.getByRole("link", { name: /Review queue/ })).not.toHaveTextContent("3");
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("3");
+    expect(screen.getByRole("link", { name: /Usage/ })).not.toHaveTextContent("2");
     await act(async () => settle(2));
     expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("3");
-    expect(screen.getByRole("link", { name: /Agents/ })).toHaveTextContent("2");
+    expect(screen.getByRole("link", { name: /Usage/ })).toHaveTextContent("2");
+  });
+
+  // Fails if the badge keeps its own answer while the Review queue page reads a newer one:
+  // the two draw the same count.
+  it("draws the count the Review queue page read last", async () => {
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ proposal: [3, "admin"] }));
+    seed({ ...viewer, roles: ["WRITER"] }, [row("team-a", "admin")]);
+    useStore.setState({ view: "admin:health" });
+    render(<Sidebar />);
+    await painted();
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("3");
+    invalidateShared();
+    vi.mocked(readReviewWork).mockResolvedValueOnce(counted({ proposal: [5, "admin"] }));
+    await act(async () => {
+      await readReviewCounts({ org: "dev", namespace: "team-a" });
+    });
+    expect(screen.getByRole("link", { name: /Review queue/ })).toHaveTextContent("5");
   });
 });
 
 describe("Sidebar collapsed rail", () => {
   afterEach(() => {
     useStore.setState({ whoami: null, myNamespaces: null, identity: null, sidebarCollapsed: false });
+  });
+
+  // Fails when the page that says no page is at the address leaves the landing view's entry
+  // marked as the current page.
+  it("marks no entry current on a missing page", () => {
+    seed(viewer, [row("team-a", "viewer")]);
+    useStore.setState({ view: "memories", pageMissing: true });
+    render(<Sidebar />);
+    expect(document.querySelector('[aria-current="page"]')).toBeNull();
+    useStore.setState({ pageMissing: false });
   });
 
   // Fails if a route of the Memories section leaves the rail with no current entry.
@@ -843,6 +887,8 @@ describe("Sidebar collapsed rail", () => {
 
 describe("the Runs rail badge", () => {
   beforeEach(() => {
+    useStore.setState({ reviewWork: {} });
+    resetReviewWork();
     vi.clearAllMocks();
     sessionStorage.clear();
   });
@@ -916,5 +962,100 @@ describe("the Runs rail badge", () => {
     render(<Sidebar />);
     await painted();
     expect(runsNeedingYou).not.toHaveBeenCalled();
+  });
+});
+
+// Fails when Document sources opens anything but the Library with its Sources panel, when
+// both of the Library's entries read as current, or when Documents opened from the panel
+// leaves it open.
+describe("Document sources in the rail", () => {
+  beforeEach(() => {
+    seed(viewer, [row("team-a", "viewer")]);
+    history.replaceState(null, "", "/memories?namespace=team-a");
+  });
+  afterEach(() => {
+    useStore.setState({ whoami: null, myNamespaces: null, identity: null });
+    history.replaceState(null, "", "/");
+  });
+  /** The Library's entries that read as the current page. */
+  const current = () =>
+    ["Documents", "Document sources"].filter(
+      (name) => screen.getByRole("link", { name }).getAttribute("aria-current") === "page",
+    );
+
+  it("links to the Library with its Sources panel open, for the namespace picked", () => {
+    render(<Sidebar />);
+    const link = screen.getByRole("link", { name: "Document sources" });
+    expect(link).toHaveAttribute("href", "/library?namespace=team-a&sources=open");
+    expect(link).toHaveAccessibleDescription(/picked above/);
+    expect(screen.getByRole("link", { name: "Documents" })).toHaveAttribute("href", "/library");
+  });
+
+  it("opens the panel and becomes the one current entry, and Documents closes it", async () => {
+    const user = userEvent.setup();
+    render(<Sidebar />);
+    await user.click(screen.getByRole("link", { name: "Document sources" }));
+    expect(useStore.getState().view).toBe("knowledge");
+    expect(new URLSearchParams(window.location.search).get("sources")).toBe("open");
+    expect(current()).toEqual(["Document sources"]);
+    // Documents closes the panel and its tab, and keeps the place and the document in view.
+    history.replaceState(null, "", "/library?namespace=team-a&collection=c1&doc=d1&sources=open&sources_tab=live");
+    await user.click(screen.getByRole("link", { name: "Documents" }));
+    expect(Object.fromEntries(new URLSearchParams(window.location.search))).toEqual({
+      namespace: "team-a",
+      collection: "c1",
+      doc: "d1",
+    });
+    expect(useStore.getState().pendingDocSourceUri).toBeNull();
+    expect(current()).toEqual(["Documents"]);
+    // Documents again keeps the Library's address, as before.
+    history.replaceState(null, "", "/documents?namespace=team-a&collection=c1");
+    await user.click(screen.getByRole("link", { name: "Documents" }));
+    expect(new URLSearchParams(window.location.search).get("collection")).toBe("c1");
+  });
+
+  // Fails when the panel's toggle patches the address without a navigation, so the rail's
+  // current entry goes stale, or when a press moves the focus off the toggle.
+  it("moves the current entry with the panel's toggle, and the focus stays on it", async () => {
+    useStore.setState({ view: "knowledge" });
+    history.replaceState(null, "", "/library?namespace=team-a");
+    const user = userEvent.setup();
+    function Library() {
+      const [panel, setPanel] = useState<HTMLDivElement | null>(null);
+      return (
+        <>
+          <Sidebar />
+          <SourcesList
+            org="dev"
+            namespace="team-a"
+            place={{ label: "dev/team-a", noun: "namespace" }}
+            manageable={false}
+            section="Sources"
+            panel={panel}
+          />
+          <div ref={setPanel} />
+        </>
+      );
+    }
+    render(<Library />);
+    const toggle = await screen.findByRole("button", { name: "Sources (1)" });
+    expect(current()).toEqual(["Documents"]);
+    await user.click(toggle);
+    expect(current()).toEqual(["Document sources"]);
+    expect(toggle).toHaveFocus();
+    await user.click(toggle);
+    expect(current()).toEqual(["Documents"]);
+    expect(toggle).toHaveFocus();
+  });
+
+  it("follows the panel when it is opened or closed on the page", () => {
+    useStore.setState({ view: "knowledge" });
+    history.replaceState(null, "", "/library?namespace=team-a");
+    render(<Sidebar />);
+    expect(current()).toEqual(["Documents"]);
+    act(() => useStore.getState().navigate("knowledge", { changes: { sources: "open" } }));
+    expect(current()).toEqual(["Document sources"]);
+    act(() => useStore.getState().navigate("knowledge", { changes: { sources: null } }));
+    expect(current()).toEqual(["Documents"]);
   });
 });

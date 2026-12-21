@@ -20,10 +20,11 @@ from typing import Any
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
 
-from server.auth import oauth, sso_links
+from server.auth import namespace_rows, oauth, sso_links
 from server.auth.grant_claims import account_change
 from server.auth.oauth_store import token_id
 from server.auth.passwords import PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH
+from server.core import pg, pg_registry
 from server.core.ch import get_client
 from server.identity.store import namespaces
 from server.observability import audit
@@ -32,7 +33,7 @@ from server.settings import settings
 log = logging.getLogger(__name__)
 router = APIRouter()
 
-# The SSO accounts (no password) naming an email, active, in one org.
+# The SSO accounts (no password) naming an email, active, in one org or, for '', any.
 _SSO_ACCOUNTS = """
     SELECT org, namespace FROM loom.namespaces FINAL
     WHERE contact_email = {email:String} AND active = 1 AND password_hash = ''
@@ -45,6 +46,15 @@ async def sso_accounts(email: str, org: str = "") -> list[dict[str, Any]]:
     email = email.strip().lower()
     if not email:  # agents' rows name no email: "" would match each of them
         return []
+    if pg.enabled():
+        return await pg_registry.select(
+            ("org", "namespace"),
+            f"{pg_registry.equals('contact_email', '$1')} AND active AND password_hash = ''"
+            " AND ($2 = '' OR org = $2)",
+            email,
+            org,
+            order=("org", "namespace"),
+        )
     return await get_client().query_all(_SSO_ACCOUNTS, params={"email": email, "org": org})
 
 
@@ -120,7 +130,6 @@ async def set_password_page(code: str = "") -> Response:
 
 @router.post("/oauth/set-password")
 async def set_password(request: Request) -> Response:
-    from server.auth.authz import identity_write
     from server.auth.passwords import hash_password_off_loop
 
     f = await oauth.form_body(request)
@@ -134,7 +143,8 @@ async def set_password(request: Request) -> Response:
         return _form(code, "The two passwords differ.", 400)
     password_hash = await hash_password_off_loop(password)  # the slow step, before any claim
     email, org = held["email"], held["org"]
-    async with AsyncExitStack() as claimed:
+    # The registry write waits for its mirror rows last, after the claims are let go.
+    async with pg_registry.landing(), AsyncExitStack() as claimed:
         # Each account held from its read to its write, as a release holds it.
         for ns in sorted(held["namespaces"]):
             await claimed.enter_async_context(account_change(org, ns))
@@ -155,14 +165,16 @@ async def set_password(request: Request) -> Response:
         await sso_links.link(email, accounts, "password-link")
         now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
         # Insert-as-replace carrying every other column forward.
-        with identity_write(org):
-            await get_client().insert(
-                "loom.namespaces",
-                [
-                    {**r, "password_hash": password_hash, "updated_at": max(now, r["updated_at"])}
-                    for r in rows
-                ],
-            )
+        changed = [
+            {**r, "password_hash": password_hash, "updated_at": max(now, r["updated_at"])}
+            for r in rows
+        ]
+        await namespace_rows.write(
+            org,
+            changed,
+            edit=lambda held: held and {**held, "password_hash": password_hash},
+            ch=get_client(),
+        )
         await audit.emit(
             "auth.password_set",
             org=org,

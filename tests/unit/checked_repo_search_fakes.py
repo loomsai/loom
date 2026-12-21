@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from server.knowledge.app import repo_docs
 from server.knowledge.app.knowledge_search import CheckedSearch, SearchRequest
 from server.knowledge.app.source_access import ReadPlan
-from server.memory.app.loom_search import fanout
+from server.memory.app.loom_search import plan as loom_plan
 from server.settings import settings
 
 
@@ -21,8 +21,8 @@ def install_repo_search(monkeypatch, handler):
             asyncio.get_running_loop().time() + settings.knowledge_repo_docs_timeout_s,
         )
 
-    async def prepare(org, namespaces):
-        return ReadPlan(org)
+    async def prepare(org, namespaces, *, keeps_stale=False):
+        return ReadPlan(org, keeps_stale=keeps_stale)
 
     async def run(request, plan):
         output = await handler(request.base.input, repo_namespace=request.repo_namespace)
@@ -31,4 +31,4 @@ def install_repo_search(monkeypatch, handler):
 
     monkeypatch.setattr(repo_docs, "resolve_repo_search", resolve)
     monkeypatch.setattr(repo_docs, "run_repo_search", run)
-    monkeypatch.setattr(fanout, "prepare", prepare)
+    monkeypatch.setattr(loom_plan, "prepare", prepare)

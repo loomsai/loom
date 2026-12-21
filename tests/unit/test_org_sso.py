@@ -9,9 +9,14 @@ from typing import Any
 import asyncpg
 import pytest
 
-from server.auth import org_connections
+from server.auth import org_connections, org_scim_tokens
 from server.core import pg, webhooks
-from server.core.errors import NotFoundError, PreconditionFailedError, ValidationError
+from server.core.errors import (
+    BackendUnavailableError,
+    NotFoundError,
+    PreconditionFailedError,
+    ValidationError,
+)
 from server.core.secrets_at_rest import unseal
 from server.identity.api.models_org_sso import (
     OrgSsoDeleteInput,
@@ -21,8 +26,17 @@ from server.identity.api.models_org_sso import (
 from server.identity.app import org_sso
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.settings import settings
+from tests.unit.principals import acting_as, principal
 
 ISSUER = "https://idp.acme.example"
+
+
+@pytest.fixture(autouse=True)
+def _platform_admin():
+    """These ops change how the org's people sign in: a platform admin calls them here
+    (`org_admin.own_authority`)."""
+    with acting_as(principal("PLATFORM_ADMIN", service_account=False)):
+        yield
 
 
 class _Table:
@@ -32,6 +46,8 @@ class _Table:
     def __init__(self) -> None:
         self.rows: dict[tuple[str, str], dict[str, Any]] = {}
         self.statements: list[str] = []
+        # The orgs holding a live SCIM token of their own (loom.org_scim_tokens).
+        self.scim_orgs: set[str] = set()
 
     def _check(self, row: dict[str, Any]) -> None:
         if row["enabled"] and not row["admin_group"]:
@@ -46,6 +62,8 @@ class _Table:
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         self.statements.append(sql)
+        if sql == org_scim_tokens._LIVE_ORGS:
+            return [{"org": org} for org in sorted(self.scim_orgs)]
         if sql == org_connections._ENABLED_ORGS:
             return [
                 {"org": org}
@@ -116,9 +134,17 @@ def table(monkeypatch: pytest.MonkeyPatch) -> _Table:
     monkeypatch.setattr(webhooks, "pinned_target", public)
     org_connections._STORE.cache.clear()
     org_connections._STORE.index._reset_for_tests(None, read_age_s=None, due_in_s=0)
+    _reread_scim_orgs()
     yield t
     org_connections._STORE.cache.clear()
     org_connections._STORE.index._reset_for_tests(None, read_age_s=None, due_in_s=0)
+    _reread_scim_orgs()
+
+
+def _reread_scim_orgs() -> None:
+    """The next read of the orgs holding a SCIM token reads the table again, as one past
+    `org_identity_cache_s` does."""
+    org_scim_tokens._INDEX._reset_for_tests(None, read_age_s=None, due_in_s=0)
 
 
 def _set(**kw: Any) -> OrgSsoSetInput:
@@ -279,7 +305,7 @@ async def test_the_deployments_own_issuer_and_an_unvetted_one_are_refused(
             lambda mp: mp.setattr(
                 org_connections.scim_people, "requires_provisioning", lambda: True
             ),
-            "SCIM",
+            "the org's own SCIM token",
         ),
     ],
 )
@@ -295,6 +321,47 @@ async def test_where_no_connection_could_serve_set_refuses_and_rows_do_not_serve
     assert await org_connections.serving("acme") is None
     assert not await org_connections.sso_only("acme")
     assert await org_connections.closed_orgs() == frozenset()
+
+
+async def test_on_a_cell_that_requires_scim_an_orgs_own_token_lets_its_connection_serve(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (c,) = (await org_sso.handle_set(_set())).connections
+    monkeypatch.setattr(org_connections.scim_people, "requires_provisioning", lambda: True)
+    with pytest.raises(PreconditionFailedError, match=r"org\.scim\.issue"):
+        await org_sso.handle_set(_set(connection_id=c.connection_id))
+
+    table.scim_orgs.add("acme")
+    _reread_scim_orgs()
+    (held,) = (await org_sso.handle_set(_set(connection_id=c.connection_id))).connections
+    assert held.serving and not held.not_serving_reason
+    assert (await org_connections.serving("acme")) is not None
+    assert await org_connections.sso_only("acme")
+    assert await org_connections.closed_orgs() == frozenset({"acme"})
+
+    # Another org's token lets nothing of this org's serve; a revoked one stops it.
+    table.scim_orgs = {"beta"}
+    _reread_scim_orgs()
+    assert await org_connections.serve_refusal("acme") == org_connections.SCIM_REFUSAL
+    assert await org_connections.serving("acme") is None
+    assert not await org_connections.sso_only("acme")
+    assert await org_connections.closed_orgs() == frozenset()
+
+
+async def test_the_orgs_holding_a_token_unread_past_the_bound_refuse_rather_than_serve(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await org_sso.handle_set(_set())
+    monkeypatch.setattr(org_connections.scim_people, "requires_provisioning", lambda: True)
+
+    async def away(sql: str, *args: Any) -> list[dict[str, Any]]:
+        if sql == org_scim_tokens._LIVE_ORGS:
+            raise OSError("Postgres away")
+        return await table.fetch(sql, *args)
+
+    monkeypatch.setattr(pg, "fetch", away)
+    with pytest.raises(BackendUnavailableError):
+        await org_connections.serving("acme")
 
 
 async def test_clickhouse_alone_has_no_connection_and_reads_no_store(
@@ -389,7 +456,7 @@ async def test_with_clickhouse_alone_the_deployments_idp_reads_as_before(
 
     monkeypatch.setattr(pg, "enabled", lambda: False)
     monkeypatch.setattr(org_connections, "closed_orgs", unread)
-    assert await sso_links.env_scope() == sso_links.Scope("", "", {})
+    assert sso_links.scope("") == sso_links.Scope("", "", {})
 
 
 async def test_closed_ways_in_name_the_org(table: _Table, monkeypatch: pytest.MonkeyPatch) -> None:

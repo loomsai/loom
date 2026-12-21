@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "transport": "mcp",
+  "epochs": ["e0"],
+  "expect": {
+    "live_ops": ["open_items"]
+  }
+}

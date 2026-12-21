@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -121,11 +122,10 @@ func (timeoutCause) Timeout() bool { return true }
 func TestAnUnansweredCallNamesItsServerByHostAndPath(t *testing.T) {
 	host := deadHost(t)
 	for i, tc := range []struct{ baseURL, shown string }{
-		{"http://ci:made-up@" + host, "http://" + host + "/v1/memory.get"},
-		{"http://made-up@" + host, "http://" + host + "/v1/memory.get"},
+		{"http://" + host, "http://" + host + "/v1/memory.get"},
 		{"http://" + host + "/base?key=word", "http://" + host + "/base"},
 		{"http://" + host + "/base#frag", "http://" + host + "/base"},
-		{"http://ci:made-up@" + host + "/base?key=word#frag", "http://" + host + "/base"},
+		{"http://" + host + "/base?key=word#frag", "http://" + host + "/base"},
 	} {
 		_, err := addressClient(tc.baseURL, directHTTPClient(t)).Get(context.Background(), "release_window")
 		var e *Error
@@ -149,7 +149,7 @@ func TestAnUnansweredCallNamesItsServerByHostAndPath(t *testing.T) {
 
 func TestAnUnansweredFileCallNamesItsServerWithoutTheQuery(t *testing.T) {
 	host := deadHost(t)
-	client := addressClient("http://ci:made-up@"+host, directHTTPClient(t))
+	client := addressClient("http://"+host, directHTTPClient(t))
 	ctx := context.Background()
 	for _, tc := range []struct {
 		op, method string
@@ -328,7 +328,10 @@ func TestASessionRenewalThatGotNoAnswerNamesItsEndpointByHostAndPath(t *testing.
 	dead := "http://" + deadHost(t)
 	for i, tc := range []struct{ server, method, shown, message string }{
 		{dead + "/base?key=word", "Get", dead + "/base/.well-known/oauth-authorization-server", "cannot discover session endpoints"},
-		{live.URL, "Post", live.URL + "/oauth/token", "session exchange failed; run loom login if it persists"},
+		{
+			live.URL, "Post", live.URL + "/oauth/token",
+			"session exchange failed; run `loom login --server " + live.URL + " --profile work` if it persists",
+		},
 	} {
 		// The stored access token has expired, so the call renews the session first.
 		saveTestSession(t, path, tc.server, -60)
@@ -349,20 +352,133 @@ func TestASessionRenewalThatGotNoAnswerNamesItsEndpointByHostAndPath(t *testing.
 	}
 }
 
-func TestAClientOnAnAddressWithUserInfoSendsItsCalls(t *testing.T) {
+// atRefusal is the error of a call on an address that holds user information, and
+// atInPathRefusal the one for an "@" that is no user information.
+const (
+	atRefusal       = "loom: Config.BaseURL (or LOOM_BASE_URL) must be an http(s) URL without user:password@"
+	atInPathRefusal = atRefusal + "; an @ in its path is written %40"
+)
+
+// assertAtRefusal fails unless err is want under op and its chain holds no *Error, no
+// *url.Error and no part of the address.
+func assertAtRefusal(t *testing.T, err error, op, want string) {
+	t.Helper()
+	if err == nil || err.Error() != op+": "+want {
+		t.Errorf("%s: error = %v", op, err)
+	}
+	var request *url.Error
+	var e *Error
+	if errors.As(err, &request) || errors.As(err, &e) {
+		t.Errorf("%s: the chain holds %T or %T", op, request, e)
+	}
+	assertNoAddressPart(t, err, "loom.example", "127.0.0.1", "/base", "source_uri")
+}
+
+func TestAClientOnAnAddressWithUserInfoSendsNothing(t *testing.T) {
 	credentialHome(t)
 	srv, rec := fakeServer(t, 200, `{"found":false,"memory_id":"","value":null,"memory_type":null,"version":null}`, nil)
 	address := "http://ci:made-up@" + strings.TrimPrefix(srv.URL, "http://")
-	for _, tc := range []struct{ key, authorization string }{
-		{"tok", "Bearer tok"},
-		{"", "Basic Y2k6bWFkZS11cA=="},
-	} {
-		client := New(Config{BaseURL: address, APIKey: tc.key, Org: "acme", Namespace: "support"})
-		if _, err := client.Get(context.Background(), "release_window"); err != nil {
-			t.Fatalf("key %q: %v", tc.key, err)
+	// With a key, and with no key and no session.
+	for _, key := range []string{"tok", ""} {
+		client := New(Config{BaseURL: address, APIKey: key, Org: "acme", Namespace: "support"})
+		_, err := client.Get(context.Background(), "release_window")
+		assertAtRefusal(t, err, "memory.get", atRefusal)
+		if rec.method != "" || rec.header != nil {
+			t.Errorf("key %q: the server saw %s %s with Authorization %q", key, rec.method, rec.path, rec.header.Get("Authorization"))
 		}
-		if rec.method != http.MethodPost || rec.path != "/v1/memory.get" || rec.header.Get("Authorization") != tc.authorization {
-			t.Errorf("key %q: the server saw %s %s with Authorization %q", tc.key, rec.method, rec.path, rec.header.Get("Authorization"))
+	}
+	// The address alone is sent to, with the same request line and headers.
+	client := New(Config{BaseURL: srv.URL, APIKey: "tok", Org: "acme", Namespace: "support"})
+	if _, err := client.Get(context.Background(), "release_window"); err != nil {
+		t.Fatal(err)
+	}
+	if rec.method != http.MethodPost || rec.path != "/v1/memory.get" || rec.header.Get("Authorization") != "Bearer tok" {
+		t.Errorf("the server saw %s %s with Authorization %q", rec.method, rec.path, rec.header.Get("Authorization"))
+	}
+}
+
+func TestACallOnAnAddressThatHoldsAnAtFailsBeforeARequestIsSent(t *testing.T) {
+	credentialHome(t)
+	var sent atomic.Int32
+	h := countingHTTPClient(&sent)
+	ctx := context.Background()
+	for i, tc := range []struct{ baseURL, want string }{
+		{"http://ci:made-up@loom.example", atRefusal},
+		{"https://made-up@loom.example/base", atRefusal},
+		{"http://@loom.example", atRefusal},
+		{"http://:@loom.example", atRefusal},
+		{"HTTP://ci:made-up@loom.example/base?key=word#frag", atRefusal},
+		{"http://ci:made-up@loom.example/base/ci@made-up", atRefusal},
+		{"https://loom.example/base/ci@made-up", atInPathRefusal},
+		{"https://loom.example/base?key=ci@made-up", atInPathRefusal},
+	} {
+		client := addressClient(tc.baseURL, h)
+		for _, c := range []struct {
+			op   string
+			call func() error
+		}{
+			{"memory.get", func() error {
+				_, err := client.Get(ctx, "release_window")
+				return err
+			}},
+			{"knowledge.download", func() error {
+				_, err := client.Knowledge.DownloadBytes(ctx, "s3://bucket/doc")
+				return err
+			}},
+			{"knowledge.upload", func() error {
+				_, err := client.Knowledge.UploadBytes(ctx, []byte("x"), "doc.txt")
+				return err
+			}},
+		} {
+			sent.Store(0)
+			assertAtRefusal(t, c.call(), c.op, tc.want)
+			if n := sent.Load(); n != 0 {
+				t.Errorf("row %d %s: the HTTP client was called %d times", i, c.op, n)
+			}
+		}
+	}
+
+	// A declaration without a store is refused first.
+	retry := DefaultRetryPolicy()
+	retry.MaxAttempts = 1
+	declared := New(Config{
+		BaseURL: "http://ci:made-up@loom.example", APIKey: "tok", Org: "acme", Namespace: "support",
+		HTTPClient: h, Retry: &retry, DeclareSessionProtection: true,
+	})
+	if _, err := declared.Get(ctx, "release_window"); !errors.Is(err, errDeclareNeedsStore) {
+		t.Errorf("declaration without a store: error = %v", err)
+	}
+}
+
+func TestNoTokenIsRenewedForAnAddressThatHoldsAnAt(t *testing.T) {
+	path := credentialHome(t)
+	const inQuery = "https://loom.example/base?key=ci@made-up"
+	for i, tc := range []struct {
+		stored, profileEnv string
+		cfg                Config
+	}{
+		// The stored server holds the "@".
+		{"https://loom.example/base/ci@made-up", "", Config{Profile: "work"}},
+		// The address given holds it in a query, which a session's server does not keep.
+		{"https://loom.example/base", "", Config{Profile: "work", BaseURL: inQuery}},
+		{"https://loom.example/base", "work", Config{BaseURL: inQuery}},
+	} {
+		t.Setenv("LOOM_PROFILE", tc.profileEnv)
+		// The stored access token has expired, so a call on a sendable address renews it first.
+		saveTestSession(t, path, tc.stored, -60)
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent atomic.Int32
+		tc.cfg.Org, tc.cfg.Namespace, tc.cfg.HTTPClient = "acme", "support", countingHTTPClient(&sent)
+		_, err = New(tc.cfg).Get(context.Background(), "release_window")
+		assertAtRefusal(t, err, "memory.get", atInPathRefusal)
+		if n := sent.Load(); n != 0 {
+			t.Errorf("row %d: the HTTP client was called %d times", i, n)
+		}
+		if after, err := os.ReadFile(path); err != nil || string(after) != string(before) {
+			t.Errorf("row %d: the credentials file changed: %v", i, err)
 		}
 	}
 }

@@ -14,13 +14,15 @@ adds nothing and never a claim.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from server.observability import degradations
+from server.tracker.domain.contract import REL_BACKPORT_OF, REL_CAUSED_BY, REL_FIXES
 
 logger = logging.getLogger("loom.tracker.facts")
 
-_EDGE_RELS = ("fixes", "backports", "caused_by", "tested_by")
+_EDGE_RELS = (REL_FIXES, REL_BACKPORT_OF, REL_CAUSED_BY)
 _MAX_LABELS = 6
 _MAX_REFS = 5
 
@@ -47,11 +49,16 @@ def _refs(edges: list[dict[str, Any]], src_ref: str, rel: str, direction: str) -
     return out[:_MAX_REFS]
 
 
+def kind_of(row: Mapping[str, Any]) -> str:
+    """A live row's kind: `pr` or `issue`."""
+    return "pr" if row.get("is_pr") else "issue"
+
+
 def fact_of(row: dict[str, Any], edges: list[dict[str, Any]]) -> dict[str, Any]:
     """The compact QA fact for one live row. Only keys with a value."""
     ref = f"{row.get('repo') or ''}#{int(row.get('number') or 0)}"
     is_pr = bool(row.get("is_pr"))
-    fact: dict[str, Any] = {"kind": "pr" if is_pr else "issue"}
+    fact: dict[str, Any] = {"kind": kind_of(row)}
 
     def put(key: str, value: Any) -> None:
         if value in ("", None, [], 0, -1):
@@ -73,7 +80,7 @@ def fact_of(row: dict[str, Any], edges: list[dict[str, Any]]) -> dict[str, Any]:
         if row.get("is_crash_ci"):
             fact["is_crash_ci"] = True
         # what fixes it: the reverse rows of `fixes` (PR → issue) point at us
-        put("fixed_by", _refs(edges, ref, "fixes", "in"))
+        put("fixed_by", _refs(edges, ref, REL_FIXES, "in"))
     else:
         has_test = row.get("has_test")
         if has_test is not None and int(has_test) >= 0:
@@ -88,11 +95,11 @@ def fact_of(row: dict[str, Any], edges: list[dict[str, Any]]) -> dict[str, Any]:
         if row.get("is_backport_pr"):
             fact["is_backport_pr"] = True
             put("upstream_pr", int(row.get("upstream_pr_number") or 0))
-        put("fixes", _refs(edges, ref, "fixes", "out"))
-        put("backported_by", _refs(edges, ref, "backports", "in"))
-        put("backports", _refs(edges, ref, "backports", "out"))
-    put("caused", _refs(edges, ref, "caused_by", "in"))
-    put("caused_by", _refs(edges, ref, "caused_by", "out"))
+        put("fixes", _refs(edges, ref, REL_FIXES, "out"))
+        put("backported_by", _refs(edges, ref, REL_BACKPORT_OF, "in"))
+        put("backports", _refs(edges, ref, REL_BACKPORT_OF, "out"))
+    put("caused", _refs(edges, ref, REL_CAUSED_BY, "in"))
+    put("caused_by", _refs(edges, ref, REL_CAUSED_BY, "out"))
     if row.get("url"):
         fact["url"] = str(row["url"])
     return fact
@@ -176,4 +183,4 @@ def tracker_fact_line(num: int, fact: dict[str, Any]) -> str:
     return f"[tracker] #{num}: " + "; ".join(parts) + "."
 
 
-__all__ = ["fact_of", "tracker_fact_line", "tracker_facts_for_numbers"]
+__all__ = ["fact_of", "kind_of", "tracker_fact_line", "tracker_facts_for_numbers"]

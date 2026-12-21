@@ -54,6 +54,99 @@ fn expiring_soon() -> u64 {
         + 30
 }
 
+/// The text of the credential error that advises `line`.
+fn sign_in_text(line: &str) -> String {
+    format!("credential error: login session is unavailable; run `{line}` again")
+}
+
+#[tokio::test]
+async fn a_session_error_names_the_sign_in_of_its_profile_and_server() {
+    let refused = |status: u16, body: &'static str| {
+        Server::respond_with(move |url| {
+            vec![
+                discovery(url),
+                response(status, body, "Loom-Sessions: 1\r\n"),
+            ]
+        })
+    };
+    let expected = |server: &Server| {
+        sign_in_text(&format!(
+            "loom login --server {} --profile test",
+            server.url
+        ))
+    };
+
+    // The server no longer knows the refresh token: the entry is dropped, so the text
+    // alone says where the profile had signed in.
+    let server = refused(400, r#"{"error":"invalid_grant"}"#);
+    let (dir, login) = credentials(&server, 0);
+    let error = client(&server, login).get("key").await.unwrap_err();
+    assert_eq!(error.to_string(), expected(&server));
+    assert!(saved(&dir)["profiles"].get("test").is_none());
+
+    // A refusal that is no `invalid_grant` keeps the entry.
+    let server = refused(401, "{}");
+    let (dir, login) = credentials(&server, 0);
+    let error = client(&server, login).get("key").await.unwrap_err();
+    assert_eq!(error.to_string(), expected(&server));
+    assert_eq!(
+        saved(&dir)["profiles"]["test"]["refresh_token"],
+        "refresh-old"
+    );
+
+    // No refresh token to renew with: nothing is sent, though the server would answer.
+    let server = Server::respond_with(|url| vec![discovery(url), tokens()]);
+    let (dir, login) = credentials(&server, 0);
+    let mut data = saved(&dir);
+    data["profiles"]["test"]["refresh_token"] = "".into();
+    std::fs::write(dir.path().join("credentials"), data.to_string()).unwrap();
+    let error = client(&server, login).get("key").await.unwrap_err();
+    assert_eq!(error.to_string(), expected(&server));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), server.request())
+            .await
+            .is_err(),
+        "a session without a refresh token must send nothing"
+    );
+
+    // The entry is removed after the client is built.
+    let server = Server::new(vec![]);
+    let (dir, login) = credentials(&server, u64::MAX);
+    let client = client(&server, login);
+    let mut data = saved(&dir);
+    data["profiles"].as_object_mut().unwrap().remove("test");
+    std::fs::write(dir.path().join("credentials"), data.to_string()).unwrap();
+    let error = client.get("key").await.unwrap_err();
+    assert_eq!(error.to_string(), expected(&server));
+}
+
+#[tokio::test]
+async fn a_login_that_cannot_be_built_names_the_sign_in_of_its_profile() {
+    let server = Server::new(vec![]);
+    let (dir, _login) = credentials(&server, u64::MAX);
+    let path = dir.path().join("credentials");
+    let text = |profile: &str| {
+        StoredLogin::from_file(&path, profile)
+            .unwrap_err()
+            .to_string()
+    };
+    let absent = sign_in_text("loom login --profile absent");
+
+    assert_eq!(text("absent"), absent);
+    assert_eq!(
+        text("it's mine"),
+        sign_in_text(r#"loom login --profile 'it'"'"'s mine'"#)
+    );
+
+    let mut data = saved(&dir);
+    data["profiles"]["absent"] = json!({"access_token": "old"});
+    std::fs::write(&path, data.to_string()).unwrap();
+    assert_eq!(text("absent"), absent);
+
+    std::fs::write(&path, "{").unwrap();
+    assert_eq!(text("absent"), absent);
+}
+
 #[tokio::test]
 async fn blocked_publication_claim_does_not_spend_refresh_tokens() {
     blocked_publication_cases(false).await;
@@ -201,10 +294,16 @@ async fn changed_lock_owner_during_refresh_cannot_publish_tokens() {
     peer.call::<Value>("ops.health", &json!({}), Default::default())
         .await
         .unwrap();
-    assert!(matches!(
-        job.await.unwrap().unwrap_err(),
-        Error::Configuration(_)
-    ));
+    let error = job.await.unwrap().unwrap_err();
+    assert!(matches!(error, Error::Configuration(_)));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "invalid client configuration: credentials lock ownership was lost; \
+             run `loom login --server {} --profile test` again",
+            server.url
+        )
+    );
     assert_eq!(
         std::fs::read(dir.path().join("credentials")).unwrap(),
         before
@@ -1032,6 +1131,7 @@ async fn discovery_regressions(blocking: bool) {
         ("legacy_leading_blank", Some("fallback")),
         ("legacy_blank", None),
         ("explicit_corrupt", None),
+        ("explicit_corrupt_at_server", None),
     ] {
         discovery_case(case, expected, blocking).await;
     }
@@ -1080,7 +1180,9 @@ async fn discovery_case(case: &str, expected: Option<&str>, blocking: bool) {
     std::fs::write(dir.path().join(".loom/token"), "fallback\n").unwrap();
     let path = dir.path().join(".loom/credentials");
     match case {
-        "corrupt" | "explicit_corrupt" => std::fs::write(&path, "{").unwrap(),
+        "corrupt" | "explicit_corrupt" | "explicit_corrupt_at_server" => {
+            std::fs::write(&path, "{").unwrap()
+        }
         "missing_profiles" => std::fs::write(&path, "{}").unwrap(),
         "invalid_profiles" => std::fs::write(&path, r#"{"profiles":[]}"#).unwrap(),
         "unreadable" => {
@@ -1129,7 +1231,7 @@ async fn discovery_case(case: &str, expected: Option<&str>, blocking: bool) {
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
-    if case == "explicit_corrupt" {
+    if case.starts_with("explicit_corrupt") {
         return;
     }
     let request = server.request().await;
@@ -1140,11 +1242,23 @@ async fn discovery_case(case: &str, expected: Option<&str>, blocking: bool) {
     );
 }
 
+/// What `build()` answers for a profile whose file cannot be read: the sign-in of the
+/// profile, at the address given to `.base_url(...)` when one was given. The child's
+/// `LOOM_BASE_URL` is set and is not named.
+fn corrupt_profile_text(case: &str, url: &str) -> String {
+    sign_in_text(&if case == "explicit_corrupt_at_server" {
+        format!("loom login --server {url} --profile test")
+    } else {
+        "loom login --profile test".to_owned()
+    })
+}
+
 #[tokio::test]
 async fn discovery_child() {
     let Ok(case) = std::env::var("LOOM_AUTH_DISCOVERY_CASE") else {
         return;
     };
+    let url = std::env::var("LOOM_AUTH_TEST_URL").unwrap();
     if matches!(
         case.as_str(),
         "environment" | "empty_environment" | "explicit_environment"
@@ -1159,13 +1273,18 @@ async fn discovery_child() {
                 builder.api_key("explicit")
             } else if case == "explicit_corrupt" {
                 builder.profile("test")
+            } else if case == "explicit_corrupt_at_server" {
+                builder.base_url(&url).profile("test")
             } else if case == "empty_profile" {
                 builder.api_key("").profile("test")
             } else {
                 builder.api_key("")
             };
-            if case == "explicit_corrupt" {
-                assert!(builder.build().is_err());
+            if case.starts_with("explicit_corrupt") {
+                assert_eq!(
+                    builder.build().unwrap_err().to_string(),
+                    corrupt_profile_text(&case, &url)
+                );
             } else {
                 builder.build().unwrap().get("key").unwrap();
             }
@@ -1178,13 +1297,17 @@ async fn discovery_child() {
     let builder = match case.as_str() {
         "profile" => builder.profile("test"),
         "explicit_corrupt" => builder.profile("test"),
+        "explicit_corrupt_at_server" => builder.base_url(&url).profile("test"),
         "empty_profile" => builder.api_key("").profile("test"),
         "explicit_environment" => builder.api_key("explicit"),
         case if case.starts_with("empty") => builder.api_key(""),
         _ => builder,
     };
-    if case == "explicit_corrupt" {
-        assert!(builder.build().is_err());
+    if case.starts_with("explicit_corrupt") {
+        assert_eq!(
+            builder.build().unwrap_err().to_string(),
+            corrupt_profile_text(&case, &url)
+        );
     } else {
         builder.build().unwrap().get("key").await.unwrap();
     }
@@ -1233,7 +1356,14 @@ async fn failed_save_does_not_report_refresh_success() {
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
     let error = job.await.unwrap().unwrap_err();
-    assert!(error.to_string().contains("cannot save login credentials"));
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "invalid client configuration: cannot save login credentials; \
+             run `loom login --server {} --profile test` again",
+            server.url
+        )
+    );
 }
 
 #[tokio::test]

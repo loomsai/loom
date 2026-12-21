@@ -6,7 +6,7 @@ module and cannot disagree. The inputs are the token's claims, the home subject'
 dashboard pick and live grants (`caller_defaults`), and the namespace kinds. Every
 candidate, every claim listed when there is no default, and every claim the assistant
 toolset reads from is checked against what the gate admits this token without platform
-reach, worked out once per call (`_gate_view`).
+reach, asked through one gate per call (`_gate_view`).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from server.auth.answer_tokens import is_answer_token
-from server.auth.context import delegated_reach, named_claims, readable_named_claims
+from server.auth.context import delegated_candidates, named_claims, readable_named_claims
 from server.auth.gateway import is_end_user
 from server.auth.personal_namespace import derive_personal_slug
 from server.auth.sharing import is_collection
@@ -56,15 +56,18 @@ def home_namespace(accessible: list[str], subject: str, fallback: str = "") -> s
 async def search_home(auth: Any, org: str, fanout: list[str], default: str) -> str:
     """Where an unaddressed `all_mine` search is addressed among its fan-out: the caller's
     own namespace, else `default` (the one filled in), else the first (`home_namespace`).
-    A platform admin's fan-out also lists names the role alone opens, so for such a token
-    a pick other than `default` stands only where the gate lets them read it without
-    platform reach, as for the default; else the search stays on `default`."""
-    from server.auth.authz import CachedGate
+    A platform admin's fan-out, or an org admin's in its own org (`authz.org_reach`), also
+    lists names the role alone opens, so for such a token a pick other than `default`
+    stands only where the gate lets them read it without that reach, as for the default;
+    else the search stays on `default`."""
+    from server.auth.authz import CachedGate, org_reach
 
     pick = home_namespace(fanout, str(getattr(auth, "subject", "") or ""), default)
-    if pick == default or auth is None or not auth.has_role(Role.PLATFORM_ADMIN):
+    if pick == default or auth is None:
         return pick
-    reads = await CachedGate(auth, org).admits_without_platform_reach(pick, Role.VIEWER)
+    if not (auth.has_role(Role.PLATFORM_ADMIN) or org_reach(auth, org)):
+        return pick
+    reads = await CachedGate(auth, org).admits_without_reach(pick, Role.VIEWER)
     return pick if reads else default
 
 
@@ -110,6 +113,24 @@ async def default_namespace(auth: Any, org: str) -> str:
     return (await default_and_readable(auth, org))[0]
 
 
+async def answers_here(auth: Any, org: str) -> bool:
+    """Whether this cell answers a default namespace in `org`, the caller's own
+    (`caller_org`). A platform admin or org-wide token places no org: where the cell does
+    not hold its own org, the cell check refuses it there (WRONG_CELL, or a 503), so it has
+    no default here and the gate authorizes the org each call acts in. A cell that records
+    new orgs (`tenancy.records_new_orgs`) records the org instead, at its defaults read as
+    at its first call; one that cannot read the org's row answers 503. MCP's defaults and
+    `GET /v1/me/default-namespace` both ask this before `default_and_readable`."""
+    from server.auth import tenancy
+
+    return (
+        auth is None
+        or tenancy.scoped_to(auth, org)
+        or await tenancy.records_new_orgs()
+        or await tenancy.is_held(org, unread_raises=True)
+    )
+
+
 async def default_and_readable(
     auth: Any, org: str, *, assistant: bool = False
 ) -> tuple[str, list[str]]:
@@ -136,9 +157,9 @@ async def default_and_readable(
     reach, as anyone else's do. No step picks or lists a soft-deleted namespace.
 
     Fails closed: a read the gate answers with a retry (`BACKEND_NOT_NOW`: a cached
-    grant map ClickHouse cannot read, a collection tree the cluster sheds) reaches the
-    transport as raised; any other failure is logged and answers no default and nothing
-    readable."""
+    grant map ClickHouse cannot read, a collection tree the cluster sheds) for a
+    namespace a step asks about reaches the transport as raised; any other failure is
+    logged and answers no default and nothing readable."""
     from server.settings import settings
 
     home = home_subject(auth) or "you"
@@ -200,7 +221,10 @@ async def _pick_default(
     delegated = bool(auth and auth.creator)
 
     def memory(names: list[str]) -> list[str]:
-        return [ns for ns in dict.fromkeys(names) if ns and is_memory_home(kinds, ns)]
+        # `*` is no namespace, whichever step holds it: a claim, a grant or a saved pick.
+        return [
+            ns for ns in dict.fromkeys(names) if ns not in ("", "*") and is_memory_home(kinds, ns)
+        ]
 
     def writable_homes(names: list[str]) -> list[str]:
         return [ns for ns in names if not (delegated and is_collection(ns))]
@@ -276,13 +300,13 @@ async def _ranked_subjects(auth: Any, org: str, home: str) -> list[str]:
 
 
 async def _gate_view(auth: Any, org: str, home: str) -> tuple[Admits, list[str]]:
-    """What the gate admits this token on, worked out once for `default_and_readable`
-    (one `authz.CachedGate`, which every step asks), and the namespaces to fall back to: a
-    delegated token's readable reach (`delegated_reach`), else its personal
-    namespace. Platform reach counts at no step: the gate also admits a platform admin
-    to namespaces and collections no claim or grant of theirs reaches, which is no reason
-    to land a call that names no namespace there. No token (auth off): the gate admits
-    anything."""
+    """What the gate admits this token on, through the one `authz.CachedGate` every step
+    of `default_and_readable` asks, and the namespaces to fall back to: a delegated
+    token's candidates (`delegated_candidates`), outside which it is admitted nowhere
+    (`_among`), else its personal namespace. Platform reach counts at no step: the gate
+    also admits a platform admin to namespaces and collections no claim or grant of
+    theirs reaches, which is no reason to land a call that names no namespace there. No
+    token (auth off): the gate admits anything."""
     from server.auth.authz import CachedGate
 
     if auth is None:
@@ -294,13 +318,39 @@ async def _gate_view(auth: Any, org: str, home: str) -> tuple[Admits, list[str]]
     gate = CachedGate(auth, org, provisioned=await _provisioned(auth, org))
     if not auth.creator:
         fallback = [gate.provisioned or derive_personal_slug(auth.subject)]
-        return gate.admits_without_platform_reach, fallback
-    writable, readable = await delegated_reach(auth, org, gate)
+        return gate.admits_without_reach, fallback
+    candidates = await delegated_candidates(auth, org, gate)
+    return _among(candidates, gate.admits), candidates
+
+
+async def reaches(auth: Any, org: str, namespace: str) -> bool:
+    """Whether `auth` may read `namespace` in `org` by its claims and grants, the reach a
+    saved default is read with (`_gate_view`: no platform reach)."""
+    gate, _ = await _gate_view(auth, org, home_subject(auth) or "you")
+    return await gate(namespace, Role.VIEWER)
+
+
+def _among(candidates: list[str], admits: Admits) -> Admits:
+    """`admits` for a delegated token, whose reach ends at `candidates`: a namespace
+    outside them is refused unasked, and one inside is asked when a step of the pick
+    reaches it, once per role. A write needs the read too, asked after it, so a refused
+    write costs one ask."""
+    names = frozenset(candidates)
+    asked: dict[tuple[str, Role], bool] = {}
+
+    async def _ask(ns: str, role: Role) -> bool:
+        if (ns, role) not in asked:
+            asked[ns, role] = await admits(ns, role)
+        return asked[ns, role]
 
     async def _reached(ns: str, role: Role) -> bool:
-        return ns in (writable if role.value >= Role.WRITER.value else readable)
+        if ns not in names:
+            return False
+        if role.value >= Role.WRITER.value and not await _ask(ns, Role.WRITER):
+            return False
+        return await _ask(ns, Role.VIEWER)
 
-    return _reached, readable
+    return _reached
 
 
 async def _provisioned(auth: Any, org: str) -> str:
@@ -342,6 +392,7 @@ async def _provisioned(auth: Any, org: str) -> str:
 
 
 __all__ = [
+    "answers_here",
     "default_and_readable",
     "default_namespace",
     "home_namespace",

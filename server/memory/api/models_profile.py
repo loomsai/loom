@@ -10,12 +10,14 @@ knowing memory.set with memory_type='profile' is the right call. Reads
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import _Identity
 from server.memory.domain.delete_marks import caller_trace
+from server.operations.reply_shape import ReplyChars
 
 # Matches the SDK constant.
 DEFAULT_CHAR_LIMIT = 8192
@@ -32,11 +34,10 @@ class ProfileSetInput(_Identity):
     value: str
     # The section's size cap, measured on the JSON-encoded value; a longer value is a 422.
     char_limit: int = DEFAULT_CHAR_LIMIT
-    # Where the section came from; a trace starting with `memory.delete_version:` or
-    # `copy_rule:` is refused (markers only the server writes). A worker that folds
-    # facts with an LLM
-    # writes "profile.fold:<label>:<memory ids>" so provenance classes the row `derived`;
-    # a client writing a persona leaves it empty (`asserted`).
+    # Where the section came from; the prefixes memory.set refuses, which only the server
+    # writes, are refused. A worker that folds facts with an LLM writes
+    # "profile.fold:<label>:<memory ids>" so provenance classes the row `derived`; a
+    # client writing a persona leaves it empty (`asserted`).
     source_trace: str = ""
     # Require this content hash, or 'absent' for no unexpired section under the exact
     # identity (concrete agent required); mismatch is 409, empty skips checking.
@@ -66,7 +67,7 @@ class ProfileReplaceInput(_Identity):
     new: str
 
 
-class ProfileRenderInput(_Identity):
+class ProfileRenderInput(_Identity, ReplyChars):
     """Render every section in (org, namespace) into one prompt fragment.
 
     Default scope reads sections from EVERY agent in the namespace (so a
@@ -90,7 +91,7 @@ class ProfileRenderInput(_Identity):
 
 class ProfileRenderOutput(BaseModel):
     # The sections as one prompt fragment in the chosen `format`; empty when there are none.
-    rendered: str
+    rendered: Annotated[str, CONTENT]
     # How many sections were rendered.
     section_count: int
     # Length of `rendered` in characters, markup included.
@@ -116,7 +117,7 @@ class ProfileMutationOutput(BaseModel):
     value_length: int = 0
 
 
-class ProfileActivityInput(_Identity):
+class ProfileActivityInput(_Identity, ReplyChars):
     """Recent profile reads per agent — "which AI client read my profile, when?"."""
 
     lookback_days: int = 7  # capped at 30 server-side to bound the partition scan
@@ -148,9 +149,19 @@ class ProfileSchemaSetInput(BaseModel):
     json_schema: dict[str, Any]
 
 
-class ProfileSchemaInput(BaseModel):
+class _ProfileSchemaScope(BaseModel):
+    """The namespace whose profile schema an op reads or clears."""
+
     org: str
     namespace: str
+
+
+class ProfileSchemaGetInput(_ProfileSchemaScope, ReplyChars):
+    pass
+
+
+class ProfileSchemaClearInput(_ProfileSchemaScope):
+    pass
 
 
 class ProfileSchemaOutput(BaseModel):
@@ -167,7 +178,7 @@ class ProfileSchemaOutput(BaseModel):
     updated_at: datetime | None = None
 
 
-class ProfileStructuredInput(_Identity):
+class ProfileStructuredInput(_Identity, ReplyChars):
     # The token's read_scope is the ceiling; the op always reads the one user_id named
     # (or pinned), and own_session is refused.
     read_scope: Literal["namespace", "own_user"] = "namespace"
@@ -180,7 +191,7 @@ class ProfileStructuredOutput(BaseModel):
     status: Literal["ready", "stale", "pending", "no_schema"]
     # Every property of the schema, null where the memories do not settle it ({} under
     # `no_schema`).
-    profile: dict[str, Any] = {}
+    profile: Annotated[dict[str, Any], CONTENT] = {}
     # When the build read the profile's sources (a lock or unlock of the key keeps it);
     # None when no row holds it (pending, or ready for a user with no facts).
     built_at: datetime | None = None

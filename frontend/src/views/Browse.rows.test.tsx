@@ -324,8 +324,8 @@ describe("Namespaces in your org: the rows", () => {
       expect(within(managed).queryByText(/col-research|Research/)).toBeNull();
       expect(screen.queryByText("col-research")).toBeNull();
       expect(screen.queryByText("col-me-alice")).toBeNull();
-      expect(screen.getByText(/Collections you manage are in the/)).toBeInTheDocument();
-      await user.click(screen.getByRole("button", { name: "Library" }));
+      expect(screen.getByText(/Collections you manage are in/)).toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Documents" }));
       expect(useStore.getState().view).toBe("knowledge");
     } finally {
       mine.splice(0, mine.length, ...before);
@@ -420,7 +420,7 @@ describe("Namespaces in your org: requesting a private namespace by name", () =>
       await userEvent.clear(box);
       await userEvent.type(box, "col-research");
       expect(await screen.findByText(/is a collection/)).toHaveTextContent(
-        "col-research is a collection: ask its admin for a grant; the collections you can read are in the Library.",
+        "col-research is a collection: ask its admin for a grant; the collections you can read are in Documents.",
       );
     } finally {
       browse.pop();
@@ -461,11 +461,11 @@ describe("Namespaces in your org: requesting a private namespace by name", () =>
     await userEvent.type(screen.getByRole("textbox", { name: "Search namespaces" }), "col-research");
     const line = await screen.findByText(/is a collection: ask its admin for a grant/);
     expect(line).toHaveTextContent(
-      "col-research is a collection: ask its admin for a grant; the collections you can read are in the Library.",
+      "col-research is a collection: ask its admin for a grant; the collections you can read are in Documents.",
     );
     expect(screen.queryByRole("button", { name: "Request access" })).toBeNull();
     expect(screen.queryByText(/No public namespaces match/)).toBeNull();
-    await userEvent.click(within(line).getByRole("button", { name: "Library" }));
+    await userEvent.click(within(line).getByRole("button", { name: "Documents" }));
     expect(useStore.getState().view).toBe("knowledge");
   });
 
@@ -502,7 +502,7 @@ describe("Namespaces in your org: requesting a private namespace by name", () =>
       await userEvent.clear(box);
       await userEvent.type(box, "col-research");
       expect(await screen.findByText(/is a collection you read/)).toHaveTextContent(
-        "col-research is a collection you read: open it in the Library.",
+        "col-research is a collection you read: open it in Documents.",
       );
       expect(screen.queryByRole("button", { name: "Request access" })).toBeNull();
     } finally {
@@ -561,7 +561,7 @@ describe("Namespaces in your org: requesting a private namespace by name", () =>
       await screen.findByText("Support team runbooks");
       await userEvent.type(screen.getByRole("textbox", { name: "Search namespaces" }), "col-research");
       const line = await screen.findByText(/is a collection you read/);
-      await userEvent.click(within(line).getByRole("button", { name: "Library" }));
+      await userEvent.click(within(line).getByRole("button", { name: "Documents" }));
       expect(useStore.getState().view).toBe("knowledge");
       expect(new URLSearchParams(window.location.search).get("collection")).toBe("col-research");
     } finally {

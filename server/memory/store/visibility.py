@@ -21,18 +21,16 @@ from server.core import cell_ch, pg, unconfirmed
 from server.core.ch import query_tag
 from server.core.repo_base import _default_client
 from server.core.unconfirmed import Marker, Stored
+from server.memory.store import pg_memory
 from server.observability import pg_pipeline
 
 # system.query_log's log_comment of a confirm.
 TAG = "publish.confirm"
 # not a setting: the markers a lane's sweep, or a search's wait, settles in one confirm
 SETTLE_ROWS = 1000
-# The cluster read's settings, and a plain read on each replica whatever a profile sets;
-# an aggregate over no rows still returns its row, so a replica holding none answers.
-_SETTINGS = (
-    f"{cell_ch.CLUSTER_SQL}, select_sequential_consistency = 0, "
-    "empty_result_for_aggregation_by_empty_set = 0"
-)
+# The cluster read's settings (under which an aggregate over no rows returns its row, so a
+# replica holding none answers), and a plain read on each replica whatever a profile sets.
+_SETTINGS = f"{cell_ch.CLUSTER_SQL}, select_sequential_consistency = 0"
 # The replicas the cluster lists now, read on the server the statement runs on.
 _LISTED = (
     "SELECT '' AS t, '' AS h, toUInt16(0) AS p, [(toUInt64(count()), toUInt64(0))] AS seen "
@@ -141,7 +139,7 @@ async def settle(stored: Sequence[Stored], listing: unconfirmed.Listing) -> list
     gone = {
         s.id for s, versions in zip(stored, seen, strict=True) if _settled(s, versions, bound_s)
     }
-    await unconfirmed.delete([s for s in stored if s.id in gone])
+    await pg_memory.delete_markers([s for s in stored if s.id in gone])
     return [s for s in stored if s.id not in gone]
 
 

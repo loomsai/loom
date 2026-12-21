@@ -12,6 +12,7 @@ from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.app import served_reads
 from server.observability import consumer as consumer_mod
 from server.observability.consumer import SOURCE_SELF_REPORTED
+from tests.unit._search_plan import SEARCHED
 
 
 @pytest.fixture
@@ -205,7 +206,9 @@ def _answers() -> dict[str, tuple[Any, Any]]:
         "memory.search": (MemorySearchInput(**ident, query="q"), search),
         "search.query": (
             SearchInput(**ident, query="q"),
-            SearchOutput.model_validate({"memory": search.model_dump(mode="json")}),
+            SearchOutput.model_validate(
+                {"memory": search.model_dump(mode="json"), "coverage": SEARCHED}
+            ),
         ),
         "context.pack": (ContextPackInput(**ident, query="q"), pack),
         "memory.stack": (MemoryStackInput(**ident), stack),
@@ -368,7 +371,9 @@ def test_each_extractor_reads_its_ops_real_models() -> None:
     assert served_reads.stack_keys(stack_in, stack_out) == [("n", "pin")]
 
     query_in = SearchInput(org="o", namespace="n", query="q")
-    query_out = SearchOutput.model_validate({"memory": search_out.model_dump(mode="json")})
+    query_out = SearchOutput.model_validate(
+        {"memory": search_out.model_dump(mode="json"), "coverage": SEARCHED}
+    )
     assert served_reads.search_query_keys(query_in, query_out) == [
         ("n", "a"),
         ("m", "b"),

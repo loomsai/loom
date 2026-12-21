@@ -21,7 +21,7 @@ Three pure transforms, no I/O:
   duplicate check reads it;
 - `drop_loom_output` removes memory and conversation hits whose text is Loom's
   own tool output, for every query (such a row is Loom quoting itself, never
-  evidence);
+  evidence), but a session's hint note;
 - `verdict_leads` narrows the other sections when the tracker leg answered.
 """
 
@@ -31,6 +31,7 @@ import re
 from typing import Any
 
 from server.memory.domain.loom_output import is_loom_output
+from server.memory.domain.transcript_rows import is_hint_key
 
 # The asking clauses of a defect question — what the duplicate check must
 # not read as part of the report.
@@ -79,18 +80,27 @@ def _text_of(h: dict[str, Any]) -> str:
     return str(h.get("content_excerpt") or h.get("content") or "")
 
 
-def drop_loom_output(payload: dict[str, Any]) -> int:
-    """Remove memory and conversation hits that quote Loom's own output;
-    the number removed. The rows kept are the same dict objects."""
-    removed = 0
+def drop_loom_output(payload: dict[str, Any]) -> dict[str, int]:
+    """Remove memory and conversation hits that quote Loom's own output, but a session's
+    hint note, whose line quoting Loom is one of its claims; the number removed from each
+    section that lost any. The rows kept are the same dict objects."""
+    removed: dict[str, int] = {}
     for name in ("memory", "conversations"):
         sec = payload.get(name)
         if not isinstance(sec, dict) or not isinstance(sec.get("results"), list):
             continue
         rows = sec["results"]
-        kept = [h for h in rows if not (isinstance(h, dict) and is_loom_output(_text_of(h)))]
+        kept = [
+            h
+            for h in rows
+            if not (
+                isinstance(h, dict)
+                and not is_hint_key(h.get("memory_key"))
+                and is_loom_output(_text_of(h))
+            )
+        ]
         if len(kept) != len(rows):
-            removed += len(rows) - len(kept)
+            removed[name] = len(rows) - len(kept)
             sec["results"] = kept
     return removed
 

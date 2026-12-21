@@ -25,10 +25,10 @@ def _cands(*pairs: tuple[str, int]) -> list[dict[str, Any]]:
 def test_stage_one_is_the_shape_the_codes_first_read_serves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from server.core.vectors import quantized_setting
     from server.memory.app.retrieval.chunks import _chunk_candidates_sql
+    from server.settings import settings
 
-    monkeypatch.setattr(quantized_setting, "_quantized_codes_supported", True)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
     sql = _chunk_candidates_sql(60, "AND c.agent = {agent:String}")
     assert "FROM loom.memory_chunks AS c\n" in sql or "FROM loom.memory_chunks AS c " in sql
     assert " FINAL" not in sql
@@ -256,11 +256,10 @@ def test_stage_one_inherits_the_multiplier_and_carries_no_thread_pin(
 ) -> None:
     """Stage 1 carries the deployment's codes multiplier, and no `max_threads`
     pin on a no-FINAL scan (the threads follow the marks)."""
-    from server.core.vectors import quantized_setting
     from server.memory.app.retrieval.chunks import _chunk_candidates_sql
     from server.settings import settings
 
-    monkeypatch.setattr(quantized_setting, "_quantized_codes_supported", True)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
     sql = _chunk_candidates_sql(60, "")
     multiplier = float(settings.vector_search_quantized_fetch_multiplier)
     assert f"vector_search_index_fetch_multiplier = {multiplier}" in sql

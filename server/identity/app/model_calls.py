@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.core.errors import AuthInsufficientError
+from server.core.listed_names import quoted_name
 from server.identity.api.models_model_calls import (
     OrgModelCallsInput,
     OrgModelCallsOutput,
@@ -42,7 +43,7 @@ async def _set(
         # switching off.
         if held and enabled and not platform:
             raise AuthInsufficientError(
-                f"model calls of {org!r} are locked off by {current['locked_by']!r}: "
+                f"model calls of {quoted_name(org)} are locked off by {current['locked_by']!r}: "
                 "only a platform admin switches them back on"
             )
         lock = held if locked is None else locked

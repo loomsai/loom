@@ -8,7 +8,7 @@ from datetime import datetime
 from server.core.ch import sequential_reads, set_query_tag
 from server.core.datetimes import parse_iso_dt
 from server.core.diagnostics import private_work
-from server.knowledge.app.search import ChunkHit, HybridSearchQuery
+from server.knowledge.app.search import ChunkHit, HybridSearchQuery, recent_match
 from server.knowledge.app.source_access import Admitted, ReadPlan
 from server.knowledge.app.source_ranking import RankedHit, ordinary_families, rank
 from server.knowledge.app.source_search import Hydrated, discover, hydrate, recheck
@@ -27,6 +27,8 @@ class _Pass:
     # The date of the copy that filled the `recent` leg's pool, where its stream was
     # closed; None when the stream ended, and for any other leg.
     mirrored_through: datetime | None = None
+    # What matched each hit of the `recent` leg (`search.recent_match`).
+    recent_match: tuple[str, ...] = ()
 
     def ranked(self, checked: dict[ChunkKey, Admitted]) -> list[RankedHit]:
         mirrored = {
@@ -50,6 +52,7 @@ class _Pass:
             fallback=self.fallback,
             top_k=self.top_k,
             lexical_weight=self.lexical_weight,
+            recent_match=self.recent_match,
         )
 
 
@@ -101,13 +104,24 @@ class SearchPasses:
                     ordinary=ordinary_families({leg: ordinary.get(leg, []) for leg in legs}),
                     filled=filled,
                 )
-                mirrored = await hydrate(self.plan, candidates, model=query.embedding_model)
+                mirrored = await hydrate(
+                    self.plan, candidates, model=query.embedding_model, discovery=True
+                )
         except Exception:  # noqa: BLE001 — a failed conditional pass must disclose no partial mirrors
             self.plan.failed = True
         last = filled.get("recent")
         through = None if last is None else parse_iso_dt(last.candidate.get("dated_at"))
         self._passes.append(
-            _Pass(ordinary, mirrored, legs, fallback, top_k, lexical_weight, through)
+            _Pass(
+                ordinary=ordinary,
+                mirrored=mirrored,
+                legs=legs,
+                fallback=fallback,
+                top_k=top_k,
+                lexical_weight=lexical_weight,
+                mirrored_through=through,
+                recent_match=recent_match(query),
+            )
         )
 
     def mirrored_through(self) -> datetime | None:
@@ -126,7 +140,7 @@ class SearchPasses:
                 for selected in self._passes:
                     for leg, pool in selected.mirrored.items():
                         retained.setdefault(leg, []).extend(item.admitted for item in pool)
-                refreshed = await recheck(self.plan, retained)
+                refreshed = await recheck(self.plan, retained, discovery=True)
                 checked = {
                     chunk_key(item.candidate): item for pool in refreshed.values() for item in pool
                 }

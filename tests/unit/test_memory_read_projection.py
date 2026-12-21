@@ -60,9 +60,14 @@ _REVIEW_FIELDS = {
     "caller_participant",
     "caller_review",
 }
+# What a plain get does not carry: `canonical_key` (only on a duplicate row),
+# `resolved_from` (only on a followed read), `next` (only on a miss of a get that named no
+# user), the fields of an answer for another time (only with a time field), and the fields
+# left out while empty (above).
 _NOT_ON_A_PLAIN_READ = {
     "canonical_key",
     "resolved_from",
+    "next",
     "coverage",
     "instruction_refs",
     "events",
@@ -75,6 +80,7 @@ _NOT_ON_A_PLAIN_READ = {
     *_REVIEW_FIELDS,
     "use_guidance",
     "kind_state",
+    "shared",  # only on a read with include_shared
 }
 # What an entry of a list with no time field never carries: the item fields and the
 # provenance of the version a list at another time serves; `instruction_refs` while the
@@ -109,9 +115,7 @@ def _get_out(**kw: Any) -> MemoryGetOutput:
 
 def test_get_payload_without_fields_is_unchanged() -> None:
     plain = _get_out().model_dump(mode="json")
-    # every declared field is on the wire, except `canonical_key` (only on a
-    # duplicate row), `resolved_from` (only on a followed read) and the fields
-    # of an answer for another time (only with a time field)
+    # every declared field is on the wire, except those `_NOT_ON_A_PLAIN_READ` names
     assert set(plain) == set(MemoryGetOutput.model_fields) - _NOT_ON_A_PLAIN_READ
     assert "_projection" not in plain
 

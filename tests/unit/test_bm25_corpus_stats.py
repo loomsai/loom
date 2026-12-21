@@ -288,3 +288,60 @@ async def test_a_search_wider_than_the_frequency_cache_is_summed_in_clickhouse_a
         )
         assert got == [idf(5, 40), idf(0, 40)]
     assert len(ch.calls) == 4 and "sum(df)" not in ch.calls[3][0]
+
+
+@pytest.mark.asyncio
+async def test_the_frequencies_by_namespace_share_the_cache_and_a_wide_read_stores_none(
+    knowledge_bm25, monkeypatch
+) -> None:
+    """Fails when a pruned ranking's frequency of a term in one namespace is another's or
+    the sum, when a pair read once is read again inside the TTL, or when a read with
+    more pairs than the cache keeps is stored and evicts its own entries."""
+    ch = _KnowledgeCH({}, {("a", "fox"): 2, ("b", "fox"): 3, ("b", "dog"): 1})
+    got = await knowledge_bm25.dfs(ch, org="o", namespaces=["a", "b"], tokens=["fox", "dog"])
+    assert got == {("a", "fox"): 2, ("b", "fox"): 3, ("a", "dog"): 0, ("b", "dog"): 1}
+    again = await knowledge_bm25.dfs(ch, org="o", namespaces=["b"], tokens=["dog", "fox", "dog"])
+    assert again == {("b", "dog"): 1, ("b", "fox"): 3}
+    assert len(ch.calls) == 1
+    cache = knowledge_bm25._DF_CACHE
+    monkeypatch.setattr(cache, "_maxsize", 4)
+    knowledge_bm25.reset_cache()
+    wide = ["a", "b", "c"]
+    for _ in range(2):  # three namespaces by two terms: six pairs, two more than the bound
+        got = await knowledge_bm25.dfs(ch, org="o", namespaces=wide, tokens=["fox", "dog"])
+        assert got == {
+            ("a", "fox"): 2,
+            ("a", "dog"): 0,
+            ("b", "fox"): 3,
+            ("b", "dog"): 1,
+            ("c", "fox"): 0,
+            ("c", "dog"): 0,
+        }
+    assert [c[1]["nss"] for c in ch.calls[1:]] == [wide, wide]
+    assert len(cache) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_namespace_is_pruned_from_the_least_live_chunks_and_an_unread_size_prunes_none(
+    knowledge_bm25, monkeypatch
+) -> None:
+    """Fails when a namespace below the setting's size is ranked pruned, one at it is
+    not, or a corpus read that fails raises instead of scoring every posting."""
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "knowledge_bm25_prune_min_chunks", 100)
+    ch = _KnowledgeCH({"small": (99, 4.0), "large": (100, 4.0)}, {})
+    got = await knowledge_bm25.pruned_namespaces(
+        ch, org="o", namespaces=["small", "large", "empty"], embedding_model="m"
+    )
+    assert got == frozenset({"large"})
+
+    class _Failing(_KnowledgeCH):
+        async def query_all(self, sql: str, params: dict[str, Any] | None = None) -> list[dict]:
+            raise ConnectionError("down")
+
+    knowledge_bm25.reset_cache()
+    failed = await knowledge_bm25.pruned_namespaces(
+        _Failing({}, {}), org="o", namespaces=["large"], embedding_model="m"
+    )
+    assert failed == frozenset()

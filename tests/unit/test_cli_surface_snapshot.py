@@ -62,8 +62,8 @@ class _Captured(Exception):
 
 def _build_parser(monkeypatch: pytest.MonkeyPatch, home: Path) -> argparse.ArgumentParser:
     # Defaults read from the environment (`serve --host`, `--base-url`,
-    # `--token`, ...) or from settings (`--org` = tracker_org) at build time
-    # are pinned at their declared fallbacks, whatever the shell or CI sets.
+    # `--token`, ...) or from settings at build time are pinned at their
+    # declared fallbacks, whatever the shell or CI sets.
     for var in [k for k in os.environ if k.startswith("LOOM_")]:
         monkeypatch.delenv(var, raising=False)
     # `--server-url` defaults read ~/.loom/config.json: an empty home.
@@ -289,3 +289,11 @@ def test_a_positional_that_may_take_no_value_pins_no_required() -> None:
     }
     required = {dest: _action(action)["required"] for dest, action in pinned.items()}
     assert required == {"fields": None, "command": None, "tag": True, "name": True}
+
+
+def test_loom_help_lists_each_command_once(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Fails when `loom --help` prints the brace list of every command name, in its usage
+    line and again above the commands, beside the one list of commands with their help."""
+    text = _build_parser(monkeypatch, tmp_path).format_help()
+    assert text.startswith("usage: loom [-h] [--version] COMMAND ...")
+    assert "{login," not in text

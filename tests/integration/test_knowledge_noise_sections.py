@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from server.core.hashing import sha256_document_text  # noqa: E402
 from server.knowledge.app.writes import chunk_text  # noqa: E402
-from server.knowledge.domain.chunking import chunk_context, embedding_text  # noqa: E402
+from server.knowledge.domain.chunking import TextShape, embedding_text  # noqa: E402
 from server.knowledge.domain.live_chunks import live_chunk_sql  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 
@@ -65,12 +65,13 @@ async def test_a_notes_section_is_stored_and_served_as_noise(control_plane_url, 
     # metadata and provenance, and the chunker's section metadata with the first revision,
     # the format and the label on the attendee list alone.
     labels = [{"noise": True}, {}]
-    chunks = chunk_text(NOTES)
+    # Cut as the server cut them: the title in each window's context, the source_uri its name.
+    chunks = chunk_text(NOTES, shape=TextShape(title=TITLE, name=src))
     expected = [
         (
             c.idx,
             c.text,
-            chunk_context(TITLE, "", c.breadcrumb),
+            c.context,
             [],
             "{}",
             {**c.meta, "revision": 1, "format": "", **label},
@@ -98,10 +99,9 @@ async def test_a_notes_section_is_stored_and_served_as_noise(control_plane_url, 
     for c, (version, model, dim, width, content_sha, input_sha, at, created, gone) in zip(
         chunks, derived, strict=True
     ):
-        context = chunk_context(TITLE, "", c.breadcrumb)
         assert version > 0 and model and dim == width > 0
         assert content_sha == sha256_document_text(c.text)
-        assert input_sha == hashlib.sha256(embedding_text(context, c.text).encode()).hexdigest()
+        assert input_sha == hashlib.sha256(embedding_text(c.context, c.text).encode()).hexdigest()
         assert (created, gone) == (at, None)
 
     hits = {h.section_path: h for h in out}

@@ -45,6 +45,11 @@ from typing import Any
 
 import httpx
 
+try:
+    from bench.bench_namespaces import register_bench_namespace
+except ModuleNotFoundError:  # `python bench/x.py` puts bench/ itself on sys.path
+    from bench_namespaces import register_bench_namespace  # type: ignore[no-redef]
+
 # ---------------------------------------------------------------------------
 # Context parsing
 # ---------------------------------------------------------------------------
@@ -415,6 +420,16 @@ async def run_one(
     t0 = time.perf_counter()
     writes = 0
     if not skip_write:
+        # As bench, which the namespace gc retires once idle: a bare first write without a
+        # token on a single-user server registers a memory namespace, which stays. A salted
+        # store is written for other arms to re-read (`--skip-write`), so it is kept.
+        await register_bench_namespace(
+            lambda p, b: _post(client, base_url + p, b, token),
+            org=org,
+            namespace=ns,
+            description=f"time-dialog question {qid}",
+            keep=bool(namespace_salt),
+        )
         sem = asyncio.Semaphore(write_concurrency)
 
         async def _set(s: dict[str, Any], i: int, text: str) -> None:
@@ -681,6 +696,10 @@ def summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 async def main_async(args: argparse.Namespace) -> int:
+    if args.skip_write and not args.namespace_salt:
+        # Only a salted store is kept; an unsalted one is bench, which the gc retires.
+        print("--skip-write needs the --namespace-salt its write run used", file=sys.stderr)
+        return 2
     rows_in = json.loads(Path(args.data).read_text())
     if args.tasks:
         keep = {t.strip() for t in args.tasks.split(",") if t.strip()}

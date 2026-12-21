@@ -111,6 +111,7 @@ def _edge(
     doc_ns: str = NS,
     uri: str = "zoom://m",
     memory_id: str | None = None,
+    check_flags: tuple[lineage.CheckFlag, ...] = (),
 ) -> LineageEdge:
     return LineageEdge(
         org=ORG,
@@ -125,7 +126,7 @@ def _edge(
         item_time=None,
         quotes=quotes,
         outcome_quote_sha256="",
-        check_flags=(),
+        check_flags=check_flags,
         state=state,
         cause=cause,
         kept_by="pinned" if state == "kept" else "",
@@ -641,3 +642,106 @@ def test_every_origin_an_edge_can_hold_is_served():
     keys = set(re.findall(r"^  ([a-z]+): \{", block, re.MULTILINE))
     assert set(get_args(models_trust.Origin)) == set(lineage.ORIGINS)
     assert keys == set(lineage.ORIGINS)
+
+
+# ------------------------------------------------------------------ check flags
+
+
+def _flag(field: str = "quote", quote_index: int | None = 0, offset_ms: int | None = 5_000):
+    return lineage.CheckFlag(
+        category="number",
+        text="18",
+        field=field,
+        quote_index=quote_index,
+        char_start=0,
+        char_end=2,
+        offset_ms=offset_ms,
+        said_at=None,
+        suggestion="",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_quote_flag_names_its_own_quotes_recording_file(reads):
+    from server.memory.domain.check_flags import check_lines
+
+    row = _row()
+    flag = _flag(quote_index=2)
+    _with_edge(reads, row, _edge(row, quotes=(QUOTE, QUOTE, LATER), check_flags=(flag,)))
+    reads.facts[(NS, "zoom://m")] = _facts(files=2)
+    t = await _one(row, with_links=True)
+    (served,) = t.check_flags
+    assert (served.recording_file, served.offset_text) == (2, "0:05 into recording 2 of 2")
+    assert (served.text, served.quote_index, served.reviewed) == ("18", 2, False)
+    assert check_lines(t.check_flags) == ["Check the number 18 at 0:05 into recording 2 of 2"]
+    assert decision_trust.facts_of(t).flags_open
+
+
+@pytest.mark.asyncio
+async def test_an_outcome_flag_takes_the_outcome_quotes_file(reads):
+    row = _row()
+    flag = _flag(field="outcome", quote_index=None)
+    _with_edge(reads, row, _edge(row, quotes=(LATER, QUOTE), check_flags=(flag,)))
+    reads.facts[(NS, "zoom://m")] = _facts(files=2)
+    (served,) = (await _one(row, with_links=True)).check_flags
+    assert (served.recording_file, served.offset_text) == (2, "0:05 into recording 2 of 2")
+
+
+@pytest.mark.asyncio
+async def test_without_item_facts_a_flag_still_names_its_file_number(reads):
+    row = _row()
+    _with_edge(reads, row, _edge(row, quotes=(LATER,), check_flags=(_flag(),)))
+    (served,) = (await _one(row)).check_flags
+    assert (served.recording_file, served.offset_text) == (2, "0:05 into recording 2")
+
+
+@pytest.mark.asyncio
+async def test_a_flag_whose_quote_has_no_turn_says_no_place(reads):
+    from server.memory.domain.check_flags import check_lines
+
+    row = _row()
+    flag = _flag(offset_ms=None)
+    _with_edge(reads, row, _edge(row, quotes=(UNLOCATED,), check_flags=(flag,)))
+    t = await _one(row, with_links=True)
+    (served,) = t.check_flags
+    assert (served.recording_file, served.offset_text) == (0, "")
+    assert check_lines(t.check_flags) == ["Check the number 18"]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_edge_serves_no_flags(reads):
+    row = _row()
+    _with_edge(reads, row, _edge(row, origin="chat", check_flags=(_flag(),)))
+    assert (await _one(row)).check_flags == []
+
+
+@pytest.mark.asyncio
+async def test_a_confirm_at_the_current_content_reviews_every_flag(reads):
+    from server.memory.domain.review_state import ReviewRecord
+
+    # Review records are read by a memory id that is a UUID.
+    row = {**_row(), **_HEAD_COLUMNS, "memory_id": "0b9c6f3e-5d0a-4c1e-9a43-1f6f2c7d8e90"}
+    _with_edge(reads, row, _edge(row, check_flags=(_flag(), _flag(field="outcome"))))
+    t = await _one(row, want=frozenset({"check_flags"}))
+    assert [f.reviewed for f in t.check_flags] == [False, False]
+    # The flags alone are wanted, and their `reviewed` is read from the review records.
+    assert reads.record_calls
+    reads.records[row["memory_id"]] = [
+        ReviewRecord(
+            review_id="r1",
+            memory_id=row["memory_id"],
+            action="confirm",
+            via="decision.review",
+            actor="human:ana@acme.com",
+            at=SAID,
+            participant=True,
+            sha256_before="",
+            sha256_after=_HEAD_COLUMNS["content_sha256"],
+            fields=(),
+            reason="",
+            note="",
+        )
+    ]
+    t = await _one(row, want=frozenset({"check_flags"}))
+    assert [f.reviewed for f in t.check_flags] == [True, True]
+    assert not decision_trust.facts_of(t).flags_open

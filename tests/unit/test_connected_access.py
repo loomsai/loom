@@ -17,6 +17,8 @@ from server.clients import _checked_access, _vendor, linear, notion
 from server.clients._checked_access import CheckedAccess
 from tests.unit.clock_fake import ManualClock
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 _TOKEN = "private-checkout-token"
 _ID = "12345678-1234-1234-1234-123456789abc"
 _MODES = ("json", "download", "notion", "linear")
@@ -94,7 +96,6 @@ async def _fetch(
         )
     if mode == "notion":
         monkeypatch.setattr(notion, "get_client", lambda: client)
-        monkeypatch.setattr(notion, "_next_request_at", {})
         return await notion.page(access, _ID)
     if mode == "linear":
         monkeypatch.setattr(linear, "get_client", lambda: client)
@@ -343,7 +344,6 @@ def test_a_checkout_cannot_be_converted_or_serialized_as_a_shared_credential() -
 
     access = _checkout("json", validate)
     assert _TOKEN not in repr(access)
-    assert _TOKEN not in access.pacing_key()
     for convert in (str, copy.copy, pickle.dumps):
         with pytest.raises(TypeError):
             convert(access)

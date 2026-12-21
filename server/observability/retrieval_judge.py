@@ -228,6 +228,18 @@ def _excerpts(hits: list[Any], limit: int) -> list[str]:
     return out
 
 
+def _stored_in(hit: Any) -> str:
+    """The namespace storing a hit's text: a mirrored knowledge hit's mirror (its unserved
+    `_stored_at`, the hit served under its home namespace), else the namespace a search
+    across several names ('' for the request's own)."""
+    if isinstance(hit, dict):
+        return str(hit.get("namespace") or "")
+    # `server.knowledge.app.hit_documents.stored_at` reads the same attribute, but a
+    # platform package imports no domain's (tests/unit/test_package_contracts.py).
+    stored = getattr(hit, "_stored_at", None)
+    return str(stored[0] if stored else getattr(hit, "namespace", "") or "")
+
+
 def submit(
     *,
     trace_id: str,
@@ -251,12 +263,16 @@ def submit(
     from server.llm.customer import attribution
 
     searcher = attribution()  # the judge's call is for whoever searched
+    # Only the top few: the judge is rating whether the ANSWER is reachable,
+    # and paying for 50 excerpts to ask that would cost more than the search.
+    shown = hits[:5]
     item = {
         "trace_id": trace_id,
         "query": query[:1000],
-        # Only the top few: the judge is rating whether the ANSWER is reachable,
-        # and paying for 50 excerpts to ask that would cost more than the search.
-        "excerpts": _excerpts(hits, 5),
+        "excerpts": _excerpts(shown, 5),
+        # The namespaces storing the excerpts, which the judge's call is judged by too
+        # (`endpoint_posture.carrying`).
+        "carried": sorted({_stored_in(h) for h in shown}),
         "org": org,
         "namespace": namespace,
         "subject": searcher.subject,
@@ -313,6 +329,7 @@ def _parse(text: str, total_excerpts: int) -> tuple[float, str, str] | None:
 
 
 async def _judge_one(item: dict[str, Any]) -> None:
+    from server.llm import endpoint_posture
     from server.llm.client import get_llm_client, get_llm_client_for_model
     from server.observability import cost_accumulator
     from server.observability import langfuse_scores as _scores
@@ -366,6 +383,7 @@ async def _judge_one(item: dict[str, Any]) -> None:
                 subject=item.get("subject", ""),
                 user_id=item.get("user_id", ""),
             ),
+            endpoint_posture.carrying(item["carried"]),
         ):
             out = await client.complete(
                 _JUDGE_SYSTEM,

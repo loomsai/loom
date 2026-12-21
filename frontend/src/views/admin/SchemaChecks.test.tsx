@@ -368,7 +368,7 @@ describe("the Schema checks tab", () => {
     expect(await screen.findByText("No schema check is attached in this namespace.")).toBeVisible();
     expect(
       screen.getByText(
-        "A namespace admin attaches one to a document in the Library or to a shared memory, under Schema check.",
+        "A namespace admin attaches one to a document on the Documents page or to a shared memory, under Schema check.",
       ),
     ).toBeVisible();
     expect(screen.queryByRole("group", { name: "State" })).toBeNull();

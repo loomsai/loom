@@ -10,7 +10,7 @@ promtool tests (`make check-alerts`). */}}
 {{- $r := .Values.alerts.prometheusRule }}
 {{- $pg := include "loom.postgres" . | fromYaml }}
 {{- $job := printf "loom/%s" (include "loom.otelServiceName" .) }}
-{{- $startup := mul .Values.probes.startup.periodSeconds .Values.probes.startup.failureThreshold }}
+{{- $startup := include "loom.startupSeconds" . }}
 {{- $groups := list }}
 {{- range $path, $_ := .Files.Glob "rules/*.rules.yaml" }}
 {{- $group := base $path | trimSuffix ".rules.yaml" }}

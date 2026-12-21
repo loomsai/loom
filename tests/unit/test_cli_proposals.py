@@ -76,6 +76,14 @@ NOW = datetime(2027, 1, 15, 12, tzinfo=UTC).timestamp()
 LISTED = "a1" * 32
 READ = "b2" * 32
 HINT = "dry run: nothing was sent; re-run with --apply to send it"
+# Who decides a proposal, which the server checks only when a decision is sent.
+DECIDERS = (
+    "an administrator of the namespace decides a proposal, and accepting needs one who is a "
+    "person, other than its proposer where the namespace requires independent review; in a "
+    "namespace that is yours alone, a writer keeps, drops and reopens the session memories it "
+    "wrote; on a single-user server its one user decides every proposal"
+)
+UNCHECKED = f"not checked with the server: {DECIDERS}"
 STATUS = {"accept": "active", "reject": "rejected", "reopen": "proposed"}
 # The graded line of a proposal no graded run relied on, as a current server lists it.
 _GRADED_NONE = "  graded runs     0 pass, 0 fail (runs that started after this text was written)"
@@ -290,6 +298,100 @@ def test_a_decision_without_a_hash_sends_nothing(
     assert (body["org"], body["namespace"]) == ("acme", "team") and "reason" not in body
 
 
+def test_an_accept_on_a_terminal_shows_the_text_and_its_hash_and_asks(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when an accept that names no hash at a terminal sends without asking, after a
+    no, or with a hash other than the one of the text it printed, when a key that two
+    proposals hold is accepted without naming which, and when one listed is not read."""
+    rows = {"id-of-deploy_window": _read("deploy_window"), "id-2": _read("deploy_window")}
+    server = _wired(monkeypatch, tmp_path, _Server(pending=[_proposal("deploy_window")], rows=rows))
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("sys.stdout.isatty", lambda: True)
+    prompts: list[str] = []
+    answers = iter(["", "y"])
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or next(answers))
+    code, out, err = _run(capsys, "accept", "deploy_window")
+    assert (code, err) == (1, "loom proposals accept: nothing was sent\n")
+    assert f"  content_sha256  {READ}" in out and "Deploys run on Tuesday mornings" in out
+    assert prompts == [f"Accept deploy_window at content_sha256 {READ}? [y/N] "]
+    assert server.sent("memory.proposal_decide") == []
+    code, out, err = _run(capsys, "accept", "deploy_window")
+    assert (code, err) == (0, "")
+    assert out.endswith("accept: 1 of 1 decided\n  active: deploy_window\n")
+    [body] = server.sent("memory.proposal_decide")
+    assert body["approved_sha256"] == {"deploy_window": READ}
+    # A dry run named, or JSON asked for, is a script's run: nothing is read or asked.
+    for flag in ("--dry-run", "--json"):
+        assert _run(capsys, "accept", "deploy_window", flag)[0] == 2
+    assert len(prompts) == 2 and len(server.calls) == 5
+    # `--apply` names no hash: it asks, as with neither flag.
+    answers = iter(["y"])
+    assert _run(capsys, "accept", "deploy_window", "--apply")[0] == 0
+    assert len(prompts) == 3 and len(server.sent("memory.proposal_decide")) == 2
+    # Two proposals at one key: each is printed and none is asked about.
+    server.pending.append(_proposal("deploy_window", memory_id="id-2"))
+    code, out, err = _run(capsys, "accept", "deploy_window")
+    assert (code, out.count("content_sha256")) == (2, 2) and len(prompts) == 3
+    assert "2 pending proposals hold this key" in err
+    # A proposal listed and not read is not asked about either.
+    server.pending[:] = [_proposal("deploy_window", memory_id="gone")]
+    code, out, err = _run(capsys, "accept", "deploy_window")
+    assert (code, out, len(prompts)) == (1, "", 3)
+    assert "could not be read; list it again" in err
+
+
+def test_an_accept_of_a_key_alone_off_a_terminal_says_it_asks_only_at_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The help's `accept KEY` shows the proposal and asks at a terminal; off one the
+    refusal says so, beside the hash to name."""
+    server = _wired(monkeypatch, tmp_path, _Server())
+    code, out, err = _run(capsys, "accept", "deploy_window")
+    assert (code, out, server.calls) == (2, "", [])
+    assert "--sha256" in err and "at a terminal, `accept KEY` alone shows the proposal" in err
+
+
+def test_a_refused_decision_names_who_decides_a_proposal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The operation's gate names the least role that may call it, writer, which a viewer
+    reads as enough to accept: the refusal is followed by who decides a proposal."""
+    refusal = {
+        "code": "AUTH_INSUFFICIENT",
+        "message": "role WRITER required; principal has ['VIEWER']",
+    }
+    _wired(monkeypatch, tmp_path, _Server(refusal={"detail": refusal}))
+    code, out, err = _run(capsys, "accept", "deploy_window", "--sha256", READ, "--apply")
+    assert (code, out) == (1, "")
+    assert "role WRITER required" in err
+    assert err.rstrip("\n").endswith(f"loom proposals accept: {DECIDERS}")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        # The handler's refusal says who decides already.
+        "An administrator of the namespace decides its proposals; in a namespace that is yours "
+        "alone, you decide the session memories you wrote.",
+        # A refusal of the namespace's reach is about the namespace, not who decides.
+        "token does not cover namespace 'dev/team'",
+    ],
+)
+def test_a_refusal_other_than_the_role_gates_is_not_followed_by_who_decides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    message: str,
+) -> None:
+    refusal = {"code": "AUTH_INSUFFICIENT", "message": message}
+    _wired(monkeypatch, tmp_path, _Server(refusal={"detail": refusal}))
+    code, out, err = _run(capsys, "reject", "deploy_window", "--sha256", READ, "--apply")
+    assert (code, out) == (1, "")
+    assert message in err
+    assert "decides a proposal" not in err
+
+
 @pytest.mark.parametrize("flags", [(), ("--dry-run",)])
 def test_a_decision_without_apply_prints_what_it_would_send_and_sends_nothing(
     monkeypatch: pytest.MonkeyPatch,
@@ -300,7 +402,7 @@ def test_a_decision_without_apply_prints_what_it_would_send_and_sends_nothing(
     server = _wired(monkeypatch, tmp_path, _Server())
     code, out, err = _run(capsys, "reject", "deploy_window", "--sha256", READ, *flags)
     assert (code, err) == (0, "")
-    assert out.split("\n") == [f"would reject deploy_window  {READ}", HINT, ""]
+    assert out.split("\n") == [f"would reject deploy_window  {READ}", UNCHECKED, HINT, ""]
     # `--json` leaves the operation's arguments alone on stdout: the hint is on stderr.
     named = ("deploy_window", "--sha256", READ, "--reason", "Out of date.")
     code, out, err = _run(capsys, "reject", *named, "--json", *flags)
@@ -1676,7 +1778,8 @@ def test_show_prints_where_a_copy_came_from(
 ) -> None:
     """Fails when `show` does not name the namespace, the rule and the revision a copy
     rule's run copied the text from under the proposer, names a source for a proposal
-    the answer names no rule or no namespace for, or prints a served name unescaped."""
+    the answer names no rule for, does not say a source the answer withholds is
+    withheld, or prints a served name unescaped."""
     monkeypatch.setattr(cli_proposals.time, "time", ManualClock(t=NOW).time)
     pending = [
         _proposal("copied", copied_from="handbook", copy_rule="rule-7f3a@3"),
@@ -1694,9 +1797,12 @@ def test_show_prints_where_a_copy_came_from(
         "  copied from     handbook by copy rule rule-7f3a, revision 3",
         _PROPOSED,
     ]
-    for key in ("typed", "no_revision", "no_rule", "no_namespace"):
+    for key in ("typed", "no_revision", "no_rule"):
         head = _shown(capsys, key)
-        assert head[2] == _PROPOSED and "copied from" not in "\n".join(head), key
+        assert head[2] == _PROPOSED and "copied" not in "\n".join(head), key
+    assert _shown(capsys, "no_namespace")[2] == (
+        "  copied by       copy rule rule-7f3a, revision 3; source withheld"
+    )
     assert _shown(capsys, "forged")[2] == (
         "  copied from     hand\\x1b[2Jbook by copy rule rule@7f3a, revision 4\\n"
     )
@@ -1830,7 +1936,7 @@ def test_reopen_without_apply_prints_the_key_and_the_hash_and_sends_nothing(
     server = _wired(monkeypatch, tmp_path, _Server())
     code, out, err = _run(capsys, "reopen", "deploy_window", "--sha256", LISTED)
     assert (code, err) == (0, "")
-    assert out.split("\n") == [f"would reopen deploy_window  {LISTED}", HINT, ""]
+    assert out.split("\n") == [f"would reopen deploy_window  {LISTED}", UNCHECKED, HINT, ""]
     code, out, err = _run(capsys, "reopen", "deploy_window", "--sha256", LISTED, "--json")
     assert (code, err) == (0, HINT + "\n")
     assert json.loads(out) == {
@@ -2021,7 +2127,8 @@ TURN_ON = {
 COVERS = (
     "Shared-memory writes by service accounts (tokens made for agents, scripts and CI) and by "
     "Loom's own pipelines wait for a person. An agent signed in as a person writes as that "
-    "person and is not covered."
+    "person and is not covered. While it is off, an admin also accepts their own proposals "
+    "and publishes their own skill drafts, recorded as their own."
 )
 
 
@@ -2304,3 +2411,19 @@ def test_the_help_names_reopen_and_no_longer_sends_a_reopen_to_loom_call(
         assert text in said, text
     assert "does not reopen a rejection" not in said
     assert "loom call memory.proposal_decide" not in said
+
+
+def test_the_accept_flags_say_what_a_terminal_does_with_neither(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Fails when `accept --help` calls a run with neither flag a dry run without naming
+    the terminal prompt, or when `reject --help`, which never asks, names one."""
+    with pytest.raises(SystemExit):
+        cli.main(["proposals", "accept", "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "(default: dry run; at a terminal, a key with no hash is shown and asked about)" in shown
+    assert "send nothing (the default, but for a key with no hash at a terminal)" in shown
+    with pytest.raises(SystemExit):
+        cli.main(["proposals", "reject", "--help"])
+    shown = " ".join(capsys.readouterr().out.split())
+    assert "(default: dry run)" in shown and "at a terminal, a key" not in shown

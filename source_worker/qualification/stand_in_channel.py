@@ -22,7 +22,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from loom_source_worker.mapping import canonical
+from loom_source_worker._syntax import canonical
 from loom_source_worker.sync_types import ReaderError, ToolCaller, ToolDefinition, ToolResult
 from record_mapped import definition
 

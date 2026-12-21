@@ -574,14 +574,15 @@ async def census_retired(client: "_CHClient", captured: list[str]) -> None:
 
 
 def _census_blockers(pidns: str) -> list[str]:
-    """The processes that keep the host's census of `pidns` from counting, by name."""
+    """The processes the host's census of `pidns` finds in or under it, by name. They
+    refuse unless the number names a later namespace (`provider_process._born_after`)."""
     root = provider_process._host_pidns()
     if root is None or not pidns.isdecimal():
         return ["this process does not see the host's processes"]
     target, known, found = (root[0], int(pidns)), {root: False}, []
     for name in sorted(filter(str.isdecimal, os.listdir("/proc")), key=int):
         try:
-            comm = Path(f"/proc/{name}/comm").read_text(encoding="utf-8").strip()
+            comm = Path(f"/proc/{name}/comm").read_text(errors="replace").strip()
         except OSError:
             comm = "?"
         try:
@@ -603,6 +604,27 @@ def _census_blockers(pidns: str) -> list[str]:
     return found
 
 
+def _census_clocks(pidns: str, start: str) -> dict[str, Any]:
+    """What `provider_process._born_after` compares, read as it reads it: the recorded
+    start, the live init's pid and start, and the boottime offsets of this process and
+    of each process in the namespace numbered `pidns` itself."""
+    root = provider_process._host_pidns()
+    if root is None or not pidns.isdecimal():
+        return {}
+    read: dict[str, Any] = {"recorded_start": start, "init": None, "offsets": {}}
+    for name in ["self", *sorted(filter(str.isdecimal, os.listdir("/proc")), key=int)]:
+        try:
+            st = os.stat(f"/proc/{name}/ns/pid")
+            if name != "self" and (st.st_dev, st.st_ino) != (root[0], int(pidns)):
+                continue
+            read["offsets"][name] = provider_process._boottime_offset(f"/proc/{name}")
+            if name != "self" and provider_process._innermost_pid(name) == "1":
+                read["init"] = {"pid": name, "start": provider_process._start_ticks(name)}
+        except (OSError, StopIteration, IndexError) as e:
+            read["offsets"][name] = f"unreadable: {e}"
+    return read
+
+
 async def retirement_gates(client: "_CHClient", participant: str) -> dict[str, Any]:
     """Each gate `loom participant retire` passes, judged from where this runs."""
     from time import monotonic
@@ -614,11 +636,12 @@ async def retirement_gates(client: "_CHClient", participant: str) -> dict[str, A
     if not rows:
         return {"row": False}
     proof = str(rows[0]["host_proof"])
-    pidns = proof.split("|")[3] if proof.count("|") >= 3 else ""
+    _, _, _, pidns, _, start = (proof.split("|") + [""] * 6)[:6]
     return {
         "row": True,
-        "census": provider_process.namespace_census(pidns),
+        "census": provider_process.namespace_census(pidns, start),
         "blockers": _census_blockers(pidns),
+        "clocks": _census_clocks(pidns, start),
         "stopped": provider_process.stopped_evidence(proof) is not None,
         "settled": await _authority_settled(client, UUID(participant), proof, end=monotonic() + 30),
         "running": await running_queries(participant, ch=client),

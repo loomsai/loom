@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from server.core import background, pg, tenant_slots
 from server.core.error_summary import error_summary
 from server.core.errors import RateLimitedError
+from server.core.listed_names import quoted_name
 from server.settings import settings
 
 log = logging.getLogger(__name__)
@@ -104,7 +105,7 @@ def _statement_bound_s() -> float:
 
 def _full(org: str) -> RateLimitedError:
     return RateLimitedError(
-        f"org {org!r} holds all its search slots and the cell's pool; retry shortly",
+        f"org {quoted_name(org)} holds all its search slots and the cell's pool; retry shortly",
         retry_after_s=1,
     )
 

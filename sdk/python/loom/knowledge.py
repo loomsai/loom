@@ -1,5 +1,5 @@
-"""Knowledge client. Surface: add / search / upsert / get / list / grep / delete +
-bulk_add / bulk_delete (batch ops) + dedup_list / dedup_resolve (admin) +
+"""Knowledge client. Surface: add / search / upsert / get / get_pages / list / grep /
+delete + bulk_add / bulk_delete (batch ops) + dedup_list / dedup_resolve (admin) +
 upload / ingest / ingest_status / ingest_cancel / wait_for_ingest / ingest_file
 (a file's bytes, extracted by the server's extractor service)."""
 
@@ -9,6 +9,7 @@ import asyncio
 import builtins
 import hashlib
 import time
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -36,8 +37,9 @@ class SearchHit:
     tags: list[str]
     distance: float
     similarity: float
-    # The namespace the chunk came from (a namespace_scope="all_mine" fan-out
-    # reads many) and its heading breadcrumb; empty for unstructured text.
+    # The namespace the chunk came from (a namespace_scope="all_mine" fan-out, or a
+    # collection's search with the collections inside it, reads many) and its heading
+    # breadcrumb; empty for unstructured text.
     namespace: str = ""
     section_path: tuple[str, ...] = ()
     section: str = ""
@@ -83,6 +85,8 @@ class SearchHit:
     # title, item time, time precision, the cited turns (speaker, offset, UTC time, link,
     # char range in `content`), `speakers` and `offset_text`. None for any other document.
     discussion: dict[str, Any] | None = None
+    # The document revision the chunk was written as; 0 when the server names none.
+    revision: int = 0
 
 
 @dataclass(frozen=True)
@@ -92,16 +96,21 @@ class SearchPage:
 
     - `live`: what the request's `live_sources` returned (`results`, `sources`,
       `reason`); None when it named none.
-    - `coverage`: what an answer to `known_as_of` covers; None without it. Send
-      `known_as_of` with `order="relevance"`: the server refuses it with an order by date.
+    - `coverage`: what the answer covers, on every search: the documents leg and its
+      state, each source read with its sync state, the copies left out for their state
+      or a stale access list (`withheld`), `complete`, and a `summary` sentence to read
+      before saying nothing exists. The `summary` view (the default) stays within 1,000
+      characters; `coverage="full"` lists every source and namespace. An answer to
+      `known_as_of` carries the past-time block instead; send `known_as_of` with
+      `order="relevance"`: the server refuses it with an order by date.
     - `vector_methods`, `lexical_methods`: what ranked each leg.
     - `code_note`: what the hits' code states compare; '' when no hit names code.
     - `degraded`: what the read fell back on or left out.
     - `raw`: the answer as the server sent it, for every other field (`reranked_by`,
       `embedding_model`, `namespaces_skipped`, `stale_dropped`, `vector_index_skipped`,
       `tie_shortlisted_legs`, `ignored_args`). `raw["results"][i]` is the wire hit that
-      `hits[i]` was built from, with its `revision`, `score` and `synced_from`. Not
-      compared and not printed."""
+      `hits[i]` was built from, with its `score` and `synced_from`. Not compared and
+      not printed."""
 
     hits: list[SearchHit]
     next_cursor: str | None = None
@@ -142,11 +151,19 @@ def _hit(payload: dict[str, Any]) -> SearchHit:
         replaced_by=payload.get("replaced_by") or None,
         decision_changes=list(payload.get("decision_changes") or []),
         discussion=payload.get("discussion") or None,
+        revision=int(payload.get("revision") or 0),
     )
 
 
 # The states a knowledge.ingest job ends in; any other is still running.
 INGEST_DONE = frozenset({"ready", "partial", "failed", "cancelled"})
+
+# The formats the server transcribes rather than extracts.
+MEDIA_FORMATS = ("audio", "video")
+# The default wait of `wait_for_ingest`, and of `ingest_file` for a document.
+DOCUMENT_WAIT_S = 600.0
+# The media length a wait is sized for when knowledge.formats names none.
+MEDIA_WAIT_FALLBACK_S = 7_200.0
 
 
 # The name of a transcript upload in Loom's JSON form, whose file carries its own title.
@@ -191,6 +208,33 @@ def _draft_fields(change_note: str | None, expected_draft_sha256: str | None) ->
     in `ignored_args`."""
     given = {"change_note": change_note, "expected_draft_sha256": expected_draft_sha256}
     return {name: value for name, value in given.items() if value is not None}
+
+
+# What the server answers `chars` sent with `lines`; the client refuses the pair first.
+CHARS_WITH_LINES = "send chars or lines, not both"
+# A span of characters: (start, end) or {"start": ..., "end": ...}, end exclusive, None to
+# the end of the text. A mapping is sent as given, so the server refuses a key it does not
+# know by name rather than read to the end.
+CharSpan = tuple[int, int | None] | Mapping[str, int | None]
+
+
+def _span(
+    chars: CharSpan | None, lines: tuple[int, int] | None, reply_chars: int | None
+) -> dict[str, Any]:
+    """The `chars`, `lines` and `reply_chars` fields of a `knowledge.get` body, each sent
+    only when set. Raises ValueError for `chars` with `lines`."""
+    body: dict[str, Any] = {}
+    if chars is not None and lines is not None:
+        raise ValueError(CHARS_WITH_LINES)
+    if chars is not None:
+        body["chars"] = (
+            dict(chars) if isinstance(chars, Mapping) else {"start": chars[0], "end": chars[1]}
+        )
+    if lines is not None:
+        body["lines"] = {"start": lines[0], "end": lines[1]}
+    if reply_chars is not None:
+        body["reply_chars"] = reply_chars
+    return body
 
 
 def _decisions(decisions: list[str] | None) -> dict[str, list[str]]:
@@ -345,19 +389,20 @@ class KnowledgeClient:
         whole: an upsert that omits the description, the link or the date stores a
         document with none.
 
-        `derived_from` names the documents this text was built from, each
-        `{"source_uri", "revision"}` (and `"namespace"` for another namespace's): the
-        page is marked when one of them changes or is deleted. Omitted keeps the stored
-        list; `[]` ends every link. Sent with the text the document already holds, it
-        still applies: naming a source's live revision clears its mark. Without
-        `expected_revision`, such a rebuild that another write overtook fails with 409;
-        send it again.
+        `derived_from` names up to `knowledge_derived_from_max` documents (50 by
+        default) this text was built from, each `{"source_uri", "revision"}` (and
+        `"namespace"` for another namespace's): the page is marked when one of them
+        changes or is deleted. Omitted keeps the stored list; `[]` ends every link. Sent
+        with the text the document already holds, it still applies: naming a source's
+        live revision clears its mark. Without `expected_revision`, such a rebuild that
+        another write overtook fails with 409; send it again.
 
-        `replaces` names up to 10 documents this one replaces: a source_uri in this
-        namespace, or `knowledge:<namespace>/<source_uri>` in another you can write.
-        Their open marks close, and search and `get` point their readers here. Omitted
-        keeps the stored list; `[]` ends every link it declared. To rename a document,
-        write it at the new address with `replaces=[old]`, then delete the old one.
+        `replaces` names up to `knowledge_replaces_max` documents (10 by default) this
+        one replaces: a source_uri in this namespace, or
+        `knowledge:<namespace>/<source_uri>` in another you can write. Their open marks
+        close, and search and `get` point their readers here. Omitted keeps the stored
+        list; `[]` ends every link it declared. To rename a document, write it at the
+        new address with `replaces=[old]`, then delete the old one.
 
         `decisions` names up to 20 decisions this document rests on
         (`decision:<16 hex>` in this namespace, `<namespace>/decision:<16 hex>` or
@@ -452,6 +497,8 @@ class KnowledgeClient:
         *,
         include_superseded: bool = False,
         lines: tuple[int, int] | None = None,
+        chars: CharSpan | None = None,
+        reply_chars: int | None = None,
         known_as_of: datetime | str | None = None,
         revision: int | None = None,
         include_hidden: bool = False,
@@ -466,9 +513,17 @@ class KnowledgeClient:
         `replaced_by` naming that document as you may know of it, or `your_draft`.
 
         `lines=(start, end)` returns only those lines of the text (from 1, both
-        included, at most 2,000) in `content`, and how many lines the text holds in
-        `line_count`; `revision` and `content_sha256` stay the whole document's. Raises
-        `NotAppliedError` when the server that answered does not know `lines`.
+        included) in `content`; `chars=(start, end)` (or `{"start", "end"}`) only those
+        characters (from 0, `end` exclusive, `None` to the end), and not with `lines`
+        (ValueError). Every found answer says how many characters and lines the text
+        holds (`body_total`, `line_count`), the span `content` holds (`range`) and
+        whether the read covers the whole text (`complete`); `revision` and
+        `content_sha256` stay the whole document's. Raises `NotAppliedError` when the
+        server that answered does not know `lines` or `chars`.
+
+        `reply_chars` bounds the answer in characters: a text past it is served one
+        page at a time, the answer's `cut.next` naming the call that reads on, which
+        `get_pages` follows. Without it an answer over HTTP holds the whole span.
 
         `known_as_of` (a datetime with a zone, or ISO 8601 text with an offset) reads
         the document as it was recorded at that instant, and `revision` at that
@@ -499,8 +554,7 @@ class KnowledgeClient:
         payload = self._scope()
         payload["source_uri"] = source_uri
         payload["include_superseded"] = include_superseded
-        if lines is not None:
-            payload["lines"] = {"start": lines[0], "end": lines[1]}
+        payload.update(_span(chars, lines, reply_chars))
         if known_as_of is not None:
             payload["known_as_of"] = (
                 known_as_of.isoformat() if isinstance(known_as_of, datetime) else known_as_of
@@ -524,6 +578,52 @@ class KnowledgeClient:
         if not result.get("found") and not answers:
             return None
         return result
+
+    async def get_pages(
+        self,
+        source_uri: str,
+        *,
+        chars: CharSpan | None = None,
+        lines: tuple[int, int] | None = None,
+        reply_chars: int | None = None,
+        include_hidden: bool = False,
+        include_superseded: bool = False,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Every page of a read of the document, in order: the first answer as `get`
+        answers it with these fields (one with `found: False` too), then the answer of
+        each page's `cut.next`, posted as given, until a page names none. The pages'
+        `content` joins, with nothing between, to the `content` of one read with no
+        budget, and the last page says whether the read covered the whole text
+        (`complete`).
+
+        `reply_chars` is the size of each page; without it the server serves the span in
+        one answer. A page with `truncated: True`, no `cut.next` and no `range` ends the
+        read short (a server a release behind cuts its answer so, and so does the
+        transport's guard when it cuts the text of an answer that still does not fit; a
+        guard's cut of one of the answer's lists keeps the text, its `range` and its
+        `cut.next`), and a page with `set_changed: True` read another version of the text
+        than the pages before it: neither joins to the whole span. Raises
+        `NotAppliedError` when the server that answered does not know a field a page
+        sent, as a server a release behind answers a continuation, so a read never serves
+        its first page again."""
+        payload = self._scope()
+        payload["source_uri"] = source_uri
+        payload["include_superseded"] = include_superseded
+        payload.update(_span(chars, lines, reply_chars))
+        if include_hidden:
+            payload["include_hidden"] = True
+        answer = await self._agent.transport.post("/v1/knowledge.get", payload)
+        yield answer
+        async for page in self._follow(answer):
+            yield page
+
+    async def _follow(self, answer: dict[str, Any]) -> AsyncGenerator[dict[str, Any], None]:
+        """The answers that read on from `answer`: each page's `cut.next` posted to its op
+        with the call's org, its arguments unchanged, until a page names none."""
+        while (call := (answer.get("cut") or {}).get("next")) is not None:
+            body = {**self._scope(), **call["arguments"]}
+            answer = await self._agent.transport.post(f"/v1/{call['op']}", body)
+            yield answer
 
     async def synthesize(
         self,
@@ -611,6 +711,7 @@ class KnowledgeClient:
         source_link: str | None = None,
         source_modified_at: str | None = None,
         source_class: str | None = None,
+        transcription: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Extract an uploaded file and publish it as the next revision of
         `source_uri`, as a job: returns `{"ingestion_id", "state", "source_uri",
@@ -619,7 +720,11 @@ class KnowledgeClient:
         `source_link` is an https link to where the file came from and
         `source_modified_at` when its source last changed, ISO 8601 with an offset;
         `source_class` declares content that is not the writer's own (`derived`,
-        `external` or `imported`)."""
+        `external` or `imported`). `transcription` holds the speech-to-text options of
+        an audio or video upload (`language`, `diarize`, `vocabulary`, `participants`,
+        `recording_link`, `started_at`). Sent with any other file, or to a server that
+        does not transcribe, it is not applied: the job is queued without it and then
+        `NotAppliedError` is raised (`stored` True), so a retry queues a second job."""
         payload: dict[str, Any] = self._scope()
         payload.update(
             {
@@ -637,6 +742,8 @@ class KnowledgeClient:
         payload.update(_source_fields(source_link, source_modified_at))
         if source_class is not None:
             payload["source_class"] = source_class
+        if transcription is not None:
+            payload["transcription"] = transcription
         return await self._agent.transport.post("/v1/knowledge.ingest", payload)
 
     async def ingest_status(self, ingestion_id: str) -> dict[str, Any]:
@@ -650,21 +757,36 @@ class KnowledgeClient:
         return await self._agent.transport.post("/v1/knowledge.ingest_cancel", payload)
 
     async def wait_for_ingest(
-        self, ingestion_id: str, *, timeout_s: float = 600.0, poll_s: float = 1.0
+        self,
+        ingestion_id: str,
+        *,
+        timeout_s: float = DOCUMENT_WAIT_S,
+        poll_s: float = 1.0,
+        max_poll_s: float = 30.0,
     ) -> dict[str, Any]:
-        """`ingest_status` once the job ends (ready, partial, failed or cancelled).
-        Raises TimeoutError, the job still running, after `timeout_s`."""
+        """`ingest_status` once the job ends (ready, partial, failed or cancelled),
+        read every `poll_s`. While the job is in its transcribe stage the pause doubles
+        from `poll_s` up to `max_poll_s`: one call can take hours. Raises TimeoutError,
+        the job still running on the server, after `timeout_s`."""
         deadline = time.monotonic() + timeout_s
+        pause = poll_s
         while True:
             status = await self.ingest_status(ingestion_id)
             if not status.get("found") or status.get("state") in INGEST_DONE:
                 return status
-            if time.monotonic() >= deadline:
+            left = deadline - time.monotonic()
+            if left <= 0:
                 raise TimeoutError(
                     f"ingestion {ingestion_id} is still {status.get('state')} "
-                    f"after {timeout_s:g}s; knowledge.ingest_status follows it"
+                    f"({status.get('stage') or 'no stage'}) after {timeout_s:g}s; it goes on on "
+                    "the server, and knowledge.ingest_status follows it"
                 )
-            await asyncio.sleep(poll_s)
+            transcribing = status.get("stage") == "transcribe"
+            if not transcribing:
+                pause = poll_s
+            await asyncio.sleep(min(pause, left))  # the last read lands on the deadline
+            if transcribing:
+                pause = min(pause * 2, max(max_poll_s, poll_s))
 
     async def ingest_file(
         self,
@@ -672,7 +794,11 @@ class KnowledgeClient:
         *,
         source_uri: str = "",
         wait: bool = True,
-        timeout_s: float = 600.0,
+        timeout_s: float | None = None,
+        language: str | None = None,
+        diarize: bool | None = None,
+        vocabulary: builtins.list[str] | None = None,
+        participants: builtins.list[dict[str, str]] | None = None,
         **ingest_args: Any,
     ) -> dict[str, Any]:
         """Upload a local file and ingest it, named as the ingest CLI names it:
@@ -680,17 +806,51 @@ class KnowledgeClient:
         the extension, or for a `.transcript.json` file to the file's own `title`,
         else its name. With `wait`, returns the job's final `ingest_status`;
         without, the `ingest` answer. `ingest_args` are `ingest`'s keywords,
-        `source_link`, `source_modified_at` and `source_class` among them."""
+        `source_link`, `source_modified_at` and `source_class` among them.
+
+        `language`, `diarize`, `vocabulary` and `participants` set how an audio or
+        video file is transcribed (`ingest`'s `transcription`, merged over one given
+        in `ingest_args`); for any other format they have no effect and are not sent. A
+        server that does not apply them to an audio or video file raises
+        NotAppliedError. `timeout_s` unset waits 600 s for a document and, for audio
+        or video, twice the deployment's `max_media_seconds` (knowledge.formats, 7,200
+        when it names none) plus 600 s."""
         file = Path(path)
         # Read off the event loop: a large file must not stall the agent's other calls.
         data = await asyncio.to_thread(file.read_bytes)
         source_uri = source_uri or f"file://{await asyncio.to_thread(file.resolve)}"
         ingest_args.setdefault("title", _default_title(file.name))
+        options = {
+            k: v
+            for k, v in (
+                ("language", language),
+                ("diarize", diarize),
+                ("vocabulary", vocabulary),
+                ("participants", participants),
+            )
+            if v is not None
+        }
         up = await self.upload(data, file.name)
-        job = await self.ingest(up["upload_id"], source_uri=source_uri, **ingest_args)
+        media = up.get("format") in MEDIA_FORMATS
+        # Sent only where it applies: the server names it ignored on any other format.
+        if options and media:
+            ingest_args["transcription"] = {**(ingest_args.get("transcription") or {}), **options}
         if not wait:
-            return job
+            return await self.ingest(up["upload_id"], source_uri=source_uri, **ingest_args)
+        # Sized before the job is queued: a formats read that fails queues nothing.
+        if timeout_s is None:
+            timeout_s = await self._media_wait(up["format"]) if media else DOCUMENT_WAIT_S
+        job = await self.ingest(up["upload_id"], source_uri=source_uri, **ingest_args)
         return await self.wait_for_ingest(job["ingestion_id"], timeout_s=timeout_s)
+
+    async def _media_wait(self, fmt: str) -> float:
+        """How long `ingest_file` waits for an audio or video job: twice the longest
+        media the deployment takes, plus a document's wait."""
+        listing = await self._agent.transport.post("/v1/knowledge.formats", self._scope())
+        formats: builtins.list[dict[str, Any]] = listing.get("formats") or []
+        entry = next((f for f in formats if f.get("format") == fmt), {})
+        longest = entry.get("max_media_seconds") or MEDIA_WAIT_FALLBACK_S
+        return 2 * float(longest) + DOCUMENT_WAIT_S
 
     async def download(self, source_uri: str) -> bytes:
         """The document as uploaded, or its stored text as Markdown when no
@@ -785,10 +945,12 @@ class KnowledgeClient:
         bring back, newest deletion first; with `uri_prefix`, `limit`, `cursor` and
         `fields` only. Each row adds `deleted_at`, `deleted_reason` (`person`, `moved`,
         `excluded`, `source_retired`, `store_retired`, `copy_expired`, or ''),
-        `deleted_source`, `deleted_by` and the decisions a restore brings back
+        `deleted_source`, `deleted_by`, `moved_to` (for `moved`, the namespace it went to
+        when the caller reads it) and the decisions a restore brings back
         (`decisions_retired`, `decisions_restorable`, `decisions_restorable_until`,
         `decisions_restorable_ids`). An `excluded` document is let back in through
-        `knowledge.source.exclude` `remove`, not restored.
+        `knowledge.source.exclude` `remove`; a `moved` one is not restored here: restore
+        it, or move it back, from where it went.
 
         Raises `NotAppliedError` when the server that answered does not know `delimiter`,
         `stale`, `repo`, `cause`, `rests_on`, `mine`, `holds_hidden_text`,
@@ -925,8 +1087,11 @@ class KnowledgeClient:
         to restore), `revision_mismatch`, `not_restorable` (no delete retired it,
         or an erasure reached it), `expired` (the delete is past the 89-day
         window), `purged` (deleted for good for privacy; `purge_cause` says why and
-        `purged_at` when). `original` says whether the stored original downloads
-        again. `if_revision` restores only that deleted revision."""
+        `purged_at` when), `moved` (a move took it to another namespace, which
+        `moved_to` names when the caller reads it; restore it, or move it back, from
+        there).
+        `original` says whether the stored original downloads again. `if_revision`
+        restores only that deleted revision."""
         payload = self._scope()
         payload["source_uri"] = source_uri
         if if_revision is not None:
@@ -942,20 +1107,25 @@ class KnowledgeClient:
         top_k: int = 5,
         uri_prefix: builtins.list[str] | None = None,
         tags_every: bool = False,
+        exclude_tags: builtins.list[str] | None = None,
         since: datetime | str | None = None,
         until: datetime | str | None = None,
         order: Literal["relevance", "recent"] = "relevance",
         cursor: str | None = None,
         match: Literal["any", "all"] = "any",
         contains: str | None = None,
+        contains_whole: bool = False,
         include_hidden: bool = False,
         include_turns: bool = False,
+        coverage: Literal["summary", "full"] | None = None,
         **extra: Any,
     ) -> builtins.list[SearchHit]:
         """`uri_prefix` scopes the search to documents whose
         source_uri starts with one of the prefixes (a
         primary-key range, not a post-filter). `tags` keeps the chunks carrying
         any one of them, exact case; `tags_every=True` needs every one.
+        `exclude_tags` leaves out the chunks carrying any one of them, exact case,
+        and raises `NotAppliedError` when the server that answered does not know it.
         `since_seconds` reads the time Loom wrote a chunk; `since` and `until`
         keep the documents dated inside them, both inclusive (a datetime with a
         zone, or ISO 8601 text with an offset): a document's date is its
@@ -967,7 +1137,9 @@ class KnowledgeClient:
         the page after the one that answered it (`search_page` returns each
         page with its cursor). `match="all"` keeps the chunks that hold every
         word of the query, and `contains` those whose text holds that exact
-        string in any case (an error code, an id, a quoted line); with
+        string in any case (an error code, an id, a quoted line);
+        `contains_whole=True` matches it only as a whole identifier, and raises
+        `NotAppliedError` when the server that answered does not know it. With
         `order="recent"` and `contains` the query may be empty. `include_hidden`
         also searches the text the original file hid, each such hit naming why in
         `hidden` (a person's token over HTTP only; anyone else gets a 403). A hit of a
@@ -978,7 +1150,8 @@ class KnowledgeClient:
         SDK release; `loom.ops.KnowledgeSearchInput` names them.
 
         Returns the stored hits only: `search_page(..., order="relevance")` with
-        the same arguments returns the rest of the answer."""
+        the same arguments returns the rest of the answer, its `coverage` among it
+        (`coverage="full"` asks for the full view)."""
         page = await self.search_page(
             query,
             tags=tags,
@@ -986,14 +1159,17 @@ class KnowledgeClient:
             top_k=top_k,
             uri_prefix=uri_prefix,
             tags_every=tags_every,
+            exclude_tags=exclude_tags,
             since=since,
             until=until,
             order=order,
             cursor=cursor,
             match=match,
             contains=contains,
+            contains_whole=contains_whole,
             include_hidden=include_hidden,
             include_turns=include_turns,
+            coverage=coverage,
             **extra,
         )
         return page.hits
@@ -1007,14 +1183,17 @@ class KnowledgeClient:
         top_k: int = 5,
         uri_prefix: builtins.list[str] | None = None,
         tags_every: bool = False,
+        exclude_tags: builtins.list[str] | None = None,
         since: datetime | str | None = None,
         until: datetime | str | None = None,
         order: Literal["relevance", "recent"] = "recent",
         cursor: str | None = None,
         match: Literal["any", "all"] = "any",
         contains: str | None = None,
+        contains_whole: bool = False,
         include_hidden: bool = False,
         include_turns: bool = False,
+        coverage: Literal["summary", "full"] | None = None,
         **extra: Any,
     ) -> SearchPage:
         """One page of `search` with the cursor of the next: pass `next_cursor` back as
@@ -1026,7 +1205,10 @@ class KnowledgeClient:
 
         Raise `LoomError` when the server does not know `cursor`: it answered the
         first page again, so reading on would repeat it. Also when it does not know
-        `match` or `contains`: its answer is not filtered by them."""
+        `match` or `contains`: its answer is not filtered by them. Raise
+        `NotAppliedError` when it does not know `contains_whole`. `coverage` is the
+        view of the answer's coverage block (`SearchPage.coverage`), the server's
+        `summary` when unset."""
         payload: dict[str, Any] = self._scope()
         payload.update({"query": query, "tags": tags or [], "top_k": top_k})
         if since_seconds is not None:
@@ -1035,6 +1217,8 @@ class KnowledgeClient:
             payload["uri_prefix"] = list(uri_prefix)
         if tags_every:
             payload["tags_every"] = True
+        if exclude_tags:
+            payload["exclude_tags"] = list(exclude_tags)
         payload.update(_date_range(since, until))
         if order != "relevance":
             payload["order"] = order
@@ -1044,10 +1228,14 @@ class KnowledgeClient:
             payload["match"] = match
         if contains is not None:
             payload["contains"] = contains
+        if contains_whole:
+            payload["contains_whole"] = True
         if include_hidden:
             payload["include_hidden"] = True
         if include_turns:
             payload["include_turns"] = True
+        if coverage is not None:
+            payload["coverage"] = coverage
         payload.update(extra)
         if order == "recent":
             # The one mode an order by date is served in; the server's default is hybrid.

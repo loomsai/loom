@@ -32,9 +32,9 @@ from typing import Any
 
 import httpx
 
-from server.auth.public_url import is_loopback_host
 from server.core import cell_identity
 from server.core.cell import PLACEMENTS_MAX, SHA256, TROUBLESHOOTING
+from server.core.hosts import is_loopback_host
 from server.router.directory import (
     CONTROL_MAX_S,
     OPERATOR_CHANGE_MAX_S,

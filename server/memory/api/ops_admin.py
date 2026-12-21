@@ -98,6 +98,7 @@ memory_reindex = Operation(
     idempotent=True,
     required_role=Role.ADMIN,
     audit=True,
+    criticality="batch",
 )
 
 memory_resolve_orphan_duplicates = Operation(

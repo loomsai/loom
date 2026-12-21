@@ -157,6 +157,7 @@ describe("MemoryInspector rename with redirect", () => {
 
   it("previews with dry_run first, then moves for real, toasts and re-reads the row", async () => {
     seed("writer");
+    vi.mocked(getMemory).mockResolvedValue({ ...LIVE, user_id: "ada", session_id: "s-7" });
     const onChanged = vi.fn();
     await open(onChanged);
 
@@ -176,6 +177,14 @@ describe("MemoryInspector rename with redirect", () => {
     await userEvent.click(within(form).getByRole("button", { name: "Preview" }));
 
     await waitFor(() => expect(moveMemory).toHaveBeenCalledTimes(1));
+    // The row's own identity, not the inspector's (loom-ui here; `*` when opened from a list).
+    expect(vi.mocked(moveMemory).mock.calls[0][0]).toEqual({
+      org: "dev",
+      namespace: "team-alerts",
+      agent: "claude-desktop",
+      user_id: "ada",
+      session_id: "s-7",
+    });
     expect(vi.mocked(moveMemory).mock.calls[0].slice(1)).toEqual([
       "coffee_pref",
       "prefs/coffee",
@@ -421,7 +430,7 @@ describe("MemoryInspector rename with redirect", () => {
     await open();
     expect(screen.queryByTestId("redirect-badge")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "More actions" }));
-    await screen.findByRole("menuitem", { name: "Copy" });
+    await screen.findByRole("menuitem", { name: "Copy as text" });
     const rename = screen.getByRole("menuitem", { name: "Rename" });
     expect(rename).toHaveAccessibleDescription("Needs writer on team-alerts. An admin of it can grant that.");
     await userEvent.click(rename);

@@ -28,7 +28,7 @@ import pytest
 
 from tests.integration._eventually import wait_until
 from tests.integration._resources import unique_org
-from tests.integration._skills import draft_no_publisher
+from tests.integration._skills import draft_hint
 
 SKILL_MD = "---\nname: {name}\ndescription: How this team deploys.\n---\n\n{body}\n"
 REFERENCE = "# Reference\n\nCall `memory.search` first, then `loom_search`.\n"
@@ -115,7 +115,7 @@ def test_a_save_is_read_back(space: _Space, ch_client: Any) -> None:
         "operations": saved["operations"],
         "current": None,
         # The namespace holds no admin grant.
-        "no_publisher": draft_no_publisher(),
+        **draft_hint(space.ns),
     }
     assert [(o["name"], o["kind"], o["known"]) for o in saved["operations"]] == [
         ("memory.search", "op", True),
@@ -191,8 +191,10 @@ def test_a_save_is_read_back(space: _Space, ch_client: Any) -> None:
                 "note": "first cut",
             }
         ],
-        # A draft, read by a writer, in a namespace that holds no admin grant.
-        "no_publisher": draft_no_publisher(),
+        # A draft, read with a token by a writer, in a namespace that holds no admin
+        # grant: it waits for another administrator.
+        "no_publisher": "no_other_admin",
+        "self_publish": False,
         # A save is no fork.
         "forked": False,
         "forked_from": None,
@@ -233,11 +235,12 @@ def test_a_save_is_read_back(space: _Space, ch_client: Any) -> None:
         {"state": "all", "open_draft_only": True, "query": space.name.upper()},
     ):
         listed = space.ok("skill.list", kind="team", **fields)
+        coverage = listed.pop("coverage")
+        assert [(leg["leg"], leg["state"]) for leg in coverage["legs"]] == [("skills", "searched")]
         assert listed == {
             "skills": [expected_row],
             "total": 1,
             "next_cursor": "",
-            "namespaces_skipped": [],
             "namespaces_not_listed": [],
         }, fields
     # The default lists published skills: a draft is not one.

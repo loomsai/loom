@@ -1,6 +1,8 @@
 """`loom secrets reseal`: after a root-secret rotation, seal every stored
 credential and signing key again under the new LOOM_JWT_SECRET, so
-LOOM_JWT_SECRET_PREVIOUS can be removed.
+LOOM_JWT_SECRET_PREVIOUS can be removed. A removed repository's leftover fetch
+token and a removed tracker source's leftover password are written empty instead,
+and never listed as ones to enter again.
 """
 
 from __future__ import annotations
@@ -15,12 +17,16 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.cli._ch import OrgFree, reads, run_connected, writes
+from server.cli.signing_keys import publish_later
 
-# Every place a value `server.core.secrets_at_rest.seal` made is kept:
-# (table, column, JSON path inside the column (() = the column itself), purpose,
-# extra filter). A ReplacingMergeTree(version) each, so a row written at a
-# higher version replaces the one read. Kid `default` holds the root's own
-# record, which `loom signing-key record-root` writes.
+# Every place in ClickHouse a value `server.core.secrets_at_rest.seal` made is kept: (table,
+# column, JSON path inside the column (() = the column itself), purpose, extra filter). A
+# ReplacingMergeTree(version) each, so a row written at a higher version replaces the one
+# read. Kid `default` holds the root's own record, which `loom signing-key record-root`
+# writes. Under the Postgres authority a table of `_IN_POSTGRES` is read from PG_SEALED
+# instead. A tracker feed's token is not here: it is kept in the team's own record database,
+# which this client cannot reach, and each write of its repository row seals it again
+# (`server/tracker/app/github_feed.py`, `_put`).
 SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
     ("loom.signing_keys", "sealed_key", (), "signing_key", "kid != 'default'"),
     ("loom.code_repos", "github_token_enc", (), "code_repos.token", ""),
@@ -29,6 +35,8 @@ SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
     ("loom.knowledge_sources", "secret_enc", (), "knowledge_sources.secret", ""),
     ("loom.knowledge_sources", "approval_enc", (), "knowledge_crawl.approval", ""),
     ("loom.knowledge_source_push", "secret_enc", (), "knowledge_source_push.secret", ""),
+    ("loom.query_history_sources", "password_enc", (), "query_history_sources.password", ""),
+    ("loom.live_sources", "credential_enc", (), "live_sources.credential", ""),
     ("loom.connected_accounts", "credential_enc", (), "connected_accounts.credential", ""),
     ("loom.connected_accounts", "account_email_enc", (), "connected_accounts.email", ""),
     ("loom.provider_configuration", "envelope", (), "model-provider-configuration", ""),
@@ -40,10 +48,13 @@ SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
         "",
     ),
     ("loom.analysis_secrets", "sealed", (), "analysis.secrets", ""),
+    ("loom.knowledge_hold_key", "sealed", (), "knowledge.hold_key", ""),
+    ("loom.knowledge_held_items", "sealed_span", (), "knowledge.held_span", ""),
     ("loom.assistant_service", "sealed", (), "assistant.service", ""),
-    # A live session's identity-provider refresh token. Keeper's sealed copies
-    # (a code, a device grant, an approval or link in flight) are not rewritten
-    # here, see `in_flight`; a `family:<id>` key holds a session's state, nothing sealed.
+    # A live session's identity-provider refresh token. Sign-in state's sealed copies (a
+    # code, a device grant, an approval or link in flight, in Keeper or under the Postgres
+    # authority in Postgres) are not rewritten here, see `in_flight`; a `family:<id>` key
+    # holds a session's state, nothing sealed.
     (
         "loom.oauth_state",
         "upstream_refresh",
@@ -53,15 +64,42 @@ SEALED: tuple[tuple[str, str, tuple[str, ...], str, str], ...] = (
     ),
 )
 # Postgres columns holding a sealed value, under the Postgres authority only: (table, its
-# key columns, column, purpose).
-PG_SEALED: tuple[tuple[str, tuple[str, ...], str, str], ...] = (
+# key columns, column, JSON path inside the column as in SEALED, purpose, extra filter).
+PG_SEALED: tuple[tuple[str, tuple[str, ...], str, tuple[str, ...], str, str], ...] = (
+    ("loom.signing_keys", ("kid",), "sealed_key", (), "signing_key", "kid <> 'default'"),
     (
         "loom.org_oidc_connections",
         ("org", "connection_id"),
         "client_secret_sealed",
+        (),
         "org_oidc_connections.client_secret",
+        "",
+    ),
+    # The repository registry's Postgres head holds the token; its ClickHouse table is the
+    # head's mirror, without the column.
+    ("loom.code_repos", ("org", "namespace"), "github_token_enc", (), "code_repos.token", ""),
+    (
+        "loom.provider_configuration",
+        ("config_id",),
+        "envelope",
+        (),
+        "model-provider-configuration",
+        "",
+    ),
+    (
+        "loom.provider_configuration",
+        ("config_id",),
+        "progress",
+        ("recipe", "views"),
+        "provider-rebuild-views",
+        "",
     ),
 )
+# SEALED's tables the Postgres authority holds in Postgres alone: those PG_SEALED lists, and
+# oauth_state, whose sessions' refresh grants lapse there instead (`_lapsing_grants`).
+_IN_POSTGRES = frozenset({t for t, *_ in PG_SEALED} & {t for t, *_ in SEALED}) | {
+    "loom.oauth_state"
+}
 # not a setting: rows per transaction of a one-off operator command
 _PG_BATCH = 500
 # Each table's key, to name a row whose value opens with neither root.
@@ -71,11 +109,15 @@ _KEYS = {
     "loom.qa_sources": ("org", "name"),
     "loom.knowledge_sources": ("org", "namespace", "name"),
     "loom.knowledge_source_push": ("org", "namespace", "source_id"),
+    "loom.query_history_sources": ("org", "namespace", "name"),
+    "loom.live_sources": ("org", "namespace", "source_name"),
     "loom.connected_accounts": ("org", "subject", "kind"),
     "loom.provider_configuration": ("config_id",),
     "loom.oauth_state": ("record_type", "id"),
     "loom.analysis_secrets": ("id",),
     "loom.assistant_service": ("id",),
+    "loom.knowledge_hold_key": ("id",),
+    "loom.knowledge_held_items": ("org", "namespace", "source_uri", "match_hmac"),
 }
 
 
@@ -97,8 +139,23 @@ async def _assistant_lease(ch: Any) -> AsyncIterator[None]:
             yield
 
 
-# The rows a boot writes under a cluster lease, which the reseal takes too.
-_LEASED = {"loom.analysis_secrets": _analysis_lease, "loom.assistant_service": _assistant_lease}
+@contextlib.asynccontextmanager
+async def _hold_key_lease(ch: Any) -> AsyncIterator[None]:
+    from server.core import leases
+    from server.core.ch import statement_timeout
+
+    # The first write that holds a value draws the key under this lease.
+    async with leases.cluster_lease("knowledge.hold_key", ttl_s=60, wait_s=120, ch=ch):
+        with statement_timeout(leases.statement_bound(60)):
+            yield
+
+
+# The rows a boot or a first write writes under a cluster lease, which the reseal takes too.
+_LEASED = {
+    "loom.analysis_secrets": _analysis_lease,
+    "loom.assistant_service": _assistant_lease,
+    "loom.knowledge_hold_key": _hold_key_lease,
+}
 
 
 class NotTheRoot(RuntimeError):
@@ -154,11 +211,18 @@ async def _check_previous(ch: Any) -> bool:
     the publish) or LOOM_JWT_SECRET (after it): a mistyped one would reseal
     nothing and let the old root be dropped with the values only it opens.
     False when no root is recorded, so nothing could be checked."""
-    from server.auth.keyring import records_root
+    from server.auth import pg_keyring
+    from server.auth.keyring import ROOT_KID, records_root
+    from server.core import pg
     from server.settings import settings
 
-    row = await ch.query_one("SELECT sealed_key FROM loom.signing_keys FINAL WHERE kid = 'default'")
-    recorded = str(row["sealed_key"]) if row else ""
+    if pg.enabled():
+        recorded = await pg_keyring.root_record(ROOT_KID)
+    else:
+        row = await ch.query_one(
+            "SELECT sealed_key FROM loom.signing_keys FINAL WHERE kid = 'default'"
+        )
+        recorded = str(row["sealed_key"]) if row else ""
     if recorded and not any(
         records_root(recorded, str(s)) for s in (settings.jwt_secret, settings.jwt_secret_previous)
     ):
@@ -176,11 +240,19 @@ async def reseal_all(
     value opens with neither (lost before this rotation: re-enter them). The
     last item says whether the previous root was checked against the recorded
     one; without that, a value neither root opens may mean a wrong previous root."""
+    from server.core import mode_steps, pg, pg_code_repos
+
+    if pg.enabled():
+        # Until the boot copies the tokens into Postgres, ClickHouse holds them: a reseal
+        # that skipped them would leave the copied ones sealed under the previous root.
+        await mode_steps.ready(pg_code_repos.STEP)
     checked = await _check_previous(ch)
     await _refuse_pending_model_change(ch)
     counts: dict[str, int] = {}
     lost: dict[str, list[str]] = {}
     for table, column, path, purpose, where in SEALED:
+        if pg.enabled() and table in _IN_POSTGRES:
+            continue  # `reseal_postgres` reseals it
         registry = await _reseal_registry(table, column, purpose, dry_run=dry_run, ch=ch)
         if registry is not None:
             n, missing = registry
@@ -203,12 +275,17 @@ async def reseal_all(
             unopened: list[str] = []
             for row in rows:
                 new, opens = _resealed_value(str(row[column]), path, purpose)
-                if not opens:
+                # No build reads a removed repository's token or tracker source's password
+                # (an N-1 removal still copies it): clear it, never ask for it again.
+                retired = table in ("loom.code_repos", "loom.qa_sources") and not row["active"]
+                if not opens and not retired:
                     unopened.append("/".join(str(row[k]) for k in _KEYS[table]))
                 if new is not None:
                     # The lowest version above the one read: an edit written
                     # meanwhile (at the server's clock) stays the newer row.
-                    out.append({**row, column: new, "version": int(row["version"]) + 1})
+                    out.append(
+                        {**row, column: "" if retired else new, "version": int(row["version"]) + 1}
+                    )
             counts[f"{table}.{column}"] = len(out)
             if unopened:
                 lost[f"{table}.{column}"] = unopened
@@ -219,42 +296,72 @@ async def reseal_all(
 
 async def reseal_postgres(*, dry_run: bool) -> tuple[dict[str, int], dict[str, list[str]]]:
     """`PG_SEALED`'s values that open only with the previous root, sealed again (unless
-    `dry_run`), up to `_PG_BATCH` rows a transaction: per table and column how many, and
-    the keys of the rows neither root opens. A row is written only while it still holds
-    the value read, so an edit made meanwhile, sealed under the new root, stands. Nothing
-    without the Postgres authority."""
+    `dry_run`): per table and column how many, and the keys of the rows neither root opens.
+    Each table is walked in pages of `_PG_BATCH` rows in key order, each page read and its
+    changes written in one transaction, so a run holds one page, and one cut short keeps the
+    pages it wrote. A row is written only while it still holds the value read, so an edit
+    made meanwhile, sealed under the new root, stands. Nothing without the Postgres
+    authority."""
     from server.core import pg
 
     counts: dict[str, int] = {}
     lost: dict[str, list[str]] = {}
     if not pg.enabled():
         return counts, lost
-    for table, keys, column, purpose in PG_SEALED:
-        named = ", ".join(f"{k}::text AS {k}" for k in keys)
-        rows = await pg.fetch(
-            f"SELECT {named}, {column} FROM {table} WHERE {column} != '' ORDER BY {', '.join(keys)}"
+    for table, keys, column, path, purpose, row_filter in PG_SEALED:
+        n, unopened = await _reseal_pg_table(
+            table, keys, column, path, purpose, row_filter, dry_run
         )
-        changes: list[tuple[str, ...]] = []
-        unopened: list[str] = []
-        for row in rows:
-            key = tuple(str(row[k]) for k in keys)
-            new, opens = _resealed_value(str(row[column]), (), purpose)
-            if not opens:
-                unopened.append("/".join(key))
-            if new is not None:
-                changes.append((*key, new, str(row[column])))
-        counts[f"{table}.{column}"] = len(changes)
+        counts[f"{table}.{column}"] = n
         if unopened:
             lost[f"{table}.{column}"] = unopened
-        if dry_run or not changes:
-            continue
-        where = " AND ".join(f"{k}::text = ${i}" for i, k in enumerate(keys, start=1))
-        n = len(keys)
-        update = f"UPDATE {table} SET {column} = ${n + 1} WHERE {where} AND {column} = ${n + 2}"
-        for start in range(0, len(changes), _PG_BATCH):
-            async with pg.transaction() as conn:
-                await conn.executemany(update, changes[start : start + _PG_BATCH])
     return counts, lost
+
+
+async def _reseal_pg_table(
+    table: str,
+    keys: tuple[str, ...],
+    column: str,
+    path: tuple[str, ...],
+    purpose: str,
+    row_filter: str,
+    dry_run: bool,
+) -> tuple[int, list[str]]:
+    from server.core import pg
+
+    named = ", ".join(f"{k}::text AS {k}" for k in keys)
+    # Each key as text, so '' is below every key (a uuid's text sorts as the uuid does).
+    texts = ", ".join(f"{k}::text" for k in keys)
+    cursor = ", ".join(f"${i}" for i in range(1, len(keys) + 1))
+    page_sql = (
+        f"SELECT {named}, {column} FROM {table} WHERE ({texts}) > ({cursor}) "
+        f"AND {column} <> ''"
+        + (f" AND {row_filter}" if row_filter else "")
+        + f" ORDER BY {texts} LIMIT {_PG_BATCH}"
+    )
+    match = " AND ".join(f"{k}::text = ${i}" for i, k in enumerate(keys, start=1))
+    n = len(keys)
+    update = f"UPDATE {table} SET {column} = ${n + 1} WHERE {match} AND {column} = ${n + 2}"
+    count = 0
+    unopened: list[str] = []
+    after: tuple[str, ...] = ("",) * len(keys)
+    while True:
+        async with pg.transaction() as conn:
+            rows = await conn.fetch(page_sql, *after)
+            changes: list[tuple[str, ...]] = []
+            for row in rows:
+                key = tuple(str(row[k]) for k in keys)
+                new, opens = _resealed_value(str(row[column]), path, purpose)
+                if not opens:
+                    unopened.append("/".join(key))
+                if new is not None:
+                    changes.append((*key, new, str(row[column])))
+            if changes and not dry_run:
+                await conn.executemany(update, changes)
+        count += len(changes)
+        if len(rows) < _PG_BATCH:
+            return count, unopened
+        after = tuple(str(rows[-1][k]) for k in keys)
 
 
 async def _reseal_registry(
@@ -262,51 +369,86 @@ async def _reseal_registry(
 ) -> tuple[int, list[str]] | None:
     """The tables a physical erasure can delete from are resealed row by row under their
     own leases: how many were resealed and the keys neither root opens, or None for a
-    table resealed in one scan."""
-    if table == "loom.knowledge_sources" and column == "approval_enc":
-        # Every raw version, under each source's lease, bound to its exact scope.
-        from server.knowledge.app import crawl_reseal
+    table resealed in one scan. Under the Postgres authority the document-source registry
+    and its push setup are Postgres rows, and the rows the first boot's copy left in
+    ClickHouse are resealed too (`_reseal_clickhouse`)."""
+    from server.core import pg
 
-        return await crawl_reseal.approvals(dry_run=dry_run, ch=ch)
-    if table == "loom.knowledge_sources":
-        return await _reseal_sources(column, purpose, dry_run=dry_run, ch=ch)
     if table == "loom.connected_accounts":
         from server.knowledge.app.connected_accounts import reseal_registry as reseal_accounts
 
         return await reseal_accounts(column, purpose, dry_run=dry_run, ch=ch)
-    if table == "loom.knowledge_source_push":
+    if table == "loom.query_history_sources":
+        from server.knowledge.app.query_history_sources import reseal_registry as reseal_history
+
+        return await reseal_history(dry_run=dry_run, ch=ch)
+    if table == "loom.live_sources":
+        from server.live.app.sources import reseal_registry as reseal_live
+
+        return await reseal_live(dry_run=dry_run, ch=ch)
+    if table == "loom.knowledge_sources" and column == "approval_enc":
+        # Every raw version, under each source's lease, bound to its exact scope.
+        from server.knowledge.app import crawl_reseal
+
+        found = await crawl_reseal.approvals(dry_run=dry_run, ch=ch)
+    elif table == "loom.knowledge_sources" and pg.enabled():
+        # Each row written only while it holds the value read, so neither an edit nor an
+        # owner's deletion made meanwhile is undone.
+        found = await _reseal_pg_table(table, _KEYS[table], column, (), purpose, "", dry_run)
+    elif table == "loom.knowledge_sources":
+        return await _reseal_clickhouse(table, column, purpose, dry_run=dry_run, ch=ch)
+    elif table == "loom.knowledge_source_push":
         # This registry is physically erased. Its writer fence and re-read
         # under the source lease prevent a scanned row from reviving it.
         from server.knowledge.app.source_push import reseal_registry
 
-        return await reseal_registry(dry_run=dry_run, ch=ch)
-    return None
+        found = await reseal_registry(dry_run=dry_run, ch=ch)
+    else:
+        return None
+    if not pg.enabled():
+        return found
+    # The frozen ClickHouse rows stay openable, so that a boot after a Postgres restore to
+    # before its copy passed copies them again with values the current root opens. A frozen
+    # value neither root opens is not listed: no request reads it, and entering the
+    # credential again writes the Postgres row.
+    frozen, _ = await _reseal_clickhouse(table, column, purpose, dry_run=dry_run, ch=ch)
+    return found[0] + frozen, found[1]
 
 
-async def _reseal_sources(
-    column: str, purpose: str, *, dry_run: bool, ch: Any
+async def _reseal_clickhouse(
+    table: str, column: str, purpose: str, *, dry_run: bool, ch: Any
 ) -> tuple[int, list[str]]:
     """Owner erasure deletes registry rows physically, so each row is resealed under its
     namespace's source lease from a re-read: a row erased since the scan is left, and any
-    other is resealed from its newest version. A lease held past its wait answers
-    `OVERLOADED` and stops the reseal; run it again. How many were resealed, and the keys
-    of those neither root opens."""
+    other is resealed from its newest version. A push setup's row is re-read and written
+    under its namespace's push writer fence too, which the push setup's erasure takes. A
+    lease held past its wait answers `OVERLOADED` and stops the reseal; run it again. How
+    many were resealed, and the keys of those neither root opens."""
     from server.core.ch import sequential_reads
+    from server.core.lease_writes import fenced
     from server.knowledge.app.sources import sources_lease
+    from server.knowledge.domain.source_push import writer_lease_name
 
+    keys = _KEYS[table]
+    k = keys[-1]
     scanned = await ch.query_all(
-        "SELECT org, namespace, name FROM loom.knowledge_sources FINAL "
-        f"WHERE {column} != '' ORDER BY org, namespace, name"
+        f"SELECT org, namespace, {k} FROM {table} FINAL "
+        f"WHERE {column} != '' ORDER BY org, namespace, {k}"
     )
     count = 0
     lost: list[str] = []
     for seen in scanned:
-        key = {"org": seen["org"], "ns": seen["namespace"], "name": seen["name"]}
-        async with sources_lease(seen["org"], seen["namespace"], ch=ch):
+        key = {"org": seen["org"], "ns": seen["namespace"], k: seen[k]}
+        async with contextlib.AsyncExitStack() as held:
+            await held.enter_async_context(sources_lease(seen["org"], seen["namespace"], ch=ch))
+            uncertain = None
+            if table == "loom.knowledge_source_push":
+                lease = writer_lease_name(seen["org"], seen["namespace"])
+                uncertain = await held.enter_async_context(fenced(lease, ch=ch))
             with sequential_reads():
                 row = await ch.query_one(
-                    "SELECT * FROM loom.knowledge_sources FINAL WHERE org = {org:String} "
-                    "AND namespace = {ns:String} AND name = {name:String} LIMIT 1",
+                    f"SELECT * FROM {table} FINAL WHERE org = {{org:String}} "
+                    f"AND namespace = {{ns:String}} AND {k} = {{{k}:String}} LIMIT 1",
                     params=key,
                 )
             # Under the lease this read is the newest row, so it is resealed whatever wrote
@@ -315,45 +457,109 @@ async def _reseal_sources(
                 continue
             new, opens = _resealed_value(str(row[column]), (), purpose)
             if not opens:
-                lost.append("/".join(str(row[k]) for k in _KEYS["loom.knowledge_sources"]))
+                lost.append("/".join(str(row[c]) for c in keys))
             if new is None:
                 continue
             count += 1
             if not dry_run:
                 # The lease orders this write after every other write of the row.
+                if uncertain is not None:
+                    uncertain(True)
                 await ch.insert(
-                    "loom.knowledge_sources",
+                    table,
                     [{**row, column: new, "version": int(row["version"]) + 1}],
                     settings={"async_insert": 0},
                 )
+                if uncertain is not None:
+                    uncertain(False)
     return count, lost
 
 
-async def in_flight(ch: Any) -> tuple[int, int]:
-    """Sign-ins in flight in Keeper whose IdP refresh token opens only with the
-    previous root: how many, and when the last expires (epoch seconds). Not
-    resealed: the request holding the value it read would lose its own
-    compare-and-set to the rewrite. They live minutes."""
-    from server.auth.oauth_store import UPSTREAM_PURPOSE
-    from server.core.secrets_at_rest import resealed
+# The sign-in state keys that can hold a sealed IdP refresh token: a code, a device grant,
+# an approval or a link (`oauth_store`); a session's key or a mark holds nothing sealed.
+_SEALING_KEYS = ("code:", "device:", "pending:")
 
+
+async def in_flight(ch: Any) -> tuple[int, int]:
+    """Sign-ins in flight in Keeper (in Postgres under the Postgres authority) whose IdP
+    refresh token opens only with the previous root: how many, and when the last expires
+    (epoch seconds). Not resealed: the request holding the value it read would lose its
+    own compare-and-set to the rewrite. They live minutes."""
+    from server.core import pg
+
+    if pg.enabled():
+        return await _pg_in_flight()
     rows = await ch.query_all(
         "SELECT value, expires_at FROM loom.oauth_signin_state WHERE expires_at > toUInt32(now())"
     )
     n, last = 0, 0
     for row in rows:
-        try:
-            doc = json.loads(row["value"])
-        except ValueError:
-            continue  # a session's state or a used mark: nothing sealed
-        if not isinstance(doc, dict) or doc.get("spent"):
-            continue  # a spent code or grant has no sign-in left to finish
-        # A code's or a device grant's at the top, an approval's or a link's in its data.
-        data = doc["data"] if isinstance(doc.get("data"), dict) else {}
-        sealed = doc.get("upstream_refresh") or data.get("upstream_refresh")
-        if isinstance(sealed, str) and resealed(UPSTREAM_PURPOSE, sealed) is not None:
+        if _sealed_under_previous(row["value"]):
             n, last = n + 1, max(last, int(row["expires_at"]))
     return n, last
+
+
+async def _pg_in_flight() -> tuple[int, int]:
+    """`in_flight` under Postgres: the unexpired keys of `_SEALING_KEYS`' kinds, read by key
+    prefix a page at a time, each page counted as it arrives."""
+    from server.auth import claims
+
+    n, last = 0, 0
+    for prefix in _SEALING_KEYS:
+        after = ""
+        while True:
+            page = await claims.live_under(prefix, after, _PG_BATCH)
+            for row in page:
+                if _sealed_under_previous(row["value"]):
+                    n, last = n + 1, max(last, int(row["expires_at"]))
+            if len(page) < _PG_BATCH:
+                break
+            after = page[-1]["claim_key"]
+    return n, last
+
+
+async def _lapsing_grants() -> int:
+    """Under the Postgres authority, when the last of the sessions' refresh grants whose
+    identity provider token opens only with the previous root lapses (epoch seconds), 0 for
+    none. Not resealed: a deployment holds too many to rewrite within a hook's deadline. A
+    grant is written when its refresh token is issued and lapses 30 days later, so those
+    sealed under the previous root were issued before the current root was recorded, and
+    they lapse on their own. Before it is recorded, every grant is the previous root's. 0
+    under ClickHouse-only, where `SEALED` reseals them."""
+    from server.auth import pg_keyring, pg_oauth_store
+    from server.auth.keyring import ROOT_KID, records_root
+    from server.auth.oauth import _REFRESH_TTL
+    from server.core import pg
+    from server.settings import settings
+
+    if not pg.enabled():
+        return 0
+    record, at = await pg_keyring.root_recorded(ROOT_KID)
+    before = None
+    if at is not None and records_root(record, str(settings.jwt_secret)):
+        # A process on the previous root seals under it until its heartbeat finds the
+        # root changed, as the reseal's wait allows for.
+        late = 2 * float(settings.instance_heartbeat_seconds)
+        before = int(at.timestamp() + _REFRESH_TTL + late)
+    return await pg_oauth_store.last_grant_lapse(before)
+
+
+def _sealed_under_previous(value: str) -> bool:
+    """Whether a sign-in state value holds an unspent IdP refresh token that opens only
+    with the previous root."""
+    from server.auth.oauth_store import UPSTREAM_PURPOSE
+    from server.core.secrets_at_rest import resealed
+
+    try:
+        doc = json.loads(value)
+    except ValueError:
+        return False  # a session's state or a used mark: nothing sealed
+    if not isinstance(doc, dict) or doc.get("spent"):
+        return False  # a spent code or grant has no sign-in left to finish
+    # A code's or a device grant's at the top, an approval's or a link's in its data.
+    data = doc["data"] if isinstance(doc.get("data"), dict) else {}
+    sealed = doc.get("upstream_refresh") or data.get("upstream_refresh")
+    return isinstance(sealed, str) and resealed(UPSTREAM_PURPOSE, sealed) is not None
 
 
 def _cmd_reseal(args: argparse.Namespace) -> int:
@@ -366,6 +572,26 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
         return 2
 
     async def _go(ch: Any) -> int:
+        from server import boot
+        from server.auth import keyring, oauth_store
+        from server.core import mode_steps, pg
+
+        checking = "the signing keys"  # the copy named if it is pending
+        try:
+            await keyring.require_copied()
+            if pg.enabled():
+                checking = "the sessions' refresh grants"
+                await mode_steps.require_passed(oauth_store.STEP)
+                # ClickHouse holds the only provider rows until then, which the reseal skips.
+                checking = "the model provider configurations"
+                await mode_steps.require_passed(boot.COPY_PROVIDERS)
+        except mode_steps.StepOpen:
+            # A publish hook runs `--dry-run` before any process of the new build copied.
+            print(f"✗ {publish_later(checking)}", file=sys.stderr)
+            return 1
+        except Exception as e:  # noqa: BLE001 — reported with a failing exit
+            print(f"✗ reseal failed: {e}", file=sys.stderr)
+            return 1
         if not (args.dry_run or args.check):
             # A process on the old root seals under it until its next heartbeat
             # finds it drifted (then it refuses every write): let them all see it.
@@ -381,25 +607,30 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
         lost |= pg_lost
         try:
             pending, until = await in_flight(ch)
+            lapse = await _lapsing_grants()
         except Exception as e:  # noqa: BLE001 — only the check needs it; a reseal goes on
-            print(f"! cannot read the sign-ins in flight: {e}", file=sys.stderr)
+            print(f"! cannot read the sign-ins in flight or the sessions: {e}", file=sys.stderr)
             if args.check:
                 return 1
-            pending, until = 0, 0
+            pending, until, lapse = 0, 0, 0
         for where, n in counts.items():
             print(f"  {where}: {n} {'to reseal' if dry else 'resealed'}")
         if pending:
-            last = datetime.fromtimestamp(until, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
             print(
                 f"  loom.oauth_signin_state: {pending} sign-in{'s' * (pending > 1)} in flight "
-                f"under the previous root, the last expiring at {last}"
+                f"under the previous root, the last expiring at {_utc(until)}"
+            )
+        if lapse:
+            print(
+                "  loom.oauth_state: sessions signed in under the previous root, not "
+                f"resealed; the last lapses at {_utc(lapse)}"
             )
         for where, keys in lost.items():
             print(f"! {where}: opens with neither root, enter it again: {', '.join(keys)}")
         if lost and not checked:
             print("✗ no recorded root to check LOOM_JWT_SECRET_PREVIOUS against", file=sys.stderr)
             return 1
-        if args.check and (any(counts.values()) or pending):
+        if args.check and (any(counts.values()) or pending or lapse):
             print("✗ values still open only with LOOM_JWT_SECRET_PREVIOUS", file=sys.stderr)
             return 1
         print("✓ dry run, nothing written" if dry else "✓ resealed under LOOM_JWT_SECRET")
@@ -408,8 +639,14 @@ def _cmd_reseal(args: argparse.Namespace) -> int:
     return run_connected(_go, org_free=_reseal_org_free(args))
 
 
+def _utc(epoch_s: int) -> str:
+    return datetime.fromtimestamp(epoch_s, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def register_secrets_cli(sub: Any) -> None:
-    p = sub.add_parser("secrets", help="Credentials and signing keys stored sealed in ClickHouse.")
+    p = sub.add_parser(
+        "secrets", help="Credentials and signing keys stored sealed in the deployment's stores."
+    )
     ssub = p.add_subparsers(dest="secrets_cmd", required=True)
     rs = ssub.add_parser(
         "reseal",

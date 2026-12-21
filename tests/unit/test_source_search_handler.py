@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -34,7 +35,7 @@ def world(monkeypatch):
     phases, collected, counts = [], [], []
     pending = {"strong": False}
     final = [[hit("private")], [hit("public")]]
-    plan = SimpleNamespace(org="acme", marked=True)
+    plan = SimpleNamespace(org="acme", marked=True, discovery_sources={}, searched_sources={})
 
     class Embedder:
         model_name = "fake"
@@ -47,8 +48,8 @@ def world(monkeypatch):
         phases.append("namespaces")
         return ["private", "public"]
 
-    async def prepare(_org, selected):
-        assert selected == ["private", "public"]
+    async def prepare(_org, selected, *, keeps_stale=False):
+        assert selected == ["private", "public"] and keeps_stale
         phases.append("prepare")
         return plan
 
@@ -155,7 +156,9 @@ async def test_ordinary_stale_copy_is_removed_before_it_can_shadow_a_mirror(monk
     monkeypatch.setattr(pg, "enabled", lambda: True)
 
     async def keep(_org, hits):
-        return [item for item in hits if item is not stale], int(stale in hits)
+        # By address: the page a single leg serves is its hits marked with their match.
+        kept = [item for item in hits if item.source_uri != stale.source_uri]
+        return kept, len(hits) - len(kept)
 
     monkeypatch.setattr(pg_serving, "keep_served", keep)
     checked = SimpleNamespace(collect=AsyncMock())
@@ -172,7 +175,9 @@ async def test_ordinary_stale_copy_is_removed_before_it_can_shadow_a_mirror(monk
     await search(["docs", "other"])
     ordinary = checked.collect.await_args.args[1]
     assert ordinary == {"semantic": [live]}
-    assert checked.collect.await_args.kwargs["fallback"] == [live]
+    # The page the one leg served, its hits marked with what that leg matched.
+    served = dataclasses.replace(live, matched=("meaning",))
+    assert checked.collect.await_args.kwargs["fallback"] == [served]
 
 
 async def test_ordinary_head_retired_after_legacy_search_is_removed_from_fallback(monkeypatch):

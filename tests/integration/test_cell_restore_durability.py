@@ -230,7 +230,7 @@ async def drill(monkeypatch):
             settings, "router_operator_sha256", hashlib.sha256(OPERATOR.encode()).hexdigest()
         )
         monkeypatch.setattr(pg, "_expected", None)
-        monkeypatch.setattr(cell, "_code_orgs", None)
+        monkeypatch.setattr(cell, "_operator_orgs", None)
         async with asyncio.timeout(60):
             await _initialize(state)
         yield state

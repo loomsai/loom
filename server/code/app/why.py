@@ -40,6 +40,7 @@ from server.code.domain.index.repos import repo_for_namespace
 from server.code.store.index import CodeRepo
 from server.core.errors import ValidationError
 from server.core.ttl_cache import TtlCache
+from server.identity.app.policy_gate import gate_row
 from server.memory.app.code_plane_reads import decisions_for_paths
 from server.observability import degradations
 from server.observability.metrics import record_code_why_verdict
@@ -167,6 +168,7 @@ async def handle_code_why(input: Any) -> CodeWhyOutput:
         # Nothing about the repository: an unknown one and one the caller cannot read
         # answer alike.
         return _answered(CodeWhyOutput(causes=["repo_not_indexed"], path=path))
+    await gate_row("code.why")
     out = CodeWhyOutput(
         repo=target.repository.name,
         namespace=target.namespace,

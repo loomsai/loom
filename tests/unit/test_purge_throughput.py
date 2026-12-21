@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from server.knowledge.app import hold_release
+from server.knowledge.app import catalog_leg, hold_release
 from server.knowledge.workers import source_governance as shim
 from server.workers import pass_context, supervisor
 from server.workers.registry import worker_spec
@@ -36,11 +36,18 @@ def w(monkeypatch: pytest.MonkeyPatch) -> GovWorld:
     async def no_release(*, stop_at: float) -> hold_release.LegResult:
         return hold_release.LegResult()
 
+    async def no_catalog(
+        *, refresh_stop_at: float, stop_at: float, reads: object
+    ) -> catalog_leg.Tally:
+        return catalog_leg.Tally()
+
     @contextlib.contextmanager
     def record_pass(_worker: str) -> Iterator[SimpleNamespace]:
         yield SimpleNamespace(outcome={})
 
+    # The release and catalogue legs find nothing to do: the passes measure retention.
     monkeypatch.setattr(shim.hold_release, "run_pass", no_release)
+    monkeypatch.setattr(shim.catalog_leg, "run_once", no_catalog)
     monkeypatch.setattr(shim, "record_pass", record_pass)
     return world
 

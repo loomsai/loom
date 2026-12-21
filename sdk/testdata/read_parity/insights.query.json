@@ -1,0 +1,26 @@
+{
+  "op": "insights.query",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "sql": "SELECT memory_key, memory_type FROM memory WHERE status = 'active' ORDER BY memory_key",
+    "limit": 5
+  },
+  "answer": {
+    "columns": [
+      {
+        "name": "memory_key",
+        "type": "String"
+      },
+      {
+        "name": "memory_type",
+        "type": "LowCardinality(String)"
+      }
+    ],
+    "rows": [["parity-note", "semantic"]],
+    "row_count": 1,
+    "truncated": false,
+    "sql_digest": "sha256:dee79ce382502382/86"
+  },
+  "volatile": []
+}

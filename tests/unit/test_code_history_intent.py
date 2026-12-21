@@ -228,7 +228,9 @@ class _Repo:
 
 def test_number_section_lists_items_then_own_pr_then_closing_prs_newest_first() -> None:
     repo = _Repo()
-    section = asyncio.run(ch.history_for_numbers(repo, "o", "n", [117585, 114783], max_prs=3))
+    section = asyncio.run(
+        ch.history_for_numbers(repo, "o", "n", [117585, 114783], max_prs=3)
+    ).section
     assert sorted(repo.calls) == ["items_by_number", "prs_by_number", "prs_linking_issue"]
     assert section["intent"] == "number" and section["numbers"] == [117585, 114783]
     assert [i["kind"] for i in section["items"]] == ["issue", "pr"]
@@ -252,9 +254,11 @@ def test_number_section_respects_max_prs_and_unknown_numbers() -> None:
         async def prs_linking_issue(self, *a: Any, **k: Any) -> list[Any]:
             return []
 
-    section = asyncio.run(ch.history_for_numbers(_Empty(), "o", "n", [5], max_prs=1))
+    section = asyncio.run(ch.history_for_numbers(_Empty(), "o", "n", [5], max_prs=1)).section
     assert section["items"] == [{"number": 5, "kind": "unknown"}] and section["prs"] == []
-    section = asyncio.run(ch.history_for_numbers(_Repo(), "o", "n", [117585, 114783], max_prs=1))
+    section = asyncio.run(
+        ch.history_for_numbers(_Repo(), "o", "n", [117585, 114783], max_prs=1)
+    ).section
     assert [p["pr_number"] for p in section["prs"]] == [114783]
 
 

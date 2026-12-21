@@ -3,7 +3,9 @@ the floors the Qualification table of docs/architecture/document-extraction.md
 declares. PDF, DOCX and PPTX are scored on the parsing bench's corpus with its
 scorer; the other formats on the labelled fixtures below. A format the reference
 extractor declares with no row in the table fails, so it advertises only what
-passed."""
+passed. The transcriber's floors are the page's "Transcriber qualification" table,
+held against each committed qualification record and what a record lets the
+transcriber declare."""
 
 from __future__ import annotations
 
@@ -18,8 +20,12 @@ import pytest
 
 from bench.docparse.normalize import normalize
 from bench.docparse.score import heading_scores, score_file, text_scores
+from bench.transcriber import fixture_sha256s
 from loom_extractor import Options, ocr, service
 from loom_extractor import extract as _extract
+from loom_extractor.stt import qualify
+from loom_extractor.stt.config import SttConfig
+from tests.fixtures import transcriber_records as records
 from tests.fixtures.floor_tables import read_floors
 from tests.fixtures.parquet_files import parquet as _parquet
 from tests.fixtures.xlsx_files import cell, sheet, workbook
@@ -672,3 +678,124 @@ async def test_the_reference_extractor_declares_only_formats_with_floors() -> No
     assert qualified <= declared, (
         f"floors for a format it does not declare: {sorted(qualified - declared)}"
     )
+
+
+def test_the_transcriber_floors_are_the_page_s() -> None:
+    page = read_floors(DOC.read_text(), "### Transcriber qualification", 4)
+    assert qualify.FLOORS == page
+    assert {key for keys in qualify.REQUIRES.values() for key in keys} <= set(qualify.FLOORS)
+    assert set(qualify.REQUIRES) == {"audio", "video", "speakers", "word_times"}
+
+
+def test_every_committed_transcriber_record_meets_the_floors() -> None:
+    """A record ships only from an approved run of this build, on recordings no fixture
+    is: each format it qualifies passes every row, which no record may fake by a
+    verdict of its own, since the transcriber recomputes each one."""
+    fixtures = fixture_sha256s()
+    for path in sorted(qualify.RECORD_DIR.glob("*.json")):
+        record = qualify.Record.of(path.read_bytes())
+        assert path.name == f"{record.profile}.json"
+        build = qualify.build(SttConfig(profile=record.profile))
+        assert {name: getattr(record, name) for name in build} == build, path.name
+        assert record.failed == 0, path.name
+        assert record.rtf.value <= qualify.MAX_RTF, path.name
+        assert not set(record.held_out.file_sha256s) & fixtures, path.name
+        qualified = {
+            name: all(
+                qualify.row_verdict(record.measure(key), qualify.FLOORS[key])[0] == "pass"
+                for key in keys
+            )
+            for name, keys in qualify.REQUIRES.items()
+        }
+        assert qualified["audio"] or qualified["video"], f"{path.name} qualifies no format"
+
+
+async def _served(record: qualify.Record | None) -> dict[str, dict[str, Any]]:
+    """Each format the transcriber's capabilities list with `record`, and its media block."""
+    stt = SttConfig()
+    app = service.create_app(service.Config(token="t" * 24, stt=stt), qualify.declared(record, stt))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://x") as c:
+        r = await c.get("/v1/capabilities", headers={"Authorization": "Bearer " + "t" * 24})
+    return {f["format"]: f["media"] for f in r.json()["formats"]}
+
+
+_SPEAKERS = ("audio", "with speakers", "speaker accuracy")
+_WORD_ACCURACY = ("audio", "clean long-form", "word accuracy")
+
+
+@pytest.mark.parametrize(
+    ("record", "formats", "speakers", "word_times"),
+    [
+        pytest.param(None, [], None, None, id="no record"),
+        pytest.param(records.passing(), ["audio", "video"], True, True, id="passing"),
+        pytest.param(
+            records.with_row(records.passing(), _SPEAKERS, lb=0.70),
+            ["audio", "video"], False, True, id="speaker interval straddles its floor",
+        ),
+        pytest.param(
+            records.with_row(records.passing(), _SPEAKERS, ub=0.70, lb=0.65, value=0.68),
+            ["audio", "video"], False, True, id="speaker row fails",
+        ),
+        pytest.param(
+            records.with_row(records.passing(), _SPEAKERS, n=7, clusters=7),
+            ["audio", "video"], False, True, id="speaker row on 7 recordings",
+        ),
+        pytest.param(
+            records.with_row(records.passing(), qualify.WORD_TIMES, matched_share=0.6),
+            ["audio", "video"], True, False, id="word times poorly aligned",
+        ),
+        pytest.param(
+            records.with_row(records.passing(), qualify.WORD_TIMES),
+            ["audio", "video"], True, False, id="no word-time row",
+        ),
+        pytest.param(
+            records.with_row(records.passing(), ("audio", "every slice", "announced loss"), value=0.99),
+            ["video"], True, True, id="an audio loss unannounced",
+        ),
+        pytest.param(
+            records.with_row(records.passing(), _WORD_ACCURACY, lb=0.5, value=0.9, verdict="pass"),
+            ["video"], True, True, id="a stored verdict is not read",
+        ),
+        pytest.param(records.passing(pins_sha256="0" * 64), [], None, None, id="other pins"),
+        pytest.param(records.passing(parser_version="1+cpu+local+other"), [], None, None, id="other parser"),
+        pytest.param(records.passing(failed=1), [], None, None, id="a failed recording"),
+        pytest.param(
+            records.passing(rtf=qualify.Rtf("x86_64", 4, 2, 1.2)), [], None, None, id="too slow"
+        ),
+    ],
+)  # fmt: skip
+async def test_the_transcriber_declares_only_what_its_record_qualifies(
+    record: qualify.Record | None,
+    formats: list[str],
+    speakers: bool | None,
+    word_times: bool | None,
+) -> None:
+    served = await _served(record)
+    assert list(served) == formats
+    for media in served.values():
+        assert (media["speakers"], media["word_times"]) == (speakers, word_times)
+        assert media["word_confidence"] is True  # the profile's alone: no floor
+
+
+async def test_a_raised_floor_voids_a_row_its_record_passed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = records.passing()
+    assert list(await _served(record)) == ["audio", "video"]
+    monkeypatch.setitem(qualify.FLOORS, _WORD_ACCURACY, 0.995)  # above the stored 0.99
+    assert list(await _served(record)) == ["video"]
+
+
+def test_what_is_declared_and_why_the_rest_is_not_is_logged_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level("INFO", logger="loom_extractor.stt"):
+        qualify.declared(records.with_row(records.passing(), _SPEAKERS, lb=0.70), SttConfig())
+        qualify.declared(records.passing(failed=2), SttConfig())
+        qualify.declared(None, SttConfig())
+    assert [r.getMessage() for r in caplog.records] == [
+        "the transcriber declares audio, video with word_times; under the floors: audio / with "
+        "speakers / speaker accuracy: unresolved (the interval 0.700 to 1.000 straddles 0.75)",
+        "the transcriber declares no format: its qualification run failed on 2 recordings",
+        "the transcriber declares no format: there is no qualification record for the cpu profile",
+    ]

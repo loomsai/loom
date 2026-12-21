@@ -15,6 +15,9 @@ pub use assistant::{Assistant, AssistantStream};
 mod run;
 pub use crate::{RunCompletion, RunFinishError, RunFinishOptions, RunStartError, RunState};
 pub use run::RunHandle;
+#[path = "blocking_tools.rs"]
+mod tools;
+pub use tools::AgentTools;
 
 use crate::{
     CallFailure, CallOptions, CallResult, Capabilities, Error, RetryPolicy, RouteRequest,

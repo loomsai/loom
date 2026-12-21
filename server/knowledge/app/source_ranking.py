@@ -6,7 +6,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from server.core.datetimes import parse_iso_dt
-from server.knowledge.app.search import ChunkHit, _provenance, _structure, fuse_rrf
+from server.knowledge.app.search import ChunkHit, _provenance, _structure, fuse_rrf, one_leg
 from server.knowledge.app.source_access import Admitted
 from server.knowledge.app.source_search import Hydrated
 from server.knowledge.domain.document_access import public_tags
@@ -33,7 +33,7 @@ def _key(hit: ChunkHit) -> tuple[str, str, int, int, int]:
     return hit.namespace, hit.source_uri, hit.chunk_idx, hit.doc_version, hit.revision
 
 
-def _mirror_hit(item: Hydrated, leg: Leg) -> ChunkHit:
+def _mirror_hit(item: Hydrated, leg: Leg, matched: tuple[str, ...]) -> ChunkHit:
     candidate, row = item.admitted.candidate, item.row
     distance, lexical = float(candidate["distance"]), float(candidate["lexical"])
     return ChunkHit(
@@ -50,6 +50,7 @@ def _mirror_hit(item: Hydrated, leg: Leg) -> ChunkHit:
         keys_matched=tuple(candidate["matched"]),
         ingested_at=row.get("ingested_at"),
         dated_at=parse_iso_dt(candidate.get("dated_at")),
+        matched=matched,
         **_structure(row),
         **_provenance(row),
     )
@@ -87,8 +88,11 @@ def rank(
     fallback: list[ChunkHit],
     top_k: int,
     lexical_weight: float = 1.0,
+    recent_match: tuple[str, ...] = (),
 ) -> list[RankedHit]:
-    """Fuse storage identities, then select complete copies before the public limit."""
+    """Fuse storage identities, then select complete copies before the public limit.
+    `recent_match` is what matched each copy the `recent` leg found
+    (`search.recent_match`), as its ordinary hits carry it."""
     shadows = ordinary_families({leg: ordinary.get(leg, []) for leg in legs})
     pools = {leg: list(ordinary.get(leg, [])) for leg in legs}
     proofs = {}
@@ -98,7 +102,7 @@ def rank(
             family = (admitted.namespace, admitted.candidate["source_uri"].rsplit("#", 1)[0])
             if family in shadows:
                 continue
-            hit = _mirror_hit(item, leg)
+            hit = _mirror_hit(item, leg, recent_match if leg == "recent" else ())
             proofs[_key(hit)] = admitted
             pools[leg].append(hit)
     if not proofs:
@@ -110,13 +114,14 @@ def rank(
         for leg, pool in pools.items()
     }
     if len(legs) == 1:
-        ranked = pools[legs[0]]
+        ranked = one_leg(legs[0], pools[legs[0]])
     else:
         # An early fused limit could be consumed by different copies of one chunk.
         ranked = fuse_rrf(
             pools.get("semantic", []),
             pools.get("lexical", []),
             keyed=pools.get("keys", []),
+            literal=pools.get("literal"),
             top_k=sum(map(len, pools.values())),
             w_lex=lexical_weight,
         )

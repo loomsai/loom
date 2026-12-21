@@ -115,7 +115,7 @@ def test_a_run_older_than_the_rule_does_not_count() -> None:
 
 
 def test_a_run_row_takes_only_the_closed_codes() -> None:
-    assert RUN_TRIGGERS == ("schedule", "request")
+    assert RUN_TRIGGERS == ("schedule", "request", "manual")
     assert RUN_REASONS == {
         "ran": ("",),
         "waiting": ("deferred",),

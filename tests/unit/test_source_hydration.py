@@ -34,7 +34,7 @@ def world(monkeypatch):
     pools = {"semantic": [item(0)], "lexical": [item(0)]}
     calls = []
 
-    async def recheck(_plan, retained):
+    async def recheck(_plan, retained, *, discovery):
         calls.append("check")
         return retained
 
@@ -60,7 +60,7 @@ def world(monkeypatch):
 async def test_hydration_checks_before_and_after_one_shared_exact_read(world):
     plan, pools, calls = world
     pools["lexical"][0].candidate["lexical"] = 7.0
-    out = await app.hydrate(plan, pools, model="test-model")
+    out = await app.hydrate(plan, pools, model="test-model", discovery=True)
     assert calls == [
         "check",
         ("acme", "test-model", [(MIRROR, "gdrive:0#" + SID, 0, 10, 0)]),
@@ -75,7 +75,7 @@ async def test_hydration_checks_before_and_after_one_shared_exact_read(world):
 async def test_hydration_does_not_read_text_when_recheck_denies_every_candidate(world, monkeypatch):
     plan, pools, _calls = world
     monkeypatch.setattr(app, "recheck", AsyncMock(return_value={"semantic": []}))
-    assert await app.hydrate(plan, pools, model="test-model") == {"semantic": []}
+    assert await app.hydrate(plan, pools, model="test-model", discovery=True) == {"semantic": []}
     app.store.chunks.assert_not_awaited()
 
 
@@ -85,7 +85,7 @@ async def test_hydration_drops_newly_denied_content_and_uses_final_document_meta
     plan, pools, _calls = world
     final = Admitted("docs", pools["semantic"][0].candidate, {"version": 11})
     monkeypatch.setattr(app, "recheck", AsyncMock(side_effect=[pools, {"semantic": [final]}]))
-    out = await app.hydrate(plan, pools, model="test-model")
+    out = await app.hydrate(plan, pools, model="test-model", discovery=True)
     assert list(out) == ["semantic"]
     assert out["semantic"][0].admitted.document == {"version": 11}
 
@@ -117,27 +117,34 @@ async def test_candidate_hydration_failure_discards_all_pools_without_unread(
         return rows
 
     monkeypatch.setattr(app.store, "chunks", AsyncMock(side_effect=broken))
-    assert await app.hydrate(plan, pools, model="test-model") == {}
+    assert await app.hydrate(plan, pools, model="test-model", discovery=True) == {}
     assert plan.failed and not plan.unread
 
 
 async def test_document_hydration_requests_chunks_without_embedding_eligibility(world):
     plan, pools, _calls = world
-    out = await app.hydrate(plan, pools, model="test-model", embedded_only=False)
+    out = await app.hydrate(plan, pools, model="test-model", discovery=False, embedded_only=False)
     assert out["semantic"][0].row["content"] == "checked content"
     assert app.store.chunks.call_args.kwargs == {"embedded_only": False}
+    # A read by address keeps a copy search would leave out, at both checks.
+    assert [c.kwargs for c in app.recheck.call_args_list] == [{"discovery": False}] * 2
 
 
 async def test_missing_exact_chunk_is_omitted_without_fetching_its_replacement(world, monkeypatch):
     plan, pools, _calls = world
     monkeypatch.setattr(app.store, "chunks", AsyncMock(return_value=[]))
-    assert await app.hydrate(plan, pools, model="test-model") == {"semantic": [], "lexical": []}
+    assert await app.hydrate(plan, pools, model="test-model", discovery=True) == {
+        "semantic": [],
+        "lexical": [],
+    }
     assert app.store.chunks.await_count == 1
     assert not plan.failed and not plan.unread
 
 
 async def test_hydration_reads_at_most_64_unique_admitted_keys_per_batch(world):
     plan, _pools, calls = world
-    out = await app.hydrate(plan, {"semantic": [item(i) for i in range(130)]}, model="test-model")
+    out = await app.hydrate(
+        plan, {"semantic": [item(i) for i in range(130)]}, model="test-model", discovery=True
+    )
     assert len(out["semantic"]) == 130
     assert [len(c[2]) for c in calls if isinstance(c, tuple)] == [64, 64, 2]

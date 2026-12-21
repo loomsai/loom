@@ -141,7 +141,7 @@ def table(monkeypatch: pytest.MonkeyPatch) -> _Table:
             t.behind.append(superseded_by)
         return [{"memory_id": i} for i in _in(namespace, retire)]
 
-    async def _count(org: str, namespace: str, **_: Any) -> tuple[int, int]:
+    async def _count(org: str, namespace: str, **_: Any) -> tuple[int, int, int]:
         t.count_reads_consistent.append(sequential_reads_active())
         decided = {*t.retired, *t.activated}
         n = sum(
@@ -149,7 +149,7 @@ def table(monkeypatch: pytest.MonkeyPatch) -> _Table:
             for i, r in t.rows.items()
             if r["namespace"] == namespace and "head" not in r and i not in decided
         )
-        return n, 0
+        return n, 0, n
 
     async def _allow(rows: list[dict[str, Any]], **_: Any) -> None:
         t.allowlisted.extend(rows)
@@ -356,7 +356,7 @@ async def test_a_resolve_answers_the_namespaces_conflicted_count_after_its_write
     out = await _resolve(T_OWN, "revise")
     assert out.resolved is True
     # T_OWN is active and its two peers superseded: T_MIXED is the one left in a.
-    assert out.total == 1
+    assert (out.total, out.open_conflicts) == (1, 1)
 
 
 async def test_the_count_after_a_resolve_reads_its_own_writes(
@@ -378,7 +378,7 @@ async def test_a_count_that_fails_after_the_writes_still_answers_the_applied_res
 
     monkeypatch.setattr(repo, "count_review", _count_fails)
     out = await _resolve(T_OWN, "revise")
-    assert out.resolved is True and out.total is None
+    assert out.resolved is True and out.total is None and out.open_conflicts is None
     assert table.retired == [P_OWN, P_OWN2] and table.activated == [T_OWN]
 
 

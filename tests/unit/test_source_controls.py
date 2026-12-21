@@ -36,6 +36,8 @@ def _row(**over: Any) -> dict[str, Any]:
         "follow_store": 0,
         "recording_links": 0,
         "optout_reaction": "",
+        "secret_policy": "",
+        "secret_allow_patterns": [],
         "version": 7,
         **over,
     }
@@ -83,10 +85,13 @@ class TestDecodeControls:
             ("gdrive", {"follow_store": 1}),
             ("recording", {"follow_store": 2}),
             ("recording", {"optout_reaction": "x" * 101}),
-            ("slack", {"retention_days": 30}),
-            ("slack", {"retention_days": 0, "optout_reaction": "no_entry"}),
+            ("slack", {"optout_reaction": "x" * 101}),
             ("gdrive", {"retention_days": 0, "optout_reaction": "no_entry"}),
             ("gdrive", {"retention_days": "thirty"}),
+            ("gdrive", {"secret_policy": "shred"}),
+            ("gdrive", {"secret_allow_patterns": "acme-.*"}),
+            ("gdrive", {"secret_allow_patterns": ["x" * 201]}),
+            ("gdrive", {"secret_allow_patterns": ["a"] * 51}),
         ],
     )
     def test_a_value_this_build_does_not_write_is_unreadable(
@@ -95,10 +100,16 @@ class TestDecodeControls:
         with pytest.raises(ControlsUnreadable):
             sc.decode_controls(_row(**over), kind=kind, source_id=SID)
 
-    def test_slack_takes_no_retention_but_decodes_none(self) -> None:
-        assert "slack" not in sc.RETENTION_KINDS
-        got = sc.decode_controls(_row(retention_days=0), kind="slack", source_id=SID)
-        assert got.controls.retention_days == 0
+    def test_a_secret_policy_and_its_allow_patterns_decode(self) -> None:
+        row = _row(secret_policy="hold", secret_allow_patterns=["acme-\\d+"])
+        got = sc.decode_controls(row, kind="gdrive", source_id=SID).controls
+        assert (got.secret_policy, got.secret_allow_patterns) == ("hold", ("acme-\\d+",))
+
+    def test_slack_decodes_its_retention_and_its_reaction(self) -> None:
+        assert "slack" in sc.RETENTION_KINDS and sc.REACTION_KINDS == {"slack"}
+        row = _row(retention_days=30, optout_reaction="no_entry_sign")
+        got = sc.decode_controls(row, kind="slack", source_id=SID).controls
+        assert (got.retention_days, got.optout_reaction) == (30, "no_entry_sign")
 
 
 class TestMerge:
@@ -140,6 +151,7 @@ class TestChanges:
             "slack_thread": 0,
             "slack_channel_day": 0,
             "other_document": 0,
+            "pr_description": 0,
         }
         assert got.deletes_at.tzinfo is not None and got.wire_cause(admin=False) == "retention"
         rule = sc.decode_change(_change(cause="rule", rule_id="r_14"))
@@ -260,6 +272,23 @@ class TestStateDelta:
         assert sc.retention_after_of(row, 8) is None
         cleared = sc.apply_state_delta(row, SID, SID, StateDelta(retention_after={}))
         assert sc.retention_after_of(cleared, 7) is None
+
+    def test_an_owed_purge_keeps_its_highest_revision_until_a_purge_covers_it(self) -> None:
+        """Fails when a settled purge of an older revision drops a newer one still owed,
+        when another writer's delta (a change id, the counts) loses the owed purges, or
+        when an entry that does not read stays to make the source due at every pass."""
+        a, b = "slack://T1/C1/1.0", "slack://T1/C1/2.0"
+        row = sc.apply_state_delta(None, "", SID, StateDelta(owed_add={a: 2, b: 3}))
+        row = sc.apply_state_delta(row, SID, SID, StateDelta(owed_add={a: 4, b: 1}))
+        assert sc.purge_owed(row) == {a: 4, b: 3}
+        row = sc.apply_state_delta(row, SID, SID, StateDelta(add_unsettled=("pc_1",)))
+        row = sc.apply_state_delta(row, SID, SID, StateDelta(owed_drop={a: 2, b: 3}))
+        assert sc.purge_owed(row) == {a: 4} and row["unsettled"] == ["pc_1"]
+        row = sc.apply_state_delta(row, SID, SID, StateDelta(owed_drop={a: 4}))
+        assert "purge_owed" not in row
+        odd = {"purge_owed": {a: "2", b: True, "": 3, "slack://T1/C1/3.0": 0}}
+        assert sc.purge_owed(odd) == {}
+        assert "purge_owed" not in sc.apply_state_delta(odd, SID, SID, StateDelta())
 
     def test_one_id_is_no_sequence_of_ids(self) -> None:
         with pytest.raises(TypeError):

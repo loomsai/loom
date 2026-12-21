@@ -50,7 +50,7 @@ from pathlib import Path
 
 from bench.design_rationale import run as runner
 from bench.design_rationale import score as scorer
-from bench.design_rationale.llm import Ledger, Model, ProviderComplete, Reply, price
+from bench.design_rationale.llm import Ledger, Model, ProviderComplete, Reply, listed
 from bench.design_rationale.taskset import EXTRACTED_ARMS, TaskSetError, load
 
 
@@ -290,7 +290,7 @@ def cmd_run(a: argparse.Namespace) -> int:
         )
         if not cfg.reader or not cfg.judges:
             return _fail("--reader-model and --judge-model are required")
-        if missing := [m for m in models if not price(m)]:
+        if missing := [m for m in models if not listed(m)]:
             return _fail(f"no price for {missing}: the spend cap cannot hold")
         if a.max_usd <= 0:
             return _fail("--max-usd is required for a run that calls a provider")

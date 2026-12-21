@@ -42,6 +42,22 @@ def query_tokens(text: str) -> list[str]:
     order kept, deduplicated, capped at MAX_QUERY_TOKENS. Mirrors the
     `splitByNonAlpha` tokenizer `hasAnyTokens` uses closely enough that a
     token here is a token there."""
+    return list(dict.fromkeys(t for t in _words(text) if t not in _STOP))[:MAX_QUERY_TOKENS]
+
+
+def query_words(text: str) -> list[str]:
+    """`query_tokens` with the stop words kept: the words a score counts when it
+    is scaled by how many words the query has."""
+    return list(dict.fromkeys(_words(text)))[:MAX_QUERY_TOKENS]
+
+
+def is_stop_word(token: str) -> bool:
+    """Whether `query_tokens` drops `token`."""
+    return token in _STOP
+
+
+def _words(text: str) -> list[str]:
+    """The lowercased alphanumeric runs of `text` of length >= MIN_TOKEN_LEN, in order."""
     out: list[str] = []
     cur: list[str] = []
     for ch in (text or "").lower():
@@ -53,14 +69,7 @@ def query_tokens(text: str) -> list[str]:
             cur = []
     if len(cur) >= MIN_TOKEN_LEN:
         out.append("".join(cur))
-    seen: set[str] = set()
-    kept: list[str] = []
-    for t in out:
-        if t in _STOP or t in seen:
-            continue
-        seen.add(t)
-        kept.append(t)
-    return kept[:MAX_QUERY_TOKENS]
+    return out
 
 
 def resolve_order(order: str, tokens: list[str]) -> Literal["recent", "relevance"]:

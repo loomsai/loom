@@ -373,14 +373,7 @@ async def _write_marks(org: str, namespaces: list[str]) -> dict[str, datetime]:
     """namespace → its last write (`namespace_write_marks.last_writes`, this process's
     unflushed marks folded in), raised to the org-wide mark, which every writing process
     moves when it starts."""
-    got = await namespace_write_marks.last_writes(org, namespaces)
-    floor = got.get(namespace_write_marks.ORG_WIDE)
-    marks: dict[str, datetime] = {}
-    for ns in namespaces:
-        times = [t for t in (got.get(ns), floor) if t is not None]
-        if times:
-            marks[ns] = max(times)
-    return marks
+    return await namespace_write_marks.raised_marks(org, namespaces)
 
 
 def _backfill_due(seen: _Seen | None, mark: datetime | None) -> bool:

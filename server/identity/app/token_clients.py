@@ -114,9 +114,11 @@ def config_path_keys(client: str) -> tuple[str, ...]:
 CODEX_TOKEN_ENV = "LOOM_API_KEY"
 
 # Codex cuts an MCP tool's output to the model's default budget unless the tool's
-# table sets `output_token_limit`; the tools whose replies run to MCP_REPLY_MAX_CHARS
-# (about 17,000 estimated tokens) get room for a whole reply.
-CODEX_OUTPUT_TOKEN_LIMIT = 25_000  # not a setting: it follows MCP_REPLY_MAX_CHARS
+# table sets `output_token_limit`; the tools whose replies run to `mcp_reply_max_chars`
+# (about 17,000 estimated tokens at its default) get room for a whole reply. The config
+# is written on the client, which does not know the server's setting: the setting's
+# description names this limit.
+CODEX_OUTPUT_TOKEN_LIMIT = 25_000  # not a setting: it follows mcp_reply_max_chars's default
 
 
 def codex_tool_limits() -> dict[str, dict[str, int]]:

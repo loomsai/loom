@@ -65,7 +65,7 @@ class _Links:
 
 async def _numbers(repo: Any, org: str, ns: str, numbers: list[int], **kw: Any) -> Any:
     rows = [{"pr_number": n, "title": f"PR {n}", "files": [PATH]} for n in numbers]
-    return {"prs": rows, "items": []}
+    return number_history.NumberedHistory({"prs": rows, "items": []}, "")
 
 
 @pytest.fixture

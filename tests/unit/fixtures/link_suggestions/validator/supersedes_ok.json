@@ -1,0 +1,21 @@
+{
+  "case": "A new decision a person decided replaces a stored decision at a decision key: the link is kept with the new decision as its memory end.",
+  "new_rows": [
+    {"label": "N1", "key": "decision:7c1e0f9a2b4d6e83", "value": "Export from the event stream. This replaces the nightly ledger dump, which we no longer run.", "tags": ["source_role:user"], "kind": "decision", "status": "decided", "stage": "decided"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "decision:3f9a1c7e5b2d8046", "value": "Export from a nightly dump of the ledger.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "N1", "to": "S1", "quote": "replaces the nightly ledger dump", "reason": "The new decision says the nightly dump is no longer run.", "relation": "supersedes"}
+    ]
+  },
+  "expect": {
+    "kept": [
+      {"type": "link", "memory": "N1", "target": "S1", "from": "N1", "to": "S1", "relation": "supersedes", "kind": "", "status": "", "said_by": "user"}
+    ],
+    "drops": {}
+  }
+}

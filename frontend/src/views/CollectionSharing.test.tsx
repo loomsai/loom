@@ -78,7 +78,7 @@ describe("who can see a collection, in words", () => {
     const rows = ["bob", "group:eng", "agent:helper", "carol", "dan"].map((s) => grant(s));
     expect(words([{ namespace: "col-a", rows: [grant("ada"), ...rows] }])).toEqual({
       who: "You, group eng, bob and 3 more",
-      how: "4 people, 1 group and 1 agent here",
+      how: "4 people, 1 group and 1 agent granted here",
       onlyYou: false,
     });
   });
@@ -115,7 +115,7 @@ describe("who can see a collection, in words", () => {
       { above: "Hidden" },
     );
     expect(w.who).toBe("You, bob and user u1");
-    expect(w.how).toBe("2 people here · Inherited from top · Also everyone who can see Hidden");
+    expect(w.how).toBe("2 people granted here · Inherited from top · Also everyone who can see Hidden");
   });
 
   it("leaves out pending requests, and counts a person's other spellings as them", () => {
@@ -130,13 +130,13 @@ describe("who can see a collection, in words", () => {
 
   it("says anything added to an empty collection is shared with them", () => {
     const w = words([{ namespace: "col-a", rows: [grant("ada"), grant("bob")] }], { empty: true });
-    expect(w.how).toBe("2 people here · Anything added here is shared with them");
+    expect(w.how).toBe("2 people granted here · Anything added here is shared with them");
   });
 
   it("counts a service account as an agent and names it as one", () => {
     const w = words([{ namespace: "col-a", rows: [grant("ada"), grant("sa:reporter-a1b2c3"), grant("bob")] }]);
     expect(w.who).toBe("You, bob and Reporter bot");
-    expect(w.how).toBe("2 people and 1 agent here");
+    expect(w.how).toBe("2 people and 1 agent granted here");
   });
 
   it("concludes nothing from a read cut short: no Only you, and counts or more", () => {
@@ -144,13 +144,13 @@ describe("who can see a collection, in words", () => {
     expect(cut.onlyYou).toBe(false);
     expect(cut.who).toBe("You and more");
     const some = words([{ namespace: "col-a", rows: [grant("ada"), grant("bob")], cut: true }]);
-    expect(some).toMatchObject({ who: "You, bob and more", how: "2 people here, or more" });
+    expect(some).toMatchObject({ who: "You, bob and more", how: "2 people granted here, or more" });
   });
 
   it("counts the person among the people", () => {
     expect(words([{ namespace: "col-a", rows: [grant("ada"), grant("bob")] }])).toMatchObject({
       who: "You and bob",
-      how: "2 people here",
+      how: "2 people granted here",
     });
   });
 
@@ -162,7 +162,7 @@ describe("who can see a collection, in words", () => {
     expect(w.onlyYou).toBe(false);
     expect(w).toMatchObject({
       who: "You",
-      how: "1 person here · Also everyone who can see top, whose members couldn't be read",
+      how: "1 person granted here · Also everyone who can see top, whose members couldn't be read",
     });
   });
 
@@ -199,7 +199,7 @@ describe("who can see a collection, in words", () => {
       { namespace: "col-a", rows: [grant("ADA"), grant("bob")] },
       { namespace: "col-top", rows: [grant("bob@example.com", { also: ["bob"] })] },
     ]);
-    expect(w).toMatchObject({ who: "You and bob", how: "2 people here" });
+    expect(w).toMatchObject({ who: "You and bob", how: "2 people granted here" });
   });
 
   it("counts the reader once when a parent holds only another of their spellings", () => {
@@ -207,7 +207,7 @@ describe("who can see a collection, in words", () => {
       { namespace: "col-a", rows: [grant("ada", { also: ["ada@example.com"] }), grant("bob")] },
       { namespace: "col-top", rows: [grant("ada@example.com")] },
     ]);
-    expect(w).toMatchObject({ who: "You and bob", how: "2 people here" });
+    expect(w).toMatchObject({ who: "You and bob", how: "2 people granted here" });
     // The parent's row comes first: still the reader.
     const reversed = whoCanSee({
       grants: [
@@ -218,7 +218,7 @@ describe("who can see a collection, in words", () => {
       org: "acme",
       titleOf: (ns) => ns,
     });
-    expect(reversed).toMatchObject({ who: "You and bob", how: "2 people here" });
+    expect(reversed).toMatchObject({ who: "You and bob", how: "2 people granted here" });
   });
 
   it("never counts across places, where nothing ties a person's two spellings", () => {
@@ -227,7 +227,7 @@ describe("who can see a collection, in words", () => {
       { namespace: "col-a", rows: [grant("ada")] },
       { namespace: "col-top", rows: [grant("ada@example.com")] },
     ]);
-    expect(w).toMatchObject({ who: "You and ada@example.com", how: "1 person here · Inherited from top" });
+    expect(w).toMatchObject({ who: "You and ada@example.com", how: "1 person granted here · Inherited from top" });
     expect(w.onlyYou).toBe(false);
     expect(w.how).not.toMatch(/2 people/);
   });
@@ -239,7 +239,7 @@ describe("who can see a collection, in words", () => {
       org: "acme",
       titleOf: (ns) => ns,
     });
-    expect(w).toMatchObject({ who: "You and bob", how: "1 person and 1 agent here" });
+    expect(w).toMatchObject({ who: "You and bob", how: "1 person and 1 agent granted here" });
   });
 
   it("counts the rest past three with fmtInt", () => {
@@ -252,7 +252,7 @@ describe("who can see a collection, in words", () => {
       { namespace: "col-a", rows: [grant("ada"), grant("bob")] },
       { namespace: "col-top", rows: [], failed: true, refused: true },
     ]);
-    expect(w.how).toBe("2 people here · Who can see top isn't shown to you");
+    expect(w.how).toBe("2 people granted here · Who can see top isn't shown to you");
   });
 
   it("names the parent when no grant the person reads names anyone", () => {
@@ -279,7 +279,7 @@ function Header(props: {
   });
   return (
     <main id="main">
-      <h1>Library</h1>
+      <h1>Documents</h1>
       {line}
       {button}
       {dialog}
@@ -305,7 +305,7 @@ describe("the collection header", () => {
     api.listGrants.mockResolvedValue({ rows: [grant("ada", { role: "admin" }), grant("group:eng")] });
     const { container } = render(<Header collection={entry("col-a")} />);
     expect(await screen.findByText("You and group eng")).toBeInTheDocument();
-    expect(line()).toHaveTextContent("You and group eng · 1 person and 1 group here");
+    expect(line()).toHaveTextContent("You and group eng · 1 person and 1 group granted here");
     expect(screen.getByRole("button", { name: "Share" })).toBeInTheDocument();
     expect(await axeViolations(container)).toEqual([]);
   });
@@ -328,7 +328,7 @@ describe("the collection header", () => {
     render(<Header collection={mid} byName={byName} />);
     expect(await screen.findByText("You and group eng")).toBeInTheDocument();
     expect(line()).toHaveTextContent(
-      "You and group eng · 1 person here · Inherited from Engineering · Also everyone who can see a collection you can't open",
+      "You and group eng · 1 person granted here · Inherited from Engineering · Also everyone who can see a collection you can't open",
     );
     expect(line()).not.toHaveTextContent("col-secret");
     expect(api.listGrants.mock.calls.map((c) => c[0].namespace)).toEqual(["col-a", "col-top"]);
@@ -425,7 +425,7 @@ describe("the collection header", () => {
     expect(await screen.findByText("You and bob")).toBeInTheDocument();
     expect(api.listGrants).toHaveBeenCalledTimes(2);
     // Retry left with the error line: focus is on the page's heading, not the body.
-    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Library" }));
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Documents" }));
   });
 
   it("says a second failure with no request id in a fresh alert, after the placeholder", async () => {

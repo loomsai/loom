@@ -1,0 +1,17 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files/1AcmeDocOnboarding01",
+    "query": {
+      "fields": "trashed,parents,driveId,name,mimeType,modifiedTime",
+      "supportsAllDrives": "true"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"name\":\"Onboarding guide\",\"mimeType\":\"application/vnd.google-apps.document\",\"parents\":[\"1AcmeHandbookFolder\"],\"trashed\":false,\"modifiedTime\":\"2026-03-02T10:00:00.000Z\"}"
+  }
+}

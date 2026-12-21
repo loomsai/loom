@@ -5,15 +5,12 @@ from types import SimpleNamespace
 import pytest
 
 from server.llm import customer
+from tests.unit.identity_world import AGENT_NS
+from tests.unit.identity_world import directory as directory  # the fixture
 from tests.unit.test_model_call_holds import _Embedder, _stub, _Stubs, _worker
 from tests.unit.test_model_call_holds import agents as agents
 from tests.unit.test_model_call_holds import clock as clock
-from tests.unit.test_model_call_identity import directory as directory
-from tests.unit.test_model_call_writers import (
-    AGENT_8,
-    AGENT_NS,
-    AS_AGENT_8,
-)
+from tests.unit.test_model_call_writers import AGENT_8, AS_AGENT_8
 from tests.unit.test_model_call_writers import writers as writers
 
 

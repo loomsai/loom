@@ -1,0 +1,24 @@
+{
+  "name": "@clickhouse/loom-lite",
+  "version": "1.4.1",
+  "description": "Run ClickHouse Loom Lite on embedded chDB for one user, including its dashboard, HTTP API and MCP server.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ClickHouse/loom.git",
+    "directory": "lite/npm"
+  },
+  "engines": {
+    "node": "^22.15.0 || >=23.11.0"
+  },
+  "bin": {
+    "loom-lite": "loom-lite.mjs"
+  },
+  "files": [
+    "loom-lite.mjs",
+    "install.mjs"
+  ],
+  "publishConfig": {
+    "access": "public"
+  }
+}

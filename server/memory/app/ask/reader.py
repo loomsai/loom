@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from server.llm import endpoint_posture
 from server.memory.app.ask.identity import memory_identity_where
 from server.memory.app.ask.pool import _AskRun
 from server.memory.app.ask.question_shapes import is_count_intent
@@ -111,12 +112,13 @@ async def _check_premise(run: _AskRun, *, llm: Any, llm_cheap: Any) -> tuple[Any
         if premise_rows:
             from server.memory.app import answer_consistency as _acp
 
-            premise = await _acp.premise_check(
-                llm_cheap if llm_cheap is not None else llm,
-                run.query_text,
-                _by_keys(run.memories, [t.memory_key for t in premise_rows]),
-                premise_rows,
-            )
+            with endpoint_posture.carrying(run.read_from()):
+                premise = await _acp.premise_check(
+                    llm_cheap if llm_cheap is not None else llm,
+                    run.query_text,
+                    _by_keys(run.memories, [t.memory_key for t in premise_rows]),
+                    premise_rows,
+                )
     premise_system = ""
     if premise.conflict:
         from server.memory.app.answer_consistency import premise_note as _pn

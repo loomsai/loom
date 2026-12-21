@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
+from server.operations.base import CREDENTIAL
 from server.operations.read_projection import ProjectedRow
 
 
@@ -33,7 +34,7 @@ class QueryHistoryAddInput(BaseModel):
     # Read-only ClickHouse account; a drafting source's needs SELECT on system.query_log.
     user: str = Field(min_length=1, max_length=255)
     # Sealed at rest and never returned.
-    password: str = Field(max_length=4096)
+    password: str = Field(max_length=4096, json_schema_extra=CREDENTIAL)
     # Only queries whose databases all belong to this allowlist are considered.
     databases: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(
         min_length=1, max_length=100

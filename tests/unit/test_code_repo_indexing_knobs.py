@@ -27,6 +27,10 @@ def test_manifests_name_their_producers() -> None:
     assert pi.infer_producers(["contrib/zlib/CMakeLists.txt", "src/a.cpp"]) == []
     assert pi.infer_producers(["pyproject.toml", "pkg/a.py"]) == ["python"]
     assert pi.infer_producers(["pom.xml", "src/main/java/A.java"]) == ["jvm"]
+    # a Gradle build's settings or build file, in Groovy or Kotlin
+    for gradle in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"):
+        assert pi.infer_producers([gradle, "src/main/kotlin/A.kt"]) == ["jvm"]
+    assert pi.infer_producers(["build.sbt", "src/main/scala/A.scala"]) == ["jvm"]
     # a platform monorepo names several tiers, in one stable order
     assert pi.infer_producers(["svc/go.mod", "ui/package.json", "pyproject.toml"]) == [
         "go",
@@ -106,6 +110,41 @@ def test_add_input_defaults_and_choices() -> None:
         CodeRepoAddInput(org="o", repo="acme/x", scip_producer="rust")
 
 
+def test_add_takes_jvm_and_refuses_a_language_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`jvm` is the JVM tier's one producer name, which the dashboard's Java / Kotlin /
+    Scala option sends. A language name is no producer: `code.repo.add` refuses it with
+    VALIDATION_FAILED, and the error names the values the field takes."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from server.settings import settings
+    from server.transport import http as http_mod
+
+    assert CodeRepoAddInput(org="o", repo="acme/x", scip_producer="jvm").scip_producer == "jvm"
+    monkeypatch.setattr(settings, "auth_required", False)
+    monkeypatch.setattr(http_mod, "_emit_event", lambda *a, **k: None)
+    monkeypatch.setattr(http_mod, "schedule_code_trace_validation_failure", lambda *a: None)
+    app = FastAPI()
+    app.include_router(http_mod.build_router())
+    client = TestClient(app)
+    allowed = "'', 'go', 'typescript', 'clang', 'python' or 'jvm'"
+    for name in ("java", "kotlin", "scala"):
+        r = client.post(
+            "/v1/code.repo.add", json={"org": "o", "repo": "acme/x", "scip_producer": name}
+        )
+        assert r.status_code == 422, r.text
+        detail = r.json()["detail"]
+        assert detail["code"] == "VALIDATION_FAILED"
+        assert detail["errors"] == [
+            {
+                "type": "literal_error",
+                "loc": ["scip_producer"],
+                "msg": f"Input should be {allowed}",
+                "ctx": {"expected": allowed},
+            }
+        ]
+
+
 @pytest.mark.asyncio
 async def test_insert_entry_writes_the_knobs(monkeypatch) -> None:
     from server.code.app.index import repo_registry as reg
@@ -136,6 +175,7 @@ def test_registry_entry_gets_its_own_checkout(monkeypatch, tmp_path) -> None:
     pass would check that repository out over it (the operator's C++ and Python
     tiers then fail on every pass)."""
     from server.code.app.index.compiler_tier import resolve_checkout
+    from server.code.app.index.repo_registry import checkout_dir_for
     from server.code.app.index.repo_registry import settings as reg_settings
     from server.code.domain.index.repos import checkout_for
 
@@ -143,8 +183,9 @@ def test_registry_entry_gets_its_own_checkout(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(reg_settings, "code_scip_checkout_dir", str(tmp_path / "checkout"))
     row = {"org": "o", "namespace": "code-x", "repo": "acme/x", "scip_producer": "python"}
     cfg = row_to_config(row)
-    assert checkout_for(cfg, "python") == str(tmp_path / "checkout-code-x")
-    (tmp_path / "acme__x.git").mkdir()
+    assert checkout_for(cfg, "python") == cfg.scip_checkout_dir == checkout_dir_for("o", "code-x")
+    assert Path(cfg.scip_checkout_dir).parent == tmp_path
+    Path(cfg.git_dir).mkdir()
     checkout, _bare, missing = resolve_checkout(cfg, "python")
     assert missing is None and (checkout / ".git").is_dir()  # created on first use
     assert not (tmp_path / "checkout").exists()

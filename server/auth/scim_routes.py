@@ -1,12 +1,14 @@
 """SCIM 2.0 (RFC 7643/7644) under /scim/v2: what an identity provider needs to
 deactivate and reactivate people (`server/auth/scim.py`).
 
-Mounted only when `LOOM_SCIM_TOKEN` is set, and that bearer token is the only
-credential these routes take. A user resource carries `userName`, the `emails`
-list (Loom keys the user on one of the entries with an address: the one
-marked primary, else the first work one, else the first; with none, on
-`userName`) and `active`; other attributes a provider sends are accepted and
-not kept.
+Mounted when `LOOM_SCIM_TOKEN` is set, or under the Postgres authority with org hosts on,
+and two bearer tokens are the only credentials these routes take: the cell's
+(`LOOM_SCIM_TOKEN`), whose users reach every org, and on an org's host a live token of that
+org's own (`server.auth.org_scim_tokens`), whose requests read and write only the org's
+users. A user resource carries `userName`, the `emails` list (Loom keys the user on one of
+the entries with an address: the one marked primary, else the first work one, else the
+first; with none, on `userName`) and `active`; other attributes a provider sends are
+accepted and not kept.
 """
 
 from __future__ import annotations
@@ -24,11 +26,11 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
-from server.auth import scim
+from server.auth import org_host, org_scim_tokens, scim
 from server.auth.bearer import bearer_token
 from server.auth.jwt import AuthUnavailable, TokenError
-from server.auth.public_url import public_base_url
-from server.core import admission
+from server.auth.public_url import own_origin
+from server.core import admission, pg
 from server.core.ch import set_query_tag
 from server.core.datetimes import as_aware_utc
 from server.core.errors import LoomServerError
@@ -59,7 +61,9 @@ class ScimError(Exception):
         self.headers = headers or {}
 
 
-async def _authorized(request: Request) -> None:
+async def _authorized(request: Request) -> str:
+    """The org whose users this request reads and writes: '' for the cell's token, the
+    host's org for a live token of its own. Refused (401) for any other bearer."""
     set_query_tag(f"scim.{request.method.lower()}")  # these routes are not under the transports
     message = "a valid SCIM bearer token is required"
     # Counted apart from Loom's own bearers: a provider holding a rotated token
@@ -79,9 +83,13 @@ async def _authorized(request: Request) -> None:
     except TokenError as e:
         record_auth_refusal(e, transport="scim")
         raise ScimError(401, message) from None
-    if not matched:
+    if matched:
+        return ""
+    org = await org_scim_tokens.org_of(token)  # a store failure answers 503
+    if org is None:
         record_auth_refusal(TokenError(reason="invalid"), transport="scim")
         raise ScimError(401, message)
+    return org
 
 
 def _answer(body: dict[str, Any], status: int = 200, **headers: str) -> JSONResponse:
@@ -131,6 +139,8 @@ class ScimRoute(APIRoute):
 
 
 router = APIRouter(prefix="/scim/v2", dependencies=[Depends(_authorized)], route_class=ScimRoute)
+# The org whose users a request reads and writes; `_authorized` runs once a request.
+_ORG = Depends(_authorized)
 
 
 # ── parsing ───────────────────────────────────────────────────────────────
@@ -546,7 +556,7 @@ def _resource(request: Request, row: dict[str, Any]) -> dict[str, Any]:
             "resourceType": "User",
             "created": _utc(row["created_at"]),
             "lastModified": _utc(row["updated_at"]),
-            "location": f"{public_base_url(request)}/scim/v2/Users/{row['id']}",
+            "location": f"{own_origin(request)}/scim/v2/Users/{row['id']}",
         },
     }
 
@@ -582,7 +592,10 @@ async def service_provider_config() -> JSONResponse:
                 {
                     "type": "oauthbearertoken",
                     "name": "Bearer token",
-                    "description": "The deployment's LOOM_SCIM_TOKEN",
+                    "description": (
+                        "The deployment's LOOM_SCIM_TOKEN, or on an org's host the org's "
+                        "own SCIM token"
+                    ),
                     "primary": True,
                 }
             ],
@@ -591,7 +604,7 @@ async def service_provider_config() -> JSONResponse:
 
 
 @router.get("/Users")
-async def list_users(request: Request) -> JSONResponse:
+async def list_users(request: Request, org: str = _ORG) -> JSONResponse:
     # Past the end is an empty page, however far: the offset must fit its UInt32.
     start = min(LAST_INDEX, max(1, int_param(request, "startIndex", 1)))
     count = min(MAX_RESULTS, max(0, int_param(request, "count", 100)))
@@ -599,14 +612,14 @@ async def list_users(request: Request) -> JSONResponse:
     if text is not None:
         attribute, value = parse_filter(text)
         if attribute == "userName":
-            row = await scim.find(value)
+            row = await scim.find(value, org=org)
             total, rows = (1, [row]) if row else (0, [])
             rows = rows[start - 1 : start - 1 + count]
         else:  # any entry with the address matches (RFC 7644 §3.4.2.2)
             work = attribute == "work email"
-            total, rows = await scim.page(start, count, email=value, work=work)
+            total, rows = await scim.page(start, count, email=value, work=work, org=org)
     else:
-        total, rows = await scim.page(start, count)
+        total, rows = await scim.page(start, count, org=org)
     return _answer(
         {
             "schemas": [LIST_SCHEMA],
@@ -619,22 +632,22 @@ async def list_users(request: Request) -> JSONResponse:
 
 
 @router.get("/Users/{uid}")
-async def get_user(uid: str, request: Request) -> JSONResponse:
-    row = await scim.get(uid)
+async def get_user(uid: str, request: Request, org: str = _ORG) -> JSONResponse:
+    row = await scim.get(uid, org=org)
     if row is None:
         raise _not_found()
     return _answer(_resource(request, row))
 
 
 @router.post("/Users")
-async def create_user(request: Request) -> JSONResponse:
+async def create_user(request: Request, org: str = _ORG) -> JSONResponse:
     """Records the email; the Loom account comes from the person's first sign-in."""
     body = lowered(await read_body(request))
     name, email, emails = user_name_and_email(body)
     # A null is unassigned (RFC 7643 §2.5): a new user is active.
     active = parse_active(True if body.get("active") is None else body["active"])
     try:
-        row = await scim.create(name, email, active=active, emails=emails)
+        row = await scim.create(name, email, active=active, emails=emails, org=org)
     except scim.Exists:
         raise ScimError(409, "a user with this email or userName exists", "uniqueness") from None
     resource = _resource(request, row)
@@ -642,7 +655,7 @@ async def create_user(request: Request) -> JSONResponse:
 
 
 @router.put("/Users/{uid}")
-async def replace_user(uid: str, request: Request) -> JSONResponse:
+async def replace_user(uid: str, request: Request, org: str = _ORG) -> JSONResponse:
     body = await read_body(request)
     if any(named != uid for named in _every(body, "id")):
         raise ScimError(400, "the body names another user", "invalidValue")
@@ -653,13 +666,13 @@ async def replace_user(uid: str, request: Request) -> JSONResponse:
         active: bool | None = False
     else:
         active = parse_active(spellings[0]) if spellings else None
-    row = await scim.get(uid)
+    row = await scim.get(uid, org=org)
     if row is None:
         raise _not_found()
-    async with _deactivating_anyway(uid, active):
+    async with _deactivating_anyway(uid, active, org):
         name, email, emails = user_name_and_email(body)
         _refuse_another_email(row, email)
-        new = await _update(uid, active=active, user_name=name, emails=emails)
+        new = await _update(uid, active=active, user_name=name, emails=emails, org=org)
         if new is None:  # deleted since it was read
             raise _not_found()
         row = new
@@ -667,14 +680,14 @@ async def replace_user(uid: str, request: Request) -> JSONResponse:
 
 
 @router.patch("/Users/{uid}")
-async def patch_user(uid: str, request: Request) -> JSONResponse:
+async def patch_user(uid: str, request: Request, org: str = _ORG) -> JSONResponse:
     body = await read_body(request)
     try:
         active = patched_active(body)
     except ScimError:
         # Refused for another `active` op: one that does set false still deactivates.
         if _sets_inactive(body):
-            await scim.update(uid, active=False)  # None for a user that is not there
+            await scim.update(uid, active=False, org=org)  # None for a user that is not there
         raise
 
     def patched(row: dict[str, Any]) -> tuple[str | None, list[dict[str, Any]] | None]:
@@ -687,17 +700,17 @@ async def patch_user(uid: str, request: Request) -> JSONResponse:
             _refuse_another_email(row, user_name_and_email(after)[1])
         return name, emails
 
-    async with _deactivating_anyway(uid, active):
+    async with _deactivating_anyway(uid, active, org):
         # Every PATCH converges, one of only dropped attributes too: an active
         # user lets go what no deactivated email reaches any more.
-        row = await _update(uid, active=active, patched=patched)
+        row = await _update(uid, active=active, patched=patched, org=org)
         if row is None:
             raise _not_found()
     return _answer(_resource(request, row))
 
 
 @asynccontextmanager
-async def _deactivating_anyway(uid: str, active: bool | None) -> AsyncIterator[None]:
+async def _deactivating_anyway(uid: str, active: bool | None, org: str) -> AsyncIterator[None]:
     """Fail closed: a request refused for another attribute still deactivates.
     A provider batches a leaver's changes into one request and does not retry
     a 400, so dropping its `active: false` would leave them active."""
@@ -707,7 +720,7 @@ async def _deactivating_anyway(uid: str, active: bool | None) -> AsyncIterator[N
         raise  # busy, or the store failing (wrapped or raw): a retry here would fail again
     except Exception:  # re-raised: a refused or failed request must still deactivate
         if active is False:
-            await scim.update(uid, active=False)
+            await scim.update(uid, active=False, org=org)
         raise
 
 
@@ -718,10 +731,11 @@ async def _update(
     user_name: str | None = None,
     emails: list[dict[str, Any]] | None = None,
     patched: scim.Patch | None = None,
+    org: str,
 ) -> dict[str, Any] | None:
     try:
         return await scim.update(
-            uid, active=active, user_name=user_name, emails=emails, patched=patched
+            uid, active=active, user_name=user_name, emails=emails, patched=patched, org=org
         )
     except scim.Exists:
         raise ScimError(409, "another user has this userName", "uniqueness") from None
@@ -735,8 +749,8 @@ def _refuse_another_email(row: dict[str, Any], email: str) -> None:
 
 
 @router.delete("/Users/{uid}")
-async def delete_user(uid: str) -> Response:
-    if not await scim.delete(uid):
+async def delete_user(uid: str, org: str = _ORG) -> Response:
+    if not await scim.delete(uid, org=org):
         raise _not_found()
     return Response(status_code=204)
 
@@ -812,6 +826,8 @@ def require_scim_settings(
 
 
 def attach(app: Any) -> None:
-    if not scim.tokens(settings.scim_token):
+    """Mount the routes where a token can reach them: the cell's is set, or org tokens are
+    served (the Postgres authority, with org hosts on)."""
+    if not scim.tokens(settings.scim_token) and not (pg.enabled() and org_host.suffix()):
         return
     app.include_router(router)

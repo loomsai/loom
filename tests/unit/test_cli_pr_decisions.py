@@ -407,6 +407,25 @@ def test_unnumbered_keeps_the_pr_pushed_from_the_push_remote(
     assert _pr(capsys, "--apply")[:2] == (0, f"{_head()}{PR_LINES['current']}\n")
 
 
+def test_unnumbered_reads_the_head_owner_of_a_nested_origin_as_its_first_path_part(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Fails when the branch's PR picked in a checkout whose origin's path has more than
+    two parts is one whose head owner is another part of that path than its first, the
+    owner of the origin's `host/owner/name`: with no remote the branch is pushed to,
+    and with the origin as that remote."""
+    work = _checkout(monkeypatch, tmp_path, "feat/x", "https://git.example/acme/1234/api.git")
+    owned = {"headRepositoryOwner": {"login": "1234"}}
+    other = {**LISTED, "number": 57, "url": f"https://{REPO}/pull/57", **owned}
+    gh = _Gh({"pr list": (0, json.dumps([other, LISTED]))})
+    server, _ = _wire(monkeypatch, tmp_path, _Server(_answer()), gh)
+    assert _pr(capsys, "--repo", REPO)[1].startswith(_head())
+    git(work, "config", "branch.feat/x.remote", "origin")
+    git(work, "config", "branch.feat/x.merge", "refs/heads/feat/x")
+    assert _pr(capsys, "--repo", REPO)[1].startswith(_head())
+    assert [body["pr_number"] for body in server.sent] == [42, 42]
+
+
 def test_number_from_another_branch_uses_the_prs_head(monkeypatch, tmp_path, capsys) -> None:
     _checkout(monkeypatch, tmp_path, "main", "https://github.com/acme/shop.git")
     server, _ = _wire(monkeypatch, tmp_path, _Server(_answer()))
@@ -863,16 +882,54 @@ def test_a_repo_that_names_no_host_is_not_readable(monkeypatch, tmp_path, outsid
     assert gh.calls == [] and server.sent == []
 
 
-def test_a_repo_url_is_named_without_its_user_info(monkeypatch, tmp_path, outside, capsys) -> None:
-    """Fails when the line that names a `--repo` URL holds the user info of the URL or the
-    white space around it."""
+# What the command says of a `--repo`, and of an origin, with no host/owner/name that
+# holds `://`, an `@`, a `?` or a `#`.
+TAKEN = (
+    "a host/owner/name with no @, ? or #, or a URL of a host, an owner and a name with "
+    "no @, ? or # after the host; loom pr decisions takes no other name.\n"
+)
+REPO_NOT_NAMED = f"--repo names no repository: pass {TAKEN}"
+ORIGIN_NOT_NAMED = f"this checkout's origin names no repository: pass --repo with {TAKEN}"
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        " https://ci:made-up@git.example/acme ",
+        "https://git.example/api",
+        "ci:made/up/more@git.example/acme/api",
+        "https://made/up@git.example/api",
+        "https://git.example/acme/api.git?name=made-up",
+        "git.example/acme/api#made-up",
+        "ci:made-up@git.example/api",
+        "git.example/team/name@v2",
+    ],
+)
+def test_a_repo_that_names_no_repository_is_not_printed(
+    monkeypatch, tmp_path, outside, capsys, repo: str
+) -> None:
+    """Fails when `--repo` with a value that names no host/owner/name and holds `://`,
+    an `@`, a `?` or a `#` calls gh or sends a request, when its line holds a part of
+    the value, or when the line offers a name the command does not take."""
     server, gh = _wire(monkeypatch, tmp_path, _Server(_answer()))
-    assert _pr(capsys, "42", "--repo", " https://ci:made-up@github.com/acme ") == (
-        2,
-        "",
-        "https://github.com/acme is not a repository you can read in Loom;"
-        " pass --repo <host/owner/name>.\n",
-    )
+    assert _pr(capsys, "42", "--repo", repo) == (2, "", REPO_NOT_NAMED)
+    assert gh.calls == [] and server.sent == []
+
+
+@pytest.mark.parametrize(
+    "origin",
+    ["https://git.example/team/name@v2.git", "https://made/up@git.example/acme/api.git"],
+)
+def test_a_checkout_whose_origin_names_no_repository_is_told_what_repo_takes(
+    monkeypatch, tmp_path, capsys, origin: str
+) -> None:
+    """Fails when the command, run with no `--repo` in a checkout whose origin has no
+    repository identity, calls gh or sends a request, prints a part of the origin, or
+    ends otherwise than with exit 2 and the line that says to pass `--repo` and which
+    forms it takes."""
+    _checkout(monkeypatch, tmp_path, "feat/x", origin)
+    server, gh = _wire(monkeypatch, tmp_path, _Server(_answer()))
+    assert _pr(capsys, "42") == (2, "", ORIGIN_NOT_NAMED)
     assert gh.calls == [] and server.sent == []
 
 
@@ -941,6 +998,45 @@ def test_forgejo_makes_no_gh_call(monkeypatch, tmp_path, capsys) -> None:
     _wire(monkeypatch, tmp_path, _Server(_answer(body=None, forge="")), gh)
     _, out, _ = _pr(capsys, "12", "--repo", "git.example.com/acme/shop")
     assert out.splitlines()[-1].startswith("acme/shop is on git.example.com: ")
+    assert gh.calls == []
+
+
+def test_a_checkout_of_a_nested_repository_is_sent_as_its_host_owner_and_name(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    """Fails when the repository sent or printed for a checkout whose origin's path has
+    more than two parts is another text than the `host/owner/name` a `--repo` of the
+    origin's URL names, the first three parts of its reduction, or holds a part of the
+    user info."""
+    url = "https://ci:made-up@git.example/acme/1234/api.git"
+    _checkout(monkeypatch, tmp_path, "feat/x", url)
+    server, gh = _wire(monkeypatch, tmp_path, _Server(_answer(body=None, forge="")))
+    for argv in (["12"], ["12", "--repo", url]):
+        code, out, _ = _pr(capsys, *argv)
+        assert code == 0 and out.splitlines()[-1].startswith("acme/1234 is on git.example: ")
+        assert server.sent[-1]["repo"] == "git.example/acme/1234"
+    assert gh.calls == [] and "made-up" not in json.dumps(server.sent)
+
+
+@pytest.mark.parametrize(
+    ("url", "repo"),
+    [
+        ("git@git.example:acme/api:1234", "git.example/acme/api:1234"),
+        ("https://git.example/acme/api.git.git", "git.example/acme/api.git"),
+    ],
+)
+def test_a_checkout_is_sent_as_the_host_owner_and_name_a_repo_of_its_origin_names(
+    monkeypatch, tmp_path, capsys, url: str, repo: str
+) -> None:
+    """Fails when the repository sent for a checkout is another text than the
+    `host/owner/name` a `--repo` of the origin's URL names: the first three parts of
+    the checkout's remote as they stand, for an origin whose reduction keeps a `:` or
+    a `.git` in a part."""
+    _checkout(monkeypatch, tmp_path, "feat/x", url)
+    server, gh = _wire(monkeypatch, tmp_path, _Server(_answer(body=None, forge="")))
+    for argv in (["12"], ["12", "--repo", url]):
+        assert _pr(capsys, *argv)[0] == 0
+        assert server.sent[-1]["repo"] == repo
     assert gh.calls == []
 
 

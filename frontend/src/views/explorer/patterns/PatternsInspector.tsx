@@ -337,11 +337,11 @@ export function PatternsInspector(p: PatternsInspectorProps) {
               </span>
             </MetaRow>
           )}
-          {p.duplicates.filter((d) => d.rel_type === "related_to").length > 0 && (
+          {p.duplicates.filter((d) => d.rel_type === "references").length > 0 && (
             <MetaRow label="related">
               <span className="flex flex-col gap-0.5">
                 {p.duplicates
-                  .filter((d) => d.rel_type === "related_to")
+                  .filter((d) => d.rel_type === "references")
                   .map((d) => (
                     <button
                       key={d.number}
@@ -483,12 +483,14 @@ export function PatternsInspector(p: PatternsInspectorProps) {
       {c && (
         <MetaList className="mt-2" aria-label="Cell counts">
           <MetaRow label="open">{c.open}</MetaRow>
-          <MetaRow label="untested">
-            {c.untested}{" "}
-            <span className="text-text-muted">
-              ({c.open ? Math.round((c.untested / c.open) * 100) : 0}% — no linked test known)
-            </span>
-          </MetaRow>
+          {c.untested !== null && (
+            <MetaRow label="untested">
+              {c.untested}{" "}
+              <span className="text-text-muted">
+                ({c.open ? Math.round((c.untested / c.open) * 100) : 0}% — no linked test known)
+              </span>
+            </MetaRow>
+          )}
           {c.flaky > 0 && <MetaRow label="flaky">{c.flaky}</MetaRow>}
           {c.bisected > 0 && <MetaRow label="bisected">{c.bisected}</MetaRow>}
         </MetaList>

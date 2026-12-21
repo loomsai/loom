@@ -88,9 +88,26 @@ def loom_pods(docs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def selects(policy: dict[str, Any], labels: dict[str, str]) -> bool:
-    assert "matchExpressions" not in policy["podSelector"], "read matchLabels only"
-    match = policy["podSelector"].get("matchLabels", {})
-    return all(labels.get(k) == v for k, v in match.items())
+    selector = policy["podSelector"]
+    match = selector.get("matchLabels", {})
+    return all(labels.get(k) == v for k, v in match.items()) and all(
+        _matches(e, labels) for e in selector.get("matchExpressions", [])
+    )
+
+
+def _matches(expression: dict[str, Any], labels: dict[str, str]) -> bool:
+    key, values = expression["key"], expression.get("values", [])
+    match expression["operator"]:
+        case "In":
+            return key in labels and labels[key] in values
+        case "NotIn":  # a pod without the label is not in the set
+            return key not in labels or labels[key] not in values
+        case "Exists":
+            return key in labels
+        case "DoesNotExist":
+            return key not in labels
+        case operator:
+            raise AssertionError(f"unknown selector operator {operator}")
 
 
 def reaches(peer: dict[str, Any], address: str) -> bool:

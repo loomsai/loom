@@ -1,6 +1,7 @@
-"""`server.clients.slack`: the token and scope rule, the fixed host, pacing per method and
-token, the shared hold-back after a `Retry-After`, and errors that carry the method and
-Slack's code only. Every request goes through `tests.unit.slack_fake.FakeSlack`."""
+"""`server.clients.slack`: the token and scope rule, the fixed host, each method's draw at
+its documented rate, the budget's pause after a `Retry-After`, and errors that carry the
+method and Slack's code only. Every request goes through `tests.unit.slack_fake.FakeSlack`,
+inside the unit suite's draw scope (`draw_scope`)."""
 
 from __future__ import annotations
 
@@ -9,12 +10,15 @@ import json
 import httpx
 import pytest
 
-from server.clients import slack
+from server.clients import slack, upstream_draw
 from server.knowledge.domain import sources as domain
 from tests.unit.slack_fake import OTHER_TOKEN, TOKEN, FakeSlack, refused
+from tests.unit.upstream_budget_fake import FakeBudgets
 
 CHANNEL = "C0123ABCD"
 TS = "1733234567.000100"
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 
 @pytest.fixture
@@ -75,9 +79,10 @@ async def test_a_token_without_its_scopes_or_installed_for_an_org_is_refused(
     assert (refused_.value.reason, refused_.value.scope) == (reason, scope)
 
 
-def test_the_client_checks_a_channel_id_as_the_source_reads_it() -> None:
-    # The client may not import the knowledge plane, so it keeps its own copy.
-    assert slack.CHANNEL_ID_RE.pattern == domain.SLACK_CHANNEL_ID_RE.pattern
+def test_the_client_checks_a_channel_id_as_a_private_source_reads_it() -> None:
+    # The client may not import the knowledge plane, so it keeps its own copy; the
+    # domain keeps a public source to C ids.
+    assert slack.CHANNEL_ID_RE.pattern == domain.PRIVATE_CHANNEL_ID_RE.pattern
 
 
 @pytest.mark.parametrize("credential", [f"  {TOKEN}\n", json.dumps({"bot_token": TOKEN})])
@@ -138,6 +143,22 @@ async def test_each_refused_answer_is_its_error_with_the_method_and_code_only(
     assert str(raised.value) == f"conversations.info: {code}"
 
 
+@pytest.mark.parametrize("error", sorted(slack._REFUSED_TOKEN))
+async def test_a_refused_token_carries_slack_s_word(fake: FakeSlack, error: str) -> None:
+    """The revoked-token clock reads the word: only some of them start it."""
+    fake.queue("auth.test", refused(error))
+    with pytest.raises(slack.TokenRefused) as raised:
+        await slack.auth_test(TOKEN)
+    assert (raised.value.reason, raised.value.code) == ("refused", error)
+
+
+async def test_a_token_refused_for_its_scopes_carries_no_word(fake: FakeSlack) -> None:
+    fake.scopes = "channels:history,channels:read,chat:write"
+    with pytest.raises(slack.TokenRefused) as raised:
+        await slack.auth_test(TOKEN)
+    assert (raised.value.reason, raised.value.code) == ("scope_refused", "")
+
+
 async def test_a_redirect_is_refused_and_never_followed(fake: FakeSlack) -> None:
     fake.queue(
         "conversations.info", httpx.Response(302, headers={"Location": "https://example.com/"})
@@ -147,15 +168,15 @@ async def test_a_redirect_is_refused_and_never_followed(fake: FakeSlack) -> None
     assert [r.url.host for r in fake.requests] == ["slack.com"]
 
 
-async def test_a_paced_method_waits_its_tier_and_an_unpaced_call_does_not(
-    fake: FakeSlack,
+async def test_a_method_waits_its_tier_and_another_method_does_not(
+    fake: FakeSlack, budget_waits: list[float]
 ) -> None:
     fake.channel(CHANNEL, "design")
     await slack.channel_info(TOKEN, CHANNEL)
     await slack.channel_info(TOKEN, CHANNEL)
-    assert fake.slept == [pytest.approx(1.2)]
-    await slack.channel_info(TOKEN, CHANNEL, paced=False)
-    assert len(fake.slept) == 1
+    assert budget_waits == [pytest.approx(1.2)]
+    await slack.auth_test(TOKEN)
+    assert len(budget_waits) == 1
 
 
 async def test_an_id_or_time_that_is_no_slack_value_is_refused_before_any_request(
@@ -205,7 +226,9 @@ async def test_a_page_without_a_limit_asks_for_the_most_slack_hands_out(fake: Fa
     assert [r.url.params["limit"] for r in fake.requests] == ["999", "1000"]
 
 
-async def test_the_app_s_channels_are_read_page_by_page(fake: FakeSlack) -> None:
+async def test_the_app_s_channels_are_read_page_by_page(
+    fake: FakeSlack, budget_waits: list[float]
+) -> None:
     fake.page_size = 1
     fake.channel("C0000000A", "one")
     fake.channel("C0000000B", "two", archived=True)
@@ -219,7 +242,7 @@ async def test_the_app_s_channels_are_read_page_by_page(fake: FakeSlack) -> None
         "false",
         "1000",
     )
-    assert params["cursor"] == cursor and fake.slept == [pytest.approx(1.2)]
+    assert params["cursor"] == cursor and budget_waits == [pytest.approx(1.2)]
 
 
 async def test_a_cursor_that_names_the_page_just_read_is_refused(fake: FakeSlack) -> None:
@@ -232,37 +255,30 @@ async def test_a_cursor_that_names_the_page_just_read_is_refused(fake: FakeSlack
         await slack.app_channels(TOKEN, cursor="abc")
 
 
-async def test_a_retry_after_holds_that_method_on_that_token_for_every_caller(
-    fake: FakeSlack,
+async def test_a_retry_after_pauses_that_method_on_that_credential_for_every_caller(
+    fake: FakeSlack, draw_scope: upstream_draw.DrawScope, upstream_budgets: FakeBudgets
 ) -> None:
     fake.channel(CHANNEL, "design")
+    draw_scope.max_wait_s = 1.0
     fake.queue("conversations.history", httpx.Response(429, headers={"Retry-After": "30"}))
     with pytest.raises(slack.Throttled):
         await slack.history(TOKEN, CHANNEL, oldest=TS)
-    fake.now += 10
-    for paced in (True, False):
-        with pytest.raises(slack.Throttled) as held:
-            await slack.history(TOKEN, CHANNEL, oldest=TS, paced=paced)
-        assert held.value.retry_after_s == 20
+    upstream_budgets.advance(10)
+    with pytest.raises(slack.Throttled) as held:
+        await slack.history(TOKEN, CHANNEL, oldest=TS)
+    assert held.value.retry_after_s == 20
     assert len(fake.requests) == 1
     fake.queue("conversations.replies", httpx.Response(200, json={"ok": True, "messages": []}))
     await slack.replies(TOKEN, CHANNEL, TS)
-    await slack.history(OTHER_TOKEN, CHANNEL, oldest=TS)
-    fake.now += 20
+    # Another credential draws from its own budget.
+    with upstream_draw.scope(
+        "acme", "sync", credential_id="source:other", upstream="slack", principal="sync"
+    ):
+        await slack.history(OTHER_TOKEN, CHANNEL, oldest=TS)
+    upstream_budgets.advance(20)
     await slack.history(TOKEN, CHANNEL, oldest=TS)
     assert fake.methods() == ["conversations.history"] + [
         "conversations.replies",
         "conversations.history",
         "conversations.history",
     ]
-
-
-def test_the_hold_back_map_keeps_its_bound_and_drops_passed_holds_first(
-    fake: FakeSlack,
-) -> None:
-    for n in range(slack._MAX_KEYS):
-        slack._hold((f"token{n}", "conversations.history"), 5 if n == 0 else 60)
-    fake.now += 10
-    slack._hold(("another", "conversations.history"), 60)
-    assert ("token0", "conversations.history") not in slack._NOT_BEFORE
-    assert len(slack._NOT_BEFORE) == slack._MAX_KEYS

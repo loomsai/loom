@@ -47,7 +47,9 @@ async def store(monkeypatch: pytest.MonkeyPatch) -> Skills:
 async def _list(auth: AuthInfo | None, **fields: Any) -> dict[str, Any]:
     with acting_as(auth):
         out = await skills.handle_skill_list(SkillListInput(org=ORG, namespace=NAMESPACE, **fields))
-    return out.model_dump()
+    assert out.coverage is not None
+    assert [(leg.leg, leg.state) for leg in out.coverage.legs] == [("skills", "searched")]
+    return out.model_dump(exclude={"coverage"})
 
 
 async def _get(auth: AuthInfo | None, **fields: Any) -> SkillGetOutput:
@@ -81,7 +83,6 @@ async def test_a_caller_with_no_role_lists_no_team_row_and_no_count(
         "skills": [],
         "total": 0,
         "next_cursor": "",
-        "namespaces_skipped": [],
         "namespaces_not_listed": [],
     }
 

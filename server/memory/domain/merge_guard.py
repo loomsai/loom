@@ -5,7 +5,7 @@ both. Descriptive similarity is the wrong test for that (Spearman 0.103, AUC
 0.548 against evidence compatibility on conversation QA), and loom's consolidation merges
 clusters by cosine alone. This module is the cheap, model-free half of that
 criterion: a merged text
-that drops a date, a number, an identifier, a proper name or a negation that
+that drops a date, a number, an identifier, a proper name or a negation word that
 one of its sources carried cannot answer every question the sources
 answered, so the merge is refused. It cannot certify that a merge is safe;
 it certifies the cases that are not.
@@ -14,6 +14,7 @@ it certifies the cases that are not.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 _MONTHS = (
@@ -52,11 +53,29 @@ _COMMON_STARTERS = frozenset(
     "she he they it we you i this that these those her his their its our your my "
     "there here then now yes no not later earlier last first next also however".split()
 )
+# "no-op" and "--no-verify" are names, "no-one" is "nobody". A contraction counts with
+# either apostrophe; without one, only after the auxiliaries listed ("doesnt", "wont").
 _NEGATION_RE = re.compile(
-    r"\b(?:not|never|no longer|isn't|aren't|wasn't|weren't|doesn't|don't|didn't|"
-    r"won't|can't|cannot|couldn't|without|stopped|quit|no)\b",
+    r"\b(?:(?P<stop>stop(?:s|ped|ping)?)|(?P<quit>quit(?:s|ting)?)|not|cannot|never|"
+    r"no(?:-?one)?(?!-)|none|nobody|nothing|nowhere|neither|nor|without|\w+n['\u2019]t|"
+    r"(?:do|does|did|is|was|are|were|has|have|had|would|should|could|ca|wo|ai|must|need|"
+    r"sha)nt)\b",
     re.I,
 )
+
+
+def negations(text: str) -> Counter[str]:
+    """The negations `text` states, counted: every negation word reads as one "not" ("not",
+    a "n't" contraction with either apostrophe, or with none only after a listed
+    auxiliary ("doesnt", "wont"), "cannot", "never", "no", "no longer", "none", "nobody",
+    "no-one", "nothing", "nowhere", "neither", "nor", "without"), so "doesn't" and
+    "never" say the same, and a form of "stop" or "quit" reads as that word. A word
+    test: negation by meaning ("fails to") is not read; "not only", "no doubt", the Stop
+    hook and Python's `None` read as negations; and "neither … nor" counts two, so it
+    differs from "not … or". A hyphen splits words, so "non-stop" and "stop-words" count
+    "stop" and "nonstop" and "stopwords" do not. A count that two texts share cancels
+    out, so the Stop hook on both sides hides no "not"."""
+    return Counter(m.lastgroup or "not" for m in _NEGATION_RE.finditer(text))
 
 
 def _norm(v: str) -> str:
@@ -65,7 +84,7 @@ def _norm(v: str) -> str:
 
 def distinguishing_values(text: str) -> dict[str, set[str]]:
     """The values that make a memory say something another memory does not:
-    dates, quantities, identifiers, proper names, and whether it negates.
+    dates, quantities, identifiers and proper names (negation words: `negations`).
     Normalised for comparison; pure."""
     t = text or ""
     dates = {_norm(m.group(0)) for r in _DATE_RES for m in r.finditer(t)}
@@ -81,13 +100,11 @@ def distinguishing_values(text: str) -> dict[str, set[str]]:
         if m.group(1).lower() not in _COMMON_STARTERS
         and not re.fullmatch(_MONTHS, m.group(1).lower())
     }
-    negation = {"negated"} if _NEGATION_RE.search(t) else set()
     return {
         "dates": dates,
         "quantities": quantities,
         "identifiers": idents,
         "names": names,
-        "negation": negation,
     }
 
 
@@ -109,10 +126,11 @@ class MergeVerdict:
 def merge_preserves(sources: list[str], merged: str) -> MergeVerdict:
     """True when every distinguishing value of every source survives in the
     merged text (dates, quantities, identifiers, names by normalised
-    substring; negation by presence). The check is one-sided: a passing
+    substring; negations by count, `negations`). The check is one-sided: a passing
     merge may still be wrong, a failing one has certainly lost a value."""
     merged_vals = distinguishing_values(merged)
     merged_norm = _norm(merged)
+    merged_negations = negations(merged)
     lost: dict[int, dict[str, list[str]]] = {}
     for i, src in enumerate(sources):
         vals = distinguishing_values(src)
@@ -120,9 +138,9 @@ def merge_preserves(sources: list[str], merged: str) -> MergeVerdict:
             missing = [v for v in vals[kind] if v not in merged_vals[kind] and v not in merged_norm]
             if missing:
                 lost.setdefault(i, {})[kind] = missing
-        if vals["negation"] and not merged_vals["negation"]:
-            lost.setdefault(i, {})["negation"] = ["negation dropped"]
+        if missing := sorted((negations(src) - merged_negations).elements()):
+            lost.setdefault(i, {})["negation"] = missing
     return MergeVerdict(ok=not lost, lost=lost)
 
 
-__all__ = ["MergeVerdict", "distinguishing_values", "merge_preserves"]
+__all__ = ["MergeVerdict", "distinguishing_values", "merge_preserves", "negations"]

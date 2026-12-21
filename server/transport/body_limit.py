@@ -23,10 +23,10 @@ characters). Websocket and lifespan scopes pass through untouched. The paths in
 global cap is disabled; a positive global cap can only make those limits stricter.
 
 The same middleware admits every request to the process pools (`server.core.admission`):
-a request or held slot on arrival, and the body's bytes as the route reads them, an
-upload's at its peak factor. A refusal answers 429 SERVER_BUSY, or 413 for a body larger
-than its whole pool, in place of the app's response, and everything the request held is
-given back however it ends.
+a request or held slot on arrival, a request slot as its op's criticality takes one, and
+the body's bytes as the route reads them, an upload's at its peak factor. A refusal
+answers 429 SERVER_BUSY, or 413 for a body larger than its whole pool, in place of the
+app's response, and everything the request held is given back however it ends.
 """
 
 from __future__ import annotations
@@ -35,9 +35,10 @@ import json
 from typing import Any
 
 from server.core import admission
-from server.core.admission import PayloadTooLargeError, ServerBusyError
+from server.core.admission import Criticality, PayloadTooLargeError, ServerBusyError
 from server.core.errors import LoomServerError, classified
 from server.insights.api.models_cell_admin import MAX_BODY_BYTES
+from server.operations import registry
 from server.settings import settings
 
 CODE = "PAYLOAD_TOO_LARGE"
@@ -87,14 +88,18 @@ def _refusal(error: LoomServerError) -> tuple[dict[str, Any], bytes]:
     return {"type": "http.response.start", "status": error.status_code, "headers": headers}, body
 
 
-def _arrival_slot(method: Any, path: Any) -> str:
-    """The slot a request takes on arrival: none for a health check, an upload (its own
-    pools) or `POST /mcp` (a slot per entry), held for a stream route, else a request."""
+def _arrival_slot(method: Any, path: Any) -> tuple[str, Criticality]:
+    """The slot a request takes on arrival, and the class it is shed by: no slot for a
+    health check, an upload (its own pools) or `POST /mcp` (a slot per entry), held for a
+    stream route, else a request. A `/v1/<op>` request takes its op's class, read from
+    the path since the body is not read yet; any other path is interactive."""
     if not isinstance(path, str) or path == "/v1/health" or path.startswith("/v1/health/"):
-        return ""
+        return "", "interactive"
     if path == admission.UPLOAD_PATH or (path == "/mcp" and method == "POST"):
-        return ""
-    return admission.HELD if path in admission.STREAM_PATHS else admission.REQUESTS
+        return "", "interactive"
+    if path in admission.STREAM_PATHS:
+        return admission.HELD, "interactive"
+    return admission.REQUESTS, registry.criticality(path.removeprefix("/v1/"))
 
 
 class BodyLimitMiddleware:
@@ -118,10 +123,10 @@ class BodyLimitMiddleware:
                 await self._limited(scope, receive, send, nested)
             return
         with admission.admitted(admission.Admission(upload=path == admission.UPLOAD_PATH)) as adm:
-            slot = _arrival_slot(scope.get("method"), path)
+            slot, criticality = _arrival_slot(scope.get("method"), path)
             if slot:
                 try:
-                    adm.take(slot)
+                    adm.take(slot, criticality)
                 except ServerBusyError as e:
                     await _answer(send, *_refusal(e))
                     return

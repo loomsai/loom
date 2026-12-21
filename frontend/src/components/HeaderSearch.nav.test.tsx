@@ -42,7 +42,7 @@ vi.mock("./Toast", async (importOriginal) => ({ ...(await importOriginal<typeof 
 
 beforeEach(() => {
   toast.mockReset();
-  history.replaceState(null, "", "/library");
+  history.replaceState(null, "", "/documents");
   useStore.setState({ identity: { org: "dev", namespace: "team", agent: "dashboard" }, view: "knowledge" });
 });
 
@@ -54,7 +54,7 @@ describe("HeaderSearch namespace switch", () => {
     await user.click(await screen.findByRole("option", { name: /team-alerts/ }));
     await waitFor(() => expect(useStore.getState().identity?.namespace).toBe("team-alerts"));
     expect(useStore.getState().view).toBe("knowledge");
-    expect(location.pathname).toBe("/library");
+    expect(location.pathname).toBe("/documents");
     expect(toast).toHaveBeenCalledWith("Switched to team-alerts", "info");
   });
 
@@ -101,13 +101,13 @@ describe("HeaderSearch namespace switch", () => {
   });
 
   it("drops the URL keys that name an object of the namespace it left, and keeps the entry's state", async () => {
-    history.replaceState({ loomPlace: { scrollTop: 40 } }, "", "/library?doc=s3%3A%2F%2Fa&view=grid");
+    history.replaceState({ loomPlace: { scrollTop: 40 } }, "", "/documents?doc=s3%3A%2F%2Fa&view=grid");
     const user = userEvent.setup();
     render(<HeaderSearch />);
     await user.type(screen.getByRole("combobox", { name: "Search Loom" }), "alerts");
     await user.click(await screen.findByRole("option", { name: /team-alerts/ }));
     await waitFor(() => expect(useStore.getState().identity?.namespace).toBe("team-alerts"));
-    expect(location.pathname + location.search).toBe("/library?namespace=team-alerts&view=grid");
+    expect(location.pathname + location.search).toBe("/documents?namespace=team-alerts&view=grid");
     expect(history.state).toMatchObject({ loomPlace: { scrollTop: 40 } });
   });
 
@@ -152,12 +152,12 @@ describe("HeaderSearch's more documents", () => {
         tags: [],
       })),
     } as never);
-    history.replaceState(null, "", "/library?namespace=team&collection=col-a");
+    history.replaceState(null, "", "/documents?namespace=team&collection=col-a");
     const user = userEvent.setup();
     render(<HeaderSearch />);
     await user.type(screen.getByRole("combobox", { name: "Search Loom" }), "policy");
     await user.click(await screen.findByRole("button", { name: /more documents/ }));
     expect(new URLSearchParams(location.search).get("collection")).toBeNull();
-    expect(location.pathname).toBe("/library");
+    expect(location.pathname).toBe("/documents");
   });
 });

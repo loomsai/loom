@@ -1,23 +1,38 @@
 """`loom worklist`: what waits for a person's decision in a namespace, by kind.
 
-  loom worklist --namespace team
+  loom worklist
+  loom worklist --namespace team -v
   loom worklist --namespace team --kind conflict --limit 20
   loom worklist --namespace team --kind proposal --window-days 7
   loom worklist --namespace team --kind upstream_changed
   loom worklist --namespace team --upstream runbooks/deploy
   loom worklist --namespace team --json
 
-Without `--kind` the command prints each kind `namespace.worklist` read for you, in the
-server's fixed order, on three lines: its name, how many things of it wait (`at least N`
-when the read stopped at a scan cap) and, for `upstream_changed`, on how many changed
-upstream keys, and the role and the operation that settle it; why its rows wait; and the
-command to run next. That is the command that reads one row of
-the kind, or `loom call <operation>` on its settling operation where no command reads
-one, to which `--help` adds the operation's fields. Nothing is listed.
+`--namespace` defaults to the token's default namespace, as `loom call` reads it, and the
+command says so on standard error.
+
+Without `--kind` the command prints each kind `namespace.worklist` read for you that has
+something waiting, in the server's fixed order, on three lines: its name, how many things
+of it wait (`at least N` when the read stopped at a scan cap) and, for `upstream_changed`,
+on how many changed upstream keys or, for `conflict`, in how many open conflicts, and the
+role and the operation that settle it; why its rows wait; and the command to run next.
+That is the command that reads one row of the kind (for `duplicate`, the listing that
+holds the ids its settling operation takes; for `link_suggestion`, the listing that holds
+the hash an accept takes), or the command that settles one: for `channel_pending_notice`
+the server CLI's `loom knowledge source update`, which prints the channel's notice and the
+command that confirms it, with the dashboard place to use without it and how to settle a
+channel without reading it, and for any other kind `loom call <operation>` on its settling
+operation, to which `--help` adds the operation's fields. When no new suggestions are
+being made, a fourth line under `link_suggestion` says why: they are off, or their cost
+limit is reached. Nothing is listed. One line counts the kinds with nothing waiting,
+`nothing waiting in the other N kinds`, or, when nothing waits at all,
+`nothing waiting in the N kinds read in <namespace>`; `-v` prints them as the others,
+each with its reason, and `--kind` prints the kind it names either way.
 
 In a printed command `REF` stands for the first cell of a row as `--kind` lists it,
-`KIND` and `AGENT` for the row's target kind and the agent in its brackets, and `N` for
-its revision.
+`KIND` and `AGENT` for the row's target kind and the agent in its brackets, `SOURCE` for
+its target key, `SEEDER` for the producer a learning names after its reference, and `N`
+for its revision.
 
 A kind that was not read is printed under `not listed` with its cause and never with a
 number: `not shown to your role` names the role that lists it, and `could not be read`
@@ -43,9 +58,11 @@ other writers at its key the same settle covers. Under it a `settle:` line is th
 `call memory.link` the server sent as the entry's `keep_call`, which keeps the memory
 resting on the upstream, moved to the key that replaced it when one did. Under a memory
 whose upstream was retired or expired, a `remove:` line is the `call memory.link` that
-removes the link, for when the memory no longer rests on that upstream. Both are
-printed as the kind's command is. `--upstream KEY` lists the memories resting on that
-one key.
+removes the link, for when the memory no longer rests on that upstream. Under a memory set
+aside for its premise whose upstream holds again (`reinstated`), the `settle:` line keeps
+it set aside and a `restore:` line is the `call memory.set_aside` that brings it back.
+Each is printed as the kind's command is. `--upstream KEY` lists the memories resting on
+that one key.
 
 `--window-days` sets the UTC days, today included, the served reads and the runs are
 counted over (1 to 90; default: the operation's).
@@ -56,9 +73,15 @@ when their read failed. A run number is printed only when the server read it. Un
 that print grades, `grades:` says what a grade covers. `fallback steward:` names the
 account that acts for a steward who cannot, under rows of memories or documents.
 
-`--json` prints the operation's answer. Without it, what the answer says about itself is
-printed on standard error after the text: the fields the server did not apply and each
-part of the answer that is missing. With `--json` they are inside the answer.
+Last, one line counts the join requests of the org that wait for you to decide them
+(`grants.pending_for_me`), with the command that lists them, `loom namespace requests`.
+It is left out when none waits; when they could not be read, a line on standard error
+says so.
+
+`--json` prints the operation's answer, and reads no join request. Without it, what the
+answer says about itself is printed on standard error after the text: the fields the
+server did not apply and each part of the answer that is missing. With `--json` they are
+inside the answer.
 
 Exit 0 when the worklist was printed, also when nothing waits. Exit 1 when the server
 does not know the kind `--kind` names (`upstream_changed` with `--upstream`), and when
@@ -77,17 +100,22 @@ from typing import Any
 
 from loom import cli_output
 from loom.cli_curator import _line, _plural, _session, _session_options
+from loom.cli_namespace import REQUESTS_PAGE, pending_requests, request_rows
 from loom.cli_output import notes
 from loom.cli_proposals import _age
+from loom.errors import LoomError
 
 OP = "namespace.worklist"
 UPSTREAM = "upstream_changed"
 # An upstream that left, or whose claim ended, may no longer hold what rests on it.
 _REMOVABLE = ("retired", "expired")
+# The change a memory set aside for its premise reads when that premise holds again.
+_RESTORABLE = "reinstated"
 
 # The command that reads one row of a kind: its words after the program, with `{ns}` for
-# the namespace, and what its header says about the placeholders besides REF. A kind
-# with no entry here names `loom call` on its settling op.
+# the namespace, and what its header says about the placeholders besides REF, or, for a
+# command that takes no REF, about what it lists. A kind with no entry here names
+# `loom call` on its settling op.
 READ_COMMANDS: Mapping[str, tuple[str, str]] = {
     "report": ("reports show REF --namespace {ns}", ""),
     "definition_dispute": ("definitions disputes --term REF --namespace {ns}", ""),
@@ -98,11 +126,68 @@ READ_COMMANDS: Mapping[str, tuple[str, str]] = {
         "; KIND: its target's kind, memory or document; a memory also takes `--agent AGENT`,"
         " the agent in its brackets",
     ),
+    "discussion_decision": ("review show REF --namespace {ns}", ""),
+    # No command reads one duplicate: the pairs list holds the ids and the canonical key
+    # memory.dedup_resolve takes, which a worklist row does not carry.
+    "duplicate": (
+        "call memory.dedup_list --namespace {ns}",
+        "it lists each duplicate under its canonical, with the ids and the canonical key"
+        " `memory.dedup_resolve` takes",
+    ),
     "proposal": ("proposals show REF --namespace {ns}", ""),
+    # An accept takes the hash of what its reviewer read, which no worklist row carries:
+    # the list holds it, at most 100 suggestions in the worklist's order.
+    "link_suggestion": (
+        "call memory.suggestions limit:=100 --namespace {ns}",
+        "it lists each suggestion by its id, a row's first cell listed with"
+        " `--kind link_suggestion`, with the content_sha256 `memory.suggestion_decide`"
+        " takes as approved_sha256 to accept it",
+    ),
+    # Among the seeder's newest candidates, which the kind lists.
+    "learning": (
+        "learnings show REF --source-kind SEEDER --namespace {ns}",
+        "; SEEDER: its producer, the cell after REF",
+    ),
     "correction": ("corrections show REF --namespace {ns}", ""),
     "skill_draft": ("skill show {ns}/REF --revision N", "; N: its revision"),
     "suite_draft": ("suites show REF --namespace {ns}", ""),
+    "stale_term": (
+        "ontology show REF --namespace {ns}",
+        "; it prints what changed and the `loom ontology confirm` command with the commit to"
+        " pass as --seen; `loom ontology stale` with the same --namespace lists them all",
+    ),
 }
+
+# The command that settles one row of a kind, when `loom call` on its settling op is not
+# what a person runs: its words after the program, with `{ns}` for the namespace, and what
+# its header says about the placeholders besides REF. It is the server CLI's `loom` (the
+# server package or image), whatever program this command was run as (`_server_command`).
+# A confirmation leaves out `--members-notified`: the server CLI then prints the notice and
+# the command that confirms it, pinned to that notice, so a notice changed before the rerun
+# is refused.
+SETTLE_COMMANDS: Mapping[str, tuple[str, str]] = {
+    "channel_pending_notice": (
+        "knowledge source update --namespace {ns} --name SOURCE --confirm-channel REF",
+        "; SOURCE: its target key, the Slack source. It prints the notice to post in the"
+        " channel and the command that confirms it. It is the server CLI's command (the"
+        " server package or image); without it, confirm in the dashboard: Document sources"
+        " → the source → Channels waiting for their notice. Not to be read? Remove the app"
+        " from the channel (it leaves this list after two syncs, nothing read), or add an"
+        " exclude pattern",
+    ),
+}
+
+# Under `link_suggestion`, why no new suggestions are being made, by the kind's
+# `paused_reason`; another value prints `PAUSED_ANY`.
+PAUSED_LINES: Mapping[str, str] = {
+    "cost_cap": (
+        "Suggestions are paused: this namespace's spend over the last 24 hours, by"
+        " suggestions or other work, has reached the limit for suggestions. They resume as"
+        " that spend ages out; a namespace admin can raise daily_cost_cap_usd."
+    ),
+    "off": "Suggestions are off here, for this namespace or for this deployment.",
+}
+PAUSED_ANY = "Suggestions are paused."
 
 
 def _between(low: int, high: int) -> Callable[[str], int]:
@@ -127,7 +212,13 @@ def add_parser(sub: Any) -> None:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--namespace", required=True, help="the namespace to read")
+    p.add_argument("--namespace", help="the namespace to read (default: your token's default)")
+    p.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="also print the kinds with nothing waiting, each with its reason",
+    )
     p.add_argument("--kind", metavar="K", help="also list this kind's rows")
     p.add_argument(
         "--upstream", metavar="KEY", help=f"list the {UPSTREAM} rows resting on this key"
@@ -173,6 +264,15 @@ def _command_line(
     return cli_output.printed_command([*program, *placed], session, after)
 
 
+def _server_command(namespace: str, session: Sequence[str], words: Sequence[str]) -> str:
+    """A command of the server CLI as a shell takes it: `loom`, then `words` with the
+    namespace in place of `{ns}` and the session flags this run was given. The program is
+    always `loom`: the server CLI comes with the server package or image, not with this
+    command."""
+    placed = [word.replace("{ns}", namespace) for word in words]
+    return cli_output.printed_command(["loom", *placed], session)
+
+
 def _upstreams(count: object) -> str:
     """`count` changed upstream keys, in words."""
     return f"{_line(count)} changed upstream{'' if count == 1 else 's'}"
@@ -182,13 +282,17 @@ def _kind_lines(
     kind: Mapping[str, Any], program: Sequence[str], namespace: str, session: Sequence[str]
 ) -> list[str]:
     """One kind: its name, its total and, under `upstream_changed`, on how many changed
-    upstream keys, who settles it with which operation, why its rows wait, then the
-    command that reads one of them or, with none, settles one."""
+    upstream keys or, under `conflict`, in how many open conflicts, who settles it with
+    which operation, why its rows wait, then the command that reads one of them or, with
+    none, settles one (its own command, else `loom call` on its settling op), and why no
+    new suggestions are made when the kind says so."""
     name, settle_op = _line(kind.get("kind")), str(kind.get("settle_op") or "")
     floor = "at least " if kind.get("capped") else ""
     total = f"{floor}{_line(kind.get('total', 0))} waiting"
     if kind.get("groups_total") is not None:
         total += f" on {floor}{_upstreams(kind['groups_total'])}"
+    if (opened := kind.get("open_conflicts")) is not None:
+        total += f" in {_line(opened)} conflict{'' if opened == 1 else 's'}"
     lines = [
         f"{name}: {total},"
         f" settled by {_line(kind.get('settle_role') or '-')} ({_line(settle_op or '-')})",
@@ -196,9 +300,16 @@ def _kind_lines(
     ]
     if read := READ_COMMANDS.get(str(kind.get("kind"))):
         words, more = read[0].split(), read[1]
+        said = f"REF: a row's first cell, listed with `--kind {name}`{more}"
         lines.append(
             f"  read one with `{_command_line(program, namespace, session, words)}`"
-            f" (REF: a row's first cell, listed with `--kind {name}`{more})"
+            f" ({said if 'REF' in read[0] else more})"
+        )
+    elif settle := SETTLE_COMMANDS.get(str(kind.get("kind"))):
+        command = _server_command(namespace, session, settle[0].split())
+        lines.append(
+            f"  settle one with `{command}`"
+            f" (REF: a row's first cell, listed with `--kind {name}`{settle[1]})"
         )
     elif settle_op:
         words = ["call", settle_op, "--namespace", "{ns}"]
@@ -206,6 +317,8 @@ def _kind_lines(
             f"  settle one with `{_command_line(program, namespace, session, words)}`"
             " (add `--help` for its fields; this command's `--json` prints each row's ids)"
         )
+    if paused := kind.get("paused_reason"):
+        lines.append(f"  {PAUSED_LINES.get(str(paused), PAUSED_ANY)}")
     return lines
 
 
@@ -354,14 +467,18 @@ def _listed_lines(answer: Mapping[str, Any], kind: str, total: object) -> list[s
     return lines
 
 
-def _link_command(
-    fields: Mapping[str, Any], program: Sequence[str], namespace: str, session: Sequence[str]
+def _call_command(
+    op: str,
+    fields: Mapping[str, Any],
+    program: Sequence[str],
+    namespace: str,
+    session: Sequence[str],
 ) -> str:
-    """A `call memory.link` in `namespace` that sends `fields`, printed as the kind's
-    command is; a field that is None is left out. The fields follow the session flags,
-    out of the reach of `{ns}`, so a key is sent as it is. `true` is sent as JSON, and so
-    is a text that starts with `@`, which `loom call` would read as a file to send, and
-    one that holds a control character, which a terminal line shows escaped (`_line`)."""
+    """A `call <op>` in `namespace` that sends `fields`, printed as the kind's command is;
+    a field that is None is left out. The fields follow the session flags, out of the reach
+    of `{ns}`, so a key is sent as it is. `true` is sent as JSON, and so is a text that
+    starts with `@`, which `loom call` would read as a file to send, and one that holds a
+    control character, which a terminal line shows escaped (`_line`)."""
     words = [
         f"{name}:={json.dumps(value)}"
         if value is True or str(value).startswith("@") or not str(value).isprintable()
@@ -369,8 +486,7 @@ def _link_command(
         for name, value in fields.items()
         if value is not None
     ]
-    link = ["call", "memory.link", "--namespace", "{ns}"]
-    return _command_line(program, namespace, session, link, words)
+    return _command_line(program, namespace, session, ["call", op, "--namespace", "{ns}"], words)
 
 
 def _member_lines(
@@ -378,19 +494,22 @@ def _member_lines(
 ) -> list[str]:
     """One memory under its upstream: its key, its link's relation and its writer, then
     the `settle:` command its entry's `keep_call` holds and, when its upstream left or
-    expired, a `remove:` command."""
+    expired, a `remove:` command or, when the memory is set aside for its upstream and that
+    holds again, a `restore:` command."""
     change = entry["upstream"]
     line = f"    {_line(entry.get('target_key'))}  {_line(change.get('relation'))}"
     # Two copies at one key are two entries, told apart by the user and the session.
     line += f"  by {_writer(entry)}"
     if others := change.get("also_settles_other_writers"):
         line += f"  (+{_line(others)} rows of other writers at this key)"
-    lines = [line]
-    if isinstance(call := change.get("keep_call"), Mapping):
-        keep = dict(call.get("arguments") or {})
-        # The call names the namespace the row lives in.
-        home = str(keep.pop("namespace", namespace))
-        lines.append(f"      settle: {_link_command(keep, program, home, session)}")
+    # Each command under the memory: its label, its op, its fields and its namespace.
+    commands: list[tuple[str, str, Mapping[str, Any], str]] = []
+    call = change.get("keep_call")
+    keep = dict(call.get("arguments") or {}) if isinstance(call, Mapping) else {}
+    # The call names the namespace the row lives in.
+    home = str(keep.pop("namespace", namespace))
+    if isinstance(call, Mapping):
+        commands.append(("settle", "memory.link", keep, home))
     if change.get("change") in _REMOVABLE:
         remove = {
             "from_key": entry.get("target_key"),
@@ -398,8 +517,20 @@ def _member_lines(
             "relation": change.get("relation"),
             "tombstone": True,
         }
-        lines.append(f"      remove: {_link_command(remove, program, namespace, session)}")
-    return lines
+        commands.append(("remove", "memory.link", remove, namespace))
+    if change.get("change") == _RESTORABLE:
+        # A user's row is restored by a call that acts as that user.
+        user = entry.get("user_id")
+        restore = {
+            "memory_key": entry.get("target_key"),
+            "user_id": None if user in (None, "-") else user,
+            "restore": True,
+        }
+        commands.append(("restore", "memory.set_aside", restore, home))
+    return [line] + [
+        f"      {label}: {_call_command(op, fields, program, ns, session)}"
+        for label, op, fields, ns in commands
+    ]
 
 
 def _change_words(value: object) -> str:
@@ -447,12 +578,22 @@ def render(
     program: Sequence[str],
     namespace: str,
     session: Sequence[str],
+    verbose: bool = False,
 ) -> str:
-    """The worklist as lines: every kind that was read, the kinds that were not, then
-    the rows of `kind` when one was named. `program`, `namespace` and `session` are the
-    words the printed commands start with, name and end with."""
+    """The worklist as lines: every kind that was read with something waiting, `kind`
+    and with `verbose` the others too, then one line that counts the rest, the kinds that
+    were not read, then the rows of `kind` when one was named. `program`, `namespace` and `session`
+    are the words the printed commands start with, name and end with."""
     kinds = _mappings(answer.get("kinds"))
-    lines = [line for k in kinds for line in _kind_lines(k, program, namespace, session)]
+    shown = [k for k in kinds if verbose or k.get("total") or (kind and k.get("kind") == kind)]
+    lines = [line for k in shown for line in _kind_lines(k, program, namespace, session)]
+    if idle := [k for k in kinds if k not in shown]:
+        one = len(idle) == 1
+        if shown:
+            where = "the other kind" if one else f"the other {len(idle)} kinds"
+        else:
+            where = f"the {_plural(len(idle), 'kind')} read in {_line(namespace)}"
+        lines.append(f"nothing waiting in {where} (-v prints {'it' if one else 'each'})")
     not_listed = _mappings(answer.get("not_listed"))
     if not_listed:
         lines += ["not listed", *(_not_listed_line(k) for k in not_listed)]
@@ -465,12 +606,33 @@ def render(
     return "\n".join(lines)
 
 
+def requests_line(answer: Mapping[str, Any], program: Sequence[str], session: Sequence[str]) -> str:
+    """How many join requests wait for the caller, with the command that lists them; ""
+    when none waits. A full page is a floor."""
+    rows = request_rows(answer)
+    if not rows:
+        return ""
+    floor = "at least " if len(rows) >= REQUESTS_PAGE else ""
+    listing = cli_output.printed_command([*program, "namespace", "requests"], session)
+    waits = "waits" if len(rows) == 1 else "wait"
+    return f"{floor}{_plural(len(rows), 'join request')} {waits} for you: {listing}"
+
+
 async def _call(
     args: argparse.Namespace, base_url: str | None, body: dict[str, Any]
-) -> dict[str, Any]:
-    async with _session(args, base_url) as agent:
+) -> tuple[dict[str, Any], str, dict[str, Any] | LoomError | None]:
+    """The answer, the namespace it is of (`--namespace`, else the token's default) and,
+    without `--json`, the join requests that wait for the caller, or the error that
+    refused their read."""
+    async with _session(args, base_url, defaults_namespace=True) as agent:
         answer: dict[str, Any] = await agent.call(OP, body)
-        return answer
+        if args.json:
+            return answer, agent.namespace, None
+        try:
+            requests: dict[str, Any] | LoomError = await pending_requests(agent)
+        except LoomError as e:  # the worklist is printed without the line
+            requests = e
+        return answer, agent.namespace, requests
 
 
 def run(args: argparse.Namespace, base_url: str | None) -> int:
@@ -485,17 +647,26 @@ def run(args: argparse.Namespace, base_url: str | None) -> int:
         body["limit"] = args.limit
     if args.window_days is not None:
         body["window_days"] = args.window_days
-    answer = asyncio.run(_call(args, base_url, body))
+    answer, namespace, requests = asyncio.run(_call(args, base_url, body))
     if args.json:
         print(json.dumps(answer, indent=2, default=str))
     else:
         program = args.command.split()[:-1]
-        print(render(answer, kind, program, args.namespace, cli_output.session_words(args)))
+        session = cli_output.session_words(args)
+        print(render(answer, kind, program, namespace, session, args.verbose))
+        if isinstance(requests, Mapping) and (line := requests_line(requests, program, session)):
+            print(line)
         # Standard output holds the worklist alone: what the answer says about itself
         # follows it on standard error. With `--json` the answer holds it.
         sys.stdout.flush()
         for note in notes(answer):
             print(note, file=sys.stderr)
+        if isinstance(requests, LoomError):
+            print(
+                "loom worklist: the join requests that wait for you could not be read "
+                f"({_line(requests)})",
+                file=sys.stderr,
+            )
     if kind and kind in (answer.get("unknown_kinds") or []):
         print(f"loom worklist: the server does not know the kind {kind!r}", file=sys.stderr)
         return 1

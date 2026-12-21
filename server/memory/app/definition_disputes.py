@@ -353,8 +353,8 @@ class _Kept:
 #   erasure removes the rows: the pair leaves; a first write to a key adds one;
 # - memory.redact rewrites a version in place and sets its `redacted_at`. It refuses a
 #   key's head, but a restore that lands during a redaction is scrubbed as a copy
-#   (`redaction._later_copies`), so a located head can be rewritten at its version: the
-#   heads read returns whether each head is redacted, and that is compared with its pair;
+#   (`redaction._key_history`), so a located head can be rewritten at its version: the heads
+#   read returns whether each head is redacted, and that is compared with its pair;
 # - a definition past `expires_at` or `valid_to` lapses with no write: liveness is
 #   judged against the mark's own time (`_Walked.at`).
 # At most 256 namespaces (by org and read scope) are kept, the least recently read leaving
@@ -402,19 +402,24 @@ async def _locate_once(org: str, namespace: str, now: datetime, timeout_s: float
     key = (org, namespace, request_scope())
     running = _locating.get(key)
     if running is None or running.done():
-        running = asyncio.create_task(_bounded_locate(org, namespace, key[2], now, timeout_s))
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        running = asyncio.create_task(_bounded_locate(org, namespace, key[2], now, deadline))
         _locating[key] = running
         running.add_done_callback(lambda ended: _located_ended(key, ended))
     return await asyncio.shield(running)
 
 
 async def _bounded_locate(
-    org: str, namespace: str, scope: ReadFilters, now: datetime, timeout_s: float
+    org: str, namespace: str, scope: ReadFilters, now: datetime, deadline: float
 ) -> _Located:
-    """The statements and the walk of the names both end at the deadline: a locate no
-    caller waits for any more must not hold the next ones."""
-    async with asyncio.timeout(timeout_s):
-        with statement_timeout(timeout_s):
+    """The statements and the walk of the names end, on this side, at `deadline`: the
+    loop time by which the caller that started the locate must answer, however late the
+    task first runs. A locate no caller waits for any more must not hold the next ones,
+    and one that first runs past its deadline sends nothing."""
+    if (left_s := deadline - asyncio.get_running_loop().time()) <= 0:
+        raise TimeoutError
+    async with asyncio.timeout_at(deadline):
+        with statement_timeout(left_s):
             return await _locate_kept(org, namespace, scope, now)
 
 

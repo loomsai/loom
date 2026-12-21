@@ -30,6 +30,7 @@ from server.core.past_time import settle_seconds
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.core.tag_sql import TagFilter, tag_where
 from server.erasure.domain.ledger_sql import (
+    FENCE_SCOPE_VALUE,
     UNFINISHED_REACHING,
     UNFINISHED_SINCE,
     unfinished_reaching_params,
@@ -42,6 +43,7 @@ from server.memory.domain.past_time import CHANGE_LIVE_STATUSES
 from server.memory.domain.redaction_lineage import REDACTED_VALUE
 from server.memory.store import pg_memory
 from server.memory.store import refusals as refusal_store
+from server.memory.store.reads import SERVED_ROWS
 from server.memory.store.rows import MemoryRow, _hydrate
 from server.memory.store.sql import _MEMORY_FINAL_PROJECTION, SERVED_VALUE
 
@@ -174,7 +176,7 @@ _DIRECTORY_LEG_SQL = """
 # The erasures that may reach the namespace, in the four columns of the refusal store's
 # sizes leg (`refusal_store.read_sizes_leg`): an empty `kind` marks a row of this leg.
 _LEDGER_LEG_SQL = f"""
-        SELECT toInt64(-1) AS units, scope_type, scope_value, '' AS kind
+        SELECT toInt64(-1) AS units, scope_type, {FENCE_SCOPE_VALUE} AS scope_value, '' AS kind
         FROM loom.erasure_requests FINAL
         WHERE {UNFINISHED_REACHING}
         """
@@ -890,12 +892,18 @@ async def holders_at(
     record_ns: int,
     *,
     user_id: str | None,
+    session_id: str | None = None,
     scope: ReadFilters,
     ch: _CHClient | None = None,
 ) -> dict[str, KeyId]:
-    """For each key, the identity in the namespace that holds its newest version at or
-    below `record_ns`: the lookup a read by key widens to when the exact identity holds
-    none. `user_id` keeps it to one user's rows; None reads every identity in scope."""
+    """For each key, the identity in the namespace whose version at or below `record_ns`
+    a read by key serves: the lookup a read by key widens to when the exact identity holds
+    none. Each identity counts its newest version by the bound: one served then (undeleted,
+    `active` or `conflicted`, and not past its `expires_at`) answers first, then one not
+    deleted, then a deleted one, the newest first within each, as a read with no time
+    field drops deleted and expired rows before it ranks (`reads.WILDCARD_KEY_ORDER`).
+    `user_id` and `session_id` keep it to one user's and one session's rows; None reads
+    every one in scope."""
     if not memory_keys:
         return {}
     ch = ch or _default_client()
@@ -905,18 +913,30 @@ async def holders_at(
         "keys": list(memory_keys),
         "k": int(record_ns),
     }
-    user_clause = ""
+    identity_clause = ""
     if user_id is not None:
-        user_clause = " AND user_id = {uid:String}"
+        identity_clause = " AND user_id = {uid:String}"
         params["uid"] = user_id
+    if session_id is not None:
+        identity_clause += " AND session_id = {sid:String}"
+        params["sid"] = session_id
     rows = await query_all_sliced(
         ch,
         f"""
-        SELECT memory_key, argMax((agent, user_id, session_id), version) AS holder
-        FROM loom.memory_versions
-        WHERE org = {{org:String}} AND namespace = {{ns:String}}
-          AND memory_key IN {{keys:Array(String)}}{user_clause}{scope_and(scope, params)}
-          AND version <= {{k:UInt64}}
+        SELECT memory_key, argMax(identity, (served, kept, newest)) AS holder
+        FROM (
+            SELECT memory_key, (agent, user_id, session_id) AS identity,
+                   max(version) AS newest,
+                   argMax({SERVED_ROWS} AND (expires_at IS NULL
+                          OR toUInt64(toUnixTimestamp(expires_at)) * 1000000000 > {{k:UInt64}}),
+                          version) AS served,
+                   argMax(tombstoned_at IS NULL, version) AS kept
+            FROM loom.memory_versions
+            WHERE org = {{org:String}} AND namespace = {{ns:String}}
+              AND memory_key IN {{keys:Array(String)}}{identity_clause}{scope_and(scope, params)}
+              AND version <= {{k:UInt64}}
+            GROUP BY memory_key, agent, user_id, session_id
+        )
         GROUP BY memory_key
         """,
         params,

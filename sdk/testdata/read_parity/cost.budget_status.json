@@ -1,0 +1,21 @@
+{
+  "op": "cost.budget_status",
+  "request": {
+    "org": "acme",
+    "namespace": "team"
+  },
+  "answer": {
+    "namespace": "team",
+    "user_id": null,
+    "spent_24h_usd": 0.0,
+    "cap_usd": 1.0,
+    "cap_source": "global",
+    "over_cap": false,
+    "namespace_over_cap": null,
+    "pct_of_cap": 0.0,
+    "namespaces_with_spend": 0,
+    "partial": false,
+    "unpriced_ops": 0
+  },
+  "volatile": []
+}

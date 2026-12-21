@@ -1,0 +1,18 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/api/conversations.history",
+    "query": {
+      "channel": "C0ACME0001",
+      "oldest": "1767225600.000000",
+      "limit": "999"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"ok\":true,\"messages\":[{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"Design review on Friday\",\"ts\":\"1767862800.000400\",\"thread_ts\":\"1767862800.000400\",\"reply_count\":2,\"reply_users_count\":1,\"latest_reply\":\"1767864000.000400\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false},{\"type\":\"message\",\"user\":\"U0ACME0001\",\"text\":\"On-call handover notes, with the escalation contacts\",\"ts\":\"1767690000.000200\",\"thread_ts\":\"1767690000.000200\",\"reply_count\":1,\"reply_users_count\":1,\"latest_reply\":\"1767690600.000200\",\"reply_users\":[\"U0ACME0002\"],\"is_locked\":false,\"subscribed\":false,\"edited\":{\"user\":\"U0ACME0001\",\"ts\":\"1767949200.000000\"}}],\"has_more\":true,\"pin_count\":0,\"response_metadata\":{\"next_cursor\":\"dHM62\"}}"
+  }
+}

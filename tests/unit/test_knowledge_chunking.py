@@ -1,5 +1,5 @@
-"""Structure-aware chunking: split on headings, window inside
-sections, breadcrumb into the embed text; unstructured text unchanged."""
+"""Structure-aware chunking: split on headings, window inside sections in the embedder's
+tokens, breadcrumb into the embed text; unstructured text one run of windows."""
 
 from __future__ import annotations
 
@@ -8,8 +8,9 @@ import time
 
 import pytest
 
-from server.knowledge.domain.chunking import chunk_document, outline, window
+from server.knowledge.domain.chunking import WindowSpec, chunk_document, outline, window_plan
 from server.knowledge.domain.section_split import detect_sections
+from tests.unit.embedder_tokens import TokenEmbedder, window_spec
 
 DOC = """Preamble paragraph before any heading.
 
@@ -62,7 +63,7 @@ def test_detect_sections_builds_breadcrumbs_and_ignores_fenced_hashes() -> None:
 
 
 def test_chunk_document_sections_never_straddle_a_heading() -> None:
-    chunks = chunk_document(DOC, size=60, stride=50)
+    chunks = chunk_document(DOC, spec=window_spec(32))
     assert [c.idx for c in chunks] == list(range(len(chunks)))  # dense, in order
     for c in chunks:
         # a chunk's text never contains a heading line of another section
@@ -80,29 +81,76 @@ def test_chunk_document_sections_never_straddle_a_heading() -> None:
     assert electoral[0].meta["section_depth"] == 3
     assert json.dumps(electoral[0].meta, sort_keys=True)  # serialisable for chunk_metadata
     pre = [c for c in chunks if not c.section_path]
-    assert pre and "Preamble" in pre[0].text and pre[0].meta == {}
+    assert pre and "Preamble" in pre[0].text
+    assert pre[0].meta == {
+        "char_start": 0,
+        "line_start": 1,
+        "content_class": "prose",
+        "tokens": pre[0].tokens,
+    }
 
 
-def test_unstructured_text_chunks_as_one_window_over_the_text() -> None:
+def test_unstructured_text_chunks_as_one_window_plan_over_the_text() -> None:
     text = "lorem ipsum " * 400
-    chunks = chunk_document(text, size=1500, stride=1200)
-    assert [(s, t) for s, t in window(text, size=1500, stride=1200)] == [
-        (c.char_start, c.text) for c in chunks
+    e = TokenEmbedder()
+    chunks = chunk_document(text, spec=window_spec(64, counter=e))
+    plan = window_plan(text, "prose", e, budget_tokens=64, stride_share=0.82)
+    assert [(w.start, text[w.start : w.end], w.tokens) for w in plan] == [
+        (c.char_start, c.text, c.tokens) for c in chunks
     ]
     assert [c.idx for c in chunks] == list(range(len(chunks)))
-    assert all(c.meta == {} for c in chunks)
-    # small text is one chunk; empty content is one empty chunk (as before)
-    assert [c.text for c in chunk_document("short", size=1500, stride=1200)] == ["short"]
-    assert [c.text for c in chunk_document("", size=1500, stride=1200)] == [""]
+    assert all(
+        set(c.meta) == {"char_start", "line_start", "content_class", "tokens"} for c in chunks
+    )
+    # small text is one chunk; empty content is one empty chunk
+    assert [c.text for c in chunk_document("short", spec=window_spec(64))] == ["short"]
+    assert [c.text for c in chunk_document("", spec=window_spec(64))] == [""]
+
+
+def test_an_empty_document_s_one_chunk_carries_its_context() -> None:
+    (chunk,) = chunk_document("", spec=window_spec(64, title="Guide"))
+    assert (chunk.text, chunk.context, chunk.tokens) == ("", "Guide", 3)
 
 
 def test_headings_only_document_keeps_one_chunk() -> None:
-    chunks = chunk_document("# A\n## B\n### C\n", size=100, stride=80)
+    chunks = chunk_document("# A\n## B\n### C\n", spec=window_spec(100))
     assert len(chunks) == 1 and chunks[0].idx == 0
 
 
+def test_a_headingless_document_s_chunks_record_their_character_and_line() -> None:
+    """Fails when a chunk of a document with no heading records no place: a hit of it
+    could then say where its text sits only by guessing."""
+    text = "".join(f"line {n} of the notes, with some words.\n" for n in range(1, 200))
+    chunks = chunk_document(text, spec=window_spec(32))
+    assert len(chunks) > 2
+    for c in chunks:
+        assert c.meta["char_start"] == c.char_start and text[c.char_start :].startswith(c.text)
+        assert c.meta["line_start"] == text.count("\n", 0, c.char_start) + 1
+        assert "section_path" not in c.meta
+
+
+def test_every_chunk_s_line_is_the_line_its_first_character_is_on() -> None:
+    """Fails when a chunk's recorded line drifts from its text over a long document, or
+    when a sectioned chunk loses its section keys for its place."""
+    lines = [
+        f"# Part {n}" if n % 500 == 1 else f"row {n}: the value is {n * 7}" for n in range(5_000)
+    ]
+    text = "\n".join(lines) + "\n"
+    chunks = chunk_document(text, spec=window_spec(256))
+    assert len(chunks) > 10
+    for c in chunks:
+        assert c.line_start == text.count("\n", 0, c.char_start) + 1
+        assert text[c.char_start :].startswith(c.text)
+        assert c.meta["line_start"] == c.line_start
+    sectioned = [c for c in chunks if c.section_path]
+    assert sectioned and all(
+        {"section_path", "section_depth", "section_idx", "char_start"} <= set(c.meta)
+        for c in sectioned
+    )
+
+
 def test_outline_lists_sections_in_document_order_with_chunk_indices() -> None:
-    chunks = chunk_document(DOC, size=60, stride=50)
+    chunks = chunk_document(DOC, spec=window_spec(32))
     toc = outline(chunks)
     titles = [e["title"] for e in toc]
     assert titles[:4] == [
@@ -127,33 +175,36 @@ def test_a_chunk_context_is_title_description_and_breadcrumb_and_heads_the_embed
     assert embedding_text("", "body") == "body"
 
 
-def test_chunk_text_uses_the_size_and_stride_settings(monkeypatch) -> None:
+def test_chunk_text_uses_the_class_window_and_the_stride_share(monkeypatch) -> None:
     from server.knowledge.app import writes as h
+    from server.knowledge.domain.chunking import TextShape
     from server.settings import settings
 
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 40)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 30)
-    structured = h.chunk_text(DOC)
-    assert structured == chunk_document(DOC, size=40, stride=30)
+    e = TokenEmbedder(limit=8191)
+    monkeypatch.setattr(settings, "knowledge_window_tokens_prose", 40)
+    monkeypatch.setattr(settings, "knowledge_window_stride_share", 0.9)
+    structured = h.chunk_text(DOC, shape=TextShape(title="Book"), counter=e)
+    assert structured == chunk_document(DOC, spec=WindowSpec(e, 40, 0.9, "prose", "Book"))
     assert any(c.section_path for c in structured)
+    assert all(c.context.startswith("Book") for c in structured)
 
 
-def test_a_stride_past_the_size_steps_one_window_so_no_text_is_skipped(monkeypatch) -> None:
-    """The two settings change one at a time: a size lowered under the stride must not
-    leave the text between windows unindexed."""
+def test_a_window_setting_past_the_embedders_bound_is_used_at_the_bound(monkeypatch) -> None:
+    """Fails when a value stored before the embedder changed sizes windows past its limit."""
     from server.knowledge.app import writes as h
     from server.settings import settings
 
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 40)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 55)
-    assert h.chunk_text(DOC) == chunk_document(DOC, size=40, stride=40)
-    assert h.chunk_text(DOC) != chunk_document(DOC, size=40, stride=55)
+    e = TokenEmbedder(limit=64)
+    monkeypatch.setattr(settings, "knowledge_window_tokens_prose", 900)
+    assert h.chunk_text(DOC, counter=e) == chunk_document(
+        DOC, spec=WindowSpec(e, 57, 0.82, "prose")
+    )
 
 
 def test_a_fence_closes_only_on_its_own_run_at_least_as_long() -> None:
     text = "# A\n\n````md\n```bash\n# not a heading\n```\n````\n\n# B\n\nbody\n"
     assert [s.path for s in detect_sections(text)] == [("A",), ("B",)]
-    assert [c.section_path for c in chunk_document(text, size=500, stride=400)] == [("A",), ("B",)]
+    assert [c.section_path for c in chunk_document(text, spec=window_spec(500))] == [("A",), ("B",)]
 
 
 def test_crlf_headings_are_sections_with_clean_titles() -> None:
@@ -266,7 +317,7 @@ def test_hostile_markdown_lines_chunk_in_bounded_time() -> None:
         "<pre " + "<pre\n" * 100_000,  # a raw-text block never closed
     ):
         start = time.perf_counter()
-        chunk_document(line, size=1500, stride=1200)
+        chunk_document(line, spec=window_spec(400))
         assert time.perf_counter() - start < 5.0, line[:20]
 
 
@@ -381,7 +432,7 @@ def test_an_underline_shorter_than_three_is_text() -> None:
 
 def test_a_marker_line_leaves_the_chunk_text_and_its_offsets() -> None:
     text = "# Guide\n\n<!-- loom:covers src/a.py -->\nBody text.\n"
-    (chunk,) = chunk_document(text, size=2_000, stride=2_000)
+    (chunk,) = chunk_document(text, spec=window_spec(2_000))
     assert "loom:covers" not in chunk.text
     at = chunk.text.index("Body")
     assert text[chunk.char_start + at :].startswith("Body text.")
@@ -390,6 +441,6 @@ def test_a_marker_line_leaves_the_chunk_text_and_its_offsets() -> None:
 def test_a_frontmatter_stays_in_the_preamble_chunk() -> None:
     """Its closing `---` never underlines the line above it as a heading."""
     text = "---\ntitle: Guide\nowner: ada\n---\n# Guide\n\nBody.\n"
-    preamble, body = chunk_document(text, size=2_000, stride=2_000)
+    preamble, body = chunk_document(text, spec=window_spec(2_000))
     assert (preamble.section_path, preamble.text) == ((), "---\ntitle: Guide\nowner: ada\n---")
     assert (body.section_path, body.text) == (("Guide",), "Body.")

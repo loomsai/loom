@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "19fbd8c066d272d9f57a06ec53eb186a9769e439f7fafc3cfa5ca9c9f2525dcb",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "docker_base_image",
+      "value": "The service image builds from the slim Python base image.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "exp:image-size",
+      "value": "Compared image sizes of three base images.",
+      "kind": "experiment",
+      "status": "done"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

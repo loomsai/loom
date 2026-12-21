@@ -1,0 +1,14 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/graphql",
+    "body": "{\"query\":\"\\nquery ProjectDocuments($id: String!, $first: Int!, $after: String) {\\n  project(id: $id) {\\n    id\\n    documents(first: $first, after: $after) {\\n      nodes { id title updatedAt url createdAt creator { displayName } }\\n      pageInfo { hasNextPage endCursor }\\n    }\\n  }\\n}\\n\",\"variables\":{\"id\":\"0b6d7a52-1c1e-4c2b-9a4e-5d0f3b1e2a01\",\"first\":50}}"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"data\":{\"project\":{\"id\":\"0b6d7a52-1c1e-4c2b-9a4e-5d0f3b1e2a01\",\"documents\":{\"nodes\":[{\"id\":\"5f1c2a3b-4d5e-4f60-8a1b-000000000001\",\"title\":\"Release process\",\"updatedAt\":\"2026-03-01T09:00:00.000Z\",\"url\":\"https://tracker.example.com/acme/document/5f1c2a3b-4d5e-4f60-8a1b-000000000001\",\"createdAt\":\"2026-02-01T09:00:00.000Z\",\"creator\":{\"displayName\":\"Acme Writer\"}},{\"id\":\"5f1c2a3b-4d5e-4f60-8a1b-000000000002\",\"title\":\"On-call guide\",\"updatedAt\":\"2026-03-02T09:00:00.000Z\",\"url\":\"https://tracker.example.com/acme/document/5f1c2a3b-4d5e-4f60-8a1b-000000000002\",\"createdAt\":\"2026-02-01T09:00:00.000Z\",\"creator\":{\"displayName\":\"Acme Writer\"}}],\"pageInfo\":{\"hasNextPage\":true,\"endCursor\":\"cursor-2\"}}}}}"
+  }
+}

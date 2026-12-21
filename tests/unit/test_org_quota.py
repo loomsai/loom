@@ -63,6 +63,21 @@ def test_adopt_takes_usable_rows_and_skips_the_rest(caplog: pytest.LogCaptureFix
 
 
 @pytest.mark.asyncio
+async def test_the_stored_limits_are_read_apart_from_this_processs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A set another process stored is read before this one adopts it, usable rows only."""
+
+    async def load() -> ro.Snapshot:
+        return {ro.TENANT_QUOTA: {("o", "documents"): {"limit": 5}, ("o", "bytes"): {"limit": 5}}}
+
+    monkeypatch.setattr(ro, "load", load)
+    org_quota.set_limit("o", org_quota.DOCUMENTS, 9)
+    assert await org_quota.stored_limits() == {("o", "documents"): 5}
+    assert org_quota.own_limit("o", org_quota.DOCUMENTS) == 9
+
+
+@pytest.mark.asyncio
 async def test_clickhouse_only_refuses_nothing_and_reads_nothing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

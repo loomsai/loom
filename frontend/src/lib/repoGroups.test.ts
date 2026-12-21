@@ -100,33 +100,47 @@ describe("memberViews", () => {
 
 describe("changeReason", () => {
   it("is null when the server says the caller maintains every member", () => {
-    expect(changeReason(group(), BY_NS)).toBeNull();
+    expect(changeReason(group(), BY_NS, null)).toBeNull();
   });
 
   // Fails if a hidden member is named, or counted with the wrong noun.
   it("counts hidden members without naming them", () => {
-    expect(changeReason(group({ maintainer: false, hidden_members: 1 }), BY_NS)).toBe(
+    expect(changeReason(group({ maintainer: false, hidden_members: 1 }), BY_NS, null)).toBe(
       "This group holds 1 repository you cannot see; only someone who maintains every member can change it.",
     );
-    expect(changeReason(group({ maintainer: false, hidden_members: 3 }), BY_NS)).toBe(
+    expect(changeReason(group({ maintainer: false, hidden_members: 3 }), BY_NS, null)).toBe(
       "This group holds 3 repositories you cannot see; only someone who maintains every member can change it.",
     );
   });
 
   // Fails if the reason does not name the members to ask about.
   it("names each member the caller does not maintain", () => {
-    expect(changeReason(group({ members: ["code-app", "code-web"], maintainer: false }), BY_NS)).toBe(
+    expect(changeReason(group({ members: ["code-app", "code-web"], maintainer: false }), BY_NS, null)).toBe(
       "Needs maintainer on acme/web @ main. A maintainer of it can grant that.",
     );
-    expect(changeReason(group({ members: ["code-web", "code-app", "code-vault"], maintainer: false }), BY_NS)).toBe(
+    const three = group({ members: ["code-web", "code-app", "code-vault"], maintainer: false });
+    expect(changeReason(three, BY_NS, null)).toBe(
       "Needs maintainer on acme/web @ main and acme/vault @ main. A maintainer of each can grant that.",
+    );
+  });
+
+  // Fails if a scoped token is sent to a grant, which does not set its own role.
+  it("leaves it to the server for a token whose role is its own on each repository", () => {
+    const scoped = { authenticated: true, org: "acme", roles: [], ns_roles: { "code-web": "viewer" } };
+    const two = group({ members: ["code-app", "code-web"], maintainer: false });
+    const three = group({ members: ["code-web", "code-app", "code-vault"], maintainer: false });
+    expect(changeReason(two, BY_NS, scoped)).toBe(
+      "The server decides this token's access to acme/web @ main; it does not show here.",
+    );
+    expect(changeReason(three, BY_NS, scoped)).toBe(
+      "The server decides this token's access to acme/web @ main and acme/vault @ main; it does not show here.",
     );
   });
 
   // Fails if a refusal the page rows cannot explain (a member no longer indexed) reads as an
   // empty "Needs maintainer on ."
   it("still says why when every named member is maintained", () => {
-    expect(changeReason(group({ maintainer: false, not_indexed: 1 }), BY_NS)).toBe(
+    expect(changeReason(group({ maintainer: false, not_indexed: 1 }), BY_NS, null)).toBe(
       "Only someone who maintains every member of this group can change it.",
     );
   });

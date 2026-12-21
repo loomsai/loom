@@ -6,7 +6,7 @@ parses no original itself (docs/architecture/document-extraction.md).
 """
 
 from server.core.document_formats import KNOWN_FORMATS, format_of
-from server.knowledge.domain.extract.artifact import SCHEMA_VERSION, Artifact
+from server.knowledge.domain.extract.artifact import MEDIA_LOST, SCHEMA_VERSION, Artifact
 from server.knowledge.domain.extract.validate import (
     InvalidArtifact,
     parse_artifact,
@@ -15,6 +15,7 @@ from server.knowledge.domain.extract.validate import (
 
 __all__ = [
     "KNOWN_FORMATS",
+    "MEDIA_LOST",
     "SCHEMA_VERSION",
     "Artifact",
     "InvalidArtifact",

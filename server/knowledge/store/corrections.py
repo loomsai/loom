@@ -5,16 +5,25 @@ version 1 and each change the next version of the whole row, so a read takes the
 with FINAL. Every read names the (org, namespace) prefix: a get and an open add a key or
 a key range that holds at most the attempts of one id base, and a listing reads one page
 of the namespace's range.
+
+Under the Postgres authority a correction is a Postgres head (`pg_corrections`): each read
+here answers from there, with the same arguments and rows, and no build writes this table.
+The first boot copies its rows there (`FROZEN`), and they stay here frozen, where the
+ClickHouse erasure steps still reach them; a redaction of a copied correction rewrites its
+frozen versions too (`frozen_versions`, `rewrite_frozen`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import hashlib
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
+from server.core import ch_params, mode_steps, pg
 from server.core.repo_base import _CHClient, _default_client
-from server.knowledge.domain.corrections import RESUMED_PLAN_STATES
+from server.knowledge.domain.corrections import RESUMED_PLAN_STATES, CorrectionPage
+from server.knowledge.store import pg_corrections
 
 TABLE = "loom.corrections"
 
@@ -74,6 +83,8 @@ async def latest(
 ) -> dict[str, Any] | None:
     """The latest version of one correction, or None when it does not exist: a point read
     on the full sort key, with sequential consistency."""
+    if pg.enabled():
+        return await pg_corrections.latest(org, namespace, correction_id)
     row = await (ch or _default_client()).query_one(
         f"SELECT {_SELECT} FROM {TABLE} FINAL"
         " WHERE org = {org:String} AND namespace = {ns:String}"
@@ -90,6 +101,8 @@ async def newest_attempt(
     """The latest version of the newest attempt whose id is in [`base`, `base_end`), or
     None when the range holds none: a prefix of the sort key that holds at most 20 rows,
     read with sequential consistency."""
+    if pg.enabled():
+        return await pg_corrections.newest_attempt(org, namespace, base, base_end)
     row = await (ch or _default_client()).query_one(
         f"SELECT {_SELECT} FROM {TABLE} FINAL"
         " WHERE org = {org:String} AND namespace = {ns:String}"
@@ -135,13 +148,27 @@ async def list_corrections(
     report_id: str = "",
     after: tuple[datetime, str] | None = None,
     ch: _CHClient | None = None,
-) -> list[dict[str, Any]]:
+) -> CorrectionPage:
     """At most `limit` of the namespace's corrections at their latest version, newest
     change first, each with `interrupted`. Every filter is in the statement, so a page is
     short only when nothing more matches: `opener` keeps one opener's corrections,
     `states` and `plan_states` the ones in those states, `interrupted` the ones that are
     or are not, `report_id` the ones opened on that report, and `after` the ones below
-    that `(updated_at, correction_id)`. One statement over the namespace's key range."""
+    that `(updated_at, correction_id)`. One statement over the namespace's key range, so
+    the page names no `resume`; under the Postgres authority a walk of at most the scan
+    cap's rows may (`pg_corrections.list_corrections`)."""
+    if pg.enabled():
+        return await pg_corrections.list_corrections(
+            org,
+            namespace,
+            limit=limit,
+            opener=opener,
+            states=states,
+            plan_states=plan_states,
+            interrupted=interrupted,
+            report_id=report_id,
+            after=after,
+        )
     where = ["org = {org:String}", "namespace = {ns:String}"]
     params: dict[str, Any] = {"org": org, "ns": namespace, "n": int(limit)}
     if opener is not None:
@@ -168,7 +195,7 @@ async def list_corrections(
         " ORDER BY updated_at DESC, correction_id DESC LIMIT {n:UInt32}" + _SEQUENTIAL,
         params=params,
     )
-    return [dict(r) for r in rows]
+    return CorrectionPage([dict(r) for r in rows])
 
 
 async def waiting_corrections(
@@ -185,6 +212,10 @@ async def waiting_corrections(
     of every correction that waits, so one row answers the count. `opened_by` keeps one
     opener's corrections. One statement over the namespace's key range, with no JSON
     column and no scan cap."""
+    if pg.enabled():
+        return await pg_corrections.waiting_corrections(
+            org, namespace, opened_by=opened_by, limit=limit
+        )
     where = ["org = {org:String}", "namespace = {ns:String}"]
     params: dict[str, Any] = {
         "org": org,
@@ -215,6 +246,8 @@ async def newest_by_reports(
     namespace's key range, with no JSON column and with sequential consistency, so a
     replica behind a decision does not answer with the state before it; no statement
     for an empty list."""
+    if pg.enabled():
+        return await pg_corrections.newest_by_reports(org, namespace, report_ids)
     if not report_ids:
         return []
     rows = await (ch or _default_client()).query_all(
@@ -228,3 +261,79 @@ async def newest_by_reports(
         params={"org": org, "ns": namespace, "ids": list(report_ids)},
     )
     return [dict(r) for r in rows]
+
+
+# ---- the first Postgres-mode boot's copy, and the frozen rows ----------------------------
+
+# The table the first boot copies (`mode_steps.heads_step`), with the part of a row's size
+# that varies: its large columns.
+FROZEN = mode_steps.Frozen(
+    TABLE,
+    ("org", "namespace", "correction_id"),
+    "length(inputs) + length(limits) + length(reason) + length(stages) + length(plan)"
+    " + length(outcomes) + length(decision_reason)"
+    " + arraySum(arrayMap(x -> length(x), people))"
+    " + arraySum(arrayMap(x -> length(x), report_ids))",
+    _SELECT,
+    "correction",
+)
+
+
+async def frozen_versions(
+    org: str, namespace: str, correction_id: str, *, ch: _CHClient | None = None
+) -> list[dict[str, Any]]:
+    """Every ClickHouse version of a correction the first boot copied, with the texts a
+    redaction removes: its plan, stages and reasons. No FINAL, since a correction has few
+    versions and each may hold the text. No build writes them once copied, so any replica
+    answers them."""
+    rows = await (ch or _default_client()).query_all(
+        f"SELECT version, plan, stages, reason, decision_reason FROM {TABLE}"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND correction_id = {id:String}"
+        " ORDER BY version",
+        params={"org": org, "ns": namespace, "id": correction_id},
+    )
+    return [dict(r) for r in rows]
+
+
+async def rewrite_frozen(
+    org: str,
+    namespace: str,
+    correction_id: str,
+    plans: Mapping[str, str],
+    stages: Mapping[str, str],
+    *,
+    ch: _CHClient | None = None,
+) -> None:
+    """Under the Postgres authority, the frozen ClickHouse versions of a correction the first
+    boot copied, redacted as its head is: a version whose plan or stages is a key of `plans`
+    or `stages` takes the text it maps to, and every version loses its closing and decision
+    reasons. Each case finds the text it replaces by its SHA-256, so a text another
+    redaction replaced since the read stays as that one left it. No build writes a later
+    version here that a merge would keep in their place. An UPDATE adds no row, so it
+    brings back none an erasure deleted; it is sent only for a copied correction, rarely,
+    and waited for.
+
+    The texts go as form fields in the body (`form_params`), since the URL holds 1 MiB at
+    most, and one longer than a field is bound in parts (`ch_params.text`). Each distinct
+    text read is one case (the versions of a closed plan share one), so the statement,
+    which ClickHouse takes in one 128 KiB field too, grows with the distinct texts alone."""
+    params: dict[str, Any] = {"org": org, "ns": namespace, "id": correction_id}
+    assignments = []
+    for column, texts in (("plan", plans), ("stages", stages)):
+        if not texts:
+            continue
+        cases = []
+        for i, (read, text) in enumerate(texts.items()):
+            sql, parts = ch_params.text(text, f"{column}{i}")
+            params.update(parts)
+            params[f"{column}{i}_read"] = hashlib.sha256(read.encode()).hexdigest()
+            cases.append(f"SHA256({column}) = unhex({{{column}{i}_read:String}}), {sql}")
+        assignments.append(f"{column} = multiIf({', '.join(cases)}, {column})")
+    assignments += ["reason = ''", "decision_reason = ''"]
+    await (ch or _default_client()).execute(
+        f"ALTER TABLE loom.corrections UPDATE {', '.join(assignments)}"
+        " WHERE org = {org:String} AND namespace = {ns:String} AND correction_id = {id:String}"
+        " SETTINGS mutations_sync = 2",
+        params=params,
+        form_params=True,
+    )

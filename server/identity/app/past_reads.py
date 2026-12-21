@@ -15,7 +15,6 @@ from server.core.datetimes import as_aware_utc, utc_now
 from server.core.errors import AsOfAmbiguousError
 from server.core.past_time import (
     KIND_LEVELS,
-    Coverage,
     Gap,
     GapReason,
     Instants,
@@ -26,6 +25,7 @@ from server.core.past_time import (
     kind_coverage,
     resolve_instants,
 )
+from server.core.read_envelope import Coverage
 from server.erasure.app import ledger_reads
 from server.erasure.domain.scopes import may_cover
 

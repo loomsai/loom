@@ -219,6 +219,65 @@ describe("MemoryCard stage", () => {
   });
 });
 
+// A refuted or set-aside row is labelled in the list, a search's hits included: a person
+// browsing never reads it as current.
+describe("MemoryCard kind label", () => {
+  afterEach(() => cleanup());
+  const card = (e: MemoryListEntry) => (
+    <MemoryCard identity={identity} entry={e} onSelect={() => {}} active={false} value="x" />
+  );
+  const refuted = {
+    kind: "hypothesis",
+    status: "refuted",
+    status_by: "exp:latency-run",
+    status_on: "2026-12-14",
+  } as const;
+  const hypothesis: MemoryListEntry = {
+    ...entry,
+    memory_key: "hyp:ledger-latency",
+    memory_type: "hypothesis",
+    kind_state: refuted,
+  };
+
+  it("a refuted hit shows its label in the list", async () => {
+    const { container } = render(card(hypothesis));
+    expect(screen.getByText("refuted by exp:latency-run, 14 Dec")).toBeVisible();
+    expect(screen.getByRole("button", { name: "hyp:ledger-latency" })).toHaveAccessibleDescription(
+      /\(refuted by exp:latency-run, 14 Dec\)/,
+    );
+    expect(await axeViolations(container)).toEqual([]);
+    cleanup();
+    render(
+      card({
+        ...hypothesis,
+        memory_type: "decision",
+        kind_state: {
+          kind: "decision",
+          status: "decided",
+          status_by: "",
+          status_on: "",
+          set_aside: { reason: "constraint", note: "infra budget cut", on: "2026-12-15" },
+        },
+      }),
+    );
+    expect(screen.getByText('set aside: a constraint, "infra budget cut", 15 Dec')).toBeVisible();
+  });
+
+  it("no badge for a plain fact or a decision not set aside", () => {
+    const { container } = render(card(entry));
+    const meta = () => container.querySelector("[data-memory-open] > span") as HTMLElement;
+    const plain = meta().textContent;
+    cleanup();
+    // The server serves no kind state for a decision that is not set aside, nor for a
+    // hypothesis from a replica a release behind.
+    const { container: decision } = render(card({ ...entry, memory_type: "decision" }));
+    expect(decision.querySelector("[data-memory-open] > span")?.textContent).toBe(plain);
+    cleanup();
+    render(card({ ...hypothesis, kind_state: { ...refuted, status: "supported" } }));
+    expect(screen.queryByText(/refuted|set aside/)).toBeNull();
+  });
+});
+
 // One badge per ref: what the repository's file holds of the memory, said on the card and
 // in the open button's description (the tooltip opens on hover only, inside the button).
 describe("MemoryCard instruction-file badges", () => {

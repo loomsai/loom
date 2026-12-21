@@ -458,8 +458,12 @@ describe("one problem report", () => {
     }
   });
 
-  // Fails when a related report does not open in place, or opening it adds a history entry.
+  // Fails when a related report does not open in place, opening it adds a history entry, or
+  // its link is named by its id in place of what it is about.
   it("opens a related report in the same dialog", async () => {
+    vi.mocked(listReports).mockResolvedValue({
+      reports: [report("rep-1"), report("rep-2", { kind: "outdated", target_key: "returns-label" })],
+    });
     vi.mocked(getReport).mockImplementation(async (_id, reportId) => ({
       found: true,
       report: report(
@@ -470,8 +474,17 @@ describe("one problem report", () => {
     tab(`${TAB}&report=rep-1`);
     const entries = window.history.length;
     const dialog = await screen.findByRole("dialog", { name: "Problem report" });
-    await userEvent.click(await within(dialog).findByRole("button", { name: "rep-2" }));
+    const related = await within(dialog).findByRole("button", { name: "Outdated: returns-label" });
+    expect(within(dialog).queryByRole("button", { name: "rep-2" })).toBeNull();
+    // The names are one read of the report queue: every state and kind.
+    const namesReads = () => vi.mocked(listReports).mock.calls.filter(([, opts]) => opts.states.length === 0);
+    expect(namesReads().map(([, opts]) => opts)).toEqual([
+      expect.objectContaining({ states: [], kinds: [], limit: 200 }),
+    ]);
+    await userEvent.click(related);
     expect(await screen.findByText("The same, on another page.")).toBeVisible();
+    // rep-2 has no related report: it reads no names.
+    expect(namesReads()).toHaveLength(1);
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     expect(query("report")).toBe("rep-2");
     expect(window.history.length).toBe(entries);
@@ -574,7 +587,7 @@ describe("one problem report", () => {
         [SCOPE, { reportId: "rep-1", since: expect.any(String), limit: 10, runNamespaces: [] }],
       ]);
       // Another report opened in this one's place starts folded and reads nothing.
-      await userEvent.click(within(dialog).getByRole("button", { name: "rep-2" }));
+      await userEvent.click(await within(dialog).findByRole("button", { name: "Incorrect: refund-window" }));
       await waitFor(() => expect(query("report")).toBe("rep-2"));
       await waitFor(() =>
         expect(within(dialog).getByRole("button", { name: FOLD })).toHaveAttribute("aria-expanded", "false"),

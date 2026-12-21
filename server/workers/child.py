@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
-import fcntl
 import logging
 import os
 import signal
@@ -167,8 +166,7 @@ class ChildWorkers:
         try:
             read_fd, self._write_fd = os.pipe()
             child_fds.append(read_fd)
-            fl = fcntl.fcntl(self._write_fd, fcntl.F_GETFL)
-            fcntl.fcntl(self._write_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+            os.set_blocking(self._write_fd, False)
             self._send_deadline()
             self._alive_fd, alive_w = os.pipe()
             child_fds.append(alive_w)

@@ -2,6 +2,12 @@
 
 The caller supplies an approved connection and, if required, a preissued bearer.
 It owns credential storage, authorization, and the use of the returned evidence.
+
+A read mapping with a field profile (`fields`) reads the document object through it
+before any path: every path the mapping reads lies inside `keep`, an empty text path
+reads the object's rendering, and an object the profile cannot be applied to answers
+`schema`, so none of it is returned. A search row is not read through it, so under one
+a row answers its id as its title.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from ._syntax import (
     has_cc_control,
     visible_ascii,
 )
+from .field_profile import FieldCounts, FieldsSpec, NonFinite, TooLarge, Unappliable, render
 from .protocol import CapabilityReport, Offered
 
 ErrorCode = Literal[
@@ -254,6 +261,9 @@ class MCPToolMapping:
     revision_path: tuple[str, ...] | None = None
     result_format: Literal["structured", "json_text"] = "structured"
     require_output_schema: bool = True
+    # What of the document object may leave the worker; with it, an empty `text_path`
+    # reads the object's rendering.
+    fields: FieldsSpec | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -566,11 +576,26 @@ def validate_mcp_tool_mapping(mapping: MCPToolMapping, *, policy: MCPDataPolicy)
     _validate_tool_contract(mapping, policy)
     optional = (mapping.title_path, mapping.uri_path, mapping.revision_path)
     _validate_paths((mapping.document_path, mapping.id_path, mapping.text_path), optional)
+    profile = mapping.fields.profile if mapping.fields is not None else None
     # A field path names a value inside the document object, so it cannot be empty;
-    # only the document path may name the result itself.
-    if not all(
-        path for path in (mapping.id_path, mapping.text_path, *optional) if path is not None
+    # only the document path may name the result itself, and an empty text path reads
+    # a profiled object's rendering.
+    read = (mapping.id_path, *optional, *((mapping.text_path,) if mapping.text_path else ()))
+    if not all(path for path in read if path is not None) or not (
+        mapping.text_path or profile is not None
     ):
+        raise MCPSourceError("config")
+    if profile is not None and (
+        not all(profile.keeps(path) for path in read if path is not None)
+        or any(
+            profile.redacts_within(path)
+            for path in (mapping.id_path, mapping.revision_path)
+            if path is not None
+        )
+    ):
+        # Every path is read from the profiled object, its id must equal the asked one,
+        # and its revision must change with the document: a redaction at, above or
+        # inside either breaks that, or fails every read of a value it cannot reach into.
         raise MCPSourceError("config")
 
 
@@ -1458,14 +1483,29 @@ class MCPSourceClient:
         return _tool_value(result, mapping, self._config.limits, self._config.data_policy)
 
     def _evidence(self, value: Any, mapping: MCPToolMapping) -> MCPEvidence:
+        if mapping.fields is not None:
+            try:
+                value = mapping.fields.profile.apply(value, FieldCounts())
+            except Unappliable:
+                raise MCPSourceError("schema") from None
         identity = _string(_path(value, mapping.id_path))
         # A document without a title reads under its id.
         title = _optional(value, mapping.title_path)
         title = identity if title is None else _string(title)
-        text = _path(value, mapping.text_path)
+        maximum = self._config.limits.max_content_bytes
+        if mapping.text_path:
+            text = _path(value, mapping.text_path)
+        else:
+            try:
+                text = render(value, maximum)
+            except TooLarge:
+                raise MCPSourceError("limit") from None
+            except NonFinite:
+                # `_tool_value` refuses a non-finite number first; this keeps render's contract.
+                raise MCPSourceError("schema") from None
         if not isinstance(text, str):
             raise MCPSourceError("schema")
-        if len(text.encode()) > self._config.limits.max_content_bytes:
+        if len(text.encode()) > maximum:
             raise MCPSourceError("limit")
         # A document without a citation cites its id.
         uri = _optional(value, mapping.uri_path)
@@ -1669,6 +1709,10 @@ class MCPSourceClient:
                 raise MCPSourceError("schema")
             if len(found) > self._config.limits.max_results:
                 raise MCPSourceError("limit")
+            # A search row is not read through the read mapping's field profile: under
+            # one, a row answers its id alone, as its title too.
+            read = self._config.read
+            titled = read is None or read.fields is None
             rows: list[tuple[Any, Any]] = []
             for item in found:
                 try:
@@ -1676,7 +1720,7 @@ class MCPSourceClient:
                 except MCPSourceError:
                     continue
                 try:
-                    title = _optional(item, mapping.title_path)
+                    title = _optional(item, mapping.title_path) if titled else None
                 except MCPSourceError:
                     title = None
                 rows.append((identity, title))

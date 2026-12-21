@@ -83,10 +83,10 @@ describe("BuiltFromPanel", () => {
     for (const row of rows) expect(within(row).queryByRole("button")).toBeNull();
   });
 
-  it("says a page built from nothing is not, and shows nothing for a server that serves no sources", async () => {
+  it("draws no Built from for a page built from nothing, keeping Built into, and nothing for a server that serves no sources", () => {
     const { unmount } = render(<BuiltFromPanel place={PLACE} sourceUri={URI} derivedFrom={[]} onOpen={vi.fn()} />);
-    await open("Built from");
-    expect(screen.getByText("Not built from other documents.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Built from/ })).toBeNull();
+    expect(screen.getByRole("button", { name: /^Built into/ })).toBeInTheDocument();
     unmount();
     const { container } = render(<BuiltFromPanel place={PLACE} sourceUri={URI} derivedFrom={undefined} />);
     expect(container).toBeEmptyDOMElement();

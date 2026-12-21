@@ -269,9 +269,8 @@ class AnthropicLLMClient:
         from server.observability.provider_health import recording
         from server.settings import settings
 
-        # Span covers the WHOLE retry loop: tenacity retries up to 4
-        # attempts and only the last one's usage is returned, so timing a
-        # single attempt would under-report latency by up to 4x.
+        # Span covers the WHOLE retry loop: only the last attempt's usage is
+        # returned, so timing a single attempt would under-report latency.
 
         with generation_span(provider=self.provider, model=self.model) as _gen:
             # Retries exhausted or non-retryable: health reports a
@@ -282,7 +281,7 @@ class AnthropicLLMClient:
             ):
                 root = settings.anthropic_base_url.rstrip("/")
                 key = await gateway.bearer(self._api_key, root)  # an outage is the provider's
-                async for attempt in retrying():
+                async for attempt in retrying(self.provider):
                     with attempt:
                         _gen.note_attempt()
                         r = await _post(client, self.model, key, payload, who)

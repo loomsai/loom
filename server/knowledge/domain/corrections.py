@@ -16,9 +16,12 @@ import json
 import math
 import re
 import uuid
+from collections.abc import Mapping
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
+
+from server.erasure.domain.person_keys import person_keys
 
 # The migration that adds loom.corrections; an older replica's erasure saga has no step
 # for it, so no correction is written while one serves in any deployment kind.
@@ -33,6 +36,17 @@ MAX_REASON_CHARS = 500  # not a setting: a stored reason is a sentence, not a do
 
 # A correction whose plan is in one of these states is still the opener's to finish.
 RESUMED_PLAN_STATES: frozenset[str] = frozenset({"awaiting_review", "partly_applied"})
+
+
+class CorrectionPage(NamedTuple):
+    """The rows of a list page, and where its walk stopped when it read the scan cap's rows
+    with more in its range (`resume`, the last row read's `(updated_at, correction_id)`):
+    the page may then hold fewer rows than asked while more match past it. ClickHouse-only
+    reads the namespace whole and answers `resume` None."""
+
+    rows: list[dict[str, Any]]
+    resume: tuple[datetime, str] | None = None
+
 
 # The review calls a caller may make on a correction, by state: op's last word -> the
 # states it is offered in. Whoever reads a correction, its opener or an admin of the
@@ -88,6 +102,14 @@ class CorrectionRefused(ValueError):
 def writer_lease_name(org: str) -> str:
     """The durable write fence every correction write and both correction erasers take."""
     return f"corrections.writer/{org}"
+
+
+def row_person_keys(row: Mapping[str, Any]) -> list[str]:
+    """The `person_keys` of a correction row (`person_keys.person_keys`): each name a user
+    erasure reads (`predicates.CORRECTION_PERSON`), the persons it rests on, the user id it
+    was opened under and who decided it."""
+    names = [*row["people"], row["user_id"], row["decided_by"]]
+    return person_keys(str(row["org"]), (str(name) for name in names))
 
 
 def claim_name(org: str, namespace: str, base: str) -> str:

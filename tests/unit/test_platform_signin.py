@@ -5,6 +5,7 @@ index, shows a chooser, or makes the person an org of their own."""
 
 from __future__ import annotations
 
+import html
 import json
 import re
 from typing import Any
@@ -580,6 +581,25 @@ def test_a_device_sign_in_for_an_org_of_another_cell_is_denied_with_its_address(
     )
     assert r.status_code == 409 and f"loom login --url {ACME}" in r.body.decode()
     denied.assert_awaited_once_with("ABCDEFGH")
+
+
+@pytest.mark.usefixtures("personal")
+def test_the_link_back_from_another_cell_names_the_issuer(personal: dict[str, Any]) -> None:
+    personal["rows"] = [_row("acme", cell="eu-2")]
+    pending = {"kind": "mcp", "redirect_uri": "http://127.0.0.1:9/cb", "mcp_state": "st"}
+    r = _run(
+        platform_signin.route_platform_sign_in("addr", pending, "bob@acme.com", {}, "upstream")
+    )
+    link = re.search(r'<a href="([^"]+)">Back to the client</a>', r.body.decode())
+    assert r.status_code == 409 and link is not None
+    back = html.unescape(link[1])
+    issuer = _client(OWN).get("/.well-known/oauth-authorization-server").json()["issuer"]
+    assert back.startswith("http://127.0.0.1:9/cb?") and issuer == OWN
+    assert parse_qs(urlsplit(back).query) == {
+        "error": ["access_denied"],
+        "state": ["st"],
+        "iss": [issuer],
+    }
 
 
 @pytest.fixture

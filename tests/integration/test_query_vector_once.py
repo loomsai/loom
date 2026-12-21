@@ -35,9 +35,9 @@ async def test_a_search_lists_the_same_rows_from_one_vector_text(
     from clickhouse_connect.driver import binding
 
     from server.core.ch import get_client
+    from server.embedding import bound
     from server.memory.api.models_crud import MemorySetInput
     from server.memory.api.models_search import MemorySearchInput
-    from server.memory.app.search import embed
     from server.memory.app.search.handler import handle_memory_search
     from server.memory.app.write import handle_memory_set
 
@@ -77,7 +77,7 @@ async def test_a_search_lists_the_same_rows_from_one_vector_text(
     assert formats == 0, f"the driver formatted a vector {formats} times"
 
     # The vector as a plain list: the driver formats it for each statement that binds it.
-    monkeypatch.setattr(embed, "QueryVector", list)
+    monkeypatch.setattr(bound, "QueryVector", list)
     as_lists = _listing(await handle_memory_search(search))
     assert formats > 1
     assert one_text == as_lists

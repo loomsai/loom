@@ -7,7 +7,7 @@ use crate::Error;
 #[non_exhaustive]
 pub enum RetryTimeouts {
     Never,
-    /// Only writes carrying a server-deduplicated idempotency key.
+    /// Idempotent operations that are not read-only, resent under the call's one idempotency key.
     Idempotent,
     /// All declared idempotent operations, including reads.
     Always,
@@ -77,7 +77,7 @@ impl RetryPolicy {
         Ok(())
     }
 
-    pub(crate) fn retries_transport(&self, error: &reqwest::Error, replayable: bool) -> bool {
+    pub(crate) fn retries_transport(&self, error: &reqwest::Error, resendable: bool) -> bool {
         // Connect failures occur before dispatch; a connect timeout is also safe.
         if error.is_connect() {
             return self.retry_connection_errors;
@@ -86,7 +86,7 @@ impl RetryPolicy {
         (error.is_timeout() || error.is_body() || error.is_decode() || error.is_request())
             && match self.retry_timeouts {
                 RetryTimeouts::Never => false,
-                RetryTimeouts::Idempotent => replayable,
+                RetryTimeouts::Idempotent => resendable,
                 RetryTimeouts::Always => true,
             }
             && !error.is_builder()

@@ -87,7 +87,6 @@ const answer = (run: RunRow | null): RunGetResponse => ({
   run,
   recalled: 0,
   recalled_keys: [],
-  memories_written: [],
   observations: 0,
   turns: 0,
   cost_usd: 0,
@@ -300,14 +299,14 @@ describe("Runs keeps the open run in its address", () => {
   // Fails when the entry a navigation leaves does not name the open run, or when arriving
   // on it opens nothing.
   it("Back from a document opened from the run restores the run", async () => {
-    const Page = () => (useStore((s) => s.view) === "runs" ? <Runs /> : <h1>Library</h1>);
+    const Page = () => (useStore((s) => s.view) === "runs" ? <Runs /> : <h1>Documents</h1>);
     window.history.replaceState(null, "", HOME);
     render(<Page />);
     await userEvent.click(await screen.findByRole("button", { name: "fix the thing" }));
     await screen.findByRole("dialog", { name: "fix the thing" });
     // What the run's read list does for a document: a navigation, so a new entry.
     act(() => useStore.getState().openDocument("docs/a.md"));
-    expect(address()).toBe("/library?namespace=ns&doc=docs%2Fa.md");
+    expect(address()).toBe("/documents?namespace=ns&doc=docs%2Fa.md");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     const landed = new Promise((resolve) => window.addEventListener("popstate", resolve, { once: true }));
     window.history.back();

@@ -5,7 +5,7 @@ namespace the deployment marks org-readable, with no grant and no claim.
 The MCP pre-dispatch screen must not refuse what the gate admits: it asks
 the gate whether the namespace is readable instead of testing the claim and
 the grant itself, in the org the call acts in (a tracker question naming no
-org acts in the tracker org).
+org acts in the caller's).
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(directory_mod, "_directory", _Directory())
     monkeypatch.setattr(repos, "configured_repos", lambda: [_Repo(ORG, CODE_NS, "acme/acme")])
-    monkeypatch.setattr(tracker_ns, "configured_namespaces", dict)
+    monkeypatch.setattr(tracker_ns, "configured_namespaces", list)
     monkeypatch.setattr("server.auth.authz.grant_role_for", _no_grant)
     monkeypatch.setattr("server.auth.service_accounts.inheriting_creator", _no_grant)
 
@@ -132,9 +132,10 @@ def _tracker_question(namespace: str) -> dict[str, Any]:
 
 
 @pytest.fixture
-def tracker_org(wired: None, monkeypatch: pytest.MonkeyPatch) -> None:
-    """`acme` is the tracker org, with `tracker-acme` and `tracker-other`; `bob` holds a
-    viewer grant on `acme/tracker-acme` and nothing anywhere else."""
+def tracker_namespaces(wired: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`acme` has the tracker namespaces `tracker-acme` and `tracker-other`, and is the
+    sign-up org; `bob` holds a viewer grant on `acme/tracker-acme` and nothing anywhere
+    else."""
     import server.tracker.domain.namespaces as tracker_ns
     from server.settings import settings
 
@@ -142,18 +143,23 @@ def tracker_org(wired: None, monkeypatch: pytest.MonkeyPatch) -> None:
         return Role.VIEWER if (org, namespace, subject) == (ORG, "tracker-acme", "bob") else None
 
     names = ("tracker-acme", "tracker-other")
-    configured = {ns: tracker_ns.TrackerNamespace(org=ORG, namespace=ns) for ns in names}
-    monkeypatch.setattr(settings, "tracker_org", ORG)
-    monkeypatch.setattr(tracker_ns, "configured_namespaces", lambda: configured)
+    configured = [tracker_ns.TrackerNamespace(org=ORG, namespace=ns) for ns in names]
+    monkeypatch.setattr(settings, "self_signup_org", ORG)
+    monkeypatch.setattr(
+        tracker_ns,
+        "org_namespaces",
+        lambda org: {t.namespace: t for t in configured if t.org == org},
+    )
     monkeypatch.setattr("server.auth.authz.grant_role_for", _grant)
 
 
-def test_the_mcp_screen_reads_a_tracker_namespace_in_the_tracker_org(
-    tracker_org: None, monkeypatch: pytest.MonkeyPatch
+def test_the_mcp_screen_reads_a_tracker_namespace_in_the_callers_org(
+    tracker_namespaces: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A tracker question naming no org acts in the tracker org, so the screen reads its
-    namespace there, as the gate does: one the token reads only there passes and runs
-    there, and one it cannot read there is refused on that org's index."""
+    """A tracker question naming no org acts in the caller's org, an org-wide token's
+    sign-up org, so the screen reads its namespace there, as the gate does: one the token
+    reads only there passes and runs there, and one it cannot read there is refused on
+    that org's index."""
     import dataclasses
 
     from server.settings import settings
@@ -198,21 +204,20 @@ _CODE_NAMES = (CODE_NS, "nosuch", "acme/acme", "acme/acme@master")
 @pytest.mark.parametrize(
     ("tool", "token_org", "plane_org", "names"),
     [
-        ("loom_tracker_item", "other", ORG, ("tracker-other", "nosuch", "other")),
         ("loom_code_search", "other", ORG, _CODE_NAMES),
         # A token with no org, on a deployment with no code org, acts in no org at all.
         ("loom_code_search", "", "", _CODE_NAMES),
     ],
 )
 def test_the_mcp_screen_confirms_no_name_in_a_plane_org_the_token_may_not_act_in(
-    tracker_org: None,
+    wired: None,
     monkeypatch: pytest.MonkeyPatch,
     tool: str,
     token_org: str,
     plane_org: str,
     names: tuple[str, ...],
 ) -> None:
-    """A code or tracker call that names no org acts in the plane's org. Where the token
+    """A code call that names no org acts in the plane's org. Where the token
     may not act in it, or the call has no org to act in, every name it gives, one that
     exists, one that does not, and one that would resolve to an index or a branch, gets
     the same refusal on the name as given, as the gate's: never an org's names or a
@@ -248,19 +253,20 @@ def test_the_mcp_screen_confirms_no_name_in_a_plane_org_the_token_may_not_act_in
     ],
 )
 def test_the_mcp_screen_reads_a_filled_calls_namespace_in_the_sign_up_org(
-    tracker_org: None, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: dict[str, Any]
+    tracker_namespaces: None,
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+    arguments: dict[str, Any],
 ) -> None:
     """An org-wide token's call naming no org acts in its sign-up org, which the defaults
-    fill in: a memory op, and a tracker op where no tracker or code org is set. The screen
-    reads its namespace there, so a grant the token holds only there admits it."""
+    fill in, on a memory op as on a tracker op. The screen reads its namespace there, so a
+    grant the token holds only there admits it."""
     from server.settings import settings
 
     async def _grant(org: str, namespace: str, subject: str) -> Role | None:
         held = (org, subject) == (ORG, "bob") and namespace in ("team", "tracker-acme")
         return Role.VIEWER if held else None
 
-    monkeypatch.setattr(settings, "self_signup_org", ORG)
-    monkeypatch.setattr(settings, "tracker_org", "")
     monkeypatch.setattr(settings, "code_org", "")
     monkeypatch.setattr("server.auth.authz.grant_role_for", _grant)
     params = {"name": tool, "arguments": dict(arguments)}

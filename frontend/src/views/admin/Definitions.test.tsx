@@ -1065,10 +1065,10 @@ describe("DefinitionsPanel: two definitions an admin allows", () => {
   const NOT_RECORDED =
     "Not recorded: this server does not record it for definitions, a definition is gone, or the two were once marked as a conflict. After a conflict, declare what each applies to, or edit or delete one.";
 
-  async function showDiffering(disputes: DefinitionDispute[], onAllowed?: () => void) {
+  async function showDiffering(disputes: DefinitionDispute[], onDecided?: () => void) {
     vi.mocked(listDefinitionDisputes).mockResolvedValue(differing({ disputes }));
     vi.mocked(listDefinitions).mockResolvedValueOnce(answer([]));
-    const view = render(<DefinitionsPanel listReason={null} onAllowed={onAllowed} />);
+    const view = render(<DefinitionsPanel listReason={null} onDecided={onDecided} />);
     await within(section()).findByText(/^Compared: definitions saved for the whole namespace/);
     return view;
   }
@@ -1100,8 +1100,8 @@ describe("DefinitionsPanel: two definitions an admin allows", () => {
 
   it("records the decision under both hashes with its reason, reports it and reads the names again", async () => {
     vi.mocked(allowBoth).mockResolvedValue(true);
-    const onAllowed = vi.fn();
-    await showDiffering([OPEN], onAllowed);
+    const onDecided = vi.fn();
+    await showDiffering([OPEN], onDecided);
     const dialog = await openDialog();
     expect(dialog).toHaveTextContent("definition/churn");
     expect(dialog).toHaveTextContent("definition/churn-sales");
@@ -1113,7 +1113,7 @@ describe("DefinitionsPanel: two definitions an admin allows", () => {
     expect(vi.mocked(allowBoth).mock.calls).toEqual([
       [expect.objectContaining({ org: "acme", namespace: "team" }), CHURN_A, CHURN_B, "Sales counts renewals"],
     ]);
-    expect(onAllowed).toHaveBeenCalledTimes(1);
+    expect(onDecided).toHaveBeenCalledTimes(1);
     const panel = await within(section()).findByRole("region", { name: "churn" });
     expect(await within(panel).findByText("Allowed")).toBeInTheDocument();
     expect(listDefinitionDisputes).toHaveBeenCalledTimes(2);
@@ -1137,28 +1137,28 @@ describe("DefinitionsPanel: two definitions an admin allows", () => {
 
   it("says a decision the server did not record was not recorded, and reads the names again", async () => {
     vi.mocked(allowBoth).mockResolvedValue(false);
-    const onAllowed = vi.fn();
-    await showDiffering([OPEN], onAllowed);
+    const onDecided = vi.fn();
+    await showDiffering([OPEN], onDecided);
     const dialog = await openDialog();
     await allow(dialog);
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(NOT_RECORDED);
     await waitFor(() => expect(listDefinitionDisputes).toHaveBeenCalledTimes(2));
-    expect(onAllowed).not.toHaveBeenCalled();
+    expect(onDecided).not.toHaveBeenCalled();
     expect(within(dialog).getByLabelText("Reason")).toHaveValue("Sales counts renewals");
     expect(within(dialog).getByRole("button", { name: "Allow both" })).toBeEnabled();
   });
 
   it("says a definition changed when its hash is refused, and reads the names again", async () => {
     vi.mocked(allowBoth).mockRejectedValue(new ApiError({ status: 409, code: "PRECONDITION_FAILED" }));
-    const onAllowed = vi.fn();
-    await showDiffering([OPEN], onAllowed);
+    const onDecided = vi.fn();
+    await showDiffering([OPEN], onDecided);
     const dialog = await openDialog();
     await allow(dialog);
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "A definition changed after the list was read, so nothing was recorded. Close this and decide on the text as it reads now.",
     );
     await waitFor(() => expect(listDefinitionDisputes).toHaveBeenCalledTimes(2));
-    expect(onAllowed).not.toHaveBeenCalled();
+    expect(onDecided).not.toHaveBeenCalled();
   });
 
   it("stays open with the server's reason on any other failure, and reads nothing again", async () => {
@@ -1411,10 +1411,10 @@ describe("DefinitionsPanel: a disagreement an admin confirms", () => {
   const CONFIRMED: DefinitionDispute = { ...OPEN, state: "confirmed", confirmations: [confirmation(true)] };
   const WITHDRAW = "Withdraw the confirmation of definition/churn and definition/churn-sales";
 
-  async function showDiffering(disputes: DefinitionDispute[], onAllowed?: () => void) {
+  async function showDiffering(disputes: DefinitionDispute[], onDecided?: () => void) {
     vi.mocked(listDefinitionDisputes).mockResolvedValue(differing({ disputes }));
     vi.mocked(listDefinitions).mockResolvedValueOnce(answer([]));
-    const view = render(<DefinitionsPanel listReason={null} onAllowed={onAllowed} />);
+    const view = render(<DefinitionsPanel listReason={null} onDecided={onDecided} />);
     await within(section()).findByText(/^Compared: definitions saved for the whole namespace/);
     return view;
   }
@@ -1429,8 +1429,8 @@ describe("DefinitionsPanel: a disagreement an admin confirms", () => {
 
   it("confirms a disagreement with a reason and both hashes, and reads the names again", async () => {
     vi.mocked(confirmDisagreement).mockResolvedValue(true);
-    const onAllowed = vi.fn();
-    await showDiffering([OPEN], onAllowed);
+    const onDecided = vi.fn();
+    await showDiffering([OPEN], onDecided);
     const dialog = await openDialog();
     expect(dialog).toHaveTextContent("definition/churn");
     expect(dialog).toHaveTextContent("definition/churn-sales");
@@ -1446,8 +1446,8 @@ describe("DefinitionsPanel: a disagreement an admin confirms", () => {
       ],
     ]);
     expect(allowBoth).not.toHaveBeenCalled();
-    // A confirmation allows nothing: the host hears of no allowed pair.
-    expect(onAllowed).not.toHaveBeenCalled();
+    // A confirmation is a decision: the host counts again.
+    expect(onDecided).toHaveBeenCalledTimes(1);
     const panel = await within(section()).findByRole("region", { name: "churn" });
     expect(await within(panel).findByRole("button", { name: WITHDRAW })).toBeEnabled();
     expect(within(panel).queryByText("Disputed")).toBeNull();

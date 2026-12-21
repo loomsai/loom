@@ -10,6 +10,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from server.operations.base import CREDENTIAL
+
 _ID = "The connection's id, as org.sso.set answered it."
 _ORG = "The org whose connections these are: the caller's own."
 
@@ -43,6 +45,7 @@ class OrgSsoSetInput(BaseModel):
         max_length=4096,
         repr=False,
         description="The client's secret; required to create, empty keeps the stored one.",
+        json_schema_extra=CREDENTIAL,
     )
     email_domains: list[str] | None = Field(
         default=None,

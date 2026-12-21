@@ -273,6 +273,7 @@ async def test_a_failed_ontology_read_drops_the_warnings_and_says_so(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from server.identity.app import namespace_ontology
+    from server.identity.store import ontology as ontology_store
 
     class Down:
         async def query_all(self, *_a: Any, **_k: Any) -> Any:
@@ -280,7 +281,7 @@ async def test_a_failed_ontology_read_drops_the_warnings_and_says_so(
 
     noted: list[tuple[str, str]] = []
     monkeypatch.setattr(namespace_ontology._ontology_cache, "get", lambda _k: None)
-    monkeypatch.setattr(namespace_ontology, "get_client", lambda: Down())
+    monkeypatch.setattr(ontology_store, "_default_client", lambda: Down())
     monkeypatch.setattr(
         handler._degradations, "partial", lambda op, reason, *_a: noted.append((op, reason))
     )
@@ -493,6 +494,7 @@ async def test_a_failed_ontology_read_is_said_and_read_again(
     """A facts read cannot tell an unread ontology from one with no type, so it says so;
     and the failure is not cached, so the next read asks again."""
     from server.identity.app import namespace_ontology
+    from server.identity.store import ontology as ontology_store
 
     noted: list[tuple[str, str]] = []
     monkeypatch.setattr(
@@ -505,7 +507,7 @@ async def test_a_failed_ontology_read_is_said_and_read_again(
             reads.append(sql)
             raise RuntimeError("TIMEOUT")
 
-    monkeypatch.setattr(namespace_ontology, "get_client", lambda: Down())
+    monkeypatch.setattr(ontology_store, "_default_client", lambda: Down())
     namespace_ontology._ontology_cache.pop(("o", "n"), None)
     types = await facts.cluster_types(
         RecordingCH(), SCOPE, ["billing api"], EntityIdentity("o", "n"), op="facts.related"

@@ -439,7 +439,7 @@ def test_the_call_a_restore_that_reached_no_row_names_carries_the_session_option
     run's namespace, which is not the one that holds the row, or when a run given no
     session option prints one."""
     wire.serve(HEAD, VERSION, update=(200, {"updated": False}))
-    code, _, err = _restore(capsys, *APPLY, "--server", "https://ci:s3cret@loom.example")
+    code, _, err = _restore(capsys, *APPLY, "--server", "https://loom.example#s3cret")
     call = err.strip().rpartition("with ")[2].removesuffix(")")
     assert code == 1 and call == "loom call memory.update --org acme --server https://loom.example"
     again = parsed(call)

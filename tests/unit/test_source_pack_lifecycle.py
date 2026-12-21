@@ -28,11 +28,11 @@ def world(monkeypatch):
             await state.resolve_gate.wait()
         return knowledge_search.SearchRequest(input, (input.namespace, "other"), ())
 
-    async def prepare(org, namespaces):
+    async def prepare(org, namespaces, *, keeps_stale=False):
         events.append(("prepare", tuple(namespaces)))
         if state.marked:
             assert request_work.mark_mirrored()
-        return source_access.ReadPlan(org, marked=state.marked)
+        return source_access.ReadPlan(org, marked=state.marked, keeps_stale=keeps_stale)
 
     def producer(name):
         async def run(*args):

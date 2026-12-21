@@ -1,6 +1,7 @@
 """The envelope of a paged read's cursor that is bound to its request's filters
-(`knowledge.search` by date, `code.agent_sessions`, `code.session_timeline`): URL-safe
-base64 of JSON `{"v": 1, <the read's own fields>, "f": <the filters digest>}`. Pure: no I/O.
+(`knowledge.search` by date, `knowledge.catalog`, `code.agent_sessions`,
+`code.session_timeline`): URL-safe base64 of JSON
+`{"v": 1, <the read's own fields>, "f": <the filters digest>}`. Pure: no I/O.
 
 A cursor holds a position and a digest, never a scope: each read works out what a page
 may read from the token on every page, so a forged position reads nothing its caller

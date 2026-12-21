@@ -1,0 +1,642 @@
+{
+  "get": {
+    "bot-viewer-token": {
+      "chat": {
+        "found": [
+          "doc:c1-a",
+          "doc:c1-b",
+          "doc:c1-c",
+          "doc:c2-a",
+          "doc:c2-b"
+        ],
+        "missing": []
+      },
+      "chat-old": {
+        "found": [
+          "doc:c2-c"
+        ],
+        "missing": []
+      },
+      "docs": {
+        "found": [
+          "doc:s1-a",
+          "doc:s1-b",
+          "doc:s1-c",
+          "doc:s2-a",
+          "doc:s2-b",
+          "doc:i1-a",
+          "doc:i1-b",
+          "doc:i1-c",
+          "doc:i2-a",
+          "doc:i2-b",
+          "doc:i2-c",
+          "doc:m1-a",
+          "doc:m1-b",
+          "doc:m2-a",
+          "doc:m2-b",
+          "doc:m2-c",
+          "doc:w1-a",
+          "doc:w1-b",
+          "doc:w1-c",
+          "doc:w2-a",
+          "doc:w2-b",
+          "doc:f1-a",
+          "doc:f1-b",
+          "doc:f1-c",
+          "doc:f2-a",
+          "doc:f2-b"
+        ],
+        "missing": [
+          "doc:s2-c"
+        ]
+      }
+    },
+    "person-viewer-token": {
+      "chat": {
+        "found": [
+          "doc:c3-a",
+          "doc:c3-b",
+          "doc:c3-c",
+          "doc:c4-a",
+          "doc:c4-b",
+          "doc:c4-c"
+        ],
+        "missing": []
+      },
+      "docs": {
+        "found": [
+          "doc:s3-a",
+          "doc:s3-b",
+          "doc:s3-c",
+          "doc:s4-a",
+          "doc:s4-b",
+          "doc:s4-c",
+          "doc:i3-a",
+          "doc:i3-b",
+          "doc:i3-c",
+          "doc:i4-a",
+          "doc:i4-b",
+          "doc:i4-c",
+          "doc:m3-a",
+          "doc:m3-b",
+          "doc:m4-a",
+          "doc:m4-b",
+          "doc:m4-c",
+          "doc:w3-a",
+          "doc:w3-b",
+          "doc:w3-c",
+          "doc:w4-a",
+          "doc:w4-b",
+          "doc:w4-c",
+          "doc:f3-a",
+          "doc:f3-b",
+          "doc:f3-c",
+          "doc:f4-a",
+          "doc:f4-b"
+        ],
+        "missing": [
+          "doc:m3-c",
+          "doc:f4-c"
+        ]
+      }
+    },
+    "reference-viewer-token": {
+      "docs": {
+        "found": [
+          "doc:f4-c"
+        ],
+        "missing": []
+      }
+    }
+  },
+  "search": {
+    "bot-viewer-token": {
+      "chat": {
+        "decision about the release freeze": {
+          "results": [
+            {
+              "content": "Passage a for decision about the release freeze.",
+              "source_link": "https://baseline.example.test/c1-a",
+              "source_uri": "doc:c1-a"
+            },
+            {
+              "content": "Passage b for decision about the release freeze.",
+              "source_link": "https://baseline.example.test/c1-b",
+              "source_uri": "doc:c1-b"
+            },
+            {
+              "content": "Passage c for decision about the release freeze.",
+              "source_link": "https://baseline.example.test/c1-c",
+              "source_uri": "doc:c1-c"
+            }
+          ]
+        },
+        "thread about the database migration plan": {
+          "results": [
+            {
+              "content": "Passage a for thread about the database migration plan.",
+              "source_link": "https://baseline.example.test/c2-a",
+              "source_uri": "doc:c2-a"
+            },
+            {
+              "content": "Passage b for thread about the database migration plan.",
+              "source_link": "https://baseline.example.test/c2-b",
+              "source_uri": "doc:c2-b"
+            }
+          ]
+        }
+      },
+      "chat-old": {
+        "thread about the database migration plan": {
+          "results": [
+            {
+              "content": "Passage c for thread about the database migration plan.",
+              "source_link": "https://baseline.example.test/c2-c",
+              "source_uri": "doc:c2-c"
+            }
+          ]
+        }
+      },
+      "docs": {
+        "err-4012": {
+          "results": [
+            {
+              "content": "Passage a names err-4012 for err-4012.",
+              "source_link": "https://baseline.example.test/i1-a",
+              "source_uri": "doc:i1-a"
+            },
+            {
+              "content": "Passage b names err-4012 for err-4012.",
+              "source_link": "https://baseline.example.test/i1-b",
+              "source_uri": "doc:i1-b"
+            },
+            {
+              "content": "Passage c names err-4012 for err-4012.",
+              "source_link": "https://baseline.example.test/i1-c",
+              "source_uri": "doc:i1-c"
+            }
+          ]
+        },
+        "error codes in the ingest runbook": {
+          "ignored_args": [
+            "contains_whole"
+          ],
+          "results": [
+            {
+              "content": "Passage a for error codes in the ingest runbook.",
+              "source_link": "https://baseline.example.test/f1-a",
+              "source_uri": "doc:f1-a"
+            },
+            {
+              "content": "Passage b for error codes in the ingest runbook.",
+              "source_link": "https://baseline.example.test/f1-b",
+              "source_uri": "doc:f1-b"
+            },
+            {
+              "content": "Passage c for error codes in the ingest runbook.",
+              "source_link": "https://baseline.example.test/f1-c",
+              "source_uri": "doc:f1-c"
+            }
+          ]
+        },
+        "how do we rotate the signing keys": {
+          "results": [
+            {
+              "content": "Passage a for how do we rotate the signing keys.",
+              "source_link": "https://baseline.example.test/s1-a",
+              "source_uri": "doc:s1-a"
+            },
+            {
+              "content": "Passage a for how do we rotate the signing keys.",
+              "source_link": "https://baseline.example.test/s1-a",
+              "source_uri": "doc:s1-a"
+            },
+            {
+              "content": "Passage b for how do we rotate the signing keys.",
+              "source_link": "https://baseline.example.test/s1-b",
+              "source_uri": "doc:s1-b"
+            },
+            {
+              "content": "Passage c for how do we rotate the signing keys.",
+              "source_link": "https://baseline.example.test/s1-c",
+              "source_uri": "doc:s1-c"
+            }
+          ]
+        },
+        "office network printer setup": {
+          "results": [
+            {
+              "content": "Passage a for office network printer setup.",
+              "source_link": "https://baseline.example.test/w2-a",
+              "source_uri": "doc:w2-a"
+            },
+            {
+              "content": "Passage b for office network printer setup.",
+              "source_link": "https://baseline.example.test/w2-b",
+              "source_uri": "doc:w2-b"
+            }
+          ]
+        },
+        "quarterly security review checklist": {
+          "results": [
+            {
+              "content": "Passage a for quarterly security review checklist.",
+              "source_link": "https://baseline.example.test/w1-a",
+              "source_uri": "doc:w1-a"
+            },
+            {
+              "content": "Passage b for quarterly security review checklist.",
+              "source_link": "https://baseline.example.test/w1-b",
+              "source_uri": "doc:w1-b"
+            },
+            {
+              "content": "Passage c for quarterly security review checklist.",
+              "source_link": "https://baseline.example.test/w1-c",
+              "source_uri": "doc:w1-c"
+            }
+          ]
+        },
+        "runbooks for the billing service": {
+          "results": [
+            {
+              "content": "Passage a for runbooks for the billing service.",
+              "source_link": "https://baseline.example.test/f2-a",
+              "source_uri": "doc:f2-a"
+            },
+            {
+              "content": "Passage b for runbooks for the billing service.",
+              "source_link": "https://baseline.example.test/f2-b",
+              "source_uri": "doc:f2-b"
+            },
+            {
+              "content": "Passage u for runbooks for the billing service.",
+              "source_link": "https://baseline.example.test/f2-c",
+              "source_uri": "doc:f2-u"
+            }
+          ]
+        },
+        "svc:alpha-7 restart procedure": {
+          "results": [
+            {
+              "content": "Passage a names svc:alpha-7 for svc:alpha-7 restart procedure.",
+              "source_link": "https://baseline.example.test/m1-a",
+              "source_uri": "doc:m1-a"
+            },
+            {
+              "content": "Passage b names svc:alpha-7 for svc:alpha-7 restart procedure.",
+              "source_link": "https://baseline.example.test/m1-b",
+              "source_uri": "doc:m1-b"
+            },
+            {
+              "content": "Passage d covers svc:alpha-7.5, the next release.",
+              "source_link": "https://baseline.example.test/m1-d",
+              "source_uri": "doc:m1-d"
+            }
+          ]
+        },
+        "svc:beta-3 capacity limits": {
+          "results": [
+            {
+              "content": "Passage a names svc:beta-3 for svc:beta-3 capacity limits.",
+              "source_link": "https://baseline.example.test/m2-a",
+              "source_uri": "doc:m2-a"
+            },
+            {
+              "content": "Passage b names svc:beta-3 for svc:beta-3 capacity limits.",
+              "source_link": "https://baseline.example.test/m2-b",
+              "source_uri": "doc:m2-b"
+            },
+            {
+              "content": "Passage c names svc:beta-3 for svc:beta-3 capacity limits.",
+              "source_link": "https://baseline.example.test/m2-c",
+              "source_uri": "doc:m2-c"
+            }
+          ]
+        },
+        "what happens when a backup fails overnight": {
+          "coverage": {
+            "clock": "record",
+            "complete": false,
+            "gaps": [
+              {
+                "kind": "documents",
+                "reason": "retention_window"
+              }
+            ]
+          },
+          "results": [
+            {
+              "content": "Passage a for what happens when a backup fails overnight.",
+              "source_link": "https://baseline.example.test/s2-a",
+              "source_uri": "doc:s2-a"
+            },
+            {
+              "content": "Passage x for what happens when a backup fails overnight.",
+              "source_link": "https://baseline.example.test/s2-x",
+              "source_uri": "doc:s2-x"
+            },
+            {
+              "content": "Passage b for what happens when a backup fails overnight.",
+              "source_link": "https://baseline.example.test/s2-b",
+              "source_uri": "doc:s2-b"
+            }
+          ]
+        },
+        "x-ab-12": {
+          "results": [
+            {
+              "content": "Passage a names x-ab-12 for x-ab-12.",
+              "source_link": "https://baseline.example.test/i2-a",
+              "source_uri": "doc:i2-a"
+            },
+            {
+              "content": "Passage b names x-ab-12 for x-ab-12.",
+              "source_link": "https://baseline.example.test/i2-b",
+              "source_uri": "doc:i2-b"
+            },
+            {
+              "content": "Passage z names x-ab-123, another job.",
+              "source_link": "https://baseline.example.test/i2-z",
+              "source_uri": "doc:i2-z"
+            }
+          ]
+        }
+      }
+    },
+    "person-viewer-token": {
+      "chat": {
+        "discussion of the on-call rota": {
+          "results": [
+            {
+              "content": "Passage a for discussion of the on-call rota.",
+              "source_link": "https://baseline.example.test/c3-a",
+              "source_uri": "doc:c3-a"
+            },
+            {
+              "content": "Passage b for discussion of the on-call rota.",
+              "source_link": "https://baseline.example.test/c3-b",
+              "source_uri": "doc:c3-b"
+            },
+            {
+              "content": "Passage c for discussion of the on-call rota.",
+              "source_link": "https://baseline.example.test/c3-c",
+              "source_uri": "doc:c3-c"
+            }
+          ]
+        },
+        "question about the staging outage": {
+          "results": [
+            {
+              "content": "Passage a for question about the staging outage.",
+              "source_link": "https://baseline.example.test/c4-a",
+              "source_uri": "doc:c4-a"
+            },
+            {
+              "content": "Passage b for question about the staging outage.",
+              "source_link": "https://baseline.example.test/c4-b",
+              "source_uri": "doc:c4-b"
+            },
+            {
+              "content": "Passage c for question about the staging outage.",
+              "source_link": "https://baseline.example.test/c4-c",
+              "source_uri": "doc:c4-c"
+            }
+          ]
+        }
+      },
+      "docs": {
+        "acme-9": {
+          "results": [
+            {
+              "content": "Passage a names acme-9 for acme-9.",
+              "source_link": "https://baseline.example.test/i4-a",
+              "source_uri": "doc:i4-a"
+            },
+            {
+              "content": "Passage b names acme-9 for acme-9.",
+              "source_link": "https://baseline.example.test/i4-b",
+              "source_uri": "doc:i4-b"
+            },
+            {
+              "content": "Passage c names acme-9 for acme-9.",
+              "source_link": "https://baseline.example.test/i4-c",
+              "source_uri": "doc:i4-c"
+            }
+          ]
+        },
+        "build b-310 release notes": {
+          "results": [
+            {
+              "content": "Passage a names b-310 for build b-310 release notes.",
+              "source_link": "https://baseline.example.test/m4-a",
+              "source_uri": "doc:m4-a"
+            },
+            {
+              "content": "Passage b names b-310 for build b-310 release notes.",
+              "source_link": "https://baseline.example.test/m4-b",
+              "source_uri": "doc:m4-b"
+            },
+            {
+              "content": "Passage c names b-310 for build b-310 release notes.",
+              "source_link": "https://baseline.example.test/m4-c",
+              "source_uri": "doc:m4-c"
+            }
+          ]
+        },
+        "changes to the retention policy this year": {
+          "results": [
+            {
+              "content": "Passage a for changes to the retention policy this year.",
+              "source_link": "https://baseline.example.test/f4-a",
+              "source_uri": "doc:f4-a"
+            },
+            {
+              "content": "Passage b for changes to the retention policy this year.",
+              "source_link": "https://baseline.example.test/f4-b",
+              "source_uri": "doc:f4-b"
+            }
+          ]
+        },
+        "expense policy for team offsites": {
+          "results": [
+            {
+              "content": "Passage a for expense policy for team offsites.",
+              "source_link": "https://baseline.example.test/w4-a",
+              "source_uri": "doc:w4-a"
+            },
+            {
+              "content": "Passage b for expense policy for team offsites.",
+              "source_link": "https://baseline.example.test/w4-b",
+              "source_uri": "doc:w4-b"
+            },
+            {
+              "content": "Passage c for expense policy for team offsites.",
+              "source_link": "https://baseline.example.test/w4-c",
+              "source_uri": "doc:w4-c"
+            }
+          ]
+        },
+        "incident review template for outages": {
+          "results": [
+            {
+              "content": "Passage a for incident review template for outages.",
+              "source_link": "https://baseline.example.test/w3-a",
+              "source_uri": "doc:w3-a"
+            },
+            {
+              "content": "Passage b for incident review template for outages.",
+              "source_link": "https://baseline.example.test/w3-b",
+              "source_uri": "doc:w3-b"
+            },
+            {
+              "content": "Passage c for incident review template for outages.",
+              "source_link": "https://baseline.example.test/w3-c",
+              "source_uri": "doc:w3-c"
+            }
+          ]
+        },
+        "job-17": {
+          "results": [
+            {
+              "content": "Passage a names job-17 for job-17.",
+              "source_link": "https://baseline.example.test/i3-a",
+              "source_uri": "doc:i3-a"
+            },
+            {
+              "content": "Passage b names job-17 for job-17.",
+              "source_link": "https://baseline.example.test/i3-b",
+              "source_uri": "doc:i3-b"
+            },
+            {
+              "content": "Passage c names job-17 for job-17.",
+              "source_link": "https://baseline.example.test/i3-c",
+              "source_uri": "doc:i3-c"
+            }
+          ]
+        },
+        "ticket q-88 root cause": {
+          "results": [
+            {
+              "content": "Passage a names q-88 for ticket q-88 root cause.",
+              "source_link": "https://baseline.example.test/m3-a",
+              "source_uri": "doc:m3-a"
+            },
+            {
+              "content": "Passage b names q-88 for ticket q-88 root cause.",
+              "source_link": "https://baseline.example.test/m3-b",
+              "source_uri": "doc:m3-b"
+            }
+          ]
+        },
+        "where are the onboarding steps for new engineers": {
+          "results": [
+            {
+              "content": "Passage a for where are the onboarding steps for new engineers.",
+              "source_link": "https://baseline.example.test/s4-a",
+              "source_uri": "doc:s4-a"
+            },
+            {
+              "content": "Passage b for where are the onboarding steps for new engineers.",
+              "source_link": "https://baseline.example.test/s4-b",
+              "source_uri": "doc:s4-b"
+            },
+            {
+              "content": "Passage c for where are the onboarding steps for new engineers.",
+              "source_link": "https://baseline.example.test/s4-c",
+              "source_uri": "doc:s4-c"
+            }
+          ]
+        },
+        "who approves a new vendor contract": {
+          "results": [
+            {
+              "content": "Passage a for who approves a new vendor contract.",
+              "source_link": "https://baseline.example.test/s3-a",
+              "source_uri": "doc:s3-a"
+            },
+            {
+              "content": "Passage b for who approves a new vendor contract.",
+              "source_link": "https://baseline.example.test/s3-b",
+              "source_uri": "doc:s3-b"
+            },
+            {
+              "content": "Passage c for who approves a new vendor contract.",
+              "source_link": "https://baseline.example.test/s3-c",
+              "source_uri": "doc:s3-c"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "whoami": {
+    "bot-viewer-token": {
+      "authenticated": true,
+      "is_service_account": true,
+      "namespaces": [
+        "docs",
+        "chat",
+        "chat-old"
+      ],
+      "org": "acme",
+      "roles": [
+        "viewer"
+      ],
+      "subject": "bot",
+      "wielded_roles": [
+        "viewer"
+      ]
+    },
+    "default-viewer-token": {
+      "authenticated": true,
+      "is_service_account": true,
+      "namespaces": [
+        "docs",
+        "chat",
+        "chat-old"
+      ],
+      "org": "acme",
+      "roles": [
+        "viewer"
+      ],
+      "subject": "default",
+      "wielded_roles": [
+        "viewer"
+      ]
+    },
+    "person-viewer-token": {
+      "authenticated": true,
+      "is_service_account": true,
+      "namespaces": [
+        "docs",
+        "chat",
+        "chat-old"
+      ],
+      "org": "acme",
+      "roles": [
+        "viewer"
+      ],
+      "subject": "person",
+      "wielded_roles": [
+        "viewer"
+      ]
+    },
+    "reference-viewer-token": {
+      "authenticated": true,
+      "is_service_account": true,
+      "namespaces": [
+        "docs",
+        "chat",
+        "chat-old"
+      ],
+      "org": "acme",
+      "roles": [
+        "viewer"
+      ],
+      "subject": "reference",
+      "wielded_roles": [
+        "viewer"
+      ]
+    }
+  }
+}

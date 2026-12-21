@@ -23,8 +23,8 @@ from bench.design_rationale.llm import (
     Ledger,
     Model,
     cost_usd,
+    listed,
     parse_json,
-    price,
     write_atomic,
 )
 from bench.design_rationale.loom import (
@@ -171,16 +171,16 @@ STORED_STATEMENT_MAX_CHARS = (
 )
 
 
-def extraction_estimate(doc: Document, window_chars: int) -> tuple[int, int, int]:
-    """(calls, input tokens, output tokens) one extraction run on `doc` may spend: an estimate,
-    not a bound, and the only guard before the run spends: the extraction CLI's calls never
-    reach `cost.summary`, so this estimate is also their only record. Per window: two reads
-    (a reply with no decision is read again), each with the system prompt (the known
-    decisions a re-run over a revision lists) and the window as the extractor sends it, its
-    `[document: ...]` and `[section: ...]` lines included (`user_prompt`); and the support
-    check, carrying the window, the claims (estimated from the read's output cap) and the
-    stored decisions' statements. A re-run adds one more check per window for stored
-    decisions found no longer stated. Each call writes up to its cap."""
+def extraction_calls(doc: Document, window_chars: int) -> list[tuple[int, int]]:
+    """(input tokens, output tokens) of each call one extraction run on `doc` may make: an
+    estimate, not a bound, and the only guard before the run spends: the extraction CLI's
+    calls never reach `cost.summary`, so this estimate is also their only record. Per
+    window: two reads (a reply with no decision is read again), each with the system prompt
+    (the known decisions a re-run over a revision lists) and the window as the extractor
+    sends it, its `[document: ...]` and `[section: ...]` lines included (`user_prompt`); and
+    the support check, carrying the window, the claims (estimated from the read's output
+    cap) and the stored decisions' statements. A re-run adds one more check per window for
+    stored decisions found no longer stated. Each call writes up to its cap."""
     from server.knowledge.app.writes import chunk_text
     from server.memory.app.decision_extract import source_windows
     from server.memory.domain import decision_extract as dx
@@ -200,8 +200,7 @@ def extraction_estimate(doc: Document, window_chars: int) -> tuple[int, int, int
     stored = known * STORED_STATEMENT_MAX_CHARS
     read_cap = llm_max_tokens("decision_extract")
     check_cap = llm_max_tokens("decision_support")
-    checks = 2 if known else 1
-    tin = tout = 0
+    calls: list[tuple[int, int]] = []
     for w in windows:
         body = len(dx.user_prompt(w, doc.title))
         read = (system + body) // CHARS_PER_TOKEN_WORST
@@ -209,19 +208,22 @@ def extraction_estimate(doc: Document, window_chars: int) -> tuple[int, int, int
         # The claims ride the first check only: what the read wrote, each with up to 200
         # characters of its outcome again; twice the read's cap is an estimate, not a
         # bound (many short claims weigh more).
-        tin += 2 * read + checks * check + 2 * read_cap
-        tout += 2 * read_cap + checks * check_cap
-    return (2 + checks) * len(windows), tin, tout
+        calls += [(read, read_cap)] * 2 + [(check + 2 * read_cap, check_cap)]
+        if known:
+            calls.append((check, check_cap))
+    return calls
 
 
 # ---------------------------------------------------------------- plan (dry run)
 
 
-def _priced(models: list[str], tin: int, tout: int) -> float | None:
-    """USD of calls spread evenly over `models`; None when one has no price."""
-    if not models or not all(price(m) for m in models):
+def _priced(models: list[str], calls: list[tuple[int, int]], times: int) -> float | None:
+    """USD of `times` runs of `calls`, each (input, output) tokens and priced at its own
+    size, spread evenly over `models`; None when one has no price."""
+    if not models or not all(listed(m) for m in models):
         return None
-    return round(sum(cost_usd(m, tin, tout) for m in models) / len(models), 4)
+    usd = sum(cost_usd(m, tin, tout) for m in models for tin, tout in calls)
+    return round(usd * times / len(models), 4)
 
 
 def plan(ts: TaskSet, cfg: Config) -> dict[str, Any]:
@@ -250,44 +252,45 @@ def plan(ts: TaskSet, cfg: Config) -> dict[str, Any]:
             j_in = JUDGE_FRAME_TOKENS + cap + CITED_TEXT_TOKENS
             rows.append({"kind": kind, "answer_in": a_in, "answer_cap": cap, "judge_in": j_in})
     k = cfg.k
-    answer_calls = len(rows) * k
-    judge_calls = answer_calls * passes
-    estimates = (
-        [extraction_estimate(d, cfg.extract_window_chars) for d in ts.documents.values()]
+    extract = (
+        [c for d in ts.documents.values() for c in extraction_calls(d, cfg.extract_window_chars)]
         if own_extraction(cfg)
         else []
     )
-    n_extract = sum(b[0] for b in estimates)
-    usage = {
-        "answer": {
-            "model": cfg.reader,
-            "calls": answer_calls,
-            "in": sum(r["answer_in"] for r in rows) * k,
-            "out_at_caps": sum(r["answer_cap"] for r in rows) * k,
-            "out_typical": sum(TYPICAL_OUT[r["kind"]] for r in rows) * k,
-        },
-        "judge": {
-            "model": ",".join(cfg.judges),
-            "calls": judge_calls,
-            "in": sum(r["judge_in"] for r in rows) * k * passes,
-            "out_at_caps": JUDGE_OUT_CAP * judge_calls,
-            "out_typical": TYPICAL_OUT["judge"] * judge_calls,
-        },
-        "extract": {
-            "model": cfg.extract_model,
-            "calls": n_extract,
-            "in": sum(b[1] for b in estimates),
-            "out_at_caps": sum(b[2] for b in estimates),
-            "out_typical": n_extract * TYPICAL_OUT["extract"],
-        },
+    # Per stage: its models, its distinct calls at their output caps and at typical
+    # outputs, and how many times each call runs.
+    stages = {
+        "answer": (
+            [cfg.reader],
+            [(r["answer_in"], r["answer_cap"]) for r in rows],
+            [(r["answer_in"], TYPICAL_OUT[r["kind"]]) for r in rows],
+            k,
+        ),
+        "judge": (
+            cfg.judges,
+            [(r["judge_in"], JUDGE_OUT_CAP) for r in rows],
+            [(r["judge_in"], TYPICAL_OUT["judge"]) for r in rows],
+            k * passes,
+        ),
+        "extract": (
+            [cfg.extract_model],
+            extract,
+            [(tin, TYPICAL_OUT["extract"]) for tin, _ in extract],
+            1,
+        ),
     }
-    models = {"answer": [cfg.reader], "judge": cfg.judges, "extract": [cfg.extract_model]}
-    for stage, u in usage.items():
-        if not u["calls"]:
-            u["usd_at_caps"] = u["usd_typical"] = 0.0
-            continue
-        u["usd_at_caps"] = _priced(models[stage], u["in"], u["out_at_caps"])
-        u["usd_typical"] = _priced(models[stage], u["in"], u["out_typical"])
+    usage: dict[str, dict[str, Any]] = {}
+    for stage, (models, at_caps, typical, times) in stages.items():
+        calls = len(at_caps) * times
+        usage[stage] = {
+            "model": ",".join(models),
+            "calls": calls,
+            "in": sum(tin for tin, _ in at_caps) * times,
+            "out_at_caps": sum(tout for _, tout in at_caps) * times,
+            "out_typical": sum(tout for _, tout in typical) * times,
+            "usd_at_caps": _priced(models, at_caps, times) if calls else 0.0,
+            "usd_typical": _priced(models, typical, times) if calls else 0.0,
+        }
     counts = {kind: sum(1 for kk, _ in tasks if kk == kind) for kind in KINDS}
     return {
         "arms": {a: ARM_NAMES[a] for a in cfg.arms},
@@ -483,9 +486,9 @@ def run_extraction(
     the ledger's sight. With a code index, each kept row's code names are resolved there
     and the files written on it, so arms 4 and 6 reach the pre-edit block as arm 3 does;
     a name the index did not answer for is listed in `lookup_failures`."""
-    calls, tin, tout = extraction_estimate(doc, cfg.extract_window_chars)
-    ledger.check(cfg.extract_model, tin, tout)
-    ledger.record("extract", cfg.extract_model, tin, tout, estimated=True)
+    ledger.charge_estimate(
+        "extract", cfg.extract_model, extraction_calls(doc, cfg.extract_window_chars)
+    )
     rc, report = loom.extract(namespace, doc.source_uri, cfg.extract_window_chars)
     (cfg.out / f"extract_{doc.id}.log").write_text(report)
     rows = parse_report(report)

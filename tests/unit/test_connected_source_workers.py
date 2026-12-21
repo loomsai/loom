@@ -28,6 +28,8 @@ from tests.unit.test_connected_source_publication import _MIRROR
 from tests.unit.test_connected_source_publication import _World as _PublicationWorld
 from tests.unit.test_notion_source_sync import PAGE, _page, _para
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 _ADDRESS = "https://pages.example.com/connected-notes"
 _TEXT = "The owner publishes this connected revision."
 _ACCESS = "worker-private-access"
@@ -65,11 +67,10 @@ class _World(_PublicationWorld):
         monkeypatch.setattr(accounts.settings, "connect_notion_client_secret", "page-secret")
         monkeypatch.setattr(accounts.settings, "connect_notion_read_content_only", True)
         monkeypatch.setattr(notion, "get_client", lambda: http)
-        monkeypatch.setattr(notion, "_next_request_at", {})
         monkeypatch.setattr(mirrors, "mirrors_of", self.mirror_rows)
         monkeypatch.setattr(mirror_store, "_default_client", lambda: self)
         monkeypatch.setattr(source_store, "read_states", self.read_states)
-        monkeypatch.setattr(source_store, "source_revisions", self.source_revisions)
+        monkeypatch.setattr(source_store, "every_copy", self.every_copy)
         monkeypatch.setattr(documents, "publications_owed", self.publications_owed)
 
     async def mirror_rows(self, org: str, namespaces: list[str], **kw: Any):
@@ -80,7 +81,7 @@ class _World(_PublicationWorld):
         assert (org, namespace, names) == ("team", _MIRROR, {"source-id": "source-id"})
         return {}
 
-    async def source_revisions(
+    async def every_copy(
         self, org: str, namespace: str, tag: str, **_kw: Any
     ) -> list[dict[str, str]]:
         assert (org, namespace, tag) == ("team", _MIRROR, "source-id:source-id")

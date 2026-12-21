@@ -33,7 +33,18 @@ DEFAULT_READ_TIMEOUT_S = 300.0
 class AssistantCitation:
     """One citation the answer wrote: `memory`, `doc`, `help`, `code` or `sql`, its text,
     whether Loom verified it, why not, the memory key, document source, documentation
-    page or code path it names (`ref`), and a verified help citation's section anchor."""
+    page or code path it names (`ref`), and a verified help citation's section anchor.
+
+    A verified citation also carries what the item of the read it matched holds: its
+    `title`, `link`, the `date` to show and which one it is (`date_kind`, `created` or
+    `modified`), `modified_at`, `created_at`, when its source last confirmed the copy
+    (`synced_at`), its lifecycle `status`, its source's `authority`, whether the read
+    covered it whole (`complete`), where the passage sits (`origin`), its `namespace`,
+    the `source` that wrote it and that source's kind (`source_kind`), its `tags` and the
+    passage of it a provider citation points at, else the start of its text (`snippet`); a
+    `sql` citation adds the statement's `sql_digest`.
+    Each is empty where the read carried none, and from an older server. A citation stays
+    hashable: the hash leaves out `origin`, which holds a dict."""
 
     kind: str
     text: str
@@ -41,6 +52,23 @@ class AssistantCitation:
     reason: str = ""
     ref: str = ""
     anchor: str = ""
+    title: str = ""
+    link: str = ""
+    date: str = ""
+    date_kind: str = ""
+    modified_at: str = ""
+    created_at: str = ""
+    synced_at: str = ""
+    status: str = ""
+    authority: str = ""
+    complete: bool = False
+    origin: dict[str, Any] | None = field(default=None, hash=False)
+    namespace: str = ""
+    source: str = ""
+    source_kind: str = ""
+    tags: tuple[str, ...] = ()
+    snippet: str = ""
+    sql_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -119,19 +147,40 @@ class _Reading:
         )
 
 
-def _citations(raw: Any) -> tuple[AssistantCitation, ...]:
-    return tuple(
-        AssistantCitation(
-            str(c.get("kind", "")),
-            str(c.get("text", "")),
-            c.get("verified") is True,
-            str(c.get("reason", "")),
-            str(c.get("ref", "")),
-            str(c.get("anchor", "")),
-        )
-        for c in raw or []
-        if isinstance(c, dict)
+def _citation(c: dict[str, Any]) -> AssistantCitation:
+    def text(key: str) -> str:
+        return str(c.get(key, ""))
+
+    origin, tags = c.get("origin"), c.get("tags")
+    return AssistantCitation(
+        text("kind"),
+        text("text"),
+        c.get("verified") is True,
+        text("reason"),
+        text("ref"),
+        text("anchor"),
+        title=text("title"),
+        link=text("link"),
+        date=text("date"),
+        date_kind=text("date_kind"),
+        modified_at=text("modified_at"),
+        created_at=text("created_at"),
+        synced_at=text("synced_at"),
+        status=text("status"),
+        authority=text("authority"),
+        complete=c.get("complete") is True,
+        origin=origin if isinstance(origin, dict) else None,
+        namespace=text("namespace"),
+        source=text("source"),
+        source_kind=text("source_kind"),
+        tags=tuple(str(t) for t in tags) if isinstance(tags, list) else (),
+        snippet=text("snippet"),
+        sql_digest=text("sql_digest"),
     )
+
+
+def _citations(raw: Any) -> tuple[AssistantCitation, ...]:
+    return tuple(_citation(c) for c in raw or [] if isinstance(c, dict))
 
 
 def _steps(raw: Any) -> tuple[AssistantStep, ...]:

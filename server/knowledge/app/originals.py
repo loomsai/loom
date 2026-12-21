@@ -18,7 +18,7 @@ from server.core.ch import sequential_reads, set_query_tag
 from server.core.errors import ValidationError
 from server.core.repo_base import _CHClient
 from server.erasure.app import ledger_reads
-from server.erasure.domain.scopes import may_cover, names_namespace
+from server.erasure.domain.scopes import may_cover_documents, names_namespace
 from server.knowledge.store import blobs
 from server.settings import DOCUMENT_UPLOAD_BUDGET_S
 
@@ -101,7 +101,7 @@ async def _erasures_since(org: str, namespace: str, since_s: int) -> list[_Erasu
     return [
         _Erasure(str(r["erasure_id"]), str(r["scope_type"]), str(r["scope_value"]), str(r["state"]))
         for r in rows
-        if may_cover(str(r["scope_type"]), str(r["scope_value"]), namespace)
+        if may_cover_documents(str(r["scope_type"]), str(r["scope_value"]), namespace)
     ]
 
 
@@ -214,13 +214,18 @@ async def move_to_bucket(held: blobs.Held, *, ch: _CHClient | None = None) -> bo
             operation="write",
         )
     try:
-        await blobs.switch_to(held, loc, ch=ch)
+        switched = await blobs.switch_to(held, loc, ch=ch)
     except Exception as e:  # the row may have landed: a failed insert is reported, not lost
         raise SwitchUnconfirmed(
             f"writing the row switching it to {loc.uri()} failed ({e}); check whether that row "
             "landed, and if it did, that no erasure of its namespace or a user ran then",
             moved=False,
         ) from e
+    if not switched:
+        # A write since the re-read restamped the catalog row, and the switch wrote
+        # nothing: no row names the object.
+        await _drop(loc)
+        return False
     return await _settle(held, since, loc, ch)
 
 

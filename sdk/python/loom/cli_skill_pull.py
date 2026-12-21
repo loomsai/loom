@@ -33,7 +33,7 @@ from loom import cli_output
 from loom._address import server_shown
 from loom.cli_output import print_notes
 from loom.cli_skill import GET_OP, LIST_OP, _action, _ask, _caller_flags, _named, _shown, _texts
-from loom.credentials import signed_in_server
+from loom.credentials import same_server, signed_in_server
 from loom.errors import AuthInsufficient, LoomError, NotFound
 from loom.skills import (
     CURRENT,
@@ -42,7 +42,6 @@ from loom.skills import (
     FolderError,
     Lock,
     PullError,
-    _same_server,
     edited,
     read_lock,
     served_state,
@@ -315,7 +314,7 @@ def copy_report(
     `pull` command of a copy that is behind ends with `session`, the session options the
     run was given."""
     skill = f"{lock.namespace}/{lock.name}"
-    ours = _same_server(lock.server, configured)
+    ours = same_server(lock.server, configured)
     row = rows.get(skill) if ours else None
     served = served_state(lock, row) if ours else _ELSEWHERE
     behind = ours and served not in (CURRENT, NOT_SERVED)
@@ -362,15 +361,14 @@ def _good(report: dict[str, Any]) -> bool:
 def status(args: argparse.Namespace, server: str | None) -> int:
     configured = _configured(args, server)
     if not configured:
-        login = cli_output.printed_command(["loom", "login"], cli_output.login_words(args))
-        print(f"loom skill status: not signed in; run `{login}`", file=sys.stderr)
+        print(f"loom skill status: not signed in; {cli_output.sign_in(args)}", file=sys.stderr)
         return 2
     found, unread = _locks(args.dirs)
     for line in unread:
         print(f"loom skill status: {_shown(line)}", file=sys.stderr)
     # Only the configured server is asked, and only about the namespaces its locks name.
     namespaces = sorted(
-        {lock.namespace for _, lock in found if _same_server(lock.server, configured)}
+        {lock.namespace for _, lock in found if same_server(lock.server, configured)}
     )
     try:
         published = _published(args, server, namespaces)

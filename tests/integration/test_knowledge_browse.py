@@ -132,19 +132,22 @@ async def test_a_folder_pages_with_its_cursor(control_plane_url: str) -> None:
 
 async def test_get_lines_reads_a_range_and_the_line_count(control_plane_url: str) -> None:
     """Lines 2-3 of a five-line text with carriage returns are its second and third
-    lines without them, with `line_count` 5; `revision` and `content_sha256` stay the
-    whole text's. Fails when a range keeps a carriage return, counts a trailing line
-    feed as a line, or answers a hash of the range."""
+    lines without them, with `line_count` 5 as on the whole read, and a `range` naming
+    where they lie in the text; `revision` and `content_sha256` stay the whole text's.
+    Fails when a range keeps a carriage return, counts a trailing line feed as a line,
+    or answers a hash of the range."""
     org = unique_org("browse-lines")
     text = "# Runbook\r\nStep one.\r\nStep two.\r\n\r\nDone.\r\n"
     async with httpx.AsyncClient(base_url=control_plane_url, timeout=120) as c:
         await _op(c, "knowledge.add", org, source_uri="runbook.md", content=text)
         whole = await _op(c, "knowledge.get", org, source_uri="runbook.md")
-        assert whole["line_count"] is None
+        assert (whole["line_count"], whole["body_total"], whole["complete"]) == (5, 42, True)
         part = await _op(
             c, "knowledge.get", org, source_uri="runbook.md", lines={"start": 2, "end": 3}
         )
         assert (part["content"], part["line_count"]) == ("Step one.\nStep two.", 5)
+        assert part["range"] == {"char_start": 11, "char_end": 33, "line_start": 2, "line_end": 3}
+        assert (part["complete"], part["evidence"]) == (False, "partial")
         same = ("revision", "content_sha256", "title", "doc_id")
         assert {k: part[k] for k in same} == {k: whole[k] for k in same}
 
@@ -179,3 +182,18 @@ async def test_get_lines_past_the_end(control_plane_url: str) -> None:
             c, "knowledge.get", org, source_uri="short.md", lines={"start": 4, "end": 9}
         )
         assert (past["found"], past["content"], past["line_count"]) == (True, "", 3)
+
+
+async def test_get_lines_serves_a_range_of_any_length(control_plane_url: str) -> None:
+    """A range of 10,000 lines is served whole to a call with no reply budget. Fails
+    when a long range is refused."""
+    org = unique_org("browse-lines-long")
+    text = "".join(f"line {n}\n" for n in range(1, 10_501))
+    async with httpx.AsyncClient(base_url=control_plane_url, timeout=120) as c:
+        await _op(c, "knowledge.add", org, source_uri="long.md", content=text)
+        part = await _op(
+            c, "knowledge.get", org, source_uri="long.md", lines={"start": 2, "end": 10_001}
+        )
+        assert part["content"] == "\n".join(f"line {n}" for n in range(2, 10_002))
+        assert (part["line_count"], part["truncated"], part.get("cut")) == (10_500, False, None)
+        assert (part["range"]["line_start"], part["range"]["line_end"]) == (2, 10_001)

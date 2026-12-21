@@ -100,7 +100,7 @@ async def test_facts_traverse_defaults_edges_to_current_validity(
     )
 
     sql, params = ch.query_all_calls[0]
-    assert "valid_to IS NULL OR valid_to >= now()" in sql
+    assert "valid_to IS NULL OR valid_to > now()" in sql
     assert "as_of" not in params
 
 
@@ -191,7 +191,7 @@ async def test_facts_traverse_aggregation_preserves_as_of_window(
     assert params["as_of"] == as_of
     inner = sql.split("GROUP BY src, dst")[0]
     assert inner.count("valid_from IS NULL OR valid_from <= {as_of:DateTime}") == 2
-    assert inner.count("valid_to IS NULL OR valid_to >= {as_of:DateTime}") == 2
+    assert inner.count("valid_to IS NULL OR valid_to > {as_of:DateTime}") == 2
 
 
 @pytest.mark.asyncio
@@ -273,8 +273,8 @@ async def test_facts_traverse_typed_walk_uses_triples_with_relation_filter(
     assert (
         params["rels"]
         == [
-            facts_handlers._query_relation("Modifies"),
-            facts_handlers._query_relation("wait on by"),
+            facts_handlers.query_relation("Modifies"),
+            facts_handlers.query_relation("wait on by"),
         ]
         == ["modifi", "wait_on_by"]
     )
@@ -297,6 +297,70 @@ async def test_facts_traverse_default_walk_is_unchanged(
     assert "FROM loom.entity_edges" in sql and "entity_triples" not in sql
     assert "GROUP BY src, dst, relation, direction" in sql, "same aggregation shape, empty labels"
     assert "rels" not in params
+
+
+async def _first_hop(monkeypatch: pytest.MonkeyPatch, walk: Any) -> tuple[str, dict[str, Any]]:
+    """The statement and the parameters of `walk`'s first hop, read past the memo."""
+    from server.memory.app import facts as facts_handlers
+
+    ch = StubCH()
+    monkeypatch.setattr(facts_handlers, "get_client", lambda: ch)
+    await facts_handlers._handle_facts_traverse_uncached(walk)
+    return ch.query_all_calls[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("labeled", [False, True])
+async def test_a_blank_relation_is_no_relation_to_the_walk_or_its_memo(
+    monkeypatch: pytest.MonkeyPatch, labeled: bool
+) -> None:
+    # Fails when a blank entry of `relations` makes the walk typed with no relation to
+    # match (`relation IN []`) while the memo key leaves it out: that empty walk then
+    # answers the walk sent without it for a minute, or the reverse.
+    from server.memory.api.models_facts import FactsTraverseInput
+    from server.memory.app import facts as facts_handlers
+
+    plain, blank = (
+        FactsTraverseInput(
+            org="o", namespace="n", seed_entity="alice", labeled=labeled, relations=relations
+        )
+        for relations in ([], [" ", ""])
+    )
+    assert facts_handlers._traverse_key(blank) == facts_handlers._traverse_key(plain)
+    assert await _first_hop(monkeypatch, blank) == await _first_hop(monkeypatch, plain)
+
+
+@pytest.mark.asyncio
+async def test_each_node_reports_the_window_of_the_edge_that_reached_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fails when a node leaves out the validity window its hop read for the edge.
+    from server.memory.api.models_facts import FactsTraverseInput
+    from server.memory.app import facts as facts_handlers
+
+    began, ends = datetime(2026, 1, 5, 9, 30, tzinfo=UTC), datetime(2027, 1, 5, tzinfo=UTC)
+    windows = {"bob": (began, ends), "cara": (None, ends), "dev": (None, None)}
+
+    class _WindowCH(_HopCH):
+        async def query_all(
+            self, sql: str, params: dict[str, Any] | None = None
+        ) -> list[dict[str, Any]]:
+            rows = await super().query_all(sql, params)
+            return [
+                r | dict(zip(("valid_from", "valid_to"), windows[str(r["dst"])], strict=True))
+                for r in rows
+            ]
+
+    ch = _WindowCH({"alice": [("bob", 3), ("cara", 2)], "bob": [("dev", 1)]})
+    monkeypatch.setattr(facts_handlers, "get_client", lambda: ch)
+    out = await facts_handlers.handle_facts_traverse(
+        FactsTraverseInput(org="o", namespace="n", seed_entity="alice", max_hops=2)
+    )
+    assert {n.entity: (n.valid_from, n.valid_to) for n in out.nodes} == {
+        "bob": ("2026-01-05T09:30:00.000Z", "2027-01-05T00:00:00.000Z"),
+        "cara": ("", "2027-01-05T00:00:00.000Z"),
+        "dev": ("", ""),
+    }
 
 
 @pytest.mark.asyncio
@@ -1083,7 +1147,8 @@ def test_hop_sql_rank_by_co_occur_is_the_plain_statement_and_specificity_joins_d
     assert "toFloat64(p.pair_co_occur) / greatest(degree, pair_co_occur) AS rank_score" in spec
     assert "ORDER BY src, rank_score DESC, pair_co_occur DESC, dst" in spec
     assert spec.strip().startswith(
-        "SELECT src, dst, relation, direction, pair_co_occur, provenance, degree"
+        "SELECT src, dst, relation, direction, pair_co_occur, provenance, valid_from, valid_to,"
+        " degree"
     )
     assert "LIMIT {top_k_per_hop:UInt32} BY src" in spec
     cos = _traverse_hop_sql(typed=True, **plain, rank_by="cosine")

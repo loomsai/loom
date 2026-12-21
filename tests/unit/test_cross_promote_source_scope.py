@@ -50,10 +50,15 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     async def _insert(rows: list[Any], **kw: Any) -> None:
         inserted.extend(rows)
 
+    async def _documented(rows: list[Any], documents: list[Any], **kw: Any) -> bool:
+        inserted.extend(rows)
+        return True
+
     async def _noop(**kw: Any) -> None:
         return None
 
     monkeypatch.setattr(memory_repo, "insert_memory_versions", _insert)
+    monkeypatch.setattr(memory_repo, "insert_documented_versions", _documented)
     monkeypatch.setattr("server.memory.app.blacklist_guard.enforce_on_insert", _noop)
     monkeypatch.setattr("server.observability.audit.emit", _noop)
     monkeypatch.setattr("server.core.ch.get_client", lambda: object())
@@ -66,7 +71,7 @@ def wired(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         AuthInfo(
             subject="alice",
             org="o",
-            namespaces=("A", "B"),
+            namespaces=("A", "b"),
             roles=(Role.ADMIN,),
             is_service_account=False,
         )
@@ -86,7 +91,7 @@ def _source(monkeypatch: pytest.MonkeyPatch, row: MemoryRow) -> None:
 
 
 def _promote(**over: Any) -> MemoryCrossPromoteInput:
-    body = {"from_org": "o", "from_namespace": "A", "from_memory_id": _MID, "to_namespace": "B"}
+    body = {"from_org": "o", "from_namespace": "A", "from_memory_id": _MID, "to_namespace": "b"}
     body.update(over)
     return MemoryCrossPromoteInput(**body)
 
@@ -116,8 +121,8 @@ async def test_source_in_the_authorized_namespace_is_copied(
 ) -> None:
     _source(monkeypatch, _row("A"))
     out = await copy_ops.handle_memory_cross_promote(_promote())
-    assert out.promoted and out.target_namespace == "B"
-    assert len(wired) == 1 and wired[0]["namespace"] == "B"
+    assert out.promoted and out.target_namespace == "b"
+    assert len(wired) == 1 and wired[0]["namespace"] == "b"
     assert wired[0]["cross_promoted_from_namespace"] == "A"
 
 
@@ -164,7 +169,7 @@ async def test_another_orgs_admin_cannot_copy_into_or_out_of_an_org(
 
     monkeypatch.setattr(memory_repo, "get_by_key", _by_key)
     _as_rival_org_admin()
-    body = {"from_org": "o", "from_namespace": "A", "memory_key": "k", "to_namespace": "B"}
+    body = {"from_org": "o", "from_namespace": "A", "memory_key": "k", "to_namespace": "b"}
     with pytest.raises(AuthInsufficientError):
         await copy_ops.handle_memory_copy_to(MemoryCopyToInput(**body))
     assert wired == [] and looked_up == []

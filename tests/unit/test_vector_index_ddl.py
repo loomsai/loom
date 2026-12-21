@@ -92,6 +92,13 @@ def test_the_quantization_follows_the_width_table() -> None:
             vid.quantization(bad)  # type: ignore[arg-type]
 
 
+def test_a_named_quantization_replaces_the_widths_alone() -> None:
+    """The loaded-bytes bench measures a width at another quantization than the one the
+    width takes; the rest of the expression is the tables'."""
+    assert vid.index_type(64, "b1") == vid.index_type(64).replace("'i8'", "'b1'")
+    assert vid.index_type(3072, "") == vid.index_type(3072)
+
+
 def test_the_migration_file_is_not_rewritten_on_disk() -> None:
     """The ledger records the file's checksum: rendering changes the statement sent,
     never the file."""

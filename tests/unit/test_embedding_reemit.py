@@ -16,7 +16,9 @@ from typing import Any
 import pytest
 
 from server.core.hashing import sha256_value
+from server.core.vectors.index import state as index_state
 from server.memory import store as M
+from server.memory.domain.vector_index import MEMORY_INDEX
 from tests.unit.memory_store import heads_from
 
 
@@ -31,6 +33,8 @@ def _no_delete_in_flight(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 ROOT = Path(__file__).resolve().parents[2]
+# The memory vector index's request to drop the copies of deleted rows.
+PURGE = index_state.sql(MEMORY_INDEX).write_purge
 
 
 class _CH:
@@ -72,6 +76,8 @@ class _CH:
 
     async def execute(self, sql, params=None, *, settings=None):
         self.execute_calls.append((sql, params, settings))
+        if sql == PURGE:
+            return
         assert sql.startswith("DELETE FROM loom.memory_embeddings")
         columns = (
             "org",
@@ -180,10 +186,12 @@ async def test_shared_reemit_reads_the_scope_shared_rows_of_the_key() -> None:
     assert "scope = 'shared'" in sql and "FINAL" in sql and "tombstoned_at IS NULL" in sql
     assert params == {"org": "o", "ns": "n", "k": "k"}
     assert not ch.insert_calls and not ch.rows
-    ((delete_sql, delete_params, settings),) = ch.execute_calls
+    (delete_sql, delete_params, settings), (purge_sql, purge_params, _) = ch.execute_calls
     assert delete_sql.startswith("DELETE FROM loom.memory_embeddings")
     assert delete_params["scope"] == "shared" and delete_params["version"] > _LIVE["version"]
     assert settings == {"lightweight_deletes_sync": 2}
+    # The memory vector index is asked to drop the deleted rows' copies.
+    assert purge_sql == PURGE and (purge_params["org"], purge_params["ns"]) == ("o", "n")
 
 
 def _of_keys(rows: list[dict[str, Any]], params: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -428,12 +436,18 @@ def _native_admission(monkeypatch, ch):
         return await heads(keys)
 
     monkeypatch.setattr(pg, "transaction", transaction)
+    # A vector send's content delivery row opens and goes on statements of its own.
+    monkeypatch.setattr(pg, "execute", execute)
     monkeypatch.setattr(pg_memory, "heads_by_keys", heads)
     monkeypatch.setattr(pg_memory, "heads_on_connection", on_connection)
 
 
 class _Head(dict[str, Any]):
-    """A head as `_hydrate` gives it, read by column and by attribute."""
+    """A head as `_hydrate` gives it, read by column and by attribute; a column the row
+    leaves out reads None."""
+
+    def __getattr__(self, column: str) -> Any:
+        return self.get(column)
 
     @property
     def version(self) -> int:

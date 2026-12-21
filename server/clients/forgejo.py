@@ -83,7 +83,7 @@ async def _get(url: str, token: str, params: dict[str, Any]) -> tuple[Any, httpx
         raise GitHubError("LOOM_CODE_GIT_CA_FILE cannot be read") from e
     if resp.status_code == 429:
         raise RateLimited(f"rate limited; retry after {resp.headers.get('Retry-After', '?')}s")
-    if resp.status_code >= 400:
+    if not resp.is_success:
         raise GitHubError(f"GET {url} -> {resp.status_code}: {resp.text[:200]}")
     try:
         return resp.json(), resp

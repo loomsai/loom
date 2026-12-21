@@ -16,7 +16,7 @@ from server.memory.app import activity_trivia_cleanup, entity_communities, recal
 from server.observability.events import AgentEvent
 from server.tasks.store import runs
 from tests.integration._event_fixtures import insert_event_rows
-from tests.integration._resources import unique_org
+from tests.integration._resources import register_rows, unique_org
 
 pytestmark = pytest.mark.usefixtures("ch_target_required")
 
@@ -128,13 +128,12 @@ async def test_graph_worker_selects_ordinary_success_but_no_private_success_worl
 ) -> None:
     org = unique_org("marked-graph")
     foreign = unique_org("foreign-graph")
-    await client.insert(
-        "loom.namespaces",
+    await register_rows(
+        client,
         [
             {"org": owner, "namespace": ns, "owner_email": "", "active": True}
             for owner, ns in [(org, "ordinary"), (org, "private"), (foreign, "foreign")]
         ],
-        async_insert_settings(),
     )
     await insert_event_rows(
         client,

@@ -71,6 +71,7 @@ REMOVAL_CAUSES: Final = (
     "channel_change",
     "optout",
     "erasure",
+    "credential_revoked",
     "unknown",
 )
 KEPT_BY: Final = ("pinned", "attested", "edited", "outcome", "restored")
@@ -106,6 +107,9 @@ class Quote:
     # [char_start, char_end) in the edge's doc_revision text; None when not located.
     char_start: int | None = None
     char_end: int | None = None
+    # The record version the quote supports; '' on a quote an earlier build wrote, which
+    # supports its edge's versions.
+    record_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +151,18 @@ class LineageEdge:
     # The stored version this copy was read at; 0 for an edge not read from the store. A
     # rewrite of a stored edge names it and lands only over it.
     version: int = 0
+    # The latest time the source said the decision; None when unknown.
+    said_at: datetime | None = None
+    # The outcome quote's speaker as the source holds it, and the speaker's person keys.
+    speaker: str = ""
+    speaker_keys: tuple[str, ...] = ()
+    # The record versions the source's statements support; () on an edge an earlier build
+    # wrote, which supports the key's active version.
+    record_ids: tuple[str, ...] = ()
+    # '' for a source of the whole namespace; else the id of the narrower scope.
+    scope: str = ""
+    # states, changes, restates or folded; '' on an edge an earlier build wrote.
+    stance: str = ""
 
     @property
     def address(self) -> tuple[str, str]:
@@ -370,6 +386,8 @@ def quotes_to_json(quotes: Sequence[Quote]) -> str:
                 "recording_file": q.recording_file,
                 "char_start": q.char_start,
                 "char_end": q.char_end,
+                # Only when set, so a quote no version is tagged on keeps its stored shape.
+                **({"record_id": q.record_id} if q.record_id else {}),
             }
             for q in quotes[:QUOTES_MAX]
         ]
@@ -394,6 +412,7 @@ def quotes_from_json(text: str) -> tuple[Quote, ...]:
                 recording_file=recording_file if recording_file and recording_file > 0 else 0,
                 char_start=_int(q.get("char_start")),
                 char_end=_int(q.get("char_end")),
+                record_id=_str(q.get("record_id")),
             )
         )
     return tuple(out)

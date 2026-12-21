@@ -113,11 +113,16 @@ jobs:
           fi
 
           # Read the revision from the live site. Preview and production deployments
-          # share the same GitHub commit status.
+          # share the same GitHub commit status. A job that waited in the queue finds a
+          # later commit deployed, which holds this one's pages.
           for attempt in {1..25}; do
             deployed=$(curl -fsS --max-time 4 \
               "https://loom.clickhouse.com/.well-known/loom-revision.txt?commit=$GITHUB_SHA&attempt=$attempt") || deployed=
-            if [[ "$deployed" == "$GITHUB_SHA" ]]; then
+            holds=
+            if [[ "$deployed" =~ ^[0-9a-f]{40}$ ]]; then
+              holds=$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...$deployed" --jq .status) || holds=
+            fi
+            if [[ "$holds" == identical || "$holds" == ahead ]]; then
               python scripts/docs_site/indexnow.py --previous-public-pages "$previous_routes" --changes-file "$changed"
               exit 0
             fi

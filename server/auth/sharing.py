@@ -24,8 +24,9 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
-from server.core import grant_cache
+from server.core import grant_cache, pg, pg_groups
 from server.core.errors import BACKEND_NOT_NOW
+from server.core.listed_names import quoted_name, quoted_scope
 from server.core.principals import (
     COLLECTION_PREFIX,
     EVERYONE,
@@ -98,6 +99,19 @@ class Tree:
             depth += 1
         return depth
 
+    def below(self, namespace: str) -> list[str]:
+        """The collections under `namespace`, level by level and each level in name order,
+        MAX_DEPTH levels down."""
+        out: list[str] = []
+        seen, level = {namespace}, [namespace]
+        for _ in range(MAX_DEPTH):
+            level = sorted(c for ns in level for c in self.children.get(ns, ()) if c not in seen)
+            if not level:
+                break
+            seen.update(level)
+            out += level
+        return out
+
     def with_descendants(self, roots: set[str]) -> set[str]:
         """`roots` and every collection below one of them, MAX_DEPTH levels down."""
         seen = set(roots)
@@ -122,6 +136,8 @@ async def load_tree(org: str) -> Tree:
 
 
 async def tree_rows(org: str) -> list[dict[str, Any]]:
+    if pg.enabled():
+        return await pg_groups.tree_rows(org)
     from server.core.ch import get_client, own_write_reads
 
     with own_write_reads():
@@ -136,16 +152,30 @@ async def tree_rows(org: str) -> list[dict[str, Any]]:
 
 
 async def groups_of(org: str, principal: str) -> list[str]:
-    """The `group:<id>` principals whose members include `principal`."""
+    """The `group:<id>` principals whose members include `principal`. Under Postgres one
+    read of the members' index for the principal, cached for it alone; else the org's
+    memberships, read once for every principal."""
+    if pg.enabled():
+        return await grant_cache.member_value(org, principal, _member_groups)
     members = await grant_cache.org_value(grant_cache.GROUPS, org, _load_groups)
     return members.get(principal, [])
 
 
 async def groups_with_members(org: str) -> frozenset[str]:
-    """The `group:<id>` principals of the org that are live and have a member, from
-    the value `groups_of` reads: a deleted or empty group appears for no member."""
+    """The `group:<id>` principals of the org that are live and have a member: a deleted
+    or empty group is not one. Under ClickHouse-only from the value `groups_of` reads."""
+    if pg.enabled():
+        return await grant_cache.org_value(grant_cache.GROUPS, org, _live_groups)
     members = await grant_cache.org_value(grant_cache.GROUPS, org, _load_groups)
     return frozenset(group for groups in members.values() for group in groups)
+
+
+async def _member_groups(org: str, principal: str) -> list[str]:
+    return [f"group:{g}" for g in await pg_groups.member_groups(org, principal)]
+
+
+async def _live_groups(org: str) -> frozenset[str]:
+    return frozenset(f"group:{g}" for g in await pg_groups.groups_with_members(org))
 
 
 async def _load_groups(org: str) -> dict[str, list[str]]:
@@ -356,15 +386,19 @@ async def check(auth: AuthorizationClaims, required_role: Role, org: str, namesp
 
     if auth.has_role(Role.PLATFORM_ADMIN):
         return
-    # The same words whether or not the collection exists, so they confirm nothing.
-    # "collection" comes from the reserved prefix this gate runs on, not from a lookup.
-    words = f"principal {auth.subject!r} cannot access the collection {org}/{namespace}"
+
+    def words() -> str:
+        # The same words whether or not the collection exists, so they confirm nothing.
+        # "collection" comes from the reserved prefix this gate runs on, not from a lookup.
+        # Built where a refusal is raised: an admitted call measures no name.
+        where = quoted_scope(org, namespace)
+        return f"principal {quoted_name(auth.subject)} cannot access the collection {where}"
+
     noted = authz.wielding_admits(auth)  # it passes any collection wielded
-    bare = PermissionError(authz.unwielded_note(words, noted, auth))
     # Another org's caller, and someone else's personal collection (which takes no grant),
     # get the short refusal: the advice below could not work for them.
     if not authz.may_act_in_org(auth, org):
-        raise bare
+        raise PermissionError(authz.unwielded_note(words(), noted, auth))
     try:
         have = await role(auth, org, namespace)
     except BACKEND_NOT_NOW:
@@ -373,11 +407,11 @@ async def check(auth: AuthorizationClaims, required_role: Role, org: str, namesp
         note_unreadable()
         # Unverified, not refused for a missing grant: the short words, so a caller that holds
         # one retries rather than asking for it.
-        raise bare from e
+        raise PermissionError(authz.unwielded_note(words(), noted, auth)) from e
     if have is not None and have.value >= required_role.value:
         return
     if is_personal(namespace):
-        raise bare
+        raise PermissionError(authz.unwielded_note(words(), noted, auth))
     role_name = required_role.name.lower()
     # Read from the token alone, never from the grants: what the caller's grants reach on a
     # collection it cannot see would confirm the collection exists. A token its claim caps is
@@ -385,8 +419,9 @@ async def check(auth: AuthorizationClaims, required_role: Role, org: str, namesp
     # grants are read for (the token's own subject; a new token is capped to it).
     grant = f"a grant of at least {role_name} on it or a collection above it"
     needs = claim_cap(auth, org, namespace, required_role)
+    holder = quoted_name(auth.subject)
     notes = (
-        [needs, f"{auth.subject!r} must hold {grant} (directly, through a group or to everyone)"]
+        [needs, f"{holder} must hold {grant} (directly, through a group or to everyone)"]
         if needs
         else [f"a collection needs {grant}"]
     )
@@ -396,8 +431,8 @@ async def check(auth: AuthorizationClaims, required_role: Role, org: str, namesp
         authz.unwielded_note(
             # The gate knows no transport: the MCP screen says how its connection reaches
             # the op.
-            f"{words}: {', and '.join(notes)}; collection.list (or the dashboard's Library) "
-            "lists the ones you can read",
+            f"{words()}: {', and '.join(notes)}; collection.list (or the dashboard's "
+            "Documents page) lists the ones you can read",
             noted,
             auth,
         )

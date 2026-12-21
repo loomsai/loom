@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "21459d999acd7ffca07e1ed196ce32dc3ce41bcd5fa93def47bdb4cc44d991eb",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "rounding_helper_diff",
+      "value": "The branch diff holds the rounding helper and its test.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:decimal-library",
+      "value": "Use the standard decimal module for money.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

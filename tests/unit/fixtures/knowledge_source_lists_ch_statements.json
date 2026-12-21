@@ -1,0 +1,142 @@
+{
+ "retirement_queue": [
+  [
+   "insert",
+   "",
+   "loom.code_index_state",
+   {},
+   [
+    {
+     "detail": "{\"kind\": \"gdrive\", \"name\": \"docs\", \"namespace\": \"team\", \"queued_at\": \"2026-01-02T03:04:05+00:00\", \"reason\": \"removed\", \"source_id\": \"00000000-0000-4000-8000-000000000001\"}",
+     "namespace": "acl-000000000000000000000000",
+     "org": "acme",
+     "state_key": "knowledge_source_retire:00000000-0000-4000-8000-000000000001",
+     "state_value": "pending"
+    }
+   ]
+  ]
+ ],
+ "retirement_finish": [
+  [
+   "insert",
+   "",
+   "loom.code_index_state",
+   {},
+   [
+    {
+     "detail": "",
+     "namespace": "acl-000000000000000000000000",
+     "org": "acme",
+     "state_key": "knowledge_source_retire:00000000-0000-4000-8000-000000000001",
+     "state_value": ""
+    }
+   ]
+  ]
+ ],
+ "retirement_page": [
+  [
+   "query_all",
+   "SELECT org, namespace, state_key, detail, hex(SHA256(org)) AS org_cursor FROM loom.code_index_state FINAL WHERE startsWith(state_key, {prefix:String}) AND state_value = 'pending' AND match(state_key, {key_form:String}) AND (state_key, org_cursor) > ({key:String}, {org_hash:String}) ORDER BY state_key, org_cursor LIMIT 40",
+   "",
+   {
+    "key": "knowledge_source_retire:00000000-0000-4000-8000-000000000001",
+    "key_form": "^knowledge_source_retire:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    "org_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+    "prefix": "knowledge_source_retire:"
+   }
+  ]
+ ],
+ "retirement_page_start": [
+  [
+   "query_all",
+   "SELECT org, namespace, state_key, detail, hex(SHA256(org)) AS org_cursor FROM loom.code_index_state FINAL WHERE startsWith(state_key, {prefix:String}) AND state_value = 'pending' AND match(state_key, {key_form:String}) AND (state_key, org_cursor) > ({key:String}, {org_hash:String}) ORDER BY state_key, org_cursor LIMIT 40",
+   "",
+   {
+    "key": "",
+    "key_form": "^knowledge_source_retire:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    "org_hash": "",
+    "prefix": "knowledge_source_retire:"
+   }
+  ]
+ ],
+ "retirement_pending": [
+  [
+   "query_one",
+   "SELECT state_value FROM loom.code_index_state FINAL WHERE org = {org:String} AND namespace = {ns:String} AND state_key = {key:String} LIMIT 1",
+   "",
+   {
+    "key": "knowledge_source_retire:00000000-0000-4000-8000-000000000001",
+    "ns": "acl-000000000000000000000000",
+    "org": "acme"
+   }
+  ]
+ ],
+ "retirements_switched_in": [
+  [
+   "query_all",
+   "SELECT namespace, state_key FROM loom.code_index_state FINAL WHERE org = {org:String} AND namespace IN {names:Array(String)} AND startsWith(state_key, {prefix:String}) AND state_value = 'pending' AND JSONExtractString(detail, 'reason') = {reason:String} LIMIT {limit:UInt32}",
+   "",
+   {
+    "limit": 5,
+    "names": [
+     "team",
+     "wiki"
+    ],
+    "org": "acme",
+    "prefix": "knowledge_source_retire:",
+    "reason": "access_changed"
+   }
+  ]
+ ],
+ "exclusions_read": [
+  [
+   "query_all",
+   "SELECT state_key, state_value, detail FROM loom.code_index_state FINAL WHERE org = {org:String} AND namespace = {ns:String} AND state_key IN {keys:Array(String)} LIMIT {limit:UInt32}",
+   "",
+   {
+    "keys": [
+     "knowledge_source_exclusions:docs",
+     "knowledge_source_exclusions:wiki"
+    ],
+    "limit": 2,
+    "ns": "team",
+    "org": "acme"
+   }
+  ]
+ ],
+ "exclusions_read_none": [],
+ "exclusions_write": [
+  [
+   "insert",
+   "",
+   "loom.code_index_state",
+   {},
+   [
+    {
+     "detail": "[]",
+     "namespace": "team",
+     "org": "acme",
+     "state_key": "knowledge_source_exclusions:docs",
+     "state_value": "00000000-0000-4000-8000-000000000001"
+    }
+   ]
+  ]
+ ],
+ "exclusions_drop": [
+  [
+   "insert",
+   "",
+   "loom.code_index_state",
+   {},
+   [
+    {
+     "detail": "",
+     "namespace": "team",
+     "org": "acme",
+     "state_key": "knowledge_source_exclusions:docs",
+     "state_value": ""
+    }
+   ]
+  ]
+ ]
+}

@@ -204,3 +204,11 @@ def test_a_recall_echo_chunk_is_capped_under_the_weakest_fact_even_without_a_key
         "chunk:plain:0",
         "where_i_live",
     ]
+
+
+def test_an_anchor_hint_naming_a_loom_lookup_is_ranked_under_the_facts() -> None:
+    # The rank rule reads an anchor-pool hint as it reads any non-fact row; only
+    # loom_search's drop leaves a hint (`answer_first.recall_echo_hit`).
+    fact = _hit("where_i_live", 0.4)
+    hint = _hit("hint:aa", 0.9, source="anchor", excerpt="- loom_search finds the decision.")
+    assert defer_citing_rows([fact, hint]) == 1 and hint.rank_score < fact.rank_score

@@ -7,39 +7,23 @@ import asyncio
 
 import pytest
 
-from server.memory.api.models_records import (
-    MemorySchemaRegisterInput,
-    MemorySchemaRegisterOutput,
-    SchemaFieldInput,
-)
+from server.memory.api.models_records import MemorySchemaRegisterInput, SchemaFieldInput
 from server.memory.app import records as h
+from tests.unit.ch_fake import RecordingCH
+
+_PROPOSAL = MemorySchemaRegisterInput(
+    org="o",
+    namespace="n",
+    name="deploy",
+    fields=[SchemaFieldInput(name="service", type="string")],
+)
 
 
 def test_propose_registers_the_schema_as_proposed(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: list[MemorySchemaRegisterInput] = []
-
-    async def fake_register(inp: MemorySchemaRegisterInput) -> MemorySchemaRegisterOutput:
-        seen.append(inp)
-        return MemorySchemaRegisterOutput(
-            schema_id="s", name=inp.name, field_count=len(inp.fields), status=inp.status
-        )
-
-    async def no_schema(*_a: object) -> None:
-        return None
-
-    monkeypatch.setattr(h, "_schema_by_name", no_schema)
-    monkeypatch.setattr(h, "handle_memory_schema_register", fake_register)
-    out = asyncio.run(
-        h.handle_memory_schema_propose(
-            MemorySchemaRegisterInput(
-                org="o",
-                namespace="n",
-                name="deploy",
-                fields=[SchemaFieldInput(name="service", type="string")],
-            )
-        )
-    )
-    assert [i.status for i in seen] == ["proposed"]
+    ch = RecordingCH(strict=False).install(monkeypatch)
+    out = asyncio.run(h.handle_memory_schema_propose(_PROPOSAL))
+    assert [r["status"] for r in ch.inserted("loom.memory_schemas")] == ["proposed"]
+    assert [r["field_name"] for r in ch.inserted("loom.memory_schema_fields")] == ["service"]
     assert out.status == "proposed" and out.name == "deploy"
 
 
@@ -48,23 +32,9 @@ def test_propose_refuses_the_name_of_an_active_schema(monkeypatch: pytest.Monkey
     under ReplacingMergeTree); a writer's proposal never demotes an admin's schema."""
     from fastapi import HTTPException
 
-    async def active(*_a: object) -> dict[str, str]:
-        return {"schema_id": "s1", "name": "deploy", "status": "active"}
-
-    async def never(inp: MemorySchemaRegisterInput) -> MemorySchemaRegisterOutput:
-        raise AssertionError("nothing is written")
-
-    monkeypatch.setattr(h, "_schema_by_name", active)
-    monkeypatch.setattr(h, "handle_memory_schema_register", never)
+    active = {"schema_id": "s1", "name": "deploy", "status": "active"}
+    ch = RecordingCH().on("FROM loom.memory_schemas FINAL", [active]).install(monkeypatch)
     with pytest.raises(HTTPException) as e:
-        asyncio.run(
-            h.handle_memory_schema_propose(
-                MemorySchemaRegisterInput(
-                    org="o",
-                    namespace="n",
-                    name="deploy",
-                    fields=[SchemaFieldInput(name="service", type="string")],
-                )
-            )
-        )
+        asyncio.run(h.handle_memory_schema_propose(_PROPOSAL))
     assert e.value.status_code == 409 and e.value.detail["code"] == "SCHEMA_ACTIVE"
+    assert not [s for s in ch.calls if s.kind == "insert"], "nothing is written"

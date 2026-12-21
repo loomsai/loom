@@ -17,7 +17,12 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 from server.code.domain.index.compiler_tiers import TIERS as COMPILER_TIER_SPECS
-from server.code.domain.index.state import GIT_PROXY_REFUSAL, GIT_PROXY_REFUSED, IndexState
+from server.code.domain.index.state import (
+    EGRESS_REFUSAL,
+    GIT_PROXY_REFUSAL,
+    GIT_PROXY_REFUSED,
+    IndexState,
+)
 from server.core.datetimes import parse_iso_dt, to_naive_utc
 from server.settings import settings
 
@@ -309,10 +314,11 @@ _KINDS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "egress",
         re.compile(
             # a proxy's refusal in git's words, the fixed sentence a clone and the add's
-            # ls-remote show for one by the operator's git proxy, and Loom's own refusal
-            # of a job that cannot go through that proxy
+            # ls-remote show for one by the operator's git proxy, Loom's own refusal of a
+            # job that cannot go through that proxy, and its refusal of a plain job under
+            # outbound_hosts_mode=enforce
             rf"{_CONNECT_REFUSED.pattern}|{re.escape(GIT_PROXY_REFUSED)}"
-            rf"|{re.escape(GIT_PROXY_REFUSAL)}",
+            rf"|{re.escape(GIT_PROXY_REFUSAL)}|{re.escape(EGRESS_REFUSAL)}",
             re.IGNORECASE,
         ),
     ),
@@ -436,10 +442,18 @@ _OVER_CAP = re.compile(r" is \d+ bytes; max \d+")
 # What each reason a JVM build root is skipped for needs, for the notes' fixes.
 _JVM_ROOT_NEEDS = (
     "A Maven root needs Java or Scala in its default reactor, outside src/*/resources and "
-    "not only in a profile's modules. A Bazel, Mill or Ant build is not indexed and needs "
-    "no action; other sources in no build root need a pom.xml in a directory above them. "
-    "Gradle and sbt roots are not built by this Loom version; the first pass of a version "
-    "that builds them rebuilds every root."
+    "not only in a profile's modules; Kotlin under Maven is not indexed and needs no "
+    "action. A Gradle root needs its wrapper (gradlew) for Gradle 8.5 or newer and a Java "
+    "or Kotlin source outside src/*/resources, buildSrc and its included builds; an "
+    "Android build and Scala under Gradle are not indexed and need no action. An sbt root "
+    "needs sbt 1.9.0 or newer in project/build.properties and a Scala source outside "
+    "project/ and src/*/resources; sbt 2 is not supported and Java under sbt is not "
+    "indexed, and neither needs action. A root skipped because sbt is not installed for "
+    "the tier is the operator's: run the toolchain install script again, or point "
+    "LOOM_CODE_SCIP_JVM_BIN_DIR at a toolchain with sbt; the next pass then rebuilds every "
+    "root. A Bazel, Mill or Ant build is not indexed and needs no action; other sources in "
+    "no build root need a pom.xml, a Gradle settings or build file, or a build.sbt in a "
+    "directory above them."
 )
 
 
@@ -459,27 +473,28 @@ _JVM_FIX_BY_WHY: tuple[tuple[re.Pattern[str], str], ...] = (
         "A process of the JVM build was killed, most often because the host or its "
         "container ran out of memory. The operator lowers LOOM_CODE_SCIP_JVM_HEAP_MB or "
         "gives the host more memory: a pass can run several JVMs with that heap at once. A "
-        "repository that sets its own heap (-Xmx in .mvn/jvm.config) lowers it there. The "
-        "tier retries every pass.",
+        "repository that sets its own heap (-Xmx in .mvn/jvm.config, org.gradle.jvmargs, or "
+        ".jvmopts for sbt) lowers it there. The tier retries every pass.",
     ),
     (
         re.compile(r"\(a JVM ran out of heap\)"),
         "A JVM of the build ran out of heap. A repository that sets its own heap (-Xmx in "
-        ".mvn/jvm.config) raises it there; otherwise the operator raises "
-        "LOOM_CODE_SCIP_JVM_HEAP_MB, which the tier holds to three quarters of "
-        "LOOM_CODE_SANDBOX_MEMORY_MB. The tier retries every pass.",
+        ".mvn/jvm.config, org.gradle.jvmargs, or .jvmopts for sbt) raises it there; "
+        "otherwise the operator raises LOOM_CODE_SCIP_JVM_HEAP_MB, which the tier holds to "
+        "three quarters of LOOM_CODE_SANDBOX_MEMORY_MB. The tier retries every pass.",
     ),
     (
         re.compile(r"\(a JVM could not reserve its memory\)"),
         "A JVM of the build could not reserve its memory within LOOM_CODE_SANDBOX_MEMORY_MB, "
         "the data limit of each process in the repository sandbox. The operator raises that "
         "limit or lowers LOOM_CODE_SCIP_JVM_HEAP_MB; a repository whose own heap (-Xmx in "
-        ".mvn/jvm.config) is above the limit lowers it. The tier retries every pass.",
+        ".mvn/jvm.config, org.gradle.jvmargs, or .jvmopts for sbt) is above the limit "
+        "lowers it. The tier retries every pass.",
     ),
     (
         re.compile(r"\(a JVM the build started was killed\)"),
-        "A JVM the build started, such as the javac Maven forks, ended without a message, "
-        "most often at a limit of the repository sandbox: CPU time "
+        "A JVM the build started, such as the javac Maven forks or Gradle's build JVM, ended "
+        "without a message, most often at a limit of the repository sandbox: CPU time "
         "(LOOM_CODE_SANDBOX_CPU_SECONDS) or memory (LOOM_CODE_SANDBOX_MEMORY_MB, with "
         "LOOM_CODE_SCIP_JVM_HEAP_MB below it). The operator raises the limit for this host; "
         "the tier retries every pass.",
@@ -493,16 +508,23 @@ _JVM_FIX_BY_WHY: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"\(the build asks for a JDK the tier does not have\)"),
         "The build asks for a JDK other than the tier's JDK 21: a Maven toolchain "
-        "(toolchains.xml), or a release that javac 21 does not compile for (above 21, or 7 "
-        "and older). The tenant builds for a release from 8 to 21 without a toolchain; the "
-        "operator can point LOOM_CODE_SCIP_JVM_BIN_DIR at a newer JDK, which every JVM "
-        "entry of the host then uses. The tier retries every pass.",
+        "(toolchains.xml), a Gradle toolchain, or a release that javac 21 does not compile "
+        "for (above 21, or 7 and older). The tenant builds for a release from 8 to 21 "
+        "without a toolchain. A Gradle build that applies a toolchain resolver plugin, such "
+        "as org.gradle.toolchains.foojay-resolver-convention, gets the JDK it asks for "
+        "downloaded. The operator can point LOOM_CODE_SCIP_JVM_BIN_DIR at a newer JDK, "
+        "which every JVM entry of the host then uses; the tier still skips only Gradle "
+        "older than 8.5 and sbt older than 1.9.0 on that JDK, so a root whose Gradle or "
+        "sbt does not run on it fails its build until the tenant raises its Gradle "
+        "wrapper or sbt version. The tier retries every pass.",
     ),
     (
         re.compile(r"\(semanticdb-scalac has no release for this Scala version\)"),
         "The build's semanticdb-scalac compiler plugin has no release for its Scala "
         "version: set the plugin's version in the pom to a scalameta release that "
-        "publishes semanticdb-scalac for that Scala version. The tier retries every pass.",
+        "publishes semanticdb-scalac for that Scala version. Under sbt, set ThisBuild / "
+        "semanticdbVersion to such a release; the tier asks for 4.15.2 when the build sets "
+        "none. The tier retries every pass.",
     ),
     (
         re.compile(r"\([^()]* is built in this repository, not by this root's default build\)"),
@@ -514,60 +536,59 @@ _JVM_FIX_BY_WHY: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def _jvm_fix(kind: str, text: str) -> str:
-    """The fix for a JVM kind: a failed build's by the why of its last fixed line, the
-    others' by the kind alone."""
-    if kind == "jvm_build":
-        line = _jvm_line(text)
-        paren, colon = line.find(" ("), line.find(": ")
-        if paren != -1 and (colon == -1 or paren < colon):
-            for pattern, fix in _JVM_FIX_BY_WHY:
-                if pattern.match(line, paren + 1):
-                    return fix
-        return (
-            "The repository's build failed: the error names the root and the line of its "
-            "build log that says why. Builds run on JDK 21 with tests skipped, inside the "
-            "repository sandbox, which reaches only public hosts; a build step that needs a "
-            "service on a private network fails here. Fix the build; the tier retries every "
-            "pass."
-        )
-    if kind == "jvm_dependency":
-        return (
-            "The build could not download a dependency or plugin; the error names it. The "
-            "repository sandbox reaches public hosts on port 443 only (and 22, for git), so "
-            "a registry on a private address or on another port cannot be reached. A "
-            "repository whose .mvn/maven.config names its own settings file loses the "
-            "tier's proxy settings. For an operator's entry, a public registry that needs a "
-            "credential reads it from a variable LOOM_CODE_TIER_ENV_PASSTHROUGH names. "
-            "Otherwise the artifact is gone or the host did not answer; the tier retries "
-            "every pass."
-        )
-    if kind == "jvm_partly_built":
-        return (
-            "Part of this repository was not built: the note's text names each skipped root "
-            "with its reason, and the sources in no build root, which get no compiler rows; "
-            f"the built roots are indexed. {_JVM_ROOT_NEEDS} A commit that changes a root's "
-            "build files rebuilds that root at the next pass. The note clears at the first "
-            "pass that leaves no source out."
-        )
+def _jvm_build_fix(text: str) -> str:
+    """A failed JVM build's fix, by the why of the last fixed line in `text`."""
+    line = _jvm_line(text)
+    paren, colon = line.find(" ("), line.find(": ")
+    if paren != -1 and (colon == -1 or paren < colon):
+        for pattern, fix in _JVM_FIX_BY_WHY:
+            if pattern.match(line, paren + 1):
+                return fix
     return (
-        "No build root of this repository built, so its Java and Scala files get no "
+        "The repository's build failed: the error names the root and the line of its "
+        "build log that says why. Builds run on JDK 21 with tests skipped, inside the "
+        "repository sandbox, which reaches only public hosts; a build step that needs a "
+        "service on a private network fails here. Fix the build; the tier retries every "
+        "pass."
+    )
+
+
+# The fix of every other JVM kind, by the kind alone.
+_JVM_FIXES: dict[str, str] = {
+    "jvm_dependency": (
+        "The build could not download a dependency or plugin; the error names it. The "
+        "repository sandbox reaches public hosts on port 443 only (and 22, for git), so "
+        "a registry on a private address or on another port cannot be reached. A "
+        "repository whose .mvn/maven.config names its own settings file loses the "
+        "tier's proxy settings. For an operator's entry, a public registry that needs a "
+        "credential reads it from a variable LOOM_CODE_TIER_ENV_PASSTHROUGH names. "
+        "Otherwise the artifact is gone or the host did not answer; the tier retries "
+        "every pass."
+    ),
+    "jvm_partly_built": (
+        "Part of this repository was not built: the note's text names each skipped root "
+        "with its reason, and the sources in no build root, which get no compiler rows; "
+        f"the built roots are indexed. {_JVM_ROOT_NEEDS} A commit that changes a root's "
+        "build files rebuilds that root at the next pass. The note clears at the first "
+        "pass that leaves no source out."
+    ),
+    "jvm_not_built": (
+        "No build root of this repository built, so its Java, Kotlin and Scala files get no "
         "compiler rows; the note's text names each skipped root with its reason, and "
         f"the sources in no build root. {_JVM_ROOT_NEEDS} A commit that changes a "
         "root's build files rebuilds that root at the next pass. The note clears at the "
         "first pass that builds a root."
-    )
-
-
-# The kinds `_jvm_fix` answers for.
-_JVM_KINDS = frozenset({"jvm_build", "jvm_dependency", "jvm_partly_built", "jvm_not_built"})
+    ),
+}
 
 
 def fix_for(kind: str, text: str, *, name_where: bool = True) -> str:
     """The one fix for a failure of `kind`, naming what the error names; with
     `name_where=False` the same fix without the host, repository or submodule."""
-    if kind in _JVM_KINDS:
-        return _jvm_fix(kind, text)
+    if kind == "jvm_build":
+        return _jvm_build_fix(text)
+    if kind in _JVM_FIXES:
+        return _JVM_FIXES[kind]
     where = _where(text) if name_where else ""
     at = f" ({where})" if where else ""
     if kind == "credential" and _SSH_REFUSED.search(text):
@@ -591,6 +612,13 @@ def fix_for(kind: str, text: str, *, name_where: bool = True) -> str:
         return (
             f"A pinned commit is gone upstream{at}: the submodule's history was rewritten. "
             "Point the pin at a commit that exists, or mirror the submodule."
+        )
+    if kind == "egress" and EGRESS_REFUSAL in text:
+        return (
+            "Loom refused the job: outbound_hosts_mode is enforce, and without the sandbox "
+            "a job reaches only a remote on outbound_hosts_allowlist (the egress_refused "
+            "Health problem names the host) and no job that names no remote runs. List "
+            "the host, or run the workers where the sandbox runs."
         )
     if kind == "egress" and GIT_PROXY_REFUSAL in text:
         return (
@@ -741,6 +769,12 @@ def fix_for(kind: str, text: str, *, name_where: bool = True) -> str:
         )
     if kind == "harness":
         return "The indexer failed: the error holds the tail of its output."
+    if kind == "shipment":
+        return (
+            "A shipped index was refused (the error names the first difference): ship from "
+            "an indexer whose format version this deployment reads and whose entry matches "
+            "this one; code.paths_status shows this entry's shape."
+        )
     return (
         "The error matches no known cause: read it in code.index_status or on the "
         "repository page and fix what it names. The tier retries every pass."
@@ -767,6 +801,7 @@ REASONS: dict[str, str] = {
     "jvm_partly_built": "some sources not built",
     "jvm_build": "JVM build failed",
     "jvm_dependency": "JVM dependency unavailable",
+    "shipment": "shipped index refused",
     "unknown": "unclassified error",
 }
 # Whose fix each kind is, for the fleet gauges: `tenant` for the tenant's own
@@ -786,6 +821,8 @@ OWNER_BY_KIND: dict[str, str] = {
     "jvm_not_built": "tenant",
     "jvm_partly_built": "tenant",
     "jvm_build": "tenant",
+    # the indexer instance that ships the entry's index is the tenant's
+    "shipment": "tenant",
     "disk": "operator",
     "egress": "operator",
     "git_lock": "operator",

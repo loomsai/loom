@@ -140,7 +140,7 @@ def filed(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     monkeypatch.setattr(mcp_primer, "_caller_defaults", _defaults)
     monkeypatch.setattr(mcp_primer, "_emit_mcp_event", lambda **kw: rows.append(kw["op_name"]))
     monkeypatch.setattr(classification, "is_restricted", standard)
-    monkeypatch.setattr(mentor, "warm_profile", lambda *_a: None)
+    monkeypatch.setattr(mentor, "warm_profile", lambda *_a, **_k: None)
     return rows
 
 

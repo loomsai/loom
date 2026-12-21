@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import pytest
@@ -200,5 +201,22 @@ def test_ordinary_semantic_hit_keeps_its_payload_and_similarity_when_mirrors_mat
         fallback=[hit],
         top_k=2,
     )
-    assert out[1].chunk is hit and out[1].chunk.score == hit.score
+    # The hit as its one leg serves it: its payload, marked with what that leg matched.
+    assert out[1].chunk == dataclasses.replace(hit, matched=("meaning",))
     assert not out[1].mirrored
+
+
+@pytest.mark.parametrize("match", [("words",), ()], ids=["query-words", "literal-alone"])
+def test_a_copy_found_by_date_says_what_matched_it_as_an_ordinary_hit_does(match):
+    """Fails when a copy a search ordered by date found is served without the match its
+    ordinary hits carry: a query word, or with no word the literal alone."""
+    hit = dataclasses.replace(ordinary(), matched=match)
+    out = app.rank(
+        {"recent": [hit]},
+        {"recent": [copy("A")]},
+        legs=("recent",),
+        fallback=[hit],
+        top_k=2,
+        recent_match=match,
+    )
+    assert [(r.mirrored, r.chunk.matched) for r in out] == [(False, match), (True, match)]

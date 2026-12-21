@@ -10,10 +10,7 @@ vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
   setMemory: vi.fn(),
 }));
-vi.mock("../lib/sharedReads", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../lib/sharedReads")>()),
-  sharedTagVocabulary: vi.fn(async () => []),
-}));
+vi.mock("../lib/tagVocabulary", () => ({ sharedTagVocabulary: vi.fn(async () => []) }));
 vi.mock("../lib/errorWords", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../lib/errorWords")>()),
   toastCommitted: vi.fn(),

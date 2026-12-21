@@ -18,8 +18,8 @@ from tests.unit.test_cli_native_first_error import native as native
 @pytest.fixture
 def tracker(native, monkeypatch):
     from server.core import ch, hosts, pg_profile
-    from server.settings import settings
     from server.tracker.app import github_feed as feed
+    from server.tracker.app import registry_sources
     from server.tracker.store import github_feed as store
 
     state = SimpleNamespace(native=native, strict=True, keepers=[], reported=[])
@@ -67,7 +67,12 @@ def tracker(native, monkeypatch):
         native.event("owner")
         return owner
 
-    async def registered(args):
+    async def refresh(*, force=False):
+        assert force
+        owned()
+        return []
+
+    def registered(args):
         assert args.org == "team" and args.source == "registered"
         owned()
         native.event("registered")
@@ -144,7 +149,7 @@ def tracker(native, monkeypatch):
 
     actual_keeper = command._keep_overrides
     monkeypatch.setattr(command, "_keep_overrides", keeper)
-    monkeypatch.setattr(settings, "tracker_org", "team")
+    monkeypatch.setattr(registry_sources, "refresh_db_sources", refresh)
     monkeypatch.setattr(pg_profile, "check_configured", verify)
     monkeypatch.setattr(store, "database_uuid", deployment_owner)
     monkeypatch.setattr(cli, "_registered", registered)

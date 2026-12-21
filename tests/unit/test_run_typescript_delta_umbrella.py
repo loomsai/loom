@@ -16,6 +16,9 @@ _SCRIPT = (
     Path(__file__).resolve().parents[2] / "scripts" / "scip_harness" / "run_typescript_delta.sh"
 )
 
+# Discovery, plan and merge read project file lists with the TypeScript compiler.
+pytestmark = pytest.mark.usefixtures("ts_compiler")
+
 _FAKE_SCIP = """#!/usr/bin/env bash
 {
   printf 'run'
@@ -868,6 +871,45 @@ def test_delta_member_tsconfig_only_reindexes_that_member(tmp_path: Path) -> Non
     assert "--base" in convert_args
 
 
+def test_delta_explicit_json_member_config_only_rebuilds(tmp_path: Path) -> None:
+    """A root may name a member by an explicit config that is not a tsconfig
+    (a `build.json`). The selector rebuilds that member for its own change,
+    so a window holding only that config must set the config-only rebuild:
+    the pass converts what it reindexed (no --changed-files window) instead
+    of exiting empty and advancing the watermark over a delta never made."""
+    repo = tmp_path / "repo"
+    files = {
+        "tsconfig.json": json.dumps(
+            {
+                "files": [],
+                "references": [{"path": "packages/app/build.json"}, {"path": "libs/core"}],
+            }
+        ),
+        "packages/app/build.json": json.dumps({"include": ["src"]}),
+        "packages/app/src/a.ts": "export const a = 1;\n",
+        "libs/core/tsconfig.json": json.dumps({"include": ["src"]}),
+        "libs/core/src/b.ts": "export const b = 1;\n",
+    }
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "packages/app/build.json").write_text(json.dumps({"include": ["src", "extra"]}))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "member build.json")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["packages/app/build.json"]
+    assert (tmp_path / "delta.json").is_file()
+    convert_args = _convert_args(log)
+    assert "--changed-files" not in convert_args
+    assert "--base" in convert_args
+
+
 def test_mixed_member_tsconfig_and_typescript_converts_full_member_index(
     tmp_path: Path,
 ) -> None:
@@ -1397,3 +1439,277 @@ def test_a_member_directory_holding_a_tab_is_indexed_whole(tmp_path: Path) -> No
     head = _git(repo, "rev-parse", "HEAD")
     log = _run(tmp_path, repo, "--full", head)
     assert _plan_targets(log) == ["packages/app", member]
+
+
+def _nested_repo(tmp_path: Path) -> Path:
+    """An umbrella over an umbrella: the root references `packages`, whose own
+    tsconfig is a second umbrella over `app` and `lib`."""
+    repo = tmp_path / "repo"
+    files = {
+        "tsconfig.json": json.dumps({"files": [], "references": [{"path": "packages"}]}),
+        "packages/tsconfig.json": json.dumps(
+            {"files": [], "references": [{"path": "app"}, {"path": "lib"}]}
+        ),
+        "packages/app/tsconfig.json": json.dumps({"include": ["src"]}),
+        "packages/app/src/a.ts": "export const a = 1;\n",
+        "packages/lib/tsconfig.json": json.dumps({"include": ["src"]}),
+        "packages/lib/src/b.ts": "export const b = 1;\n",
+    }
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    return repo
+
+
+def test_delta_nested_umbrella_config_reindexes_every_member(tmp_path: Path) -> None:
+    """A change to the config `discover` walked (the nested umbrella's
+    `packages/tsconfig.json`) can add or remove members, so it counts as
+    shared: it selects every member and converts the full member indexes."""
+    repo = _nested_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "packages/tsconfig.json").write_text(
+        json.dumps(
+            {
+                "files": [],
+                "compilerOptions": {"strict": True},
+                "references": [{"path": "app"}, {"path": "lib"}],
+            }
+        )
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "drop lib")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["packages/app", "packages/lib"]
+    assert (tmp_path / "delta.json").is_file()
+    convert_args = _convert_args(log)
+    assert "--full" in convert_args
+    assert "--changed-files" not in convert_args
+    assert "--base" in convert_args
+
+
+def test_delta_root_config_rebuild_is_converted_as_a_full_pass(tmp_path: Path) -> None:
+    """A root tsconfig change that retires a member reindexes and converts every
+    member `discover` still finds, so the pass speaks for the whole tier: the
+    converter marks it full, and the worker retires the retired member's rows."""
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "tsconfig.json").write_text(
+        json.dumps({"files": [], "references": [{"path": "packages/app"}]})
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "drop lib")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    # `packages/lib` left the root's references, so discovery no longer names
+    # it: the pass converts every member it does find, marked full, and the
+    # worker retires the retired member's rows from the live set.
+    assert _targets(_runs(log)) == ["packages/app"]
+    assert "--full" in _convert_args(log)
+
+
+def test_delta_member_config_rebuild_is_not_a_full_pass(tmp_path: Path) -> None:
+    """One member's config reindexes that member alone: the pass says nothing
+    about the others, so it must not be marked full."""
+    repo = _repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "packages/app/tsconfig.json").write_text(json.dumps({"include": ["src", "extra"]}))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "member config")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["packages/app"]
+    assert "--full" not in _convert_args(log)
+
+
+def test_delta_json_fixture_change_does_not_break_the_filter(tmp_path: Path) -> None:
+    """A window touching a JSON array fixture (`[1, 2]` at BASE) and a
+    member's TypeScript must select that member and convert: the filter
+    reads every changed `.json` at BASE, and a fixture is not a config —
+    it must be skipped, not raised on, or the pass dies before selecting
+    anyone and the watermark never advances."""
+    repo = _repo(tmp_path)
+    fixture = repo / "fixtures"
+    fixture.mkdir()
+    (fixture / "rows.json").write_text("[1, 2]\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture")
+    base = _git(repo, "rev-parse", "HEAD")
+    (fixture / "rows.json").write_text("[1, 2, 3]\n")
+    (repo / "packages/app/src/a.ts").write_text("export const a = 2;\n")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fixture + ts")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["packages/app"]
+    assert (tmp_path / "delta.json").is_file()
+
+
+def test_delta_expanded_hub_config_only_rebuilds_every_member(tmp_path: Path) -> None:
+    """The reviewer's layout end to end: the root references `app`,
+    `app/hub/build.json` and `other`; the window changes only the hub's
+    reference (`../../a` to `../../b`), swapping a member. The hub is no
+    member and no tsconfig, so only the expanded-config set makes the
+    window a config-only rebuild of the full set: `b` runs, `a`'s rows
+    retire on the full pass."""
+    repo = tmp_path / "repo"
+    files = {
+        "tsconfig.json": json.dumps(
+            {
+                "files": [],
+                "references": [
+                    {"path": "app"},
+                    {"path": "app/hub/build.json"},
+                    {"path": "other"},
+                ],
+            }
+        ),
+        "app/tsconfig.json": json.dumps({"include": ["src"]}),
+        "app/src/a.ts": "export const a = 1;\n",
+        "app/hub/build.json": json.dumps({"files": [], "references": [{"path": "../../a"}]}),
+        "other/tsconfig.json": json.dumps({"include": ["src"]}),
+        "other/src/c.ts": "export const c = 1;\n",
+        "a/tsconfig.json": json.dumps({"include": ["src"]}),
+        "a/src/b.ts": "export const b = 1;\n",
+        "b/tsconfig.json": json.dumps({"include": ["src"]}),
+        "b/src/d.ts": "export const d = 1;\n",
+    }
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "app/hub/build.json").write_text(
+        json.dumps({"files": [], "references": [{"path": "../../b"}]})
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "hub swaps member")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["app", "b", "other"]
+    convert_args = _convert_args(log)
+    assert "--full" in convert_args
+    assert "--changed-files" not in convert_args
+
+
+def test_delta_collapsed_top_level_hub_reindexes_every_member(tmp_path: Path) -> None:
+    """The root references a hub directly; the window collapses the hub into
+    a leaf, so discovery's members swap from `[a, b, other]` to `[hub, other]`
+    by that one file. The filter reads the hub's config at BASE, sees an
+    umbrella there, and keeps every member HEAD finds — a full pass retires
+    `a`'s and `b`'s rows. Without the BASE read the pass would index `hub`
+    alone and leave them live."""
+    repo = tmp_path / "repo"
+    files = {
+        "tsconfig.json": json.dumps(
+            {"files": [], "references": [{"path": "hub"}, {"path": "other"}]}
+        ),
+        "hub/tsconfig.json": json.dumps(
+            {"files": [], "references": [{"path": "../a"}, {"path": "../b"}]}
+        ),
+        "hub/src/h.ts": "export const h = 1;\n",
+        "a/tsconfig.json": json.dumps({"include": ["src"]}),
+        "a/src/a.ts": "export const a = 1;\n",
+        "b/tsconfig.json": json.dumps({"include": ["src"]}),
+        "b/src/b.ts": "export const b = 1;\n",
+        "other/tsconfig.json": json.dumps({"include": ["src"]}),
+        "other/src/c.ts": "export const c = 1;\n",
+    }
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "hub/tsconfig.json").write_text(json.dumps({"include": ["src"]}))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "hub collapses")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["hub", "other"]
+    convert_args = _convert_args(log)
+    assert "--full" in convert_args
+    assert "--changed-files" not in convert_args
+
+
+def _hub_repo(tmp_path: Path) -> Path:
+    """A root referencing a member, a hub inside that member, and a sibling:
+    `packages/app/hub` is an umbrella whose references name members outside
+    `app`."""
+    repo = tmp_path / "repo"
+    files = {
+        "tsconfig.json": json.dumps(
+            {
+                "files": [],
+                "references": [
+                    {"path": "packages/app"},
+                    {"path": "packages/app/hub"},
+                    {"path": "packages/other"},
+                ],
+            }
+        ),
+        "packages/app/tsconfig.json": json.dumps({"include": ["src"]}),
+        "packages/app/src/a.ts": "export const a = 1;\n",
+        "packages/app/hub/tsconfig.json": json.dumps(
+            {"files": [], "references": [{"path": "../../lib"}]}
+        ),
+        "packages/other/tsconfig.json": json.dumps({"include": ["src"]}),
+        "packages/other/src/c.ts": "export const c = 1;\n",
+        "packages/lib/tsconfig.json": json.dumps({"include": ["src"]}),
+        "packages/lib/src/b.ts": "export const b = 1;\n",
+        "packages/extra/tsconfig.json": json.dumps({"include": ["src"]}),
+        "packages/extra/src/d.ts": "export const d = 1;\n",
+    }
+    for rel, text in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    return repo
+
+
+def test_delta_hub_inside_a_member_reindexes_every_member(tmp_path: Path) -> None:
+    """The hub's reference swaps a member (discovery walked `[app, lib, other]`,
+    then `[app, extra, other]`). The hub sits below the member `packages/app`,
+    so a rule keyed on member scopes owns it for `app` alone and the window
+    selects only `app`: `lib` stays live and `extra` is never indexed. The
+    selector keeps the full set for any config but a member's own stop config,
+    so every member `discover` still finds is reindexed as a full pass and the
+    worker retires the departing member's rows."""
+    repo = _hub_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD")
+    (repo / "packages/app/hub/tsconfig.json").write_text(
+        json.dumps({"files": [], "references": [{"path": "../../extra"}]})
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "hub swaps member")
+    head = _git(repo, "rev-parse", "HEAD")
+    log = _run(tmp_path, repo, base, head)
+    assert _targets(_runs(log)) == ["packages/app", "packages/extra", "packages/other"]
+    convert_args = _convert_args(log)
+    assert "--full" in convert_args
+    assert "--changed-files" not in convert_args
+
+
+def test_a_pass_that_cannot_read_the_compiler_stops_before_indexing(tmp_path: Path) -> None:
+    """scip-typescript ships the compiler the harness reads project file lists
+    with: without it there is no index, so the pass stops with a message."""
+    repo = _repo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    proc, log = _run_status(
+        tmp_path, repo, "--full", head, {"SCIP_TS_NODE": str(tmp_path / "no-node")}
+    )
+    assert proc.returncode != 0
+    assert "cannot read the TypeScript projects" in proc.stderr
+    assert _runs(log) == []

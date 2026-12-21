@@ -47,6 +47,11 @@ _RECENT = (
     "AS payload FROM loom.jobs WHERE org = $1 AND kind = $2 AND state <> 'cancelled' "
     "ORDER BY created_at DESC LIMIT $3"
 )
+# Every transfer whatever its state, a page in id order after `$3`, each without its result.
+_PAGE = (
+    "SELECT id, payload || jsonb_build_object('result', '') AS payload FROM loom.jobs "
+    "WHERE org = $1 AND kind = $2 AND id > $3 ORDER BY id LIMIT $4"
+)
 # A transfer no run holds failed (a stored bundle, a receiving upload): a running one is
 # left to its run.
 _FAIL = """
@@ -214,6 +219,15 @@ async def get(transfer_id: str) -> dict[str, Any] | None:
 async def recent(limit: int) -> list[dict[str, Any]]:
     """The newest transfers first, deleted ones left out, each with no map or result."""
     found = await pg.fetch(_RECENT, ORG, KIND, limit)
+    return [_row(r["id"], r["payload"]) for r in found]
+
+
+async def page(after: str, limit: int) -> list[dict[str, Any]]:
+    """Up to `limit` transfers whose id sorts after `after` (`''`: from the first), in id
+    order, deleted ones included, each with its map and no result: what a reconcile after
+    a Postgres restore compares with the org index."""
+    start = UUID(after) if after else UUID(int=0)
+    found = await pg.fetch(_PAGE, ORG, KIND, start, limit)
     return [_row(r["id"], r["payload"]) for r in found]
 
 

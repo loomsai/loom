@@ -58,7 +58,7 @@ type RefreshMs = (typeof REFRESH_CHOICES)[number]["ms"];
 const ANY = "*";
 const ME = "me";
 
-export const PICK_REPOSITORY = "Pick a repository first";
+export const PICK_REPOSITORY = "Pick a repository to filter by PR number";
 export const COMPARE_CAP = `You can compare up to ${COMPARE_MAX} runs`;
 export const SELECT_TO_COMPARE = `Select 2 to ${COMPARE_MAX} runs`;
 export const PR_NEEDS_NEWER = "Finding runs by PR needs a newer server.";
@@ -227,6 +227,7 @@ export function ActiveBoard(p: {
   const identity = useIdentity();
   const myNamespaces = useStore((s) => s.myNamespaces);
   const membershipSettled = useStore((s) => s.membershipSettled);
+  const whoami = useStore((s) => s.whoami);
   const roleRead = useNamespaceRoleRead(identity.namespace);
   const view = fleetView(myNamespaces, membershipSettled, identity.namespace);
   const fleet = view.kind === "ready" ? view.fleet : null;
@@ -243,7 +244,7 @@ export function ActiveBoard(p: {
   const [loading, setLoading] = useState(false);
   const [seen, setSeen] = useState<Seen>(NOTHING_SEEN);
   const [othersOpen, setOthersOpen] = useState<Record<string, boolean>>({});
-  const [completedOpen, setCompletedOpen] = useState(false);
+  const [closedOpen, setClosedOpen] = useState(false);
   const [compare, setCompare] = useState<{ runs: { namespace: string; runId: string }[]; taskNote?: string } | null>(
     null,
   );
@@ -537,26 +538,19 @@ export function ActiveBoard(p: {
               </Select.Item>
             ))}
           </Select>
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="w-28">
-              <TextField
-                aria-label="Pull request"
-                placeholder="PR number"
-                inputMode="numeric"
-                value={prDraft}
-                onChange={(v) => {
-                  if (!prBlocked) typePr(v);
-                }}
-                readOnly={prBlocked}
-                aria-disabled={prBlocked || undefined}
-                aria-describedby={prBlocked ? prHintId : undefined}
-              />
-            </div>
-            {prBlocked && (
-              <span id={prHintId} className="whitespace-nowrap text-xs text-text-muted">
-                {PICK_REPOSITORY}
-              </span>
-            )}
+          <div className="w-28 shrink-0">
+            <TextField
+              aria-label="Pull request"
+              placeholder="PR number"
+              inputMode="numeric"
+              value={prDraft}
+              onChange={(v) => {
+                if (!prBlocked) typePr(v);
+              }}
+              readOnly={prBlocked}
+              aria-disabled={prBlocked || undefined}
+              aria-describedby={prBlocked ? prHintId : undefined}
+            />
           </div>
           {allNamespaces && (
             <Select
@@ -587,6 +581,13 @@ export function ActiveBoard(p: {
           </Select>
         </div>
       </ListToolbar>
+      {/* Under the bar, not in it: in the row it pushed the last filter past the row's edge
+          at desktop widths. */}
+      {prBlocked && (
+        <p id={prHintId} className="-mt-2 mb-2 text-xs text-text-muted">
+          {PICK_REPOSITORY}
+        </p>
+      )}
       {/* Mounted with the toolbar, so the cap is said when it is reached. */}
       <p role="status" className={full ? "mb-2 text-xs text-text-muted" : "sr-only"}>
         {full ? COMPARE_CAP : ""}
@@ -627,7 +628,9 @@ export function ActiveBoard(p: {
           title="No namespace you read holds runs"
           description="Runs appear here once you can read a namespace where agents work. Ask an admin for a role."
           actions={
-            <Unavailable reason={identity.namespace ? needsRole("viewer", identity.namespace) : NO_NAMESPACE_PICKED}>
+            <Unavailable
+              reason={identity.namespace ? needsRole("viewer", identity.namespace, whoami) : NO_NAMESPACE_PICKED}
+            >
               <Button type="primary" htmlType="button">
                 Connect an agent
               </Button>
@@ -685,7 +688,7 @@ export function ActiveBoard(p: {
           ? { connect: "primary" as const }
           : {
               actions: (
-                <Unavailable reason={needsRole("writer", identity.namespace)}>
+                <Unavailable reason={needsRole("writer", identity.namespace, whoami, roleRead.role)}>
                   <Button type="primary" htmlType="button">
                     Connect an agent
                   </Button>
@@ -717,13 +720,9 @@ export function ActiveBoard(p: {
           </Fold>
         ))}
         {maintainersNote}
-        {board.completed.length > 0 && (
-          <Fold
-            label={`Completed (${board.completed.length})`}
-            open={completedOpen}
-            onToggle={() => setCompletedOpen((v) => !v)}
-          >
-            <div className="space-y-2">{board.completed.map(row)}</div>
+        {board.closed.length > 0 && (
+          <Fold label={`Closed (${board.closed.length})`} open={closedOpen} onToggle={() => setClosedOpen((v) => !v)}>
+            <div className="space-y-2">{board.closed.map(row)}</div>
           </Fold>
         )}
         {out.truncated && <p className="text-xs text-text-muted">{`Showing the first ${BOARD_LIMIT} runs.`}</p>}

@@ -1,12 +1,15 @@
-"""The validation of one op input builds at most `ERRORS_BUILT_MAX` errors.
+"""The validation of one op input or route body builds at most `ERRORS_BUILT_MAX`
+errors. A route body is the declared body of a route that is not an op.
 
 A list whose items can be refused states a maximum length or stops at its first
 invalid item (`Field(fail_fast=True)`); an object of typed keys or values, a set, a
-frozenset and a variable tuple always stop there; and a nested object that takes no
-unknown key is a `ClosedModel`.
-The registry cases read every op's input model through its field annotations and
-compute the most errors it can build; the transport cases send refused calls through
-the real router and the real MCP tool call and count what the refusal holds."""
+frozenset and a variable tuple always stop there; and an object that takes no unknown
+key, the body itself or one nested in it, is a `ClosedModel`.
+The registry cases read every op's input model, and the declared body of every other
+route of the server, through its field annotations and compute the most errors it can
+build; the transport cases send refused calls through the real router and the real MCP
+tool call, and refused route bodies through the real administration routers, and count
+what the refusal holds."""
 
 from __future__ import annotations
 
@@ -27,23 +30,34 @@ from typing import (
 
 import annotated_types
 import pytest
+from fastapi import FastAPI
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
 from pydantic import BaseModel, Field, ValidationError
 from pydantic.fields import FieldInfo
 from pydantic.types import FailFast
 
-from server.core.errors import ERRORS_LISTED
+from server.core.errors import ERRORS_LISTED, register_exception_handler
 from server.core.input_bounds import ERRORS_BUILT_MAX, UNKNOWN_KEYS_NAMED, ClosedModel
+from server.core.naming import MINT_NAMESPACES_MAX
 from server.identity.api.models import (
     NamespaceRetrievalDefaults,
     NamespaceSnapshotOutput,
     _SnapshotMemoryRow,
 )
+from server.identity.app import admin_account_routes as account_routes
+from server.insights.api import models_cell_admin
+from server.insights.app import admin_models
+from server.insights.app.admin_routes import admin_router, org_admin_router
 from server.knowledge.api.models_sources import KnowledgeSourceCrawlSubject
 from server.memory.api.models_apply import ApplyRowRef
 from server.memory.api.models_bulk import _BulkSetEntry
 from server.memory.api.models_crud import MemorySetInput
+from server.operations.base import GRANT_ROLES
 from server.operations.registry import ALL_OPERATIONS
+from server.settings import settings
 from tests.unit.nesting_transports import IDENT, Transports, probe, wire
+from tests.unit.test_admission import _routes
 
 _REAL = {op.name: op for op in ALL_OPERATIONS}
 _SETS = (set, frozenset)
@@ -104,6 +118,12 @@ def _plain(kind: Any) -> Any:
             kind = get_args(kind)[0]
         else:
             return kind
+
+
+def _free_form(kind: Any) -> bool:
+    """Whether `kind` takes any value, so its validation refuses none: `Any` or `object`."""
+    plain = _plain(kind)
+    return plain is Any or plain is object
 
 
 def _declarer(model: type[BaseModel], name: str) -> str:
@@ -182,17 +202,17 @@ def _errors(
     if origin in _LISTS or origin is tuple:
         item = get_args(kind)[0]
         # A list or a tuple of free-form items refuses none of them; a set can.
-        if origin not in _SETS and _plain(item) is Any:
+        if origin not in _SETS and _free_form(item):
             return 1
         item_errors = _errors(item, (), path, where + "[]", walk)
         # Named by its kind: only a list checks its maximum before its items.
         return _collection_errors(origin.__name__, item_errors, metadata, where, walk)
     if origin is dict:
         key, value = get_args(kind)
-        if key is str and _plain(value) is Any:
+        if key is str and _free_form(value):
             return 1
         entry_errors: float = 0 if key is str else _errors(key, (), path, where + "{key}", walk)
-        if _plain(value) is not Any:
+        if not _free_form(value):
             entry_errors += _errors(value, (), path, where + "{}", walk)
         return _collection_errors("object", entry_errors, metadata, where, walk)
     unread = origin is not None or is_typeddict(kind) or is_dataclass(kind)
@@ -206,10 +226,41 @@ def _errors(
     return 1
 
 
+def _route_bodies() -> dict[str, FieldInfo]:
+    """The declared body of every route of the server that is not an op route, by
+    `"<METHODS> <path>"`. A router a setting attaches is read from its router, since the
+    app holds it only where that setting is on."""
+    from server.auth import device, oauth, platform_signin, scim_routes
+    from server.identity.app import agent_claim, password_link
+    from server.main import app
+
+    op_paths = {op.http_path for op in ALL_OPERATIONS}
+    attached_by_a_setting = (
+        oauth.router,
+        oauth.connect_router,
+        platform_signin.router,
+        device.router,
+        agent_claim.router,
+        password_link.router,
+        scim_routes.router,
+    )
+    by_setting = [route for router in attached_by_a_setting for route in router.routes]
+    served = _routes([*app.routes, *by_setting])
+    return {
+        f"{','.join(sorted(route.methods))} {route.path}": route.body_field.field_info
+        for route in served
+        if isinstance(route, APIRoute) and route.path not in op_paths and route.body_field
+    }
+
+
 def _walked() -> tuple[dict[str, float], _Walk]:
-    """Every op's estimate, and what the walk of all of them found."""
+    """The estimate of every op's input, by the op's name, and of every other route's
+    declared body, by its route, and what the walk of all of them found."""
     walk = _Walk()
-    return {op.name: _model_errors(op.input_model, (), walk) for op in ALL_OPERATIONS}, walk
+    estimates = {op.name: _model_errors(op.input_model, (), walk) for op in ALL_OPERATIONS}
+    for route, info in _route_bodies().items():
+        estimates[route] = _errors(info.annotation, tuple(info.metadata), (), route, walk)
+    return estimates, walk
 
 
 _ESTIMATES, _FOUND = _walked()
@@ -218,9 +269,9 @@ _ESTIMATES, _FOUND = _walked()
 def test_a_collection_that_can_refuse_an_item_states_a_maximum_or_stops_at_its_first_invalid_item() -> (
     None
 ):
-    """Fails when a list of an op input whose items can be refused states neither
-    `max_length` nor `fail_fast`, or an object of typed keys or values, a set, a
-    frozenset or a variable tuple has no `fail_fast`."""
+    """Fails when a list of an op input, or of a route's declared body, whose items can
+    be refused states neither `max_length` nor `fail_fast`, or an object of typed keys or
+    values, a set, a frozenset or a variable tuple has no `fail_fast`."""
     unbounded = sorted(
         f"{declared.where} ({declared.kind}): add {declared.missing}"
         for declared in _FOUND.collections
@@ -229,9 +280,10 @@ def test_a_collection_that_can_refuse_an_item_states_a_maximum_or_stops_at_its_f
     assert not unbounded, "\n".join(unbounded)
 
 
-def test_a_nested_object_that_takes_no_unknown_key_is_a_closed_model() -> None:
-    """Fails when a model reachable from an op input refuses unknown keys without the
-    bound on how many it names."""
+def test_an_object_that_takes_no_unknown_key_is_a_closed_model() -> None:
+    """Fails when a model reachable from an op input, or a route's declared body or a
+    model reachable from it, refuses unknown keys without the bound on how many it
+    names."""
     unbounded = sorted(
         f"{model.__module__}.{model.__name__}: take ClosedModel (server/core/input_bounds.py) "
         "as its base"
@@ -241,11 +293,11 @@ def test_a_nested_object_that_takes_no_unknown_key_is_a_closed_model() -> None:
     assert not unbounded, "\n".join(unbounded)
 
 
-def test_no_op_input_can_build_more_errors_than_the_ceiling() -> None:
-    """Fails when the declarations of an op's input let one validation build more than
-    `ERRORS_BUILT_MAX` errors: a collection or a closed object with no bound, or stated
-    maxima that multiply past it, where the list with the largest maximum on the path
-    takes `fail_fast`."""
+def test_no_op_input_or_route_body_can_build_more_errors_than_the_ceiling() -> None:
+    """Fails when the declarations of an op's input, or of a route's declared body, let
+    one validation build more than `ERRORS_BUILT_MAX` errors: a collection or a closed
+    object with no bound, or stated maxima that multiply past it, where the list with
+    the largest maximum on the path takes `fail_fast`."""
     over = sorted(
         f"{name}: {'no bound' if math.isinf(errors) else int(errors)}"
         for name, errors in _ESTIMATES.items()
@@ -378,6 +430,19 @@ _REFUSED = [
         items={0},
         built=len(_UNKNOWN) + _required(KnowledgeSourceCrawlSubject),
     ),
+    _Refused(
+        "knowledge.source.set_rules",
+        {
+            "org": "o",
+            "namespace": "n",
+            "name": "s",
+            "add": [{"kind": "thread", "value": _keyed(_MANY)}],
+        },
+        collection="value",
+        items={"k0"},
+        built=1,
+        listed=({**_WRONG_TEXT, "loc": ["add", 0, "value", "k0"]},),
+    ),
 ]
 
 # The declarations that state `fail_fast` inside the annotation: on an item of a list,
@@ -483,15 +548,208 @@ def test_a_refusal_holds_the_errors_of_the_first_invalid_item(
     assert served["ran"] == []
 
 
+@dataclass(frozen=True)
+class _RefusedBody:
+    """A body of an administration route with one collection invalid in every item
+    beside the route's required fields: the route, its body model, the body, the
+    collection's field, the first item of it and the error that item answers."""
+
+    route: str
+    model: type[BaseModel]
+    body: dict[str, Any]
+    collection: str
+    first: Any = 0
+    error: dict[str, str] = field(default_factory=lambda: _WRONG_TEXT)
+
+
+_NOT_TEXT = [0] * _MANY
+_BOT = {"name": "b", "org": "o"}
+_REFUSED_BODIES = [
+    _RefusedBody(
+        "token.mint",
+        admin_models.TokenMintInput,
+        {"org": "o", "namespaces": _NOT_TEXT},
+        "namespaces",
+    ),
+    _RefusedBody(
+        "token.mint",
+        admin_models.TokenMintInput,
+        {"org": "o", "namespaces": ["n"], "roles": _NOT_TEXT},
+        "roles",
+    ),
+    _RefusedBody(
+        "token.mint",
+        admin_models.TokenMintInput,
+        {"org": "o", "ns_roles": _keyed(_MANY)},
+        "ns_roles",
+        first="k0",
+    ),
+    _RefusedBody(
+        "consumers",
+        admin_models.ConsumersInput,
+        {"windows_seconds": ["x"] * _MANY},
+        "windows_seconds",
+        error={
+            "type": "int_parsing",
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+        },
+    ),
+    _RefusedBody(
+        "sso.adopt", account_routes.AdoptInput, {"domain": "acme.io", "skip": _NOT_TEXT}, "skip"
+    ),
+    _RefusedBody(
+        "bots.create",
+        account_routes.BotInput,
+        {**_BOT, "namespace_roles": _NOT_TEXT},
+        "namespace_roles",
+    ),
+    _RefusedBody(
+        "bots.create",
+        account_routes.BotInput,
+        {**_BOT, "namespace_roles": ["n=writer"], "claims": _NOT_TEXT},
+        "claims",
+    ),
+]
+_REFUSED_BODY_IDS = [f"{case.route} {case.collection}" for case in _REFUSED_BODIES]
+
+# A route whose body takes no unknown key, its body model and the model's required fields.
+_CLOSED_BODIES: list[tuple[str, type[BaseModel], dict[str, Any]]] = [
+    ("sso.adopt", account_routes.AdoptInput, {"domain": "acme.io"}),
+    ("sso.link", account_routes.LinkInput, {"email": "a@acme.io", "org": "o", "namespace": "n"}),
+    ("sso.unlink", account_routes.EmailInput, {"email": "a@acme.io"}),
+    ("bots.create", account_routes.BotInput, {**_BOT, "namespace_roles": ["n=writer"]}),
+    ("bots.disable", account_routes.NameInput, {"name": "b"}),
+    ("bots.provision_agent", account_routes.ProvisionAgentInput, {"name": "b", "agent": "a"}),
+    ("revoke_subject", account_routes.RevokeSubjectInput, {"org": "o", "subject": "user:a"}),
+]
+
+
+def _administration() -> TestClient:
+    """The administration routers behind the app's own refusal handler."""
+    app = FastAPI()
+    register_exception_handler(app)
+    for router in (admin_router, org_admin_router, account_routes.router):
+        app.include_router(router)
+    return TestClient(app)
+
+
+@pytest.fixture
+def administration(monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """The administration routes with auth off. No case sends a body that validates,
+    so no handler runs."""
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: False)
+    return _administration()
+
+
+@pytest.mark.parametrize("case", _REFUSED_BODIES, ids=_REFUSED_BODY_IDS)
+def test_a_refused_route_body_holds_the_errors_of_its_first_invalid_item(
+    administration: TestClient, case: _RefusedBody
+) -> None:
+    """Fails when a list or an object of a route's declared body that states no maximum
+    answers an error of an item after its first invalid one, or the model's own refusal
+    counts more than that item's."""
+    assert _refusal(case.model, case.body).error_count() == 1
+    answer = administration.post("/v1/admin/" + case.route, json=case.body)
+    assert answer.status_code == 422, answer.text
+    assert answer.json()["detail"] == [{**case.error, "loc": ["body", case.collection, case.first]}]
+
+
+@pytest.mark.parametrize(
+    ("route", "model", "required"), _CLOSED_BODIES, ids=[route for route, _, _ in _CLOSED_BODIES]
+)
+def test_a_route_body_that_takes_no_unknown_key_answers_one_error_past_its_bound(
+    administration: TestClient, route: str, model: type[BaseModel], required: dict[str, Any]
+) -> None:
+    """Fails when a route body that takes no unknown key names fewer of them than
+    `UNKNOWN_KEYS_NAMED`, or answers more than the one `too_many_keys` error at its own
+    path past that."""
+    # Every field of the model, each valid: the bound counts keys, and an invalid field
+    # adds its own error.
+    body = model.model_validate(required).model_dump(mode="json")
+    fields = len(model.model_fields)
+    named = administration.post("/v1/admin/" + route, json={**body, **_keyed(UNKNOWN_KEYS_NAMED)})
+    assert named.status_code == 422, named.text
+    assert [(error["type"], error["loc"]) for error in named.json()["detail"]] == [
+        ("extra_forbidden", ["body", f"k{index}"]) for index in range(UNKNOWN_KEYS_NAMED)
+    ]
+    keys = fields + UNKNOWN_KEYS_NAMED + 1
+    over = administration.post("/v1/admin/" + route, json={**body, **_keyed(keys - fields)})
+    assert over.status_code == 422, over.text
+    noun = "key" if fields == 1 else "keys"
+    assert over.json()["detail"] == [
+        {
+            "type": "too_many_keys",
+            "loc": ["body"],
+            "msg": f"Object should have at most {fields} {noun}, not {keys}",
+            "ctx": {"max_keys": fields, "keys": keys},
+        }
+    ]
+
+
+@pytest.mark.parametrize("case", _REFUSED_BODIES, ids=_REFUSED_BODY_IDS)
+def test_the_gate_answers_before_a_route_body_is_validated(
+    monkeypatch: pytest.MonkeyPatch, case: _RefusedBody
+) -> None:
+    """Fails when a route validates its body before its gate has admitted the caller: a
+    refused body sent with no token answers the body's 422, where the gate answers 401."""
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+    answer = _administration().post("/v1/admin/" + case.route, json=case.body)
+    assert answer.status_code == 401, answer.text
+
+
+def test_every_cell_administration_model_names_each_unknown_key_up_to_its_bound() -> None:
+    """Fails when a model of a cell administration body names fewer unknown keys than
+    its fields and `UNKNOWN_KEYS_NAMED`, or builds more than one error past that."""
+    models = [model for model in _FOUND.closed if model.__module__ == models_cell_admin.__name__]
+    assert models
+    for model in models:
+        most = len(model.model_fields) + UNKNOWN_KEYS_NAMED
+        named = [error["type"] for error in _errors_of(model, _keyed(most))]
+        assert named.count("extra_forbidden") == most, model.__name__
+        over = [error["type"] for error in _errors_of(model, _keyed(most + 1))]
+        assert over == ["too_many_keys"], model.__name__
+
+
+# A refused body of a route, its model and the errors it builds: every field of
+# `token.mint` invalid, and as many unknown keys as `bots.disable` names one by one
+# beside its missing field.
+_BUILT_BY_ROUTE: list[tuple[str, type[BaseModel], dict[str, Any], int]] = [
+    (
+        "POST /v1/admin/token.mint",
+        admin_models.TokenMintInput,
+        {
+            "name": 0,
+            "namespaces": [0],
+            "roles": [0],
+            "ns_roles": {"k": 0},
+            "consumer": 0,
+            "ttl_seconds": "x",
+            "saves_to": 0,
+        },
+        len(admin_models.TokenMintInput.model_fields),
+    ),
+    (
+        "POST /v1/admin/bots.disable",
+        account_routes.NameInput,
+        _keyed(len(account_routes.NameInput.model_fields) + UNKNOWN_KEYS_NAMED),
+        2 * len(account_routes.NameInput.model_fields) + UNKNOWN_KEYS_NAMED,
+    ),
+]
+
+
 def test_the_estimate_is_not_below_what_validation_builds() -> None:
     """Fails when the estimate the ceiling is held against undercounts: a refused body
-    builds more errors than the estimate of its op, a collection that states `fail_fast`
-    inside its annotation builds more than its first invalid item's errors or than the
-    estimate of its field, or a closed model sent its fields and `UNKNOWN_KEYS_NAMED`
-    keys, all unknown, builds more than the model's estimate."""
+    builds more errors than the estimate of its op or of its route, a collection that
+    states `fail_fast` inside its annotation builds more than its first invalid item's
+    errors or than the estimate of its field, or a closed model sent its fields and
+    `UNKNOWN_KEYS_NAMED` keys, all unknown, builds more than the model's estimate."""
     for case in _REFUSED:
         built = _refusal(_REAL[case.op].input_model, case.arguments).error_count()
         assert built <= _ESTIMATES[case.op], case.op
+    for route, model, body, errors in _BUILT_BY_ROUTE:
+        built = _refusal(model, body).error_count()
+        assert built == errors, route
+        assert built <= _ESTIMATES[route], route
     for op, name, arguments, first in _STATED_INSIDE:
         stated = _REAL[op].input_model
         built = _refusal(stated, arguments).error_count()
@@ -558,14 +816,16 @@ def test_only_a_list_is_counted_by_its_maximum(
 
 class _Shaped(BaseModel):
     """One field for each other shape the walk reads: an object and a set of free-form
-    items with a maximum, a bound stated on a union of two collections, and `fail_fast`
-    stated inside the annotation."""
+    items with a maximum, an object and a list of values declared `object`, a bound
+    stated on a union of two collections, and `fail_fast` stated inside the annotation."""
 
     counted: dict[str, str] = Field(default_factory=dict, max_length=_HELD)
     loose: set[Any] = Field(default_factory=set, max_length=_HELD)
     loose_frozen: frozenset[Any] = Field(default_factory=frozenset, max_length=_HELD)
     bare: set = Field(default_factory=set, max_length=_HELD)
     loose_stopped: set[Any] = Field(default_factory=set, max_length=_HELD, fail_fast=True)
+    any_value: dict[str, object] = Field(default_factory=dict)
+    any_item: list[object] = Field(default_factory=list)
     either: list[str] | dict[str, str] = Field(default_factory=list, max_length=_HELD)
     inside_item: list[Annotated[dict[str, str], Field(fail_fast=True)]] = Field(
         default_factory=list, max_length=_HELD
@@ -584,6 +844,8 @@ class _Shaped(BaseModel):
         ("loose_frozen", math.inf, [_FAIL_FAST]),
         ("bare", math.inf, [_FAIL_FAST]),
         ("loose_stopped", 1, [""]),
+        ("any_value", 1, []),
+        ("any_item", 1, []),
         ("either", math.inf, [_FAIL_FAST, _MAXIMUM_OR_FAIL_FAST]),
         ("inside_item", _HELD, ["", ""]),
         ("inside_arm", 2, [""]),
@@ -595,6 +857,8 @@ class _Shaped(BaseModel):
         "frozenset of free-form items",
         "bare set",
         "set of free-form items that stops",
+        "object of values declared object",
+        "list of items declared object",
         "bound on a union of two collections",
         "fail_fast on an item of a list",
         "fail_fast on one arm of a union",
@@ -605,9 +869,11 @@ def test_the_walk_counts_each_declared_shape(
     name: str, estimate: float, missing: list[str]
 ) -> None:
     """Fails when the walk counts an object by its maximum, passes over a set of
-    free-form items, which can still refuse one, lets a bound stated on a union of two
-    collections reach an arm, or misses a `fail_fast` stated inside an annotation: on an
-    item of a list, on one arm of a wider union, on an arm of an object's value."""
+    free-form items, which can still refuse one, asks an object or a list of values
+    declared `object`, which refuses none, for a bound, lets a bound stated on a union
+    of two collections reach an arm, or misses a `fail_fast` stated inside an
+    annotation: on an item of a list, on one arm of a wider union, on an arm of an
+    object's value."""
     assert _declared(_Shaped, name) == (estimate, missing)
 
 
@@ -664,6 +930,24 @@ def test_a_closed_model_names_each_unknown_key_up_to_its_bound() -> None:
     assert _Two.model_config.get("extra") == "forbid"
 
 
+class _One(ClosedModel):
+    only: str = ""
+
+
+def test_a_closed_model_of_one_field_states_its_bound_as_one_key() -> None:
+    """Fails when the error of a closed model that has one field counts that one field
+    as `keys`: its message reads `at most 1 key`, and `ctx` holds the same numbers."""
+    over = 1 + UNKNOWN_KEYS_NAMED + 1
+    assert _errors_of(_One, _keyed(over)) == [
+        {
+            "type": "too_many_keys",
+            "loc": (),
+            "msg": f"Object should have at most 1 key, not {over}",
+            "ctx": {"max_keys": 1, "keys": over},
+        }
+    ]
+
+
 _UUID = "00000000-0000-4000-8000-00000000000"
 _SNAPSHOT = {
     "snapshot_id": _UUID + "0",
@@ -696,7 +980,9 @@ _ROW = {
 
 def test_a_long_valid_list_validates_whole() -> None:
     """Fails when a list a write stores, or a snapshot carries, is refused for its
-    length: the server builds these models itself from stored rows and extracted facts."""
+    length: the server builds these models itself from stored rows and extracted facts.
+    A list of a route's declared body validates whole as well: at its maximum where it
+    states one, at any length where it states none."""
     words = [f"t{index}" for index in range(5000)]
     written = MemorySetInput.model_validate(
         {**IDENT, "memory_key": "k", "value": "v", "tags": words, "entities": words}
@@ -722,6 +1008,33 @@ def test_a_long_valid_list_validates_whole() -> None:
         {**_SNAPSHOT, "memories": [{**_ROW, "tags": words}]}
     )
     assert snapshot.memories[0].tags == words
+    most = words[:MINT_NAMESPACES_MAX]
+    minted = admin_models.TokenMintInput.model_validate({"org": "o", "namespaces": most})
+    assert minted.namespaces == most
+    bot = account_routes.BotInput.model_validate({**_BOT, "namespace_roles": words})
+    assert bot.namespace_roles == words
+
+
+_MINT_OVER = [f"n{index}" for index in range(MINT_NAMESPACES_MAX + 1)]
+
+
+@pytest.mark.parametrize(
+    ("name", "over"),
+    [
+        ("namespaces", _MINT_OVER),
+        ("ns_roles", dict.fromkeys(_MINT_OVER, "viewer")),
+        ("roles", [*GRANT_ROLES, "viewer"]),
+    ],
+    ids=["namespaces", "ns_roles", "roles"],
+)
+def test_the_mint_body_states_a_maximum_for_each_collection(name: str, over: Any) -> None:
+    """Fails when a list or the object of the `token.mint` body validates one entry over
+    its maximum, or answers more than the one `too_long` error at its own field. Each
+    stops at its first invalid item as well, so the walk counts one error for it."""
+    body = {"org": "o", "namespaces": ["n"], name: over}
+    errors = _errors_of(admin_models.TokenMintInput, body)
+    assert [(error["type"], error["loc"]) for error in errors] == [("too_long", (name,))]
+    assert _declared(admin_models.TokenMintInput, name) == (1, [""])
 
 
 def test_a_list_that_states_a_maximum_checks_its_length_before_its_items(

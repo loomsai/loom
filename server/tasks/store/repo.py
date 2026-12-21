@@ -13,6 +13,11 @@ Five tables, one shape each:
 * ``loom.task_leases`` (KeeperMap) — where a claim is arbitrated:
   :class:`KeeperLeases` is a compare-and-swap under ``keeper_map_strict_mode``.
 
+Under the Postgres authority the tasks and their leases are Postgres rows
+(``server.tasks.store.pg_tasks``): the task reads here answer from there, and
+``loom.tasks`` and ``loom.task_leases`` are read only by the first boot's copy
+(``server.tasks.app.tasks_boot``). Inboxes, policies and events stay here.
+
 Handlers own the state machine; this module owns the statements.
 """
 
@@ -29,12 +34,18 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
-from server.core import org_registry
+from server.core import ch_writes, org_registry, pg
+from server.core.error_summary import error_summary
 from server.core.grant_sql import LIVE_GRANT
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
+from server.core.ttl_cache import MISS, TtlCache
 from server.identity.domain.read_scope import ReadFilters, scope_where
+from server.settings import settings
 from server.tasks.domain.cursors import BACKFILLED
+from server.tasks.store import pg_service_accounts, pg_task_outbox, pg_tasks
 from server.tasks.store.rows import (
+    TASK_COLS,
+    TASK_FIELDS,
     GrantSubjectRow,
     InboxCountRow,
     InboxRow,
@@ -49,6 +60,8 @@ from server.tasks.store.rows import (
     TaskWaitRow,
     WebhookCursorRow,
     WebhookInboxRow,
+    canonical_task_id,
+    is_uuid,
 )
 
 log = logging.getLogger(__name__)
@@ -67,21 +80,11 @@ POLICY_COLS = (
     "require_human, streak, set_by, set_at, version, is_deleted"
 )
 
-TASK_COLS = (
-    "org, inbox, namespace, task_id, kind, priority, disclosure, status, reason, "
-    "blocked_on, not_before, resume_at, deadline, defer_count, title, brief, "
-    "from_agent, from_subject, origin, parent_task_id, idempotency_key, owner, "
-    "attempt, fence, lease_until, outcome, last_actor, created_at, updated_at, "
-    "version, is_deleted"
-)
-
 EVENT_COLS = (
     "org, inbox, namespace, task_id, seq, event, from_status, to_status, actor, "
     "agent, from_subject, fence, version, reason, patch, note, ts, "
     "user_id, session_id, source_class"
 )
-
-TASK_FIELDS: tuple[str, ...] = tuple(c.strip() for c in TASK_COLS.split(","))
 
 # The rows a `task_waits` slice answers, one a pair: a slice holds at most about 1,400
 # pairs of an inbox name and a UUID, so a slice is never cut short.
@@ -93,22 +96,6 @@ TASK_WAIT_ROWS = 10_000  # not a setting: derived from FIELD_BYTES, one row a pa
 TASK_READ_FIELDS: tuple[str, ...] = (*TASK_FIELDS, "q_run_namespace", "q_run_id", "q_addressed_to")
 
 _SAFE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
-
-
-def is_uuid(value: Any) -> bool:
-    """A task id the statements can bind as ``{tid:UUID}``; anything else is
-    "no such task", never a parse error out of ClickHouse (a well-formed body
-    with a made-up id must read as not found, never as a 5xx)."""
-    return bool(canonical_task_id(value))
-
-
-def canonical_task_id(value: Any) -> str:
-    """A task id as `toString(task_id)` answers it (lower case, hyphenated); '' for one
-    that is no UUID."""
-    try:
-        return str(uuid.UUID(str(value)))
-    except (ValueError, TypeError, AttributeError):
-        return ""
 
 
 def next_version() -> UInt64:
@@ -178,6 +165,42 @@ async def fetch_inbox_row(org: str, inbox: str, *, ch: _CHClient | None = None) 
     )
 
 
+# Under the Postgres authority, this process's copy of each inbox row the claim,
+# heartbeat, pull and defer read: they use its owner namespace, which never changes, and
+# its lease length, default claimant and defer cap, whose edit another process applies
+# within the TTL. A registration in this process drops its entry at once.
+_inbox_rows: TtlCache[tuple[str, str], InboxRow] = TtlCache(
+    lambda: settings.task_inbox_cache_seconds, name="tasks.inbox_rows", maxsize=10_000
+)
+
+
+async def fetch_inbox_row_cached(org: str, inbox: str) -> InboxRow | None:
+    """`fetch_inbox_row` through this process's copy, for the Postgres authority's claim,
+    heartbeat, pull and defer. An unregistered inbox is not kept, so its registration
+    elsewhere is seen at once."""
+    row = _inbox_rows.get((org, inbox), MISS)
+    if row is MISS:
+        row = await fetch_inbox_row(org, inbox)
+        if row is not None:
+            _inbox_rows.put((org, inbox), row)
+    return cast("InboxRow | None", row)
+
+
+def forget_inbox_row(org: str, inbox: str) -> None:
+    """Drop this process's copy of the inbox: it was registered again here."""
+    _inbox_rows.pop((org, inbox), None)
+
+
+async def inbox_limits(*, ch: _CHClient | None = None) -> list[dict[str, Any]]:
+    """Every live inbox's max_attempts and triage escalation threshold, for the Postgres
+    authority's sweep pass, which reads them once."""
+    ch = ch or _default_client()
+    return await ch.query_all(
+        "SELECT org, inbox, max_attempts, triage_escalate_after_seconds "
+        "FROM loom.task_inboxes FINAL WHERE is_deleted = 0"
+    )
+
+
 async def fetch_inbox(
     org: str, inbox: str, *, ch: _CHClient | None = None
 ) -> dict[str, Any] | None:
@@ -227,6 +250,8 @@ async def list_service_accounts(
     org: str, *, ch: _CHClient | None = None
 ) -> list[ServiceAccountRow]:
     """Live service accounts of the org: the bots a poster picker can name."""
+    if pg.enabled():
+        return cast("list[ServiceAccountRow]", await pg_service_accounts.live(org))
     ch = ch or _default_client()
     return cast(
         "list[ServiceAccountRow]",
@@ -244,6 +269,8 @@ async def service_account_creator(org: str, sa_subject: str, *, ch: _CHClient | 
     """Who created a live service account: the one-hop link
     from a bot's subject to the principal that minted it. "" when unknown,
     revoked or expired."""
+    if pg.enabled():
+        return await pg_service_accounts.creator(org, sa_subject)
     ch = ch or _default_client()
     row = await ch.query_one(
         "SELECT created_by FROM loom.service_accounts FINAL "
@@ -258,6 +285,13 @@ async def list_grant_subjects(org: str, *, ch: _CHClient | None = None) -> list[
     """Every live grant of the org (the authorization gate's `LIVE_GRANT`):
     (subject, namespace, role) — people appear here under their login subject
     (an email), bots under ``sa:`` names."""
+    if pg.enabled():
+        rows = await pg.fetch_rows(
+            "SELECT subject, namespace, role FROM loom.namespace_grants"
+            f" WHERE org = $1 AND {LIVE_GRANT} ORDER BY subject, namespace",
+            org,
+        )
+        return cast("list[GrantSubjectRow]", rows)
     ch = ch or _default_client()
     return cast(
         "list[GrantSubjectRow]",
@@ -341,6 +375,8 @@ async def fetch_task(
     inbox is not found."""
     if not is_uuid(task_id):
         return None
+    if pg.enabled():
+        return await pg_tasks.fetch_task(org, task_id, inbox=inbox)
     ch = ch or _default_client()
     params = {"org": org, "tid": task_id}
     in_inbox = ""
@@ -369,10 +405,13 @@ async def task_waits(
     its id as `canonical_task_id` spells it and when it last changed. A read by the whole
     sort key, a slice of pairs at a time; a pair with no inbox, or whose id is no UUID, is
     not sent. Never by `task_id` alone: the id sits past `inbox` in the key and has no skip
-    index, so that read would scan every task of the org."""
+    index, so that read would scan every task of the org. Under the Postgres authority one
+    read by the primary key (`pg_tasks.task_waits`)."""
     keyed = sorted(
         {(inbox, tid) for inbox, raw in pairs if inbox and (tid := canonical_task_id(raw))}
     )
+    if pg.enabled():
+        return await pg_tasks.task_waits(org, keyed)
     return cast(
         "list[TaskWaitRow]",
         await query_all_sliced(
@@ -394,6 +433,8 @@ async def fetch_task_by_idempotency_key(
 ) -> TaskRow | None:
     """The task `subject` posted into `inbox` under `key`: a key is the poster's own, so
     another poster's same key never answers with this one's task."""
+    if pg.enabled():
+        return await pg_tasks.fetch_task_by_key(org, inbox, subject, key)
     ch = ch or _default_client()
     return cast(
         "TaskRow | None",
@@ -468,6 +509,22 @@ async def list_tasks(
     read `inbox`; `from_subject` matches the poster subject alone, as a token answers for it.
     `exclude_kinds` leaves out the tasks of those kinds. `for_me` (the caller's principal
     spellings) leaves out the questions addressed to another person."""
+    if pg.enabled():
+        return await pg_tasks.list_tasks(
+            org,
+            inbox=inbox,
+            namespace=namespace,
+            statuses=statuses,
+            kinds=kinds,
+            exclude_kinds=exclude_kinds,
+            posted_by=posted_by,
+            from_subject=from_subject,
+            owner=owner,
+            limit=limit,
+            fields=fields,
+            newest_first=newest_first,
+            for_me=for_me,
+        )
     ch = ch or _default_client()
     where = ["org = {org:String}", "is_deleted = 0"]
     params: dict[str, Any] = {"org": org, "limit": int(limit)}
@@ -683,7 +740,9 @@ async def inbox_counts(
     ch: _CHClient | None = None,
 ) -> list[InboxCountRow]:
     """Depth per inbox and status — the bell and the board header. `for_me` splits off the
-    questions addressed to a person other than `me` (the caller's principal spellings)."""
+    open questions addressed to a person other than `me` (the caller's principal spellings)."""
+    if pg.enabled():
+        return await pg_tasks.inbox_counts(org, namespace=namespace, inbox=inbox, me=me)
     ch = ch or _default_client()
     where = ["org = {org:String}", "is_deleted = 0"]
     params: dict[str, Any] = {"org": org, "me": list(me)}
@@ -696,8 +755,8 @@ async def inbox_counts(
     return cast(
         "list[InboxCountRow]",
         await ch.query_all(
-            "SELECT inbox, status, blocked_on, "
-            "(kind != 'question' OR q_addressed_to = '' OR has({me:Array(String)}, q_addressed_to))"
+            "SELECT inbox, status, blocked_on, (kind != 'question' OR status != 'blocked' "
+            "OR q_addressed_to = '' OR has({me:Array(String)}, q_addressed_to))"
             " AS for_me, count() AS n, min(created_at) AS oldest "
             f"FROM loom.tasks FINAL WHERE {' AND '.join(where)} "
             "GROUP BY inbox, status, blocked_on, for_me",
@@ -718,6 +777,39 @@ async def insert_event(row: TaskEventRow, *, ch: _CHClient | None = None) -> Non
         # first (docs/architecture/rolling-upgrades.md, rule 10).
         settings["insert_deduplication_token"] = f"task.created:{row['org']}:{row['task_id']}"
     await ch.insert("loom.task_events", [dict(row)], settings=settings)
+
+
+async def send_heartbeat_event(row: TaskEventRow, *, ch: _CHClient | None = None) -> None:
+    """Under the Postgres authority, a heartbeat's event, after the commit that renewed
+    the lease: an async insert on the background window that ClickHouse answers once it
+    has queued the row. It has no outbox row, since the next heartbeat or the lease's
+    end supersedes it, so one a refusing ClickHouse loses is logged, not raised."""
+    ch = ch or _default_client()
+    settings = {**ch_writes.async_insert_settings(background=True), "wait_for_async_insert": 0}
+    try:
+        await ch.insert("loom.task_events", [ch_writes.encodable_row(dict(row))], settings=settings)
+    except Exception as e:  # noqa: BLE001 — the lease is renewed; its event may be lost
+        log.warning(
+            "a task heartbeat's event was not sent (%s): org=%s inbox=%s task=%s seq=%d",
+            error_summary(e),
+            row["org"],
+            row["inbox"],
+            row["task_id"],
+            int(row["seq"]),
+        )
+
+
+def _first_copies(rows: list[TaskEventRow]) -> list[TaskEventRow]:
+    """`rows` without a second copy of an event, by (task_id, seq): under the Postgres
+    authority a send whose rows landed before its pass could delete them is sent again."""
+    seen: set[tuple[str, int]] = set()
+    out = []
+    for r in rows:
+        key = (str(r["task_id"]), int(r["seq"]))
+        if key not in seen:
+            seen.add(key)
+            out.append(r)
+    return out
 
 
 def _first_created_only(history: list[TaskEventRow]) -> list[TaskEventRow]:
@@ -784,8 +876,17 @@ async def task_history(
     )
     if consistent:
         sql += " SETTINGS select_sequential_consistency = 1"
-    rows = await ch.query_all(sql, params={"org": org, "tid": task_id, "limit": int(limit)})
-    return _first_created_only(cast("list[TaskEventRow]", rows))
+    # Under the Postgres authority, the events the send pass has not sent, read before
+    # ClickHouse's: one deleted after this read landed before its delete.
+    under_pg = pg.enabled()
+    unsent = await pg_task_outbox.history(org, task_id, limit=limit) if under_pg else []
+    rows = cast(
+        "list[TaskEventRow]",
+        await ch.query_all(sql, params={"org": org, "tid": task_id, "limit": int(limit)}),
+    )
+    if under_pg:
+        rows = _first_copies(sorted([*rows, *unsent], key=lambda r: int(r["seq"])))
+    return _first_created_only(rows)[: int(limit)]
 
 
 async def events_since(
@@ -804,8 +905,17 @@ async def events_since(
     are served, so a row still landing on another replica is not skipped for
     ever. Sequentially consistent: every acknowledged insert is in the read.
     ``warning_scope=None`` excludes warnings when the caller's identity is incomplete;
-    ordinary task events retain the inbox's shared visibility."""
+    ordinary task events retain the inbox's shared visibility.
+
+    Under the Postgres authority a page stops before the scope's oldest event the send
+    pass has not sent (`pg_task_outbox.page_end`), read first, and drops a second copy of
+    an event; a read names an inbox or a poster."""
     ch = ch or _default_client()
+    end = None
+    if pg.enabled():
+        end = await pg_task_outbox.page_end(
+            org, inbox=inbox, from_subject=from_subject, since=since_seq, lag_s=lag_s
+        )
     where = [
         "org = {org:String}",
         "seq > {since:UInt64}",
@@ -823,6 +933,9 @@ async def events_since(
     if from_subject:
         where.append("from_subject = {subj:String}")
         params["subj"] = from_subject
+    if end is not None:
+        where.append("seq < {end:UInt64}")
+        params["end"] = end
     if warning_scope is None:
         where.append("event != 'budget.warning'")
     else:
@@ -839,7 +952,8 @@ async def events_since(
     kept: list[TaskEventRow] = []
     while True:
         rows = cast("list[TaskEventRow]", await ch.query_all(sql, params=params))
-        kept += await _drop_second_creations(org, rows, ch=ch)
+        page = await _drop_second_creations(org, rows, ch=ch)
+        kept += _first_copies(page) if pg.enabled() else page
         if len(rows) < int(limit) or len(kept) >= int(limit):
             return kept[: int(limit)]
         params["since"] = int(rows[-1]["seq"])

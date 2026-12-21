@@ -4,11 +4,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render, screen, waitFor } from "../test/rtl";
 import { axeViolations } from "../test/axe";
 import * as api from "../api/connections";
+import * as aliasApi from "../api/aliases";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastError } from "../components/Toast";
 import { canCallOwnConnections } from "../lib/ownConnections";
+import { goToAliasProof } from "../lib/aliasProof";
+import { ApiError } from "../lib/errors";
 import { goToConnectionConsent } from "../lib/navigation";
 import { navigationHref, pathnameView, useStore } from "../lib/state";
+import { renderAsRoles } from "../test/renderAsRoles";
 import { ConnectedAccounts } from "./ConnectedAccounts";
 
 vi.mock("../api/connections", async (original) => ({
@@ -24,7 +28,13 @@ vi.mock("../api", async (original) => ({
 }));
 vi.mock("../components/ConfirmDialog", () => ({ confirmAction: vi.fn(async () => true) }));
 vi.mock("../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn() }));
+vi.mock("../api/aliases", async (original) => ({
+  ...(await original<typeof import("../api/aliases")>()),
+  listMyAliases: vi.fn(),
+  aliasConfirmTicket: vi.fn(),
+}));
 vi.mock("../lib/navigation", () => ({ goToConnectionConsent: vi.fn() }));
+vi.mock("../lib/aliasProof", () => ({ goToAliasProof: vi.fn() }));
 
 function entries(email = "reader@example.com"): api.ConnectionEntry[] {
   return api.CONNECTION_KINDS.map((kind) => ({
@@ -69,6 +79,7 @@ beforeEach(() => {
   });
   vi.mocked(api.disconnectConnection).mockResolvedValue({ disconnected: true });
   vi.mocked(confirmAction).mockResolvedValue(true);
+  vi.mocked(aliasApi.listMyAliases).mockResolvedValue({ aliases: [] });
 });
 afterEach(() => {
   cleanup();
@@ -429,5 +440,64 @@ describe("Connected accounts", () => {
     act(() => useStore.setState({ sessionExpired: true }));
     expect(screen.queryByText("reader@example.com")).toBeNull();
     expect(screen.queryByRole("button", { name: "Disconnect Google Drive" })).toBeNull();
+  });
+});
+
+describe("Your email aliases", () => {
+  const pendingAlias: aliasApi.PersonAlias = {
+    alias_id: "a1",
+    address: "reader@acme.example.com",
+    state: "pending",
+    origin: "admin",
+    proved_at: null,
+  };
+
+  // Every signed-in person opens the page: a viewer with no admin claim confirms their own.
+  it("shows a viewer their pending alias, and Confirm posts its ticket to the proof page", async () => {
+    vi.mocked(aliasApi.listMyAliases).mockResolvedValue({ aliases: [pendingAlias] });
+    vi.mocked(aliasApi.aliasConfirmTicket).mockResolvedValue({ ticket: "sealed-ticket", expires_in_s: 120 });
+    useStore.setState({ identity: { org: "dev", namespace: "", agent: "loom-ui" } });
+    await renderAsRoles(
+      () => <ConnectedAccounts />,
+      ["viewer"],
+      async (_role, view) => {
+        const section = await view.findByRole("region", { name: "Your email aliases" });
+        expect(section).toHaveTextContent("reader@acme.example.com");
+        expect(section).toHaveTextContent("entered by an admin");
+        expect(section).toHaveTextContent("Sign in with this address as its own account");
+        await userEvent.click(view.getByRole("button", { name: "Confirm reader@acme.example.com" }));
+        await waitFor(() => expect(goToAliasProof).toHaveBeenCalledWith("sealed-ticket"));
+        expect(aliasApi.aliasConfirmTicket).toHaveBeenCalledWith("dev", "a1");
+      },
+    );
+  });
+
+  it("offers no Confirm on a confirmed alias, and says where a directory alias came from", async () => {
+    vi.mocked(aliasApi.listMyAliases).mockResolvedValue({
+      aliases: [{ ...pendingAlias, state: "verified", origin: "directory", proved_at: "2026-01-01T00:00:00" }],
+    });
+    render(<ConnectedAccounts />);
+    const section = await screen.findByRole("region", { name: "Your email aliases" });
+    await waitFor(() => expect(section).toHaveTextContent("Confirmed"));
+    expect(section).toHaveTextContent("from your directory");
+    expect(screen.queryByRole("button", { name: /^Confirm / })).toBeNull();
+  });
+
+  it("shows no aliases and no error when a replica a release behind serves no alias list", async () => {
+    vi.mocked(aliasApi.listMyAliases).mockRejectedValue(new ApiError({ status: 404 }));
+    render(<ConnectedAccounts />);
+    const section = await screen.findByRole("region", { name: "Your email aliases" });
+    await waitFor(() => expect(section).toHaveTextContent("You have no email aliases."));
+    expect(screen.queryByText(/Couldn't load email aliases/)).toBeNull();
+  });
+
+  it("keeps the alias waiting and says so when the ticket cannot be had", async () => {
+    vi.mocked(aliasApi.listMyAliases).mockResolvedValue({ aliases: [pendingAlias] });
+    vi.mocked(aliasApi.aliasConfirmTicket).mockRejectedValue(new Error("rollout_incomplete"));
+    render(<ConnectedAccounts />);
+    await userEvent.click(await screen.findByRole("button", { name: "Confirm reader@acme.example.com" }));
+    await waitFor(() => expect(toastError).toHaveBeenCalledWith("Couldn't start the confirmation", expect.any(Error)));
+    expect(goToAliasProof).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Confirm reader@acme.example.com" })).toBeEnabled();
   });
 });

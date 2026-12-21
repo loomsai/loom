@@ -1,0 +1,7 @@
+{
+  "fpr": 0.05,
+  "judge_model": "judge-model",
+  "n_neg": 200,
+  "n_pos": 200,
+  "tpr": 0.95
+}

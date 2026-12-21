@@ -24,6 +24,19 @@ from server.settings import settings
 log = logging.getLogger(__name__)
 
 
+async def kept_orgs(index: PolledCopy[frozenset[str]], what: str) -> frozenset[str]:
+    """The set of orgs `index` keeps, read again every half `org_identity_cache_s`. Raises
+    503 when the set is older than `org_identity_cache_s`: a stale set never honours a row
+    past that bound. `what` names the rows in the 503's message."""
+    ttl = settings.org_identity_cache_s
+    orgs = await index.get(refresh_s=ttl / 2, max_stale_s=ttl)
+    if orgs is None:
+        raise BackendUnavailableError(
+            f"the orgs' {what} could not be read; retry shortly", retry_after_s=5
+        )
+    return orgs
+
+
 class OrgRows[T]:
     def __init__(
         self,
@@ -63,15 +76,8 @@ class OrgRows[T]:
         return orgs
 
     async def enabled_orgs(self) -> frozenset[str]:
-        """The orgs with an enabled row. Raises 503 when the set is older than
-        `org_identity_cache_s`: a stale set never honours a row past that bound."""
-        ttl = settings.org_identity_cache_s
-        orgs = await self.index.get(refresh_s=ttl / 2, max_stale_s=ttl)
-        if orgs is None:
-            raise BackendUnavailableError(
-                f"the orgs' {self._what} could not be read; retry shortly", retry_after_s=5
-            )
-        return orgs
+        """The orgs with an enabled row (`kept_orgs`)."""
+        return await kept_orgs(self.index, self._what)
 
     def note_change(self, org: str) -> None:
         """A change of `org`'s rows made here: this process reads them again at once."""

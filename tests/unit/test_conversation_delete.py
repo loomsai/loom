@@ -178,7 +178,7 @@ async def test_part_written_session_403(_world: dict[str, Any], other: str) -> N
     with pytest.raises(AuthInsufficientError) as refused:
         await _delete(_signed_in())
     message = str(refused.value)
-    assert f"an admin of {NS} can delete it" in message
+    assert f"an admin of '{NS}' can delete it" in message
     assert "ben" not in message  # never names another writer
     assert _world["erased"] == []
 

@@ -46,7 +46,7 @@ class _CH:
 
 @pytest.fixture(autouse=True)
 def _on(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(settings, "memory_vector_index_max_namespaces_per_org", 1)
+    monkeypatch.setattr(settings, "vector_index_memory_budget_bytes", None)
     index_state.reset_cache()
     yield
     index_state.reset_cache()
@@ -85,7 +85,7 @@ async def test_a_dry_run_or_the_index_turned_off_requests_none(
     ch = _CH()
     await redaction.run_scrubs(_scrubs(), apply=False, ch=ch)  # type: ignore[arg-type]
     assert ch.calls == []
-    monkeypatch.setattr(settings, "memory_vector_index_max_namespaces_per_org", 0)
+    monkeypatch.setattr(settings, "vector_index_memory_budget_bytes", 0)
     await redaction.run_scrubs(_scrubs(), apply=True, ch=ch)  # type: ignore[arg-type]
     assert "purge" not in ch.heads()
 

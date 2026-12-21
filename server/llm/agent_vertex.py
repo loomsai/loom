@@ -98,7 +98,7 @@ def _usage(raw: dict[str, Any]) -> Usage:
     prompt = count(raw.get("promptTokenCount"))
     cached = count(raw.get("cachedContentTokenCount", 0))
     if cached > prompt:
-        raise AssistantUpstreamError("Vertex returned invalid cache usage")
+        raise AssistantUpstreamError("Vertex returned invalid cache usage", reason="model_failed")
     output = count(raw.get("candidatesTokenCount", 0))
     thoughts = count(raw.get("thoughtsTokenCount", 0))
     tool_input = count(raw.get("toolUsePromptTokenCount", 0))
@@ -115,10 +115,14 @@ class _VertexStream:
 
     def feed(self, frame: dict[str, Any] | None) -> str:
         if frame is None:
-            raise AssistantUpstreamError("Vertex returned an invalid stream frame")
+            raise AssistantUpstreamError(
+                "Vertex returned an invalid stream frame", reason="model_failed"
+            )
         candidates = frame.get("candidates", [])
         if not isinstance(candidates, list) or len(candidates) > 1:
-            raise AssistantUpstreamError("Vertex returned invalid candidates")
+            raise AssistantUpstreamError(
+                "Vertex returned invalid candidates", reason="model_failed"
+            )
         text = self._candidate(candidates[0]) if candidates else ""
         feedback = frame.get("promptFeedback")
         if isinstance(feedback, dict) and feedback.get("blockReason") not in (
@@ -130,16 +134,20 @@ class _VertexStream:
         usage = frame.get("usageMetadata")
         if self.finished and usage is not None:
             if not isinstance(usage, dict):
-                raise AssistantUpstreamError("Vertex returned invalid usage metadata")
+                raise AssistantUpstreamError(
+                    "Vertex returned invalid usage metadata", reason="model_failed"
+                )
             self.usage = usage
         return text
 
     def _candidate(self, candidate: Any) -> str:
         if self.finished or not isinstance(candidate, dict) or candidate.get("index", 0) != 0:
-            raise AssistantUpstreamError("Vertex returned an invalid candidate frame")
+            raise AssistantUpstreamError(
+                "Vertex returned an invalid candidate frame", reason="model_failed"
+            )
         content = candidate.get("content", {})
         if not isinstance(content, dict) or not isinstance(content.get("parts", []), list):
-            raise AssistantUpstreamError("Vertex returned invalid content")
+            raise AssistantUpstreamError("Vertex returned invalid content", reason="model_failed")
         text = "".join(self._part(part) for part in content.get("parts", []))
         reason = candidate.get("finishReason")
         if reason and reason != "FINISH_REASON_UNSPECIFIED":
@@ -152,10 +160,14 @@ class _VertexStream:
 
     def _part(self, part: Any) -> str:
         if not isinstance(part, dict) or not isinstance(text := part.get("text", ""), str):
-            raise AssistantUpstreamError("Vertex returned an invalid content part")
+            raise AssistantUpstreamError(
+                "Vertex returned an invalid content part", reason="model_failed"
+            )
         self.part_bytes += len(json.dumps(part, ensure_ascii=False).encode())
         if self.part_bytes > settings.assistant_max_context_bytes:
-            raise AssistantUpstreamError("Vertex returned too much model context")
+            raise AssistantUpstreamError(
+                "Vertex returned too much model context", reason="model_failed"
+            )
         self.parts.append(part)
         if "functionCall" in part:
             self._call(part["functionCall"])
@@ -163,9 +175,13 @@ class _VertexStream:
 
     def _call(self, call: Any) -> None:
         if not isinstance(call, dict) or call.get("partialArgs") or call.get("willContinue"):
-            raise AssistantUpstreamError("Vertex returned an incomplete tool request")
+            raise AssistantUpstreamError(
+                "Vertex returned an incomplete tool request", reason="model_failed"
+            )
         if len(self.turn.calls) >= settings.assistant_max_tool_calls:
-            raise AssistantUpstreamError("the model requested too many tools")
+            raise AssistantUpstreamError(
+                "the model requested too many tools", reason="model_failed"
+            )
         name, args, call_id = call.get("name"), call.get("args", {}), call.get("id")
         if (
             not isinstance(name, str)
@@ -173,15 +189,21 @@ class _VertexStream:
             or not isinstance(args, dict)
             or (call_id is not None and not isinstance(call_id, str))
         ):
-            raise AssistantUpstreamError("Vertex returned an invalid tool request")
+            raise AssistantUpstreamError(
+                "Vertex returned an invalid tool request", reason="model_failed"
+            )
         arguments = json.dumps(args, ensure_ascii=False)
         if len(name) > 200 or len(arguments) > 20000:
-            raise AssistantUpstreamError("the model returned an oversized tool request")
+            raise AssistantUpstreamError(
+                "the model returned an oversized tool request", reason="model_failed"
+            )
         self.turn.calls.append(ToolCall(uuid.uuid4().hex, name, arguments))
 
     def finish(self) -> None:
         if not self.finished:
-            raise AssistantUpstreamError("Vertex ended without a finish reason")
+            raise AssistantUpstreamError(
+                "Vertex ended without a finish reason", reason="model_failed"
+            )
         # Before the finish reason, a usage snapshot can cover only part of the answer.
         if self.usage is not None:
             self.turn.usage = _usage(self.usage)
@@ -221,14 +243,17 @@ class VertexAgentModel:
             len(json.dumps(body, ensure_ascii=False).encode())
             > settings.assistant_max_context_bytes
         ):
-            raise AssistantUpstreamError("the answer exceeded its context bound")
+            raise AssistantUpstreamError(
+                "the answer exceeded its context bound", reason="context_bound"
+            )
         timeout = settings.llm_request_timeout_s
         try:
             headers = await vertex_auth.headers(self._url, timeout)
         except vertex_auth.VertexCredentialsError:
             raise AssistantUpstreamError(
                 "Vertex AI credentials are unavailable. "
-                "Check Google Application Default Credentials and IAM."
+                "Check Google Application Default Credentials and IAM.",
+                reason="model_failed",
             ) from None
         parser = _VertexStream(turn)
         with recording("vertex:assistant"):
@@ -250,6 +275,8 @@ class VertexAgentModel:
                     if text:
                         turn.text += text
                         if len(turn.text) > settings.assistant_max_output_chars:
-                            raise AssistantUpstreamError("the answer exceeded its output bound")
+                            raise AssistantUpstreamError(
+                                "the answer exceeded its output bound", reason="output_bound"
+                            )
                         yield text
                 parser.finish()

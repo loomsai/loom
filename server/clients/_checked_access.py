@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -43,9 +42,6 @@ class CheckedAccess:
 
     def __reduce_ex__(self, protocol: SupportsIndex) -> Any:
         raise TypeError("a connected checkout cannot be copied or serialized")
-
-    def pacing_key(self) -> str:
-        return hashlib.sha256(self._token.encode()).hexdigest()[:16]
 
     async def check(self) -> None:
         if time.monotonic() >= self.deadline:

@@ -429,6 +429,47 @@ describe("the drawer's provenance and source conversation", () => {
   });
 });
 
+describe("the provenance of a copy", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    resetNamespaceRoleCache();
+    sessionStorage.clear();
+    vi.mocked(getMemory).mockResolvedValue(DETAIL);
+    history.replaceState(null, "", "/memories?memory=api%2Frate-limit");
+    useStore.setState({ authed: true, whoami: writer, myNamespaces: mine, identity, view: "memories" });
+  });
+  afterEach(() => cleanup());
+
+  const copy = {
+    found: true,
+    source_kind: "manual",
+    source_label: "Added manually",
+    copied_from_namespace: "team-a",
+    copied_from_key: "release-process",
+    links: [],
+  } as unknown as Awaited<ReturnType<typeof getProvenance>>;
+
+  /** The value of the drawer's Key copied from row once Provenance is open. */
+  async function copiedFrom(): Promise<Element | null> {
+    await open();
+    await userEvent.click(screen.getByRole("button", { name: /Provenance/ }));
+    return (await screen.findByText("Key copied from", { selector: "dt" })).nextElementSibling;
+  }
+
+  // Fails when a copy of a memory added by hand shows an empty Provenance.
+  it("names the namespace and key a copy was made from", async () => {
+    vi.mocked(getProvenance).mockResolvedValueOnce(copy);
+    expect(await copiedFrom()).toHaveTextContent(/^team-a · release-process$/);
+    expect(screen.queryByText("Source", { selector: "dt" })).not.toBeInTheDocument();
+  });
+
+  // Fails when a key is drawn where the server named none (a source no longer live there).
+  it("names the namespace alone when the server names no key", async () => {
+    vi.mocked(getProvenance).mockResolvedValueOnce({ ...copy, copied_from_key: "" });
+    expect(await copiedFrom()).toHaveTextContent(/^team-a$/);
+  });
+});
+
 describe("a source conversation of a memory from another namespace", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -520,12 +561,13 @@ describe("the drawer footer: one row, two on a narrow drawer", () => {
       "Pin",
       "Remove verification",
       "Stewardship…",
-      "Copy to…",
+      "Copy live to namespace…",
+      "Propose to namespace…",
       "Lock…",
-      "Share with every agent",
+      "Share with every agent here",
       "Stop sharing",
       "Rename",
-      "Copy",
+      "Copy as text",
       "Runs that read this",
       "This helped",
       "This misled",

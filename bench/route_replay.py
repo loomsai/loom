@@ -440,6 +440,8 @@ _JUDGE_SYSTEM = (
     "fails to state it at all, or buries it so a reader could not tell it is "
     "the answer. First line: exactly CORRECT or WRONG. Then one sentence."
 )
+# The fixed reference-based judge both subcommands default to.
+_PINNED_JUDGE_MODEL = "gpt-4o-2024-08-06"
 # The detail of a row whose judge call raised starts with this. A rejudge reads
 # it to tell that row, whose answer is on file, from an ask that raised.
 _JUDGE_ERROR_PREFIX = "judge "
@@ -1250,7 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--strong", required=True)
     r.add_argument("--cheap", required=True)
     r.add_argument(
-        "--judge", default="gpt-4o-2024-08-06", help="fixed reference-based judge; '' skips grading"
+        "--judge", default=_PINNED_JUDGE_MODEL, help="fixed reference-based judge; '' skips grading"
     )
     r.add_argument(
         "--mid",
@@ -1278,7 +1280,7 @@ def main(argv: list[str] | None = None) -> int:
     j = sub.add_parser("rejudge", help="re-grade an existing results file, no synthesis")
     j.add_argument("--results", required=True)
     j.add_argument("--frozen", default="", help="defaults to the path recorded in the results")
-    j.add_argument("--judge", default="gpt-4o-2024-08-06")
+    j.add_argument("--judge", default=_PINNED_JUDGE_MODEL)
     j.add_argument("--concurrency", type=int, default=4)
     j.add_argument("--out", default="", help="defaults to overwriting --results")
     # --gate* / --judge-calibration, as replay reads them. A rejudge regrades

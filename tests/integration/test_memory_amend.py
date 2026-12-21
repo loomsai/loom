@@ -221,10 +221,17 @@ async def test_head_unchanged_at_present_time(client, me, ch_client) -> None:
             await asyncio.to_thread(_document, ch_client, me, "oncall"),
         )
 
+    # Under Postgres memory.set answers at its commit, before the lanes publish its search
+    # document, and an amend past its lease before its rows: compare once both are in.
+    await eventually(
+        lambda: asyncio.to_thread(_document, ch_client, me, "oncall"),
+        description="the head's search document",
+    )
     before = await now_held()
     assert before[1] and before[2], "the head is not searchable: nothing was compared"
     out = await _amend(client, me, "oncall", B, 20, 10)
     assert datetime.fromisoformat(out["head_valid_from"]) == _ago(5)
+    await _mirrored(ch_client, me, "oncall", 3)
     assert await now_held() == before
     assert (await _get(client, me, "oncall"))["version"] == out["head_version"]
 

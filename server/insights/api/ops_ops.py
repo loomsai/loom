@@ -18,6 +18,7 @@ from server.insights.api.models_ops import (
 )
 from server.insights.app.incidents import handle_ops_incidents
 from server.insights.app.ops import (
+    capabilities_resume,
     handle_ops_capabilities,
     handle_ops_health,
     handle_projection_failures_list,
@@ -25,6 +26,7 @@ from server.insights.app.ops import (
     handle_projection_failures_retry,
 )
 from server.operations.base import Operation, Role
+from server.operations.reply_shape import ReplyShape
 
 ops_capabilities = Operation(
     name="ops.capabilities",
@@ -36,6 +38,14 @@ ops_capabilities = Operation(
     audit=False,
     skip_namespace_authz=True,
     deployment_scoped=True,
+    # Over MCP the whole catalogue is past the transport ceiling: a cut names the call
+    # that lists the ops after the last one kept.
+    reply_shape=ReplyShape(
+        kind="items",
+        paths=("ops",),
+        resume=capabilities_resume,
+        resume_field=("next_cursor", "cursor"),
+    ),
 )
 
 

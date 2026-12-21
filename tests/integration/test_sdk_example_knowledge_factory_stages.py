@@ -28,6 +28,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from server.memory.domain.temporal_sql import SERVED_STATUSES
 from tests.integration._eventually import eventually
 from tests.integration._resources import past_rate_limit
 from tests.integration._spawn import loom_server
@@ -690,7 +691,9 @@ async def test_writes_sent_while_the_policy_turns_on_are_held_after_its_answer(
 
     await asyncio.gather(writes(), turn_on())
     held = [key for key, after, _ in sent if after]
-    served = [key for key, after, status in sent if not after and status == "active"]
+    # The notes differ only in their gate's number, so a later one may be stored
+    # `conflicted` with an earlier one, which a search serves as it does `active`.
+    served = [key for key, after, status in sent if not after and status in SERVED_STATUSES]
     # Both sides of the answer hold writes: the first ten were answered before the set
     # was sent, and the writer was still sending when its answer returned.
     assert len(sent) == WRITES_WHILE_TURNING_ON and held
@@ -701,7 +704,8 @@ async def test_writes_sent_while_the_policy_turns_on_are_held_after_its_answer(
         row = await setup.call("reporter", "memory.get", agent="kf-curator", memory_key=key)
         assert (row["found"], row["status"]) == (True, "proposed"), key
     # A write sent before it was stored one way or the other.
-    assert {status for _, after, status in sent if not after} <= {"active", "proposed"}, sent
+    stored = {status for _, after, status in sent if not after}
+    assert stored <= {*SERVED_STATUSES, "proposed"}, sent
 
     async def found() -> list[str] | None:
         query = {"query": TURNING_ON_WORD, **example.SEARCH, "top_k": 2 * len(sent)}

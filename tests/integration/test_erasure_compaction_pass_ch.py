@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -28,8 +29,8 @@ from tests.integration._resources import unique_org
 pytestmark = pytest.mark.asyncio
 
 _MEMORY_COLS = ["org", "namespace", "agent", "user_id", "session_id", "memory_key"]
-_MEMORY_COLS += ["memory_type", "value", "version", "memory_id"]
-_EXPOSURE_COLS = ["org", "namespace", "actor", "user_id", "operation", "returned_keys"]
+_MEMORY_COLS += ["memory_type", "value", "version", "memory_id", "created_at"]
+_EXPOSURE_COLS = ["org", "namespace", "actor", "user_id", "operation", "returned_keys", "ts"]
 # What the erasure deletes with a lightweight delete, among the tables it seeds.
 _TABLES = ("loom.memory", "loom.memory_exposures")
 
@@ -42,19 +43,27 @@ async def ch() -> AsyncIterator[Any]:
     await client.disconnect()
 
 
-def _seed(ch_client: Any, org: str) -> None:
+def _seed(ch_client: Any, org: str, months_back: int) -> str:
+    """Alice's and bob's rows, dated in the month `months_back` before this one, and that
+    month's partition id. Each case takes a month of its own, which no other test writes
+    and the exposures' 180-day TTL keeps: a merge of a partition other writes reach would
+    rewrite the masked rows before the case counts them."""
+    now = naive_utc_now()
+    year, month = divmod(now.year * 12 + now.month - 1 - months_back, 12)
+    at = datetime(year, month + 1, 15, tzinfo=UTC)
     rows = [
         [org, "ns", "a", "alice", "-", "alice-diet", "fact", "alice is vegetarian", 1]
-        + ["00000000-0000-4000-8000-00000000000a"],
+        + ["00000000-0000-4000-8000-00000000000a", at],
         [org, "ns2", "a", "bob", "-", "bob-diet", "fact", "bob eats fish", 1]
-        + ["00000000-0000-4000-8000-00000000000b"],
+        + ["00000000-0000-4000-8000-00000000000b", at],
     ]
     ch_client.insert("loom.memory", rows, column_names=_MEMORY_COLS)
     exposures = [
-        [org, "ns", "alice", "alice", "memory.search", ["alice-diet"]],
-        [org, "ns2", "bob", "bob", "memory.search", ["bob-diet"]],
+        [org, "ns", "alice", "alice", "memory.search", ["alice-diet"], at],
+        [org, "ns2", "bob", "bob", "memory.search", ["bob-diet"], at],
     ]
     ch_client.insert("loom.memory_exposures", exposures, column_names=_EXPOSURE_COLS)
+    return at.strftime("%Y%m")
 
 
 async def _stamp(ch: Any, left: str) -> None:
@@ -73,12 +82,14 @@ def _count(ch_client: Any, table: str, org: str, user: str, *, masked: bool) -> 
 
 
 # Alice's rows are in namespace ns, bob's in ns2: each scope takes alice's alone.
-@pytest.mark.parametrize(("scope_type", "scope_value"), [("user_id", "alice"), ("namespace", "ns")])
+@pytest.mark.parametrize(
+    ("scope_type", "scope_value", "months_back"), [("user_id", "alice", 3), ("namespace", "ns", 4)]
+)
 async def test_one_pass_after_an_erasure_leaves_no_masked_row_and_stamps_the_receipt(
-    ch_client: Any, ch: Any, scope_type: str, scope_value: str
+    ch_client: Any, ch: Any, scope_type: str, scope_value: str, months_back: int
 ) -> None:
     org = unique_org("ercompact")
-    _seed(ch_client, org)
+    _seed(ch_client, org, months_back)
     request, ledger_row, erasure_id, now = await begin_erasure(
         ErasureRequestInput(org=org, scope_type=scope_type, scope_value=scope_value, requester="it")
     )
@@ -119,7 +130,7 @@ async def test_a_table_left_masked_counts_once_a_later_mask_of_it_finished(
     """Such as the last pass's mask, which ran on after that pass. A mask of one partition
     rewrites that partition alone, so it does not count."""
     org = unique_org("ercompact")
-    _seed(ch_client, org)
+    partition = _seed(ch_client, org, 5)
     request, ledger_row, erasure_id, now = await begin_erasure(
         ErasureRequestInput(org=org, scope_type="user_id", scope_value="alice", requester="it")
     )
@@ -134,10 +145,6 @@ async def test_a_table_left_masked_counts_once_a_later_mask_of_it_finished(
     # The masks below are created a second after the saga's terminal row, on one clock.
     monkeypatch.setattr(storage_clear, "CLOCK_MARGIN_S", 0)
     await asyncio.sleep(1.1)
-    [(partition,)] = ch_client.query(
-        "SELECT any(partition_id) FROM system.parts WHERE database = 'loom' "
-        "AND table = 'memory' AND active AND has_lightweight_delete"
-    ).result_rows
     sync = {"mutations_sync": 2}
     ch_client.command(
         f"ALTER TABLE loom.memory APPLY DELETED MASK IN PARTITION ID '{partition}'", settings=sync

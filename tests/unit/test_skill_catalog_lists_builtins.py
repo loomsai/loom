@@ -36,7 +36,6 @@ EMPTY = {
     "skills": [],
     "total": 0,
     "next_cursor": "",
-    "namespaces_skipped": [],
     "namespaces_not_listed": [],
 }
 
@@ -47,8 +46,11 @@ def _a_namespace_that_holds_no_skill(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _list(**fields: Any) -> dict[str, Any]:
+    """The answer without its coverage, which names one `skills` leg searched in full."""
     out = asyncio.run(skills.handle_skill_list(SkillListInput(org="o", namespace="n", **fields)))
-    return out.model_dump()
+    assert out.coverage is not None and out.coverage.complete
+    assert [(leg.leg, leg.state) for leg in out.coverage.legs] == [("skills", "searched")]
+    return out.model_dump(exclude={"coverage"})
 
 
 def _names(answer: dict[str, Any]) -> list[str]:

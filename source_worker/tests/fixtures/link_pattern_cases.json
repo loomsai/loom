@@ -1,0 +1,173 @@
+{
+  "refused": [
+    {
+      "pattern": "https://docs.example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/{id}",
+      "rule": "size"
+    },
+    {
+      "pattern": "ftp://files.example.com/{id}",
+      "rule": "scheme"
+    },
+    {
+      "pattern": "docs.example.com/{id}",
+      "rule": "scheme"
+    },
+    {
+      "pattern": "https{id}://docs.example.com/",
+      "rule": "scheme"
+    },
+    {
+      "pattern": "https://docs.example.com/pages",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://docs.example.com/{id}/{id}",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://{id}.example/",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://{id}",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://docs.{id}.example.com/",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://docs{id}.example.com/",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://docs-{id}/pages",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://docs.example.com:{id}/x",
+      "rule": "id"
+    },
+    {
+      "pattern": "https://reader{id}@docs.example.com/",
+      "rule": "id"
+    },
+    {
+      "pattern": "https:///{id}",
+      "rule": "host"
+    },
+    {
+      "pattern": "https://reader@docs.example.com/{id}",
+      "rule": "host"
+    },
+    {
+      "pattern": "https://docs.example.com/{id}/{part}",
+      "rule": "brace"
+    },
+    {
+      "pattern": "https://docs.example.com/{id}}",
+      "rule": "brace"
+    },
+    {
+      "pattern": "https://docs.example.com/{id}#top",
+      "rule": "fragment"
+    }
+  ],
+  "resolved": [
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "https://docs.example.com/pages/abc",
+      "id": "abc"
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "https://DOCS.Example.com/pages/abc",
+      "id": "abc"
+    },
+    {
+      "pattern": "HTTPS://Docs.Example.com/pages/{id}",
+      "link": "https://docs.example.com/pages/abc",
+      "id": "abc"
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "https://docs.example.com/Pages/abc",
+      "id": null
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "https://docs.example.com/pages/abc?ref=mail#part-2",
+      "id": "abc"
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "https://docs.example.com/pages/",
+      "id": null
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "https://docs.example.com.evil/pages/abc",
+      "id": null
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "http://docs.example.com/pages/abc",
+      "id": null
+    },
+    {
+      "pattern": "https://docs.example.com/pages/{id}",
+      "link": "docs.example.com/pages/abc",
+      "id": null
+    },
+    {
+      "pattern": "https://docs.example.com/a/{id}",
+      "link": "https://docs.example.com/a/b%2Fc",
+      "id": "b%2Fc"
+    },
+    {
+      "pattern": "https://tracker.example.com/{id}/issues",
+      "link": "https://tracker.example.com/acme/harbor/issues",
+      "id": "acme/harbor"
+    },
+    {
+      "pattern": "https://tracker.example.com/{id}/issues",
+      "link": "https://tracker.example.com/issues",
+      "id": null
+    },
+    {
+      "pattern": "https://wiki.example.com/index.php?title={id}",
+      "link": "https://wiki.example.com/index.php?title=Main%20Page",
+      "id": "Main%20Page"
+    },
+    {
+      "pattern": "https://site.example.com{id}",
+      "link": "https://site.example.com/docs/a",
+      "id": "/docs/a"
+    },
+    {
+      "pattern": "https://site.example.com{id}",
+      "link": "https://site.example.com/p?x=1",
+      "id": "/p?x=1"
+    },
+    {
+      "pattern": "https://site.example.com{id}",
+      "link": "https://site.example.com.evil/x",
+      "id": null
+    },
+    {
+      "pattern": "https://site.example.com{id}",
+      "link": "https://site.example.com",
+      "id": null
+    },
+    {
+      "pattern": "https://site.example.com{id}",
+      "link": "https://site.example.com/#top",
+      "id": "/"
+    },
+    {
+      "pattern": "https://site.example.com:8443{id}",
+      "link": "https://site.example.com:8443/docs/a",
+      "id": "/docs/a"
+    }
+  ]
+}

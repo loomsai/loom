@@ -18,7 +18,9 @@ import pytest
 
 from server.core.hashing import sha256_value
 from server.core.tag_sql import TagFilter, tag_where
+from server.core.vectors.index import state as index_state
 from server.knowledge.store import documents as documents_repo
+from server.memory.domain.vector_index import MEMORY_INDEX
 from server.memory.store import shared as shared_repo
 from server.memory.store.rows import build_memory_version_row
 from tests.unit.test_memory_verify import _row
@@ -282,7 +284,7 @@ async def test_tombstone_shared_embedding_deletes_older_cached_versions() -> Non
         ]
     )
     await shared_repo.tombstone_shared_embedding("clickhouse", "ns", "k", when, version=9, ch=ch)
-    assert len(ch.execute_calls) == 1 and not ch.insert_calls
+    assert len(ch.execute_calls) == 2 and not ch.insert_calls
     read_sql, read_params = ch.query_all_calls[0]
     assert "scope = 'shared'" in read_sql and "tombstoned_at IS NULL" in read_sql
     assert "FINAL" in read_sql and read_params["k"] == "k"
@@ -290,6 +292,10 @@ async def test_tombstone_shared_embedding_deletes_older_cached_versions() -> Non
     assert delete_sql.startswith("DELETE FROM loom.memory_embeddings")
     assert "version < {version:UInt64}" in delete_sql
     assert delete_params["scope"] == "shared" and delete_params["version"] == 9
+    # Then the memory vector index is asked to drop the deleted rows' copies.
+    purge_sql, purge_params = ch.execute_calls[1]
+    assert purge_sql == index_state.sql(MEMORY_INDEX).write_purge
+    assert (purge_params["org"], purge_params["ns"]) == ("clickhouse", "ns")
 
 
 @pytest.mark.asyncio

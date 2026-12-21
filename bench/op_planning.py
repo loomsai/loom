@@ -233,7 +233,7 @@ READ_TOOLS = frozenset(
         "loom_memory_lineage",
         "loom_facts_related",
         "loom_knowledge_list",
-        "loom_knowledge_get",
+        "loom_fetch",
         "loom_knowledge_search",
         "loom_search",
         "loom_memory_ask",

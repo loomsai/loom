@@ -1175,7 +1175,7 @@ def test_a_row_under_a_former_prefix_nested_in_the_current_one_fails_the_erasure
             return {"stored": 1, "elsewhere": 1}
 
     with pytest.raises(RuntimeError, match="outside"):
-        asyncio.run(_erasure_bucket("1", {}, _Ch()))
+        asyncio.run(_erasure_bucket("1", _Ch(), namespaces=["ns"]))
     assert seen["root"] == f"s3://{BUCKET}/loom/"  # the live test runs the layout check itself
 
 
@@ -1530,7 +1530,7 @@ def test_a_catalog_failure_in_the_bucket_walk_lets_the_namespace_walk_run(
     async def namespaces(after: Any, limit: int) -> list[tuple[str, str]]:
         return [] if after != ("", "") else [("o", "a")]
 
-    async def sweep_namespace(org: str, ns: str, min_age_s: int) -> int:
+    async def sweep_namespace(org: str, ns: str, min_age_s: int, *, after: str) -> int:
         walked.append((org, ns))
         return 0
 
@@ -2093,7 +2093,10 @@ def test_under_postgres_an_original_another_writers_unpublished_commit_names_sta
     order: list[str] = []
     sent: list[tuple[str, tuple[Any, ...]]] = []
 
-    async def fetch(sql: str, *args: Any) -> list[dict[str, str]]:
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        if "loom.knowledge_deliveries" not in sql:
+            # The Postgres catalog and upload records, which hold nothing of this scope.
+            return [{"stored": 0, "elsewhere": 0}] if "FILTER" in sql else []
         order.append("postgres")
         sent.append((sql, args))
         return [{"namespace": "ns", "sha": shared}]
@@ -2104,8 +2107,13 @@ def test_under_postgres_an_original_another_writers_unpublished_commit_names_sta
                 order.append("clickhouse")
             return await super().query_all(sql, params, **kw)
 
+    async def execute(sql: str, *args: Any) -> str:
+        assert sql.startswith("DELETE FROM loom.document_catalog")  # the batch's rows
+        return "DELETE 0"
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg, "fetch", fetch)
+    monkeypatch.setattr(pg, "execute", execute)
     own = [{"namespace": "ns", "sha": shared}, {"namespace": "ns", "sha": mine}]
     ch = _Ordered(0, own)
     asyncio.run(steps_memory.erase_blobs_by_user("o", "alice", ch=ch))

@@ -73,8 +73,9 @@ def test_the_ladder_counts_what_the_calls_show(
             assert mcp.status_code == 200 and mcp.json()["result"]["isError"] is False, mcp.text
             mcp_results.append(mcp.json()["result"]["structuredContent"])
         assert mcp_results[1]["memory"]["results"], mcp_results[1]
-        # With a token, an MCP update that names no agent resolves its key namespace-wide,
-        # so the ledger records it under no agent: not this agent's call.
+        # With a token, an MCP update that names no agent is recorded under the agent of
+        # its connection, here the default agent of a client that names none: not this
+        # agent's call.
         token = mint_test_token(org=org, namespaces=[ns], roles=["writer"], subject=AGENT)
         rpc = {"jsonrpc": "2.0", "id": 9, "method": "tools/call"}
         update = {"namespace": ns, "memory_key": "pref/report", "value": "Reports go out Fridays"}

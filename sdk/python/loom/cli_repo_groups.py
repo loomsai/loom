@@ -39,15 +39,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import json
 import sys
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from loom import cli_output
 from loom.cli_curator import _line, _session_options
-from loom.cli_declaration import agent_options
+from loom.cli_default_namespace import code_agent
 from loom.cli_output import print_notes
 from loom.errors import PreconditionFailed
 
@@ -91,25 +90,6 @@ def add_parser(sub: Any) -> None:
     for action in (listing, setting, deleting):
         action.add_argument("--json", action="store_true", help="print the server's answer")
         _session_options(action)
-
-
-@contextlib.asynccontextmanager
-async def _agent(args: argparse.Namespace, base_url: str | None) -> AsyncIterator[Any]:
-    """An agent with the stored session, in `--org`, else the token's org; '' (the
-    server's code org) for a token that names none or every org."""
-    from loom.agent import Agent
-
-    agent = Agent(
-        args.org or "", "", "loom-cli", base_url=base_url, profile=args.profile, **agent_options()
-    )
-    try:
-        if not args.org:
-            claims = agent.transport.token_claims()
-            org = claims.org if claims else None
-            agent.org = org if org and org != "*" else ""
-        yield agent
-    finally:
-        await agent.close()
 
 
 def _mappings(value: object) -> list[Mapping[str, Any]]:
@@ -258,10 +238,10 @@ async def _delete(args: argparse.Namespace, agent: Any) -> int:
 
 
 async def _run(args: argparse.Namespace, base_url: str | None) -> int:
-    async with _agent(args, base_url) as agent:
+    async with code_agent(args, base_url) as agent:
         if not args.org and not agent.transport.has_credential:
-            login = cli_output.printed_command(["loom", "login"], cli_output.login_words(args))
-            print(f"loom repo-group: not signed in; run `{login}`, or pass --org", file=sys.stderr)
+            hint = cli_output.sign_in(args)
+            print(f"loom repo-group: not signed in; {hint}, or pass --org", file=sys.stderr)
             return 2
         if args.action == "list":
             body = {"member": args.namespace} if args.namespace else {}

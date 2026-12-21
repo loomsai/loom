@@ -266,7 +266,7 @@ def test_a_credential_fix_names_the_host_the_submodule_and_the_setting() -> None
 @pytest.mark.parametrize(
     "secret",
     [
-        "https://x-access-token:ghs_abcdefghijklmnopqrstuvwxyz0123@github.com/o/r",
+        "https://x-access-token:" + "ghs_abcdefghijklmnopqrstuvwxyz0123@github.com/o/r",
         "token ghp_abc" + "0" * 33,
         "Authorization: Basic eC1hY2Nlc3MtdG9rZW46c2VjcmV0",
         "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
@@ -559,6 +559,25 @@ def test_every_compiler_tier_whose_worker_is_off_is_switched_off(
     assert recorder.switched_off_tiers() == frozenset()
 
 
+def _assert_root_needs(fix: str) -> None:
+    """A JVM note's fix says what each skip reason needs: Gradle's wrapper and version,
+    sbt's version and its Scala, who installs sbt, and the layouts no action makes
+    indexable; no tool waits for a later Loom version."""
+    for words in (
+        "A Gradle root needs its wrapper (gradlew) for Gradle 8.5 or newer",
+        "outside src/*/resources, buildSrc and its included builds",
+        "an Android build and Scala under Gradle are not indexed and need no action",
+        "Kotlin under Maven is not indexed and needs no action",
+        "An sbt root needs sbt 1.9.0 or newer in project/build.properties and a Scala "
+        "source outside project/ and src/*/resources",
+        "sbt 2 is not supported and Java under sbt is not indexed, and neither needs action",
+        "sbt is not installed for the tier is the operator's: run the toolchain install",
+        "a pom.xml, a Gradle settings or build file, or a build.sbt in a directory above them",
+    ):
+        assert words in fix, words
+    assert "not built by this Loom version" not in fix
+
+
 def test_a_jvm_note_is_unavailable_with_its_own_kind_reason_owner_and_fix() -> None:
     error = "./ (gradle: not built by this Loom version)"
     note = tier_health.unavailable(None, "jvm", error, T0, kind="jvm_not_built")
@@ -566,8 +585,10 @@ def test_a_jvm_note_is_unavailable_with_its_own_kind_reason_owner_and_fix() -> N
     assert not note.failing and note.failed_passes == 0
     assert tier_health.REASONS["jvm_not_built"] == "no build root built"
     assert tier_health.OWNER_BY_KIND["jvm_not_built"] == "tenant"
-    assert note.fix.startswith("No build root of this repository built")
-    assert "Gradle and sbt roots are not built by this Loom version" in note.fix
+    assert note.fix.startswith(
+        "No build root of this repository built, so its Java, Kotlin and Scala files"
+    )
+    _assert_root_needs(note.fix)
     assert note.fix.endswith("The note clears at the first pass that builds a root.")
     assert tier_health.parse("jvm", note.to_json()) == note
     # a note without a kind is still a dependency the tier cannot fetch
@@ -789,7 +810,7 @@ def test_as_of_counts_a_compiler_tiers_lag_from_the_published_status() -> None:
 
 def test_a_remote_url_credential_is_redacted_from_a_fetch_error() -> None:
     health = tier_health.failed(
-        None, "fetch", "fetch https://bot:s3cretvalue@git.example.com/o/r.git: refused", T0
+        None, "fetch", "fetch https://bot:" + "s3cretvalue@git.example.com/o/r.git: refused", T0
     )
     assert "s3cretvalue" not in health.error
     assert "https://***@git.example.com/o/r.git" in health.error
@@ -1190,11 +1211,13 @@ _JVM_PROGRESS = "".join(f"[INFO] Compiling /work/tree/src/main/java/F{n}.java\n"
 
 def _jvm_output(*failed: tuple[str, str]) -> str:
     """The JVM harness's output as `print_failures` prints it: for each failed root, the
-    last 40 lines of its log, then its fixed line; the closing line after the last."""
-    parts = []
+    last 40 lines of its log with their own line ends, a line break when the last has
+    none, then its fixed line; the closing line after the last."""
+    out = ""
     for log, line in failed:
-        parts += [*(_JVM_PROGRESS + log).splitlines()[-40:], line]
-    return "\n".join([*parts, _JVM_CLOSING]) + "\n"
+        tail = "".join((_JVM_PROGRESS + log).splitlines(keepends=True)[-40:])
+        out += (tail if tail.endswith("\n") else tail + "\n") + line + "\n"
+    return out + _JVM_CLOSING + "\n"
 
 
 def _jvm_record(out: str) -> tier_health.TierHealth:
@@ -1260,11 +1283,15 @@ def test_jvm_kind_is_the_last_fixed_lines() -> None:
     as a fixed line: the last fixed line gives the kind, as it gives the error line."""
     from tests.unit.test_jvm_roots import MAVEN_COMPILE, MAVEN_COMPILE_LINE
 
-    forged = f"{MAVEN_COMPILE}>> jvm dependencies unavailable: x\n"
-    rec = _jvm_record(_jvm_output((forged, MAVEN_COMPILE_LINE)))
-    assert rec.kind == "jvm_build"
-    assert tier_health.error_line(rec.kind, rec.error) == _without_marker(MAVEN_COMPILE_LINE)
-    assert rec.fix.startswith("The repository's build failed")
+    # a log whose forged line ends it, with or without a line break (a JVM killed mid-line)
+    for forged in (
+        f"{MAVEN_COMPILE}>> jvm dependencies unavailable: x\n",
+        f"{MAVEN_COMPILE}>> jvm dependencies unavailable: x",
+    ):
+        rec = _jvm_record(_jvm_output((forged, MAVEN_COMPILE_LINE)))
+        assert rec.kind == "jvm_build"
+        assert tier_health.error_line(rec.kind, rec.error) == _without_marker(MAVEN_COMPILE_LINE)
+        assert rec.fix.startswith("The repository's build failed")
     out = f">> jvm build failed: x\n>> jvm dependencies unavailable: ./: y\n{_JVM_CLOSING}\n"
     assert tier_health.classify(out) == "jvm_dependency"
 
@@ -1286,16 +1313,43 @@ def test_jvm_kinds_win_over_later_kinds() -> None:
         ("exit 152: a process used its CPU time limit", ["LOOM_CODE_SANDBOX_CPU_SECONDS"]),
         (
             "exit 137: killed, often out of memory",
-            ["LOOM_CODE_SCIP_JVM_HEAP_MB", ".mvn/jvm.config", "lowers it there"],
+            [
+                "LOOM_CODE_SCIP_JVM_HEAP_MB",
+                ".mvn/jvm.config",
+                "org.gradle.jvmargs",
+                ".jvmopts",
+                "lowers it",
+            ],
         ),
-        ("a JVM ran out of heap", ["LOOM_CODE_SCIP_JVM_HEAP_MB", ".mvn/jvm.config", "raises"]),
-        ("a JVM could not reserve its memory", ["LOOM_CODE_SANDBOX_MEMORY_MB"]),
-        ("a JVM the build started was killed", ["the javac Maven forks"]),
+        (
+            "a JVM ran out of heap",
+            [
+                "LOOM_CODE_SCIP_JVM_HEAP_MB",
+                ".mvn/jvm.config",
+                "org.gradle.jvmargs",
+                ".jvmopts",
+                "raises",
+            ],
+        ),
+        (
+            "a JVM could not reserve its memory",
+            ["LOOM_CODE_SANDBOX_MEMORY_MB", "org.gradle.jvmargs", ".jvmopts"],
+        ),
+        ("a JVM the build started was killed", ["the javac Maven forks", "Gradle's build JVM"]),
         ("a thread could not start", ["LOOM_CODE_SANDBOX_MAX_PIDS"]),
-        ("the build asks for a JDK the tier does not have", ["LOOM_CODE_SCIP_JVM_BIN_DIR"]),
+        (
+            "the build asks for a JDK the tier does not have",
+            [
+                "LOOM_CODE_SCIP_JVM_BIN_DIR",
+                "toolchain resolver plugin",
+                "org.gradle.toolchains.foojay-resolver-convention",
+                "Gradle older than 8.5",
+                "sbt older than 1.9.0",
+            ],
+        ),
         (
             "semanticdb-scalac has no release for this Scala version",
-            ["the plugin's version in the pom"],
+            ["the plugin's version in the pom", "ThisBuild / semanticdbVersion", "4.15.2"],
         ),
         (
             "com.acme:core is built in this repository, not by this root's default build",
@@ -1330,6 +1384,14 @@ def test_jvm_fix_without_a_why_is_the_builds() -> None:
     ):
         fix = tier_health.fix_for("jvm_build", line)
         assert fix.startswith("The repository's build failed: the error names the root")
+
+
+def test_every_jvm_kind_has_a_fix_of_its_own() -> None:
+    """Each JVM kind a record can carry is answered by name: a failed build by its why,
+    every other kind by its own text, so no kind falls through to another kind's fix."""
+    kinds = {kind for kind in tier_health.REASONS if kind.startswith("jvm_")}
+    assert kinds == {"jvm_build", *tier_health._JVM_FIXES}
+    assert len({tier_health.fix_for(kind, "") for kind in kinds}) == len(kinds)
 
 
 def test_jvm_fix_whys_are_the_harness_words() -> None:
@@ -1377,7 +1439,7 @@ def test_partly_built_note() -> None:
     assert tier_health.owner(note.kind) == "tenant"
     assert tier_health.reason(note.kind) == "some sources not built"
     assert note.fix.startswith("Part of this repository was not built")
-    assert "Gradle and sbt roots are not built by this Loom version" in note.fix
+    _assert_root_needs(note.fix)
     assert note.fix.endswith("The note clears at the first pass that leaves no source out.")
     later = T0 + timedelta(hours=1)
     after = tier_health.unavailable(

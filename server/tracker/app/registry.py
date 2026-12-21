@@ -42,7 +42,7 @@ async def ensure_tracker_registered(
     name back from its soft-deleted row (`registration.namespace_claimable`), so that row
     is registered again as a first row. A restricted namespace joins by `approval`, or
     `closed` when the caller asks it."""
-    from server.auth.authz import identity_write
+    from server.auth import namespace_rows
 
     key = (org, namespace)
     if key in _DONE and not taken_back:
@@ -58,10 +58,13 @@ async def ensure_tracker_registered(
     now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
     if row is not None and not (taken_back and soft_deleted(row)):
         if restricted and str(row.get("classification") or "standard") != "restricted":
-            narrowed = dict(row)
-            narrowed.update(classification="restricted", visibility="private", updated_at=now)
-            with identity_write(org):
-                await client.insert("loom.namespaces", [narrowed])
+            narrowing = {"classification": "restricted", "visibility": "private", "updated_at": now}
+            await namespace_rows.write(
+                org,
+                [{**row, **narrowing}],
+                edit=lambda held: held and {**held, **narrowing},
+                ch=client,
+            )
             from server.identity.app.namespace_classification import note_restricted
 
             note_restricted(org, namespace)
@@ -70,38 +73,32 @@ async def ensure_tracker_registered(
         return False
     from server.identity.domain.take_back import kept_policy
 
-    with identity_write(org):
-        await client.insert(
-            "loom.namespaces",
-            [
-                {
-                    **kept_policy(row),
-                    "org": org,
-                    "namespace": namespace,
-                    "owner_email": "",
-                    "description": (
-                        "tracker record, read live (issues, PRs, triage, risk; "
-                        "read-only reference data)"
-                    ),
-                    "tags": ["tracker"],
-                    "active": True,
-                    "kind": "tracker",
-                    "visibility": "private",
-                    "classification": "restricted" if restricted else "standard",
-                    # A public tracker namespace is joined, not granted — any
-                    # principal in the org joins it directly; a restricted one asks
-                    # (a registrant may choose `approval` for a public one)
-                    "join_policy": (
-                        ("closed" if join_policy == "closed" else "approval")
-                        if restricted
-                        else (join_policy or "open")
-                    ),
-                    "created_at": now,
-                    # Never behind the row it replaces: on a tie the row inserted last wins.
-                    "updated_at": max(now, row["updated_at"]) if row is not None else now,
-                }
-            ],
-        )
+    first = {
+        **kept_policy(row),
+        "org": org,
+        "namespace": namespace,
+        "owner_email": "",
+        "description": (
+            "tracker record, read live (issues, PRs, triage, risk; read-only reference data)"
+        ),
+        "tags": ["tracker"],
+        "active": True,
+        "kind": "tracker",
+        "visibility": "private",
+        "classification": "restricted" if restricted else "standard",
+        # A public tracker namespace is joined, not granted — any
+        # principal in the org joins it directly; a restricted one asks
+        # (a registrant may choose `approval` for a public one)
+        "join_policy": (
+            ("closed" if join_policy == "closed" else "approval")
+            if restricted
+            else (join_policy or "open")
+        ),
+        "created_at": now,
+        # Never behind the row it replaces: on a tie the row inserted last wins.
+        "updated_at": max(now, row["updated_at"]) if row is not None else now,
+    }
+    await namespace_rows.write(org, [first], ch=client)
     if restricted:
         from server.identity.app.namespace_classification import note_restricted
 
@@ -112,8 +109,8 @@ async def ensure_tracker_registered(
 
 
 async def ensure_configured_tracker_namespaces(*, ch: Any | None = None) -> list[str]:
-    """Directory rows for every namespace in the QA configuration.
-    Best effort per namespace; returns the ones registered this call."""
+    """Directory rows for every namespace in the tracker configuration, each in its own
+    org. Best effort per namespace; returns the ones registered this call."""
     from server.auth.grant_claims import account_change
     from server.tracker.domain.namespaces import configured_namespaces
     from server.tracker.store.source import qa_intel
@@ -121,7 +118,8 @@ async def ensure_configured_tracker_namespaces(*, ch: Any | None = None) -> list
     if not qa_intel.configured():
         return []
     done: list[str] = []
-    for ns, cfg in sorted(configured_namespaces().items()):
+    for cfg in configured_namespaces():
+        ns = cfg.namespace
         if (cfg.org, ns) in _DONE:
             continue
         classification = "restricted" if cfg.restricted else "standard"
@@ -144,7 +142,7 @@ def configured_pending() -> bool:
     from server.tracker.store.source import qa_intel
 
     return qa_intel.configured() and any(
-        (cfg.org, ns) not in _DONE for ns, cfg in configured_namespaces().items()
+        (cfg.org, cfg.namespace) not in _DONE for cfg in configured_namespaces()
     )
 
 

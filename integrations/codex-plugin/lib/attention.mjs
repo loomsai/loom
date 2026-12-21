@@ -363,7 +363,8 @@ function personNotices(items) {
   return item ? [{ priority: 3, key: item.key, text: item.person }] : [];
 }
 
-const noticeLineOf = (notice) => `Tell the user once: ${notice.text}`;
+/** A notice as the line that makes the agent say it, where no host shows it. */
+export const noticeLineOf = (notice) => `Tell the user once: ${notice.text}`;
 
 /** The chosen notice, or null when it gives way to slot 1. Where the notice
  *  is the section's first line (no systemMessage), a priority-4 notice gives

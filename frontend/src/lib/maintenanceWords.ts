@@ -1,7 +1,7 @@
 /**
- * The words of the maintenance work a person reads: a namespace's consolidation runs
- * (Health), its extraction batches (Health, Namespace) and the merge preview (Review
- * queue, Duplicates). Pure: no I/O, no React.
+ * The words of the maintenance work a person reads: a namespace's consolidation runs and
+ * its extraction batches (Health) and the merge preview (Review queue, Duplicates). Pure:
+ * no I/O, no React.
  */
 
 // A map, so a status that happens to name an object member has no label.

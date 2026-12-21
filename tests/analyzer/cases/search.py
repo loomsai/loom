@@ -124,6 +124,23 @@ async def _filters(ch: RecordingCH, c: dict[str, Any]) -> None:
     )
 
 
+async def _tag_filters(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """Every one of the tags and the excluded tags, on the fact leg and the chunk leg's
+    parent semi-join and anti-join, with and without the read's bounds."""
+    await _vector_search(
+        ch,
+        _q(
+            search_mode="semantic",
+            user_id="alice" if c["bounds"] else None,
+            run_id="run-1" if c["bounds"] else None,
+            session_ids=["s1", "s2"] if c["bounds"] else [],
+            tags=["ops", "deploy"] if c["tags"] else [],
+            tags_every=c["tags_every"],
+            exclude_tags=["wip", "draft"] if c["exclude_tags"] else [],
+        ),
+    )
+
+
 async def _rank_terms(ch: RecordingCH, c: dict[str, Any]) -> None:
     await _vector_search(
         ch,
@@ -286,6 +303,18 @@ def cases() -> list[Case]:
                     "entity_filter",
                     "tags",
                 )
+            },
+            rows=_ROWS,
+        ),
+        Case(
+            "vector_search.tag_filters",
+            MODULE,
+            _tag_filters,
+            {
+                "tags": (False, True),
+                "tags_every": (False, True),
+                "exclude_tags": (False, True),
+                "bounds": (False, True),
             },
             rows=_ROWS,
         ),

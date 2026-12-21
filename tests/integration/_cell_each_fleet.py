@@ -155,7 +155,7 @@ def _cell_env(name: str, dsn: str, database: str, router: str, ca: Path) -> dict
         "LOOM_SCIM_TOKEN": "",
         "LOOM_SELF_SIGNUP": "off",
         "LOOM_CODE_ORG": "",
-        "LOOM_TRACKER_ORG": "",
+        "LOOM_TRACKER_SOURCES_JSON": "",
         "LOOM_DOCUMENT_S3_BUCKET": "",
         "LOOM_DOCUMENT_S3_PREFIX": "originals",
         "LOOM_BACKGROUND_WORKERS": "off",

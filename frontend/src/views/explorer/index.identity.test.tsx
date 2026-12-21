@@ -29,6 +29,7 @@ vi.mock("../../api", async (importOriginal) => ({
     templates: [],
   })),
   relatedFacts: vi.fn(async () => ({ entity: "", related: [] })),
+  transitiveRelations: vi.fn(async () => []),
   traverseFacts: (...args: unknown[]) => traverseFacts(...args),
   pathFacts: (...args: unknown[]) => pathFacts(...args),
 }));

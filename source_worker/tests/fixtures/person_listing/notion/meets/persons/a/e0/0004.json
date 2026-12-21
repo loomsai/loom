@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/blocks/a5012dd8-d4e0-5af6-ab7f-2cac51e33a21/children",
+    "query": {
+      "page_size": "100"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "block",
+          "id": "2faaddd3-0014-5f14-969a-524d806127cd",
+          "type": "paragraph",
+          "has_children": false,
+          "in_trash": false,
+          "paragraph": {
+            "rich_text": [
+              {
+                "type": "text",
+                "text": {
+                  "content": "Notes on revoked.",
+                  "link": null
+                },
+                "plain_text": "Notes on revoked.",
+                "href": null
+              }
+            ],
+            "color": "default"
+          }
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "64c30370-269c-5e3d-a696-f6bbe934611e"
+    }
+  }
+}

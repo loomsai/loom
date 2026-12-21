@@ -9,7 +9,7 @@ import {
   type OpenInvite,
 } from "../api/invites";
 import { errorLine } from "../lib/errorWords";
-import { absoluteTime, fmtInt } from "../lib/format";
+import { fmtInt, listTimeTitle } from "../lib/format";
 import { CopyButton } from "./CopyButton";
 import { subjectLabel } from "../lib/grantSubject";
 import { toast, toastError } from "./Toast";
@@ -54,7 +54,7 @@ function InviteSent({ email, result }: { email: string; result: InviteResult }) 
         <CopyButton text={link} label="Copy link" ariaLabel={`Copy link for ${email}`} className="shrink-0" />
       </div>
       <p className="text-xs text-text-muted">
-        It works once, until {absoluteTime(result.expires_at)}: whoever opens it signed in gets the role, under the
+        It works once, until {listTimeTitle(result.expires_at)}: whoever opens it signed in gets the role, under the
         account they sign in with.
       </p>
     </div>
@@ -150,7 +150,7 @@ export function OpenInvitations({
                 <span className="text-xs text-text-muted">
                   {r.stopped
                     ? `stopped: made by ${subjectLabel(r.created_by, scope.org)}, and admits nobody now`
-                    : `${roleWord(r.role)}, by ${subjectLabel(r.created_by, scope.org)}, until ${absoluteTime(r.expires_at)}`}
+                    : `${roleWord(r.role)}, by ${subjectLabel(r.created_by, scope.org)}, until ${listTimeTitle(r.expires_at)}`}
                 </span>
                 <Button
                   type="secondary"

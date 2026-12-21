@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 from server.core import leases
 from server.core.errors import OverloadedError
+from server.erasure.domain.scopes import ERASED, PERSON_COLUMNS
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store.documents import DocumentRow
 from server.observability.otel import traced
@@ -171,8 +172,15 @@ def _active_names() -> set[str]:
 class Heads:
     # Each source's newest row, a deleted one included; None for a source with no row.
     rows: dict[str, DocumentRow | None]
-    # The sources whose newest row is not the one the write read before its claim.
+    # The sources whose newest row is at another version than the one the write read
+    # before its claim. An erasure's rewrite of a name in place moves none.
     moved: frozenset[str]
+
+
+def _names_person(row: DocumentRow | None) -> bool:
+    """Whether a column of `row` names a person (`PERSON_COLUMNS`): a user erasure writes
+    ERASED over such a name in place, so the row's version does not say it is as read."""
+    return row is not None and any(getattr(row, c) not in ("", ERASED) for c in PERSON_COLUMNS)
 
 
 async def heads_under_claim(
@@ -182,22 +190,27 @@ async def heads_under_claim(
     `documents.get_many_by_uris`), for a write that read `read` before the claim
     (source_uri -> the row it read, None for none): one narrow read of every source's
     version, without its text, and the whole row read again only for the sources whose
-    version differs. A source that did not move answers the row the caller read."""
+    version differs and for those whose row as read names a person (`_names_person`),
+    so the write stores the names the source holds now. Any other source answers the row
+    the caller read. A source read whole is moved when its version is not the one read."""
     # not served: a write's prior row; the write serves no text
     uris = list(read)
     versions = await documents_repo.document_heads(
         org, namespace, uris, deleted=True, own_write=True
     )
-    moved = [
+    whole = [
         u
         for u in uris
         if (versions[u].version if u in versions else 0) != documents_repo.version_of(read[u])
+        or _names_person(read[u])
     ]
     fresh = await documents_repo.get_many_by_uris(
-        org, namespace, moved, include_superseded=True, own_write=True
+        org, namespace, whole, include_superseded=True, own_write=True
     )
     again = {d.source_uri: d for d in fresh}
+    rows = {u: again.get(u) if u in whole else read[u] for u in uris}
+    version_of = documents_repo.version_of
     return Heads(
-        rows={u: again.get(u) if u in moved else read[u] for u in uris},
-        moved=frozenset(moved),
+        rows=rows,
+        moved=frozenset(u for u in whole if version_of(rows[u]) != version_of(read[u])),
     )

@@ -1,25 +1,31 @@
-"""The statements of `loom.document_links`: every value bound, every read bounded, reverse
-reads keyed by the reverse table and decided on the edges, paging column by column, and a
-new version that carries every column of the one it replaces.
+"""The statements of `loom.document_links`: every value bound, every read bounded but the
+decision-link planner's (which must reach every edge of its keys), reverse reads keyed by
+the reverse table and decided on the edges, paging column by column, and a new version
+that carries every column of the one it replaces.
 
 A defect these fail on: a caller's address spliced into SQL; a reverse read that trusts
 the reverse table's rows (an ended or re-targeted edge read as live) or a key collision;
 a tuple comparison the primary index cannot prune; a reverse read whose key list outgrows
-a form field, or that reads more than its limit across statements; a version that drops a
-column, which reads back as its default; an insert whose retry never reaches the reverse
-view; a UUID cursor that cannot be compared as text."""
+a form field, or that reads more than its limit across statements; a document's edge read
+that takes fewer edges than the document can hold, whose next write links an unread
+target again; a version that drops a column, which reads back as its default; an insert
+whose retry never reaches the reverse view; a UUID cursor that cannot be compared as
+text."""
 
 from __future__ import annotations
 
 import re
 import uuid
+from itertools import count
 from typing import Any
 
 import pytest
 
 from server.core import ch_params, ch_writes
 from server.knowledge.domain import document_links as rules
+from server.knowledge.domain.decision_links import DECISIONS_MAX
 from server.knowledge.store import document_links as store
+from server.settings.catalog import DERIVED_FROM_CEILING, REPLACES_CEILING
 from tests.unit.ch_fake import RecordingCH
 
 ORG, NS, URI = "acme-org", "docs-ns", "kb/page.md"
@@ -79,6 +85,31 @@ async def test_a_reverse_read_takes_keys_from_the_view_and_decides_on_the_edges(
 
 
 @pytest.mark.asyncio
+async def test_a_documents_edge_read_takes_every_edge_it_can_hold() -> None:
+    """Every kind at its ceiling, whatever the settings are now: replaces counts twice, as
+    the field and the frontmatter each name up to the setting and `plan_replaces` links
+    both, by address."""
+
+    def named(i: int) -> rules.ResolvedFacts:
+        uri = f"kb/{i}.md"
+        return rules.ResolvedFacts(NS, uri, rules.target_key(ORG, NS, uri), "-")
+
+    ids = count(1)
+    replaces = rules.plan_replaces(
+        [],
+        field=[named(i) for i in range(REPLACES_CEILING)],
+        frontmatter=[named(i) for i in range(REPLACES_CEILING, 2 * REPLACES_CEILING)],
+        new_id=lambda: str(next(ids)),
+    )
+    held = DERIVED_FROM_CEILING + len(replaces.newly_replaced()) + DECISIONS_MAX
+    ch = RecordingCH(strict=False)
+    kinds = ("derived_from", "replaces", "rests_on")
+    await store.of_documents(ORG, [(NS, URI)], kinds=kinds, ch=ch)
+    (s,) = ch.calls
+    assert s.params["n"] == held == store.EDGES_PER_DOCUMENT
+
+
+@pytest.mark.asyncio
 async def test_a_per_target_read_caps_each_target_alone() -> None:
     ch = RecordingCH(strict=False)
     await store.naming(ORG, [(NS, SOURCE)], kind="derived_from", limit=202, per_target=101, ch=ch)
@@ -104,6 +135,22 @@ async def test_a_long_reverse_read_fits_both_fields_and_stops_at_its_limit() -> 
     ch = RecordingCH().on(f"FROM {store.TABLE} FINAL", three)
     assert len(await store.naming(ORG, targets, kind="derived_from", limit=5, ch=ch)) == 5
     assert [s.params["limit"] for s in ch.calls] == [5, 2]
+
+
+@pytest.mark.asyncio
+async def test_a_reverse_read_with_no_limit_takes_every_statements_edges() -> None:
+    """The decision-link planner's read: no statement carries a limit and none is left
+    unread, so no document resting on a key it plans is left out."""
+    targets = [("n", f"decision:{i:016x}") for i in range(8_000)]
+
+    def three(_sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        return [dict(_row(edge_id=str(uuid.uuid4()))) for _ in range(3)]
+
+    ch = RecordingCH().on(f"FROM {store.TABLE} FINAL", three)
+    got = await store.naming(ORG, targets, kind="rests_on", limit=None, ch=ch)
+    assert len(ch.calls) > 2 and len(got) == 3 * len(ch.calls)
+    assert all("LIMIT" not in s.sql and "limit" not in s.params for s in ch.calls)
+    assert [t for s in ch.calls for t in s.params["targets"]] == targets
 
 
 @pytest.mark.asyncio

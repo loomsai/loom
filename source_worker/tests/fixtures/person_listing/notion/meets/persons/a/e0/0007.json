@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/blocks/b3306165-c920-5945-bf25-e6df8b2948aa/children",
+    "query": {
+      "page_size": "100"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "block",
+          "id": "75d7fae6-b061-5d03-ae7b-35b76034d3c3",
+          "type": "paragraph",
+          "has_children": false,
+          "in_trash": false,
+          "paragraph": {
+            "rich_text": [
+              {
+                "type": "text",
+                "text": {
+                  "content": "A row both persons open.",
+                  "link": null
+                },
+                "plain_text": "A row both persons open.",
+                "href": null
+              }
+            ],
+            "color": "default"
+          }
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "934dd77e-0cf3-5021-9eea-09d358277de6"
+    }
+  }
+}

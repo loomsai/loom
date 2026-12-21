@@ -39,6 +39,8 @@ NS = "code-api"
 NAME = ("Foo", "Account")
 STEP_DYNAMIC = "The receiver's type is not known here; if it is the target's owner, rename it."
 STEP_STRING = "A lookup by name; update the string if it means this symbol."
+# What the client says of a `--server` that holds an `@`.
+_NO_USER_INFO = "Transport: base_url must be an http(s) URL without user:password@"
 
 
 def _git(repo: Path, *args: str) -> bytes:
@@ -557,8 +559,9 @@ def test_the_sign_in_a_refused_call_names_carries_the_server_of_the_run(
 ) -> None:
     """Fails when the `loom login` named to a run given `--server` leaves the server out
     (copied, it signs in to the default server, not the one that refused the call), when
-    it carries the run's `--org`, which `loom login` reads as the cell to sign in at, or
-    when the address it repeats holds a `user:password@`."""
+    it carries the run's `--org`, which `loom login` reads as the cell to sign in at,
+    when the address it repeats holds a fragment, where a credential can ride, or when a
+    run given an address with a `user:password@` sends a call."""
     refused = (401, {"detail": {"code": "AUTH_INVALID", "message": "no token"}})
     server = wired(refused, refused)
     monkeypatch.delenv("LOOM_API_KEY")
@@ -570,26 +573,47 @@ def test_the_sign_in_a_refused_call_names_carries_the_server_of_the_run(
     login = err.strip().partition("run ")[2]
     assert session_of(login) == (None, "https://loom.example", None)
     assert parsed(login).cmd == "login"
-    code, out, err = _run(capsys, "--server", "https://ci:s3cret@loom.example")
+    code, out, err = _run(capsys, "--server", "https://loom.example#s3cret")
     assert (code, out, err) == (5, "", f"{hint}\n")
+    code, out, err = _run(capsys, "--server", "https://ci:s3cret@loom.example")
+    assert (code, out, err) == (5, "", f"loom rename-plan: {_NO_USER_INFO}\n")
     assert len(server.sent) == 2
+
+
+@pytest.mark.parametrize(
+    "address", ["https://ci:8443/s3cret@loom.example", "https://ci?s3cret@loom.example"]
+)
+def test_an_address_whose_at_ends_no_user_and_password_sends_no_call(
+    repo, capsys, monkeypatch, tmp_path, address: str
+) -> None:
+    """Fails when a run given an address whose `@` is not the end of a `user:password@`
+    sends a call, or ends with a line that holds a byte of the address."""
+    asked: list[str] = []
+
+    def answers(request: httpx.Request) -> httpx.Response:
+        asked.append(str(request.url))
+        return httpx.Response(200, json={})
+
+    _wired(monkeypatch, tmp_path, answers)
+    monkeypatch.delenv("LOOM_API_KEY")
+    refusal = f"loom rename-plan: {_NO_USER_INFO}; an @ in its path is written %40\n"
+    assert _run(capsys, "--server", address) == (5, "", refusal)
+    assert asked == []
 
 
 @pytest.mark.parametrize(
     "address,shown,option",
     [
         ("https://loom.example/base/?token=abc", "https://loom.example/base/", "{}"),
-        ("https://ci:8443/s3cret@loom.example", "<server-url>", "'{}'"),
-        ("https://ci?s3cret@loom.example", "<server-url>", "'{}'"),
+        ("https://loom.example/base/#abc", "https://loom.example/base/", "{}"),
     ],
 )
 def test_the_sign_in_line_shows_no_credential_of_the_server_address(
     repo, capsys, monkeypatch, tmp_path, address: str, shown: str, option: str
 ) -> None:
-    """Fails when the line that names `loom login` shows the query of the address the
-    run was given, or a byte of an address whose `@` is not the end of a
-    `user:password@`, in the server it names or in the command; or when the command
-    leaves `--server` out."""
+    """Fails when the line that names `loom login` shows the query or the fragment of
+    the address the run was given, in the server it names or in the command; or when
+    the command leaves `--server` out."""
     asked: list[str] = []
 
     def refuses(request: httpx.Request) -> httpx.Response:

@@ -5,11 +5,12 @@ write's sources and replaced documents before anything is embedded,
 `frontmatter_targets` checks what a document's frontmatter replaces at each parse,
 `judged` adds those to what the review judges a write by, `newly_replaced` lists what a
 draft's publish marks replaced, and `readable` decides what a read names and which
-sources a confirm may name. A source that is missing, unreadable, named at a revision
-above its live one, the page itself or named twice is refused with one text, and so is a
-replaced document that is missing, in a namespace the writer cannot write, deleted where
-`usable_target` says no, malformed, the document itself or named twice: the answer never
-says which.
+sources a confirm may name. A list longer than its setting (`knowledge_derived_from_max`,
+`knowledge_replaces_max`) is refused before any read. A source that is missing,
+unreadable, named at a revision above its live one, the page itself or named twice is
+refused with one text, and so is a replaced document that is missing, in a namespace the
+writer cannot write, deleted where `usable_target` says no, malformed, the document itself
+or named twice: the answer never says which.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from server.knowledge.domain.mark_notes import refusal_text
 from server.knowledge.store import document_links, document_parses, documents
 from server.knowledge.store.document_links import BOTH_KINDS
 from server.observability.invocation import call_transport
+from server.settings import settings
 
 Address = tuple[str, str]  # (namespace, source_uri)
 _Entry = tuple[LinkKey, str, Address]  # a replaces entry: its key, as written, its address
@@ -96,6 +98,15 @@ def _refused(field: str, index: int, entry: int | None) -> ValidationError:
     extra = {"index": index} | ({"entry": entry} if entry is not None else {})
     reason = f"{field}_unknown"
     return ValidationError(refusal_text(reason, field=named), reason=reason, **extra)
+
+
+def _over_limit(field: str, n: int, limit: int, entry: int | None) -> ValidationError:
+    """The one refusal of a `derived_from` or `replaces` list longer than its setting."""
+    named = field if entry is None else f"entries[{entry}].{field}"
+    extra = {"count": n, "limit": limit} | ({"entry": entry} if entry is not None else {})
+    reason = f"{field}_limit"
+    text = refusal_text(reason, field=named, n=n, max=limit)
+    return ValidationError(text, reason=reason, **extra)
 
 
 def by_namespace(targets: Iterable[Address]) -> dict[str, list[str]]:
@@ -366,10 +377,10 @@ async def resolve(
 async def resolve_many(
     org: str, namespace: str, entries: Sequence[LinkEntry]
 ) -> list[LinkPlan | None]:
-    """Each bulk entry's plan, in order. The first refusal names its entry: an entry's
-    address fault (the page itself, an address named twice, a malformed address, `@me`
-    from a caller with no personal namespace) before any entry's unusable document, which
-    only the reads find."""
+    """Each bulk entry's plan, in order. The first refusal names its entry: a list longer
+    than its setting before any entry's address fault (the page itself, an address named
+    twice, a malformed address, `@me` from a caller with no personal namespace), and an
+    address fault before any entry's unusable document, which only the reads find."""
     return await _resolve(org, namespace, entries, bulk=True)
 
 
@@ -380,7 +391,15 @@ async def _resolve(
     the page's (a read grant for a source, a write grant for a replaced document); per
     target namespace, a withheld-copy read when it names a copy address and a heads read
     per form field's worth of its addresses; a parse-record read per form field's worth of
-    the targets found (`heads`); the declaring pages' live edges."""
+    the targets found (`heads`); the declaring pages' live edges. A list longer than its
+    setting is refused first, every entry's before any entry's address."""
+    derived_max, replaces_max = settings.knowledge_derived_from_max, settings.knowledge_replaces_max
+    for i, e in enumerate(entries):
+        at = i if bulk else None
+        if e.derived_from is not None and len(e.derived_from) > derived_max:
+            raise _over_limit("derived_from", len(e.derived_from), derived_max, at)
+        if e.replaces is not None and len(e.replaces) > replaces_max:
+            raise _over_limit("replaces", len(e.replaces), replaces_max, at)
     sources: list[list[Address]] = []
     replaced: list[list[Address]] = []
     for i, e in enumerate(entries):  # both lists of an entry before the next entry's
@@ -430,15 +449,15 @@ def _key(name: str) -> LinkKey:
     return "supersedes" if name == "supersedes" else "replaces"
 
 
-def _bounded(d: Declared, warnings: list[LinkWarning]) -> list[_Entry]:
-    """The first REPLACES_MAX entries that name a document, each address once; a warning
-    for a malformed entry and one for the entries past the bound. A decision key names
-    no document: it draws `decision_key_in_supersedes` (`link_effects`), nothing here."""
-    if len(d.links) > rules.REPLACES_MAX:
-        first = _key(d.links[rules.REPLACES_MAX][0])
+def _bounded(d: Declared, warnings: list[LinkWarning], limit: int) -> list[_Entry]:
+    """The first `limit` entries that name a document, each address once; a warning for a
+    malformed entry and one for the entries past the bound. A decision key names no
+    document: it draws `decision_key_in_supersedes` (`link_effects`), nothing here."""
+    if len(d.links) > limit:
+        first = _key(d.links[limit][0])
         warnings.append(LinkWarning("limit_exceeded", first, "", str(len(d.links))))
     out: list[_Entry] = []
-    for name, raw in d.links[: rules.REPLACES_MAX]:
+    for name, raw in d.links[:limit]:
         if parse_ref(raw, d.key[0]) is not None:
             continue
         at = parsed(d.key, raw, d.tags)
@@ -459,7 +478,8 @@ async def frontmatter_targets(
     stored edge to it, else warns that the next save links it. A deleted document a
     stored edge names stays linked (`usable_target`)."""
     warnings: dict[Address, list[LinkWarning]] = {d.key: [] for d in docs}
-    found = {d.key: _bounded(d, warnings[d.key]) for d in docs}
+    limit = settings.knowledge_replaces_max
+    found = {d.key: _bounded(d, warnings[d.key], limit) for d in docs}
     named = {(key, at) for key, entries in found.items() for _, _, at in entries}
     others = {at[0] for key, at in named if at[0] != key[0]}
     writes = await _reach(org, others, Role.WRITER) if others and call_transport() else {}
@@ -539,14 +559,16 @@ async def declaring_replaces(org: str, docs: Sequence[Address]) -> set[Address]:
 
 def _field(doc: Declared, field: Sequence[str]) -> list[_Entry]:
     """The entries of a write of `doc` that sends `replaces` `field`, read as its
-    frontmatter's are."""
-    return _bounded(Declared(doc.key, doc.tags, [("replaces", raw) for raw in field]), [])
+    frontmatter's are, every one of them: a field longer than its setting (a draft's,
+    stored under a higher one) is refused by `_resolve`, never cut."""
+    links = [("replaces", raw) for raw in field]
+    return _bounded(Declared(doc.key, doc.tags, links), [], len(links))
 
 
 def named(doc: Declared, field: Sequence[str] | None) -> tuple[set[Address], set[Address] | None]:
     """The documents the frontmatter of `doc` names, and those the `replaces` `field` of
     its write names (None when not sent)."""
-    frontmatter = {at for _, _, at in _bounded(doc, [])}
+    frontmatter = {at for _, _, at in _bounded(doc, [], settings.knowledge_replaces_max)}
     return frontmatter, None if field is None else {at for _, _, at in _field(doc, field)}
 
 
@@ -560,7 +582,7 @@ async def newly_replaced(
     refuses the write (`resolve`)."""
     sent = _field(doc, field)
     entries: dict[Address, _Entry] = {}
-    for entry in (*sent, *_bounded(doc, [])):
+    for entry in (*sent, *_bounded(doc, [], settings.knowledge_replaces_max)):
         entries.setdefault(entry[2], entry)
     found = await _usable_targets(org, {doc.key: list(entries.values())})
     usable = found.get(doc.key, [])
@@ -575,7 +597,8 @@ async def judged(
     documents its text's frontmatter replaces (`docs`, in the same order) that the field
     does not name, so that a declaration in the text is judged as the field is. Only the
     review reads these plans; the write applies its own."""
-    found = await _usable_targets(org, {d.key: _bounded(d, []) for d in docs})
+    limit = settings.knowledge_replaces_max
+    found = await _usable_targets(org, {d.key: _bounded(d, [], limit) for d in docs})
     out: list[LinkPlan | None] = []
     for d, plan in zip(docs, plans, strict=True):
         field = (plan.replaces or ()) if plan is not None else ()

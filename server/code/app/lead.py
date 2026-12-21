@@ -11,9 +11,11 @@ have to think of a second call.
 
 Each leg is its op's own handler, called in-process as the consumer `<op>_lead`
 (`symbol_lead`, `grep_lead`) after the history policy gate the transports run for that
-op, so the numbers are the ones the op gives and its trace row is attributable. The
-callers and history legs read the definition by its symbol id; the callers leg reads a
-definition whose row carries several ids by its location, which seeds them all.
+op, asked under the agent, user and session the call's ledger row is filed under
+(`_policy`), so the numbers are the ones the op gives and its trace row is
+attributable. The callers and history legs read the definition by its symbol id; the
+callers leg reads a definition whose row carries several ids by its location, which
+seeds them all.
 
 The block is best effort, and its share of the request's resources is bounded:
 
@@ -487,20 +489,29 @@ def _ops() -> dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]]:
 
 
 async def _policy(op: str, query: Any) -> bool:
-    """The history policy gate the transports run before `op`'s handler, on the leg's
-    identity: False when an enforcing rule denies. The deny is returned, not raised: the
-    gate is shielded and may end after the wall cancelled its leg, when nothing awaits it
-    (`asyncio.shield` drops its callback once the outer wait is done), and an exception
-    there would be left unretrieved."""
-    from server.identity.app.policy_gate import PolicyForbiddenError, gate
+    """The history policy gate the transports run before `op`'s handler: False when an
+    enforcing rule denies. The leg is judged under the agent, user and session the ledger
+    row of the call that asked for it is filed under (`policy_gate.kept_labels`), as that
+    call is. A `breadth_within` leaf is bound to the leg query's agent and user, `-` for
+    an empty one, and to `-` for the session (`exposed_as`), the user without the white
+    space around it: the three a call of `op` sent directly binds it to. Where the
+    request holds no kept call (a pipeline, or the mode `off`) the three of `exposed_as`
+    are the labels too. The deny is returned, not raised: the gate is shielded and may
+    end after the wall cancelled its leg, when nothing awaits it (`asyncio.shield` drops
+    its callback once the outer wait is done), and an exception there would be left
+    unretrieved."""
+    from server.identity.app.policy_gate import PolicyForbiddenError, gate, kept_labels
     from server.operations.registry import OPERATIONS_BY_NAME
 
-    identity = {
+    exposed = (query.agent or "-", query.user_id or "-", "-")
+    labels = kept_labels()
+    if labels is None:
+        labels = dict(zip(("agent", "user_id", "session_id"), exposed, strict=True))
+    identity: dict[str, Any] = {
         "org": query.org or "-",
         "namespace": query.namespace or "-",
-        "agent": query.agent or "-",
-        "user_id": query.user_id or "-",
-        "session_id": "-",
+        **labels,
+        "exposed_as": exposed,
     }
     raw_args = query.model_dump(exclude_defaults=True)
     try:

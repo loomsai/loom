@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from server.code.api.models_common import _CodeIdentity
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 # The most paths `code.changed_paths` lists; a longer diff answers `capped`.
 CHANGED_PATHS_CAP = 5_000  # not a setting: the op's wire reference states it (reason `capped`)
@@ -14,7 +16,7 @@ CHANGED_PATHS_CAP = 5_000  # not a setting: the op's wire reference states it (r
 ChangedPathsReason = Literal["", "base_unknown", "no_mirror", "capped", "as_of_unknown"]
 
 
-class CodeChangedPathsInput(_CodeIdentity):
+class CodeChangedPathsInput(_CodeIdentity, ReplyChars):
     """Paths that differ between a commit the checkout holds and the indexed commit.
     Read from this host's mirror of the repository."""
 
@@ -43,7 +45,7 @@ class CodeChangedPathsOutput(BaseModel):
     as_of: str
     # Repo-relative paths added, modified or deleted between the two commits, sorted; a
     # rename lists both names. Empty unless `known`.
-    paths: list[str] = Field(default_factory=list)
+    paths: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # len(paths) when known, else 0.
     count: int = 0
     # True only with reason `capped`.

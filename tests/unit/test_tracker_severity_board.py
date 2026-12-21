@@ -57,11 +57,15 @@ BOARD = [
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}', restricted=PRIV),
+        tracker_sources_json(
+            f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}',
+            restricted=PRIV,
+            audience={"containers": [PREPO]},
+            org=ORG,
+        ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -110,12 +114,55 @@ async def test_statement_is_one_grouped_read_behind_the_privacy_wall(monkeypatch
     assert "countIf(triage_bisect_outcome != '') AS bisected" in sql
     # the whole board: no component and no window predicate
     assert "primary_component IN" not in sql and "INTERVAL" not in sql
-    assert params == {"repos": [REPO]}
+    assert params == {"scope_repos": [REPO]}
     assert budget_s is None  # the point-read budget: the caller's deadline, no upstream cap
     assert rows[0] == BOARD[0] and rows[-1]["severity"] == "unrated" and rows[-1]["open"] == 3
     # the cache pays once
     await src.TrackerSource(ORG, PUB).open_issue_counts_by_severity(ORG, PUB)
     assert len(up.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_source_without_has_test_leaves_untested_unknown(monkeypatch) -> None:
+    """A source without `github_issues.has_test` reads it as NULL on every row, which
+    would count every open issue untested: the board leaves the count out of its
+    statement, every cell's `untested` is None and the line names no untested issue."""
+    from server.tracker.app import contract as ct
+    from tests.unit.test_tracker_sources import _full_schema
+
+    described = _full_schema()
+    del described["github_issues"]["has_test"]
+    seen: list[str] = []
+
+    async def _q(sql, params=None, *, credential="qa", **kw):
+        if "system.columns" in sql:
+            return [
+                {"table": t, "name": c, "type": ty}
+                for t, cols in described.items()
+                for c, ty in cols.items()
+            ]
+        if "AS sampled" in sql:  # the check's feature sample
+            return []
+        seen.append(" ".join(sql.split()))
+        # the default counts every open issue untested
+        return [
+            {k: v for k, v in {**r, "untested": r["open"]}.items() if f"AS {k}" in sql}
+            for r in BOARD
+        ]
+
+    monkeypatch.setattr(ct, "_enforce", True)
+    monkeypatch.setattr(qi, "query_rows", _q)
+    out = await src.TrackerSource(ORG, PUB).open_issue_counts_by_severity(ORG, PUB)
+    assert out["not_provided"] == {"untested": ["github_issues.has_test"]}
+    rows = out["rows"]
+    assert len(seen) == 1 and "coalesce(has_test" not in seen[0] and "AS untested" not in seen[0]
+    assert [r["untested"] for r in rows] == [None] * len(BOARD)
+    assert [r["open"] for r in rows] == [r["open"] for r in BOARD]
+    sec = router.Section("severity_board", "Open issues", "public", {}, "", rows=rows)
+    assert router._render_board(sec, rows, 5)[1:] == [
+        "- MergeTree: 1 critical · 27 medium · 206 low; 1 flaky, 8 bisected",
+        "- Keeper: 3 unrated",
+    ]
 
 
 @pytest.mark.asyncio
@@ -128,14 +175,14 @@ async def test_components_and_window_are_parameters(monkeypatch) -> None:
     sql, params, _, _ = up.calls[0]
     assert "primary_component IN {comps:Array(String)}" in sql
     assert "created_at >= now64(3) - INTERVAL {days:UInt32} DAY" in sql
-    assert params == {"repos": [REPO], "comps": ["Keeper", "MergeTree"], "days": 90}
+    assert params == {"scope_repos": [REPO], "comps": ["Keeper", "MergeTree"], "days": 90}
     # a different key, a different read
     await src.TrackerSource(ORG, PUB).open_issue_counts_by_severity(ORG, PUB, components=["Keeper"])
-    assert len(up.calls) == 2 and up.calls[1][1] == {"repos": [REPO], "comps": ["Keeper"]}
+    assert len(up.calls) == 2 and up.calls[1][1] == {"scope_repos": [REPO], "comps": ["Keeper"]}
 
 
 @pytest.mark.asyncio
-async def test_restricted_namespace_has_no_privacy_predicate(monkeypatch) -> None:
+async def test_restricted_namespace_reads_private_rows_only_in_its_audience(monkeypatch) -> None:
     up = _Upstream([])
     monkeypatch.setattr(qi, "query_rows", up)
 
@@ -146,8 +193,8 @@ async def test_restricted_namespace_has_no_privacy_predicate(monkeypatch) -> Non
 
     monkeypatch.setattr(ncls, "is_restricted", _restricted)
     rows = await src.TrackerSource(ORG, PRIV).open_issue_counts_by_severity(ORG, PRIV)
-    assert rows == [] and "is_private" not in up.calls[0][0]
-    assert up.calls[0][1] == {"repos": [PREPO]}
+    assert rows == [] and "(is_private = 0 OR " in up.calls[0][0]
+    assert up.calls[0][1] == {"scope_repos": [PREPO], "scope_containers": [PREPO]}
 
 
 # ---- the router and the answer ---------------------------------------------------
@@ -158,6 +205,9 @@ class _Src:
         self.cfg = type("C", (), {"restricted": restricted})()
         self.rows = rows
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    async def lacking(self, needs, *, any_of=()):
+        return []  # the fake provides every input
 
     async def open_issue_counts_by_severity(self, *a: Any, **k: Any) -> list[dict[str, Any]]:
         self.calls.append(("open_issue_counts_by_severity", a, k))

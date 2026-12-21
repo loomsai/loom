@@ -233,7 +233,7 @@ def test_tool_definitions_in_three_shapes_match_the_typescript_sdk() -> None:
         "loom_recall",
         "loom_ask",
         "loom_offload",
-        "loom_fetch",
+        "loom_read_parked",
         "loom_note",
     ]
     a = tool_definitions("anthropic")
@@ -324,7 +324,7 @@ async def test_tools_execute_runs_each_verb_under_the_scope() -> None:
         "loom_offload", {"content": "log", "summary": "a log"}
     )
     assert json.loads(
-        await tools.execute("loom_fetch", {"blob_key": "blob/1", "pattern": "FAILED"})
+        await tools.execute("loom_read_parked", {"blob_key": "blob/1", "pattern": "FAILED"})
     ) == {"content": "line", "next_offset": -1, "matched_lines": 1}
     assert json.loads(await tools.execute("loom_note", {"addition": "plan"}))["noted"] is True
     await a.close()
@@ -340,12 +340,16 @@ async def test_tools_reject_unknown_bad_json_and_missing_args_and_truncate() -> 
             )
         }
     )
-    tools = a.tools(only=["loom_recall", "loom_fetch"], max_result_chars=100)
+    tools = a.tools(only=["loom_recall", "loom_read_parked"], max_result_chars=100)
     assert len(tools.definitions()) == 2
     with pytest.raises(
-        LoomError, match="unknown tool loom_remember; this agent offers loom_recall, loom_fetch"
+        LoomError,
+        match="unknown tool loom_remember; this agent offers loom_recall, loom_read_parked",
     ):
         await tools.execute("loom_remember", {})
+    # The parked-text tool is not named like the MCP document fetch.
+    with pytest.raises(LoomError, match="unknown tool loom_fetch; this agent offers"):
+        await tools.execute("loom_fetch", {"blob_key": "b"})
     with pytest.raises(LoomError, match="not valid JSON"):
         await tools.execute("loom_recall", "{not json")
     with pytest.raises(LoomError, match="query is required"):
@@ -353,7 +357,7 @@ async def test_tools_reject_unknown_bad_json_and_missing_args_and_truncate() -> 
     with pytest.raises(LoomError, match='top_k must be an integer, got "five"'):
         await tools.execute("loom_recall", {"query": "seat", "top_k": "five"})
     with pytest.raises(LoomError, match="offset must be an integer, got 1.5"):
-        await tools.execute("loom_fetch", {"blob_key": "b", "offset": 1.5})
+        await tools.execute("loom_read_parked", {"blob_key": "b", "offset": 1.5})
     with pytest.raises(LoomError, match="top_k must be an integer, got true"):
         await tools.execute("loom_recall", {"query": "seat", "top_k": True})
     for top_k in (5, 5.0, "5", "5.0"):
@@ -362,9 +366,9 @@ async def test_tools_reject_unknown_bad_json_and_missing_args_and_truncate() -> 
     sent = [b for op, b in calls if op == "memory.search"]
     assert [b.get("top_k") for b in sent] == [5, 5, 5, 5, None]
     assert "no parked text under blob_key=nope" in await tools.execute(
-        "loom_fetch", {"blob_key": "nope"}
+        "loom_read_parked", {"blob_key": "nope"}
     )
-    out = await tools.execute("loom_fetch", {"blob_key": "b"})
+    out = await tools.execute("loom_read_parked", {"blob_key": "b"})
     assert out.endswith("…[truncated]") and len(out) < 120
     await a.close()
 
@@ -414,9 +418,9 @@ async def test_tools_refuse_an_integer_outside_the_schema() -> None:
     tools = a.tools(only=["loom_recall"])
     with pytest.raises(LoomError, match="top_k must be within 1..20, got 500"):
         await tools.execute("loom_recall", {"query": "seat", "top_k": 500})
-    fetch = a.tools(only=["loom_fetch"])
+    fetch = a.tools(only=["loom_read_parked"])
     with pytest.raises(LoomError, match="offset must be within 0.., got -3"):
-        await fetch.execute("loom_fetch", {"blob_key": "b", "offset": -3})
+        await fetch.execute("loom_read_parked", {"blob_key": "b", "offset": -3})
     assert calls == []
     await a.close()
 

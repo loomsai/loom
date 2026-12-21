@@ -112,6 +112,8 @@ for (const width of [1400, 375]) {
     await page.route("**/v1/stewardship.get", (route) => route.fulfill({ json: READ }));
     await page.goto("/admin/review_queue");
     await expect(page.locator("main h1").first()).toBeVisible();
+    // Stewardship is in the Browse group.
+    await page.getByRole("button", { name: "Browse", exact: true }).click();
     const tab = page.getByRole("tab", { name: "Stewardship", exact: true });
     await expect(tab).toBeVisible();
     // The register is read when the tab opens, not with the page.

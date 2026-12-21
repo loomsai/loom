@@ -1,0 +1,66 @@
+# promtool tests for rules/access.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: stored lists age past their bound with no upload
+    interval: 15m
+    input_series:
+      # The scan finds one stale source at each pass, every 15 minutes; no upload comes.
+      - series: loom_knowledge_access_stale_sources_total{job="loom/loom.loom",instance="loom-workers-1:7"}
+        values: 0+1x8
+      - series: loom_knowledge_access_withheld_total{job="loom/loom.loom",instance="loom-web-1:12",reason="acl_stale"}
+        values: 0x8
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomAccessListStale
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: LoomAccessListStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "Mirrored sources hold copies whose access list is past the source's bound"
+              description: "The copy age scan found mirrored sources whose copies hold an access list older than the source's bound, or a worker sent uploads with such lists, so those copies are shown to nobody. Library → Sources shows each source's stale count to its namespace admins."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomaccessliststale
+  - name: uploads with a stale list for 45 minutes
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_access_withheld_total{job="loom/loom.loom",instance="loom-web-1:12",reason="acl_stale"}
+        values: 0+1x60
+      - series: loom_knowledge_access_withheld_total{job="loom/loom.loom",instance="loom-web-1:12",reason="absent"}
+        values: 0x60
+      - series: loom_knowledge_access_stale_sources_total{job="loom/loom.loom",instance="loom-workers-1:7"}
+        values: 0x60
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomAccessListStale
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: LoomAccessListStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: "Mirrored sources hold copies whose access list is past the source's bound"
+              description: "The copy age scan found mirrored sources whose copies hold an access list older than the source's bound, or a worker sent uploads with such lists, so those copies are shown to nobody. Library → Sources shows each source's stale count to its namespace admins."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomaccessliststale
+  - name: refused uploads and flat counts fire nothing
+    interval: 1m
+    input_series:
+      - series: loom_knowledge_access_withheld_total{job="loom/loom.loom",instance="loom-web-1:12",reason="acl_stale"}
+        values: 3x60
+      - series: loom_knowledge_access_withheld_total{job="loom/loom.loom",instance="loom-web-1:12",reason="absent"}
+        values: 0+2x60
+      - series: loom_knowledge_access_stale_sources_total{job="loom/loom.loom",instance="loom-workers-1:7"}
+        values: 4x60
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: LoomAccessListStale
+        exp_alerts: []

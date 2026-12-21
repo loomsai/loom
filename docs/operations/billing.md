@@ -195,12 +195,36 @@ every process that served that day ran migration 172 (`172_usage_meter.sql`) or 
 `loom.instances` keeps one row per process, its latest beat, stopped processes included,
 until the leader drops it an hour after that beat; only the newest row of each schema
 version stays. So read every row at least once an hour, from the day's start until an
-hour after its end, with no filter on live or stopped processes or on the deployment:
+hour after its end, with no filter on live or stopped processes or on the deployment.
+Under the ClickHouse authority the table is in ClickHouse:
 
 ```sql
 SELECT min(schema_version)
 FROM loom.instances
 WHERE started_at < {day_end:DateTime64(3)} AND heartbeat_at >= {day_start:DateTime64(3)}
+```
+
+Under the Postgres authority it is a Postgres table, in each cell's Postgres for a
+deployment of cells. ClickHouse's table keeps the rows it held at the upgrade, which copied
+them, and gets no new one, so it answers 0 for every later day. Read each Postgres:
+
+```sql
+SELECT coalesce(min(schema_version), 0)
+FROM loom.instances
+WHERE started_at < $1 AND heartbeat_at >= $2
+```
+
+Postgres answers null over no row, hence the `coalesce`. Read it from a read replica,
+since an hourly read tolerates the replica's lag, with a role of its own that holds `SELECT`
+on that table alone and the transaction bound every role but Loom's carries
+([long transactions](postgres.md#long-transactions)):
+
+```sql
+CREATE ROLE loom_billing LOGIN PASSWORD '...';
+GRANT USAGE ON SCHEMA loom TO loom_billing;
+GRANT SELECT ON loom.instances TO loom_billing;
+-- On Postgres 16: SET idle_in_transaction_session_timeout = '60s'.
+ALTER ROLE loom_billing SET transaction_timeout = '60s';
 ```
 
 The day is fully metered when every one of those reads answered 172 or more. A read with no

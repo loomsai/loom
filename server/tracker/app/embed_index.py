@@ -18,6 +18,8 @@ from datetime import datetime
 from typing import Any
 
 from server.core.hashing import sha256_text as text_sha256
+from server.embedding.documents import fit_inputs
+from server.llm import endpoint_posture
 from server.settings import settings
 
 log = logging.getLogger("loom.tracker.embed_index")
@@ -108,14 +110,11 @@ def embed_text(title: str, body: str, *, body_chars: int) -> str:
 
 
 async def embed_many(emb: Any, texts: list[str]) -> list[list[float]]:
-    """The embedder's batch API when it has one (the provider's batch limit
-    and retry live inside it), else one call per text."""
+    """One batch call (the provider's batch limit and retry live inside it), each text
+    cut to the embedder's limit, counted."""
     if not texts:
         return []
-    many = getattr(emb, "embed_many", None)
-    if many is not None:
-        return list(await many(texts))
-    return [await emb.embed(t) for t in texts]
+    return list(await emb.embed_many(await fit_inputs(emb, texts, path="tracker")))
 
 
 def build_rows(
@@ -207,9 +206,10 @@ async def catch_up(
     embedded in ONE batched call (the newest `embed_cap` when more changed;
     the pass owns the rest), inserted so the next call does not pay again,
     and returned as candidates with their vectors for the in-process
-    cosine. A kind without a cursor is skipped: the pass has never run for
-    it and 200 arbitrary items would not be an answer. Any upstream failure
-    is `tracker_unavailable` on the catch-up alone — the table's answer stands."""
+    cosine. The call is judged by `ns`, whose items it sends (`endpoint_posture`). A
+    kind without a cursor is skipped: the pass has never run for it and 200 arbitrary
+    items would not be an answer. Any upstream failure is `tracker_unavailable` on the
+    catch-up alone — the table's answer stands."""
     from server.tracker.domain.errors import TrackerUnavailable
 
     out = CatchUp()
@@ -259,7 +259,9 @@ async def catch_up(
     if not todo:
         out.status = "served"
         return out
-    vectors = await embed_many(emb, [texts[i] for i in todo])
+    # The tracker's own items: a code namespace's binding makes it another than the request's.
+    with endpoint_posture.carrying([(org, ns)]):
+        vectors = await embed_many(emb, [texts[i] for i in todo])
     items = [picked[i] for i in todo]
     rows = build_rows(org, ns, items, [shas[i] for i in todo], vectors, model=model)
     try:

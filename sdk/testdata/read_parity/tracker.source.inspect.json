@@ -1,0 +1,15 @@
+{
+  "op": "tracker.source.inspect",
+  "request": {
+    "org": "acme",
+    "host": "127.0.0.1",
+    "database": "tracker",
+    "user": "reader",
+    "password": ""
+  },
+  "refusal": {
+    "status": 422,
+    "code": "HOST_REFUSED",
+    "why": "The op connects to an upstream tracker database, which the test does not run; the request names a loopback address, which the server refuses before connecting."
+  }
+}

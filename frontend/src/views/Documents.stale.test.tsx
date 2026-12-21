@@ -1,4 +1,4 @@
-// The Library's living-documents pieces: the Possibly stale and Mine to act on filters, the
+// The Library's living-documents pieces: the Possibly stale and Assigned to me filters, the
 // check-state header, a row's trust word, the empty and not-supported views, and the
 // preview's jump list and callouts above their sections.
 import userEvent from "@testing-library/user-event";
@@ -110,7 +110,7 @@ describe("The Library's stale sections", () => {
     await settle();
     expect(lastOpts()).toMatchObject({ stale: true, order: "stale_since", fields });
     expect(lastOpts()).not.toHaveProperty("mine");
-    await userEvent.click(screen.getByRole("button", { name: "Mine to act on" }));
+    await userEvent.click(screen.getByRole("button", { name: "Assigned to me" }));
     await settle();
     expect(lastOpts()).toMatchObject({ stale: true, order: "stale_since", mine: true, fields });
     for (const call of api.listKnowledge.mock.calls) {
@@ -126,7 +126,7 @@ describe("The Library's stale sections", () => {
     await library();
     expect(screen.getByRole("button", { name: "Preview Setup" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Possibly stale" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Mine to act on" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Assigned to me" })).toBeNull();
   });
 
   it("shows each row's trust word, and the check state above the stale list", async () => {
@@ -142,10 +142,10 @@ describe("The Library's stale sections", () => {
   it("names the Stewardship dialog when nothing listed is the caller's to act on", async () => {
     await library();
     api.listKnowledge.mockResolvedValue({ rows: [], next_cursor: null, checked: [] });
-    await userEvent.click(screen.getByRole("button", { name: "Mine to act on" }));
+    await userEvent.click(screen.getByRole("button", { name: "Assigned to me" }));
     await settle();
-    const empty = screen.getByText(/^Nothing here is yours to act on; set stewards with/);
-    expect(empty).toHaveTextContent("Nothing here is yours to act on; set stewards with Stewardship…");
+    const empty = screen.getByText(/^Nothing here is assigned to you; set stewards with/);
+    expect(empty).toHaveTextContent("Nothing here is assigned to you; set stewards with Stewardship…");
     expect(within(empty).getByRole("button", { name: "Stewardship…" })).toBeInTheDocument();
   });
 
@@ -159,7 +159,7 @@ describe("The Library's stale sections", () => {
     await userEvent.click(screen.getByRole("button", { name: "Possibly stale" }));
     await settle();
     expect(lastOpts()).not.toHaveProperty("stale");
-    expect(screen.queryByText("Your library is empty")).toBeNull();
+    expect(screen.queryByText("No documents yet")).toBeNull();
     expect(screen.getByRole("button", { name: "Possibly stale" })).toBeInTheDocument();
     await act(async () => land({ rows: [ROW], next_cursor: null, checked: CHECKED }));
     await settle();
@@ -170,7 +170,7 @@ describe("The Library's stale sections", () => {
     await library();
     expect(screen.getByRole("button", { name: "Possibly stale" })).toBeInTheDocument();
     api.listKnowledge.mockRejectedValue(new Error("unavailable"));
-    await userEvent.type(screen.getByLabelText("Search library"), "tag:spec");
+    await userEvent.type(screen.getByLabelText("Search documents"), "tag:spec");
     await waitFor(() => expect(lastOpts()).toMatchObject({ tags: ["spec"] }));
     await settle();
     expect(screen.queryByRole("button", { name: "Preview Setup" })).toBeNull();
@@ -214,10 +214,10 @@ describe("The Library's stale sections", () => {
 
   it("opens a marked document on its text, each callout above its section, with no axe violation", async () => {
     const dialog = await openSetup();
-    const disclosure = within(dialog).getByRole("button", { name: /Extracted text/ });
+    const disclosure = within(dialog).getByRole("button", { name: "Text (what your agents search)" });
     expect(disclosure).toHaveAttribute("aria-expanded", "true");
     // The text stands where the original file would be: no placeholder for a missing one.
-    expect(within(dialog).getByText(/No original file/)).not.toBeVisible();
+    expect(within(dialog).queryByText(/No original file/)).toBeNull();
     const order = [...dialog.querySelectorAll("section[id^='mark-callout-'], pre")].map((el) =>
       el.tagName === "PRE" ? el.textContent?.split("\n")[0] : el.getAttribute("aria-labelledby"),
     );
@@ -235,7 +235,7 @@ describe("The Library's stale sections", () => {
   it("puts the jump list above the disclosure and outside it, titled by the trust word", async () => {
     const dialog = await openSetup();
     const jump = within(dialog).getByRole("region", { name: "Possibly stale (1) · Code moved (1)" });
-    const disclosure = within(dialog).getByRole("button", { name: /Extracted text/ });
+    const disclosure = within(dialog).getByRole("button", { name: "Text (what your agents search)" });
     expect(disclosure.parentElement?.contains(jump)).toBe(false);
     expect(jump.compareDocumentPosition(disclosure) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     await userEvent.click(disclosure);
@@ -279,7 +279,7 @@ describe("The Library's stale sections", () => {
     const jump = within(dialog).getByRole("region", { name: "Possibly stale (1) · Code moved (1)" });
     await userEvent.click(within(jump).getByRole("button", { name: /Setup > Install/ }));
     expect(within(dialog).getByRole("region", { name: "Setup > Install" })).toHaveFocus();
-    const disclosure = within(dialog).getByRole("button", { name: /Extracted text/ });
+    const disclosure = within(dialog).getByRole("button", { name: "Text (what your agents search)" });
     await userEvent.click(disclosure);
     expect(within(dialog).queryByRole("region", { name: "Setup > Config" })).toBeNull();
     await userEvent.click(within(jump).getByRole("button", { name: /Setup > Config/ }));

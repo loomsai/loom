@@ -113,6 +113,7 @@ async def test_a_missing_namespace_says_nothing_about_classification(
         "logging_never_set": False,
         "own": False,
         "own_with_personal_token": False,
+        "completes_registration": False,
         "document_rules_note": "",
     }
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import pathlib
+from contextlib import asynccontextmanager
 from typing import Any
 
 import pytest
@@ -34,9 +35,10 @@ _NOT_READS = {
         "embedded", "newer_copy", "commit_versions", "complete", "complete_each", "hand_over",
         "claim_due", "defer_audits", "release", "renew", "sweep_settled", "claim_outbox",
         "drop_outbox", "fail_outbox", "sweep_erasure_evidence", "record_failure", "redact",
-        "fold_usage", "republish_targets", "hold_for_republish", "hold", "release_held",
-        "clear_payloads", "release_unanswered", "hold_back", "release_parked", "sweep_staged",
-        "bfloat16_floats",
+        "fold_usage",
+        "release_unanswered", "hold_back", "release_parked", "sweep_staged",
+        "bfloat16_floats", "delete_pg_memory_keys", "delete_markers",
+        "complete_in",
     },
     "pg_documents": {
         "refuse_unstorable_keys", "encode_row", "decode_row", "commit", "complete",
@@ -46,11 +48,25 @@ _NOT_READS = {
     },
     # Writes, each in its own transaction, and the ClickHouse projection; `take` commits
     # the token it returns; `expire` is one autocommit delete.
-    "pg_jobs": {"project", "insert", "adopt", "take", "save", "request_cancel", "expire"},
+    "pg_jobs": {"project", "insert", "take", "save", "request_cancel", "expire"},
     # Writes, each in its own transaction (an upsert returns the rows it wrote, a delete
     # what it removed, `forget_published` also the snapshots later rows serve, which only
-    # keep rows from a ClickHouse delete), and the check of what Postgres can store.
-    "pg_datasets": {"storable", "upsert", "approve", "forget", "forget_published"},
+    # keep rows from a ClickHouse delete), the check of what Postgres can store, and the
+    # row's encoding.
+    "pg_datasets": {"storable", "encode_row", "upsert", "approve", "forget", "forget_published"},
+    # The payload's encoding, the ClickHouse projection of a claimed job, the record
+    # locks a caller's transaction takes and the rows a write builds; and writes, purges
+    # and a retirement, each in its own transaction, whose reads decide only that
+    # transaction's writes.
+    "pg_records": {
+        "encode_payload", "decode_payload", "publish_rows", "lock_keys", "purge_records",
+        "purge_decision_heads", "close", "closed_now", "write", "write_anonymous", "retire",
+    },
+    # What Postgres can store, and the boot's copy and the reconcile's repair, each in its
+    # own transaction, whose reads decide only that transaction's writes.
+    "records_copy": {
+        "storable_head", "storable_field", "copy_heads", "copy_fields", "republish",
+    },
 }  # fmt: skip
 
 _STORES = {
@@ -58,6 +74,8 @@ _STORES = {
     "pg_documents": "server/knowledge/store/pg_documents.py",
     "pg_jobs": "server/knowledge/store/pg_jobs.py",
     "pg_datasets": "server/knowledge/store/pg_datasets.py",
+    "pg_records": "server/memory/store/pg_records.py",
+    "records_copy": "server/memory/store/records_copy.py",
 }
 
 # Every module that calls a read of the journal stores, and why what it reads reaches
@@ -76,10 +94,11 @@ _CALLERS = {
     "server/memory/workers/pg_retention_sweep.py": "reads a sweep's backlog age for a gauge; "
     "sends nothing",
     "server/knowledge/app/ingest_jobs.py": "a job's status to the caller and the worker's "
-    "queue, and the versions knowledge.inspect compares (sends nothing); a job reaches "
-    "ClickHouse from `ingest_run._take`'s durable read or a save",
-    "server/knowledge/app/ingest_run.py": "a job is projected from a durable read or its own "
-    "save; a run's read under its token decides a save, which commits",
+    "queue, and the versions knowledge.inspect reads (sends nothing); a job reaches "
+    "ClickHouse only from its own save",
+    "server/knowledge/app/ingest_run.py": "a job is projected from its own save; a take's "
+    "read decides which job to take, and a run's read under its token decides a save, "
+    "which commits",
     "server/knowledge/app/grep.py": "filters what a knowledge.grep page serves; sends nothing",
     "server/knowledge/app/covering.py": "drops documents deleted at the head from what a "
     "knowledge.covering page serves; sends nothing",
@@ -106,6 +125,10 @@ _CALLERS = {
     "an undelivered keeper answers the caller, and its usage event may name an id a "
     "failover leaves unheld (a first version) or on the key's older revision, which it "
     "then reinforces",
+    "server/memory/app/code_link_cursors.py": "the code-link worker's generations and "
+    "watermarks are read durably, and no cursor is set above them",
+    "server/memory/app/code_unlinked.py": "the heads' seqs tell a read memory from an "
+    "unread one for a report; sends nothing",
     "server/memory/app/conflicts.py": "refuses a write before its commit",
     "server/memory/app/decision_purge.py": "a decision purge deletes in Postgres before "
     "ClickHouse and sends ClickHouse only deletes; a head its residue check reads keeps "
@@ -128,18 +151,28 @@ _CALLERS = {
     "server/memory/app/pg_delivery.py": "a head that is not the claimed revision is read again "
     "durably, and the document built or settled from that read; the owed audit read only "
     "holds the audit verifier back and sends nothing",
-    "server/memory/app/restore_reconcile.py": "the reconcile's heads decide holds, its "
-    "redactions run through a commit; a held revision reaches ClickHouse through a claim",
+    "server/memory/app/records.py": "the heads `memory.record.query` serves (sends nothing); "
+    "a record rewrite's Postgres step only leaves records out of its ClickHouse insert, whose "
+    "rows were read from ClickHouse, and commits the head it rewrites first",
+    "server/memory/app/records_boot.py": "the reconcile's heads are sent again, and the "
+    "records no head holds closed, only through its own commit, which reads the keys' heads "
+    "again under their locks",
+    "server/memory/app/restore_reconcile.py": "the redactions a reconcile runs again run "
+    "through a commit",
     "server/memory/app/restore.py": "the outcome of the caller's own commit",
     "server/memory/app/retrieval/chunks.py": "drops the chunks of a parent a search would "
     "not serve, and dates the rest; sends nothing",
     "server/memory/app/retrieval/pool.py": "the values a search matches its set chunks "
     "against; sends nothing",
     "server/memory/app/search/payload.py": "a search's usage rows to the caller; sends nothing",
+    "server/memory/app/search/overlay.py": "documents a search scores in a ClickHouse read; "
+    "stores nothing",
     "server/memory/app/search/pg_validation.py": "filters what a search serves; sends nothing",
     "server/memory/app/sensitivity_sweep.py": "closes facts only of a version ClickHouse holds",
     "server/memory/app/served_duplicates.py": "hides the duplicates a search pooled; sends nothing",
     "server/memory/app/snapshot_rows.py": "a snapshot to the caller; a restore commits",
+    "server/memory/app/speaker_decisions.py": "a speaker erasure's residue check counts "
+    "what the decision keys still hold; sends nothing",
     "server/memory/app/stewardship.py": "tells a head ClickHouse trails from an absent one, "
     "which only asks the caller to retry; sends nothing",
     "server/memory/app/update.py": "a write's guard; the write commits",
@@ -157,16 +190,17 @@ _CALLERS = {
     "server/memory/store/lifecycle.py": "decides a delete, which commits",
     "server/memory/store/past_time.py": "the heads decide whether a read at another time "
     "serves a key's history; sends nothing",
-    "server/memory/store/pg_publish.py": "live decision writers are read durably; a "
-    "writer's wait reads its own deliveries and sends nothing",
+    "server/memory/store/pg_publish.py": "the policy generations a commit holds, which it "
+    "rechecks; a writer's wait reads its own deliveries and sends nothing",
     "server/memory/store/reads.py": "point reads to the caller; a read receipt sends the "
     "served version and hash, never content, and may name a revision a failover loses; "
     "the heads read for use guidance filter what a search, a file lookup and a stack "
     "serve and feed the guidance on the answer, and send nothing; "
     "the pending heads of a proposal decision feed a write, which commits over the "
     "versions read",
-    "server/memory/store/records.py": "a retirement reads its writers durably; "
-    "`live_writer_record` filters a request's read, which commits through `memory.set`",
+    "server/memory/store/records.py": "the heads of a key, of a decision and of a run to "
+    "the caller; `live_writer_record` filters a request's read, which commits through "
+    "`memory.set`",
     "server/memory/store/redaction.py": "decides a redaction, which commits",
     "server/memory/store/refusals.py": "reads durable sources before publication, then "
     "rechecks their heads on the admission transaction's connection",
@@ -181,8 +215,6 @@ _CALLERS = {
     "server/memory/store/usage.py": "names the row a usage event or served row lands on "
     "(an id, never content); the id may name a first version a failover loses, or a row "
     "whose newest revision a failover loses",
-    "server/memory/workers/pg_payload_clear.py": "clears through its own commit, and only "
-    "revisions delivered a horizon ago that ClickHouse holds",
 }
 
 
@@ -247,8 +279,6 @@ class _Conn:
 
 
 def _fake_transaction(monkeypatch: pytest.MonkeyPatch, log: list[str]) -> None:
-    from contextlib import asynccontextmanager
-
     @asynccontextmanager
     async def transaction():  # type: ignore[no-untyped-def]
         log.append("begin")
@@ -399,28 +429,25 @@ def test_still_heads_gives_back_claims_a_standby_wait_left_no_lease(
 def test_a_decision_read_for_a_request_waits_for_no_standby(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Only a record retirement reads its writers durably: a request reading the live
-    writers of a kind stays up while the standby is down."""
+    """A request reading the record of a live decision writer reads the head on the
+    primary: it stays up while the standby is down."""
     from server.memory.store import records
 
-    seen: list[bool] = []
+    seen: list[str] = []
 
-    async def live_kind_writers(org, namespace, keys, *, memory_type, durable=False):  # type: ignore[no-untyped-def]
-        seen.append(durable)
-        return []
+    async def fetchrow(sql: str, *args: Any) -> None:
+        seen.append(sql)
 
-    monkeypatch.setattr(pg_memory, "live_kind_writers", live_kind_writers)
+    @asynccontextmanager
+    async def durable_transaction():  # type: ignore[no-untyped-def]
+        raise AssertionError("a request's read waits for no standby")
+        yield
+
+    monkeypatch.setattr(pg, "fetchrow", fetchrow)
+    monkeypatch.setattr(pg, "durable_transaction", durable_transaction)
     monkeypatch.setattr(pg, "enabled", lambda: True)
-
-    class _CH:
-        async def query_all(self, *a: Any, **k: Any) -> list[Any]:
-            return []
-
-        async def query_one(self, *a: Any, **k: Any) -> None:
-            return None
-
-    asyncio.run(records.live_writer_record("o", "n", "k", ch=_CH()))  # type: ignore[arg-type]
-    assert seen == [False]
+    assert asyncio.run(records.live_writer_record("o", "n", "k", ch=object())) is None  # type: ignore[arg-type]
+    assert len(seen) == 1 and "FROM loom.records r" in seen[0]
 
 
 def test_the_pending_heads_of_a_decision_are_the_authoritys(
@@ -483,25 +510,6 @@ def test_the_pending_heads_of_a_decision_are_the_authoritys(
     ]
 
 
-def test_a_retirement_gives_back_claims_a_standby_wait_left_no_lease(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.memory.store import pg_publish
-
-    clock = _lease_clock(monkeypatch)
-
-    async def live_kind_writers(org, namespace, keys, *, memory_type, durable=False):  # type: ignore[no-untyped-def]
-        assert durable
-        clock.advance(100)  # the standby wait outlasts the lease
-        return []
-
-    monkeypatch.setattr(pg_memory, "live_kind_writers", live_kind_writers)
-    owed = pg_publish.OwedRecord({"memory_key": "k", "memory_type": "decision"}, ("o", "n", 1), 1)
-    error = asyncio.run(pg_publish.retire_kind_records([owed], deadline=10.0, ch=None))  # type: ignore[arg-type]
-    # An outage: the pass releases its claims uncounted.
-    assert isinstance(error, pg.PostgresUnavailableError)
-
-
 def _a_lease() -> float:
     """A claim's deadline as the worker's lease sets it, from now."""
     import time
@@ -518,70 +526,6 @@ def test_a_copy_read_durably_within_its_lease_is_sent(monkeypatch: pytest.Monkey
     monkeypatch.setattr(pg_memory, "heads_by_keys", heads_by_keys)
     built = asyncio.run(pg_delivery._still_heads([claim], deadline=_a_lease()))
     assert [c.row["version"] for c in built] == [9]
-
-
-def test_a_retirement_read_durably_within_its_lease_is_sent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.memory.store import pg_publish
-
-    sent: list[str] = []
-
-    async def live_kind_writers(org, namespace, keys, *, memory_type, durable=False):  # type: ignore[no-untyped-def]
-        return []
-
-    async def tombstone(org, namespace, keys, *, schema, version, ch, live):  # type: ignore[no-untyped-def]
-        sent.append("retired")
-
-    async def complete(*a: Any, **k: Any) -> None:
-        sent.append("cleared")
-
-    monkeypatch.setattr(pg_memory, "live_kind_writers", live_kind_writers)
-    monkeypatch.setattr(pg_publish, "tombstone_kind_records", tombstone)
-    monkeypatch.setattr(pg_memory, "complete", complete)
-    owed = pg_publish.OwedRecord({"memory_key": "k", "memory_type": "decision"}, ("o", "n", 1), 1)
-    error = asyncio.run(
-        pg_publish.retire_kind_records([owed], deadline=_a_lease(), ch=None)  # type: ignore[arg-type]
-    )
-    assert error is None and sent == ["retired", "cleared"]
-
-
-def test_a_retirement_that_reads_its_own_writers_reads_them_durably(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from server.memory.store import records
-
-    seen: list[tuple[bool, bool]] = []
-
-    async def live_kind_writers(
-        org, namespace, keys, *, memory_type, durable=False, standing=False
-    ):  # type: ignore[no-untyped-def]
-        seen.append((durable, standing))
-        raise RuntimeError("stop before ClickHouse")
-
-    monkeypatch.setattr(pg_memory, "live_kind_writers", live_kind_writers)
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    with pytest.raises(RuntimeError):
-        asyncio.run(
-            records.tombstone_kind_records(
-                "o", "n", ["k"], schema="decision", version=1, ch=object()
-            )
-        )  # type: ignore[arg-type]
-    # A supersede closes a record whose writer's rows are all retired: only a row in a
-    # live status keeps it.
-    with pytest.raises(RuntimeError):
-        asyncio.run(
-            records.tombstone_kind_records(
-                "o",
-                "n",
-                ["k"],
-                schema="decision",
-                version=1,
-                ch=object(),  # type: ignore[arg-type]
-                status="superseded",
-            )
-        )
-    assert seen == [(True, False), (True, True)]
 
 
 def test_boot_refuses_a_role_that_may_not_write_the_message(
@@ -617,62 +561,3 @@ def test_a_lease_spent_before_the_durable_read_counts_as_the_attempt(
     with pytest.raises(pg_lease.PublicationPending):
         asyncio.run(pg_delivery._still_heads([claim], deadline=0.0))
     assert reads == [False]  # no durable read was made
-
-
-def test_a_retirement_stops_at_a_postgres_outage(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One namespace's durable read waits out the outage; the next namespaces stay owed
-    rather than each waiting it out again."""
-    from server.memory.store import pg_publish
-
-    reads: list[str] = []
-
-    async def live_kind_writers(org, namespace, keys, *, memory_type, durable=False):  # type: ignore[no-untyped-def]
-        reads.append(namespace)
-        raise pg.PostgresUnavailableError("the commit's answer was lost", outcome_unknown=True)
-
-    monkeypatch.setattr(pg_memory, "live_kind_writers", live_kind_writers)
-    owing = [
-        pg_publish.OwedRecord({"memory_key": "k", "memory_type": "decision"}, ("o", ns, 1), 1)
-        for ns in ("a", "b", "c")
-    ]
-    error = asyncio.run(pg_publish.retire_kind_records(owing, deadline=_a_lease(), ch=None))  # type: ignore[arg-type]
-    assert isinstance(error, pg.PostgresUnavailableError)
-    assert reads == ["a"]
-
-
-@pytest.mark.parametrize("durable_version, projected", [(3, [3]), (2, [])])
-def test_a_job_is_projected_again_only_from_a_durable_read(
-    monkeypatch: pytest.MonkeyPatch, durable_version: int, projected: list[int]
-) -> None:
-    """A job version ClickHouse lacks is read again durably first: one only the primary
-    holds (a save whose commit wait was cut off) is not sent, or a failover that lost it
-    would bring it back through `adopt`."""
-    from datetime import UTC, datetime
-
-    from server.knowledge.app import ingest_jobs, ingest_run
-    from server.knowledge.store import pg_jobs
-
-    now = datetime.now(UTC).replace(tzinfo=None)
-    job = {"org": "o", "namespace": "n", "ingestion_id": "i"}
-
-    def row(version: int) -> dict[str, Any]:
-        return {**job, "version": version, "state": "done", "updated_at": now}
-
-    sent: list[int] = []
-
-    async def both(*key: Any) -> tuple[dict[str, Any], dict[str, Any]]:
-        return row(3), row(2)
-
-    async def get(*key: Any, durable: bool = False) -> dict[str, Any]:
-        assert durable
-        return row(durable_version)
-
-    async def project(r: dict[str, Any]) -> None:
-        sent.append(int(r["version"]))
-
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(ingest_jobs, "both", both)
-    monkeypatch.setattr(pg_jobs, "get", get)
-    monkeypatch.setattr(pg_jobs, "project", project)
-    asyncio.run(ingest_run._take(job))
-    assert sent == projected

@@ -111,7 +111,7 @@ async def _get(url: str, token: str, params: dict[str, Any] | None = None) -> An
         if retry_after:
             raise RateLimited(f"rate limited ({resp.status_code}); retry after {retry_after}s")
         raise RateLimited(f"rate limited until {resp.headers.get('X-RateLimit-Reset')}")
-    if resp.status_code >= 400:
+    if not resp.is_success:
         raise GitHubError(f"GET {url} -> {resp.status_code}: {resp.text[:200]}")
     try:
         return resp.json()

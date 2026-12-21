@@ -1,0 +1,41 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/blocks/a8267622-4d09-5cbf-acf3-89ef2fe37142/children",
+    "query": {
+      "page_size": "100"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [
+        {
+          "object": "block",
+          "id": "64c30370-269c-5e3d-a696-f6bbe934611e",
+          "type": "paragraph",
+          "has_children": false,
+          "in_trash": false,
+          "paragraph": {
+            "rich_text": [
+              {
+                "type": "text",
+                "text": {
+                  "content": "Notes on shared.",
+                  "link": null
+                },
+                "plain_text": "Notes on shared.",
+                "href": null
+              }
+            ],
+            "color": "default"
+          }
+        }
+      ],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "e22a680e-cf45-58f4-8100-a4ae969d034b"
+    }
+  }
+}

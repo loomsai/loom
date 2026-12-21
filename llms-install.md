@@ -41,6 +41,13 @@ The installer reads `LOOM_*` environment variables, which can point it at anothe
 ClickHouse, port or directory. If `env | grep '^LOOM_'` prints any, stop and ask the user
 whether to keep them.
 
+Adoption telemetry is on unless `LOOM_ADOPTION_TELEMETRY_ENABLED=false` is in front of
+`sh`. The server sends ClickHouse a usage report from its first start. The report carries
+counts and the email domains of namespace contact addresses, which the public adoption page
+lists. Before you run the command, tell the user and ask whether to leave it on, and wait for
+the answer: once the command has run, the first report has gone out. Pass
+`LOOM_ADOPTION_TELEMETRY_ENABLED=false` in front of `sh` if they want it off.
+
 The command runs the installer from the user's home directory:
 
 ```bash

@@ -180,7 +180,7 @@ async def test_cell_only_loop_retries_a_missed_beat_and_stops_its_owned_task(mon
     monkeypatch.setattr(instances.asyncio, "sleep", sleep)
     task = None
     try:
-        task = await instances.start_cell_heartbeat()
+        task = await instances.start_cell_heartbeat(required=True)
         async with asyncio.timeout(0.5):
             await entered.wait()
         assert sleeps == [period, period, period]

@@ -32,4 +32,5 @@ memory_import_evidence = Operation(
     idempotent=False,
     required_role=Role.WRITER,
     audit=True,
+    criticality="batch",
 )

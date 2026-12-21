@@ -88,7 +88,7 @@ async def test_bulk_add_long_docs_chunk(control_plane_url: str, ch_client) -> No
     from loom import Agent
 
     ns = f"kb-chnk-{uuid.uuid4().hex[:6]}"
-    long_body = "ClickHouse is columnar. " * 150  # > 1500 chars (the default chunk size)
+    long_body = "ClickHouse is columnar. " * 150  # well over the default prose window
     async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
         result = await a.knowledge.bulk_add(
             [

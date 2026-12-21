@@ -39,6 +39,9 @@ class CodeIngestResult:
     rechunked: int = 0  # files re-ingested this pass because the extractor stamp moved
     # Of those, files whose scoped stages found nothing to write
     rechunk_identical: int = 0
+    # Repository documents whose retirement a legal hold kept back this pass, each
+    # recorded once as a deferral
+    repo_documents_deferred: int = 0
     # Untouched files re-resolved because a touched file
     # changed the name table they depend on, and declined sites bound
     # directly when their name gained its single definition

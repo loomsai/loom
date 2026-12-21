@@ -57,8 +57,8 @@ def _links(monkeypatch, heads: list[dict[str, Any]], rows: list[dict[str, Any]])
         found = [who[r["memory_id"]] | r for r in rows if r["memory_id"] in who]
         return [r for r in found if tuple(r[c] for c in cols) in set(idents)]
 
-    async def served_heads(org, keys):
-        return [h for h in heads if (h["namespace"], h["memory_key"]) in set(keys)]
+    async def served_heads(org, idents, *, scope):
+        return [h for h in heads if tuple(h[c] for c in cols) in set(idents)]
 
     async def readable(org, nss):
         return {n for n in nss if n != "code-secret"}

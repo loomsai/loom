@@ -18,7 +18,7 @@ import httpx
 import pytest
 
 from tests.integration._eventually import acl_change_adopted, wait_until
-from tests.integration._resources import decided_nothing_for_a_writer
+from tests.integration._resources import decided_nothing_for_a_writer, require_independent_review
 from tests.integration.test_copy_rule_preview import _Pair, ok, person, post
 
 _COPIES = """
@@ -48,7 +48,8 @@ ORDER BY ts
 class _Run(_Pair):
     """The pair of `test_copy_rule_preview.py` with an enabled rule. `alice` owns the
     rule and administers both namespaces, so only the independence rule refuses her own
-    accept; `bob` is another person who administers the destination."""
+    accept where the destination requires it; `bob` is another person who administers
+    the destination."""
 
     def __init__(self, base: str, ch: Any) -> None:
         super().__init__(base)
@@ -202,22 +203,27 @@ def test_proposals_name_the_source_namespace_and_rule(
     control_plane_url: str, ch_client: Any
 ) -> None:
     """Fails when `memory.proposals` answers another source namespace or rule than the
-    row the run stored, or names either for a proposal that is no copy."""
+    row the run stored, names either for a proposal that is no copy, or names the source
+    to a caller who does not read it."""
     pair = _proposed(control_plane_url, ch_client, "share/a", "share/b")
     own = {"agent": "w", "memory_key": "own/note", "value": "stand-up starts at ten"}
     ok(control_plane_url, pair.bob, "memory.set", {**pair.scope, **own, "proposed": True})
 
-    listed = ok(control_plane_url, pair.bob, "memory.proposals", pair.scope)["proposals"]
-    origins = {p["memory_key"]: (p["copied_from"], p["copy_rule"]) for p in listed}
+    def origins(token: str) -> dict[str, tuple[str, str]]:
+        listed = ok(control_plane_url, token, "memory.proposals", pair.scope)["proposals"]
+        return {p["memory_key"]: (p["copied_from"], p["copy_rule"]) for p in listed}
+
     held = pair.copies()
-    assert origins == {
-        **{
-            key: (row["from_namespace"], row["source_trace"].removeprefix("copy_rule:"))
-            for key, row in held.items()
-        },
-        "own/note": ("", ""),
+    stored = {
+        key: (row["from_namespace"], row["source_trace"].removeprefix("copy_rule:"))
+        for key, row in held.items()
     }
-    assert origins["share/a"] == origins["share/b"] == (pair.source, "shared@1")
+    assert origins(pair.alice) == {**stored, "own/note": ("", "")}
+    assert stored["share/a"] == stored["share/b"] == (pair.source, "shared@1")
+    # `bob` administers the destination and does not read the source: the rule is named,
+    # the source is not.
+    unnamed = {key: ("", rule) for key, (_, rule) in stored.items()}
+    assert origins(pair.bob) == {**unnamed, "own/note": ("", "")}
 
 
 def test_text_proposed_over_a_runs_proposal_names_no_source(
@@ -240,20 +246,37 @@ def test_text_proposed_over_a_runs_proposal_names_no_source(
     }
     assert (row["actor"], row["source_trace"]) == ("human:bob", "")
     assert row["content_sha256"] != ran["content_sha256"]
-    listed = ok(control_plane_url, pair.bob, "memory.proposals", pair.scope)["proposals"]
+    # Listed by `alice`, who reads the source, so a copy's source is named.
+    listed = ok(control_plane_url, pair.alice, "memory.proposals", pair.scope)["proposals"]
     origins = {p["memory_key"]: (p["copied_from"], p["copy_rule"]) for p in listed}
     assert origins == {"share/a": ("", ""), "share/b": (pair.source, "shared@1")}
 
 
-def test_the_owner_cannot_accept_what_the_rule_proposed(
+def test_the_owner_cannot_accept_what_the_rule_proposed_under_independent_review(
     control_plane_url: str, ch_client: Any
 ) -> None:
     pair = _proposed(control_plane_url, ch_client, "share/a")
+    require_independent_review(ch_client, pair.org, pair.team)
     r = pair.decide(pair.alice, "accept", "share/a")
     assert r.status_code == 200, r.text
     [result] = r.json()["results"]
     assert (r.json()["decided"], result["code"]) == (0, "not_independent")
     assert pair.copies()["share/a"]["status"] == "proposed"
+
+
+def test_where_the_rule_is_off_the_owner_accepts_it_and_attests_nothing(
+    control_plane_url: str, ch_client: Any
+) -> None:
+    """Fails when the owner, a person who administers the destination, cannot accept
+    what their rule proposed where its review rule is off, or when that acceptance
+    records them as its verifier or is not marked as their own."""
+    pair = _proposed(control_plane_url, ch_client, "share/a")
+    r = pair.decide(pair.alice, "accept", "share/a")
+    assert r.status_code == 200, r.text
+    [result] = r.json()["results"]
+    assert (r.json()["decided"], result["self_accepted"]) == (1, True), r.text
+    row = pair.copies()["share/a"]
+    assert (row["status"], row["verified_by"]) == ("active", "")
 
 
 def test_a_service_account_cannot_accept_it(
@@ -738,7 +761,7 @@ def test_the_flow_runs_through_loom_call(
     pair.write("share/b", "the staging database is refreshed weekly")
     assert cli.main(["copy-rule", "run", "shared", "--apply", "--revision", "1", *scope]) == 0
     printed = capsys.readouterr().out
-    assert "applied 1" in printed and "  applied: share/b" in printed
+    assert "applied 1" in printed and "  share/b: proposed" in printed
     assert sorted(pair.copies()) == ["share/a", "share/b"]
 
 
@@ -775,8 +798,10 @@ def _run_subjects(rows: list[dict[str, Any]], field: str = "subject") -> list[di
 
 
 def _withheld(stored: dict[str, Any]) -> dict[str, Any]:
-    """`stored` as a reader of the destination alone gets it."""
-    return {**{name: stored[name] for name in _DESTINATION}, "source_counts": "withheld"}
+    """`stored` as a reader of the destination alone gets it: no source counts, and the
+    source namespace unnamed."""
+    kept = {name: stored[name] for name in _DESTINATION}
+    return {**kept, "from_namespace": "", "source_counts": "withheld"}
 
 
 def _run_recorded(control_plane_url: str, ch_client: Any) -> tuple[_Run, dict[str, Any]]:
@@ -824,12 +849,12 @@ def test_an_export_of_the_destination_withholds_source_counts_from_a_non_reader(
     assert _run_subjects(exported) == [stored]
 
 
-def test_a_snapshot_of_the_destination_withholds_source_counts(
+def test_a_snapshot_of_the_destination_withholds_source_counts_from_a_non_reader(
     control_plane_url: str, ch_client: Any
 ) -> None:
     pair, stored = _run_recorded(control_plane_url, ch_client)
-    # The payload is a file read later by people no scope check saw: the owner, who
-    # reads the source, gets the tail without its counts too.
-    for token in (pair.alice, pair.bob):
+    # The tail answers by the caller, as the snapshot's rows keep their lineage: the
+    # owner reads the source and gets the row whole.
+    for token, expected in ((pair.alice, stored), (pair.bob, _withheld(stored))):
         tail = ok(control_plane_url, token, "namespace.snapshot", pair.scope)["audit_tail"]
-        assert _run_subjects(tail, "subject_json") == [_withheld(stored)]
+        assert _run_subjects(tail, "subject_json") == [expected]

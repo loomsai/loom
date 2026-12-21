@@ -667,6 +667,15 @@ async def test_a_failed_or_refused_decision_read_is_a_cause(
     assert out.sections["rationale"]["status"] == rb.FAILED
     assert all(s["decisions"] == [] for s in out.sections["symbols"]["steps"])
 
+    # a read not made for a request narrowed to one user or session
+    async def _narrowed(*a: Any, **kw: Any) -> Any:
+        return code_plane_reads.DecisionRows([], [], narrowed=True)
+
+    monkeypatch.setattr(code_plane_reads, "decisions_for_paths", _narrowed)
+    out, _ = await _brief(order="reading")
+    assert out.sections["symbols"]["reading_causes"] == ["decisions_unread"]
+    assert all(s["decisions"] == [] for s in out.sections["symbols"]["steps"])
+
 
 @pytest.mark.asyncio
 async def test_no_repository_for_the_namespace_is_a_cause_without_a_rationale_section(

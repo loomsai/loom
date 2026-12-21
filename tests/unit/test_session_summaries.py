@@ -144,7 +144,7 @@ async def test_digest_contains_only_committed_current_sources(writer: Any) -> No
     assert row["derived_from"] == ["known"]
     assert "retired transcript fact" not in str(row)
     assert row["run_id"] == "run"
-    writer.vector.assert_awaited_once_with(ANY, "current fact")
+    writer.vector.assert_awaited_once_with(ANY, "current fact", path="memory")
     writer.link.assert_awaited_once()
 
 

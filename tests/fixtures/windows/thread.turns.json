@@ -1,0 +1,22 @@
+[
+  {"char_start": 45, "char_end": 162, "speaker": "ana"},
+  {"char_start": 163, "char_end": 297, "speaker": "ben"},
+  {"char_start": 298, "char_end": 388, "speaker": "ana"},
+  {"char_start": 389, "char_end": 529, "speaker": "ben"},
+  {"char_start": 530, "char_end": 671, "speaker": "chris"},
+  {"char_start": 672, "char_end": 753, "speaker": "ana"},
+  {"char_start": 754, "char_end": 842, "speaker": "ben"},
+  {"char_start": 843, "char_end": 932, "speaker": "chris"},
+  {"char_start": 933, "char_end": 1045, "speaker": "ana"},
+  {"char_start": 1046, "char_end": 1101, "speaker": "ben"},
+  {"char_start": 1102, "char_end": 1197, "speaker": "ana"},
+  {"char_start": 1198, "char_end": 1321, "speaker": "chris"},
+  {"char_start": 1322, "char_end": 1434, "speaker": "ben"},
+  {"char_start": 1435, "char_end": 1477, "speaker": "chris"},
+  {"char_start": 1478, "char_end": 1587, "speaker": "ana"},
+  {"char_start": 1588, "char_end": 1689, "speaker": "dana"},
+  {"char_start": 1690, "char_end": 1782, "speaker": "ana"},
+  {"char_start": 1783, "char_end": 1869, "speaker": "dana"},
+  {"char_start": 1870, "char_end": 1933, "speaker": "ben"},
+  {"char_start": 1934, "char_end": 1999, "speaker": "ana"}
+]

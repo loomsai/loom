@@ -39,10 +39,22 @@ loom.delete("seat_pref");
 For a team server, pass `.token(...)` and your org and namespace, or build with
 `LoomClient.fromEnv(org, namespace, agent)` to read `LOOM_BASE_URL` and `LOOM_API_KEY`.
 
+Writes carry the client's agent. A read whose `agent` defaults to every agent's rows, such
+as `search(...)` and `call("procedure.list", ...)`, sends `"*"` unless the call names an
+`agent`, and so does `conversationThreads(windowDays, limit, offset)`: name an `agent` with
+`conversationThreads(Map)` for one agent's threads. `ConversationWindow` lists its agent's.
+
 The server's address is an http(s) URL with a host: an IP address, or a name of ASCII
 letters, digits, hyphens and dots; a name with an underscore or a non-ASCII letter is not
 read as a host. Any other address is refused: `build()` throws `IllegalArgumentException`,
-whose message names the option and holds no part of the address.
+whose message names the option and holds no part of the address. So is an address that
+holds an `@`: it carries no `user:password@`, and an `@` in its path is written `%40`.
+
+The client follows no redirect. An answer with status 301, 302, 303, 307 or 308 throws a
+`LoomException` with that status, not retryable, whose message is one fixed sentence that
+names `baseUrl`: no code, category or retry is read from the answer's body, and no part of
+the body or of the `Location` header is in the exception. An `HttpClient` passed to
+`Builder.httpClient` keeps its own redirect policy.
 
 The token is trimmed with `String.strip()`. A token that then holds a character outside
 printable ASCII, such as a line break inside it, is refused: `build()` throws
@@ -53,10 +65,10 @@ A key that holds nothing is not an error: `get` returns a result whose `found()`
 `get(key, knownAsOf, asOf)` reads what the key held at another time: `knownAsOf` is the
 record time, `asOf` the date in the world, and either may be null. The answer's `raw()`
 carries the `verdict` and the `coverage` block
-([past-time reads](../../docs/features/memory/past-time-reads.md)). An answer without the
-block throws `LoomException` with code `PAST_TIME_NOT_ANSWERED`: the server that answered
-did not read the time field and served today's state, as an older build does during a
-rolling upgrade.
+([past-time reads](../../docs/features/memory/past-time-reads.md)). An answer whose block
+has no `clock` throws `LoomException` with code `PAST_TIME_NOT_ANSWERED`: the server
+that answered did not read the time field and served today's state, as an older build
+does during a rolling upgrade.
 
 `call(op, input)` reaches any op by name, for the ops this client has no typed method
 for: `input` is a `Map` of the op's input fields and the answer is its JSON object. An op

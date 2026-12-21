@@ -82,9 +82,18 @@ public final class FakeLoom implements AutoCloseable {
     return "http://127.0.0.1:" + server.getAddress().getPort();
   }
 
-  /** A client for {@code dev/local}, agent {@code java-test}. */
+  /**
+   * A client for {@code dev/local}, agent {@code java-test}, with no token: an empty option never
+   * reads LOOM_API_KEY.
+   */
   public LoomClient client() {
-    return LoomClient.builder().baseUrl(url()).org("dev").namespace("local").agent("java-test").build();
+    return LoomClient.builder()
+        .baseUrl(url())
+        .token("")
+        .org("dev")
+        .namespace("local")
+        .agent("java-test")
+        .build();
   }
 
   public synchronized List<Call> calls() {

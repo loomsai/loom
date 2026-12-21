@@ -37,7 +37,7 @@ def _text(memory: list[dict[str, Any]], knowledge: list[dict[str, Any]]) -> list
         "profile": {"results": []},
         "conversations": {"results": []},
     }
-    answer = search_answer(payload, {"query": "token checks"}, "docs", "")
+    answer = search_answer(payload, {"query": "token checks"}, "docs")
     return str(answer["content"][0]["text"]).splitlines()
 
 

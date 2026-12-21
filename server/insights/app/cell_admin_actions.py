@@ -82,6 +82,10 @@ async def check_arguments(input: CellActionInput) -> None:
         elif isinstance(input, CellRatelimitNamespaceSetInput):
             if input.op_class not in DEFAULT_LIMITS:
                 raise ValidationError(f"no rate-limit class is named {input.op_class!r}")
+            if not input.clear:
+                # What the install refuses (`admin_ratelimit_set`), refused here so that it
+                # is a refusal and not an unsettled outcome. A clear asks no bound.
+                admin_routes.refuse_unsendable_namespace(input.namespace)
         elif isinstance(input, CellBudgetSetInput):
             if input.op != "*" and input.op not in OPERATIONS_BY_NAME:
                 raise ValidationError(f"no operation is named {input.op!r}")

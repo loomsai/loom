@@ -29,7 +29,7 @@ describe("tool definitions", () => {
       "loom_recall",
       "loom_ask",
       "loom_offload",
-      "loom_fetch",
+      "loom_read_parked",
       "loom_note",
     ]);
     const a = toolDefinitions("anthropic");
@@ -117,7 +117,7 @@ describe("AgentTools.execute", () => {
       cited: ["seat"],
     });
     expect(await tools.execute("loom_offload", { content: "log", summary: "a log" })).toContain("blob_key=blob/1");
-    expect(JSON.parse(await tools.execute("loom_fetch", { blob_key: "blob/1", pattern: "FAILED" }))).toEqual({
+    expect(JSON.parse(await tools.execute("loom_read_parked", { blob_key: "blob/1", pattern: "FAILED" }))).toEqual({
       content: "line",
       next_offset: -1,
       matched_lines: 1,
@@ -130,23 +130,27 @@ describe("AgentTools.execute", () => {
 
   it("rejects unknown tools, bad JSON and missing arguments with messages a model can act on", async () => {
     const { bot } = harness({ "context.fetch": { found: false, blob_key: "nope" } });
-    const tools = bot.tools({}, { only: ["loom_recall", "loom_fetch"] });
+    const tools = bot.tools({}, { only: ["loom_recall", "loom_read_parked"] });
     expect(tools.definitions()).toHaveLength(2);
     await expect(tools.execute("loom_remember", {})).rejects.toThrow(
-      /unknown tool loom_remember; this agent offers loom_recall, loom_fetch/,
+      /unknown tool loom_remember; this agent offers loom_recall, loom_read_parked/,
+    );
+    // The parked-text tool is not named like the MCP document fetch.
+    await expect(tools.execute("loom_fetch", { blob_key: "b" })).rejects.toThrow(
+      /unknown tool loom_fetch; this agent offers/,
     );
     await expect(tools.execute("loom_recall", "{not json")).rejects.toThrow(/not valid JSON/);
     await expect(tools.execute("loom_recall", {})).rejects.toBeInstanceOf(LoomError);
     await expect(tools.execute("loom_recall", { query: "" })).rejects.toThrow(/query is required/);
     await expect(tools.execute("loom_recall", "[1, 2]")).rejects.toThrow(/must be a JSON object/);
-    expect(await tools.execute("loom_fetch", { blob_key: "nope" })).toMatch(/no parked text under blob_key=nope/);
+    expect(await tools.execute("loom_read_parked", { blob_key: "nope" })).toMatch(/no parked text under blob_key=nope/);
   });
 
   it("truncates a result past maxResultChars", async () => {
     const { bot } = harness({
       "context.fetch": { found: true, blob_key: "b", content: "x".repeat(500), next_offset: -1 },
     });
-    const out = await bot.tools({}, { maxResultChars: 100 }).execute("loom_fetch", { blob_key: "b" });
+    const out = await bot.tools({}, { maxResultChars: 100 }).execute("loom_read_parked", { blob_key: "b" });
     expect(out.length).toBeLessThan(120);
     expect(out.endsWith("…[truncated]")).toBe(true);
   });
@@ -159,8 +163,8 @@ describe("AgentTools argument checks", () => {
     for (const [name, args, message] of [
       ["loom_recall", { query: "q", top_k: "lots" }, /top_k must be an integer, got "lots"/],
       ["loom_recall", { query: "q", top_k: 50 }, /top_k must be within 1\.\.20, got 50/],
-      ["loom_fetch", { blob_key: "b", offset: -3 }, /offset must be within 0\.\., got -3/],
-      ["loom_fetch", { blob_key: "b", limit: 2.5 }, /limit must be an integer/],
+      ["loom_read_parked", { blob_key: "b", offset: -3 }, /offset must be within 0\.\., got -3/],
+      ["loom_read_parked", { blob_key: "b", limit: 2.5 }, /limit must be an integer/],
       ["loom_remember", { memory_key: "k", value: "v", memory_type: "gossip" }, /memory_type must be one of semantic/],
       ["loom_remember", { memory_key: 7, value: "v" }, /memory_key must be a string, got 7/],
     ] as const) {

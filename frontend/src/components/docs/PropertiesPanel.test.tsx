@@ -19,15 +19,10 @@ describe("PropertiesPanel", () => {
     expect(await axeViolations(container)).toEqual([]);
   });
 
-  it("says a document without frontmatter properties has none", async () => {
-    render(<PropertiesPanel properties={{}} />);
-    await open();
-    expect(screen.getByText("No frontmatter properties.")).toBeInTheDocument();
-    expect(screen.queryByRole("table")).toBeNull();
-  });
-
-  it("shows no panel for a copy of a source, nor for a server that serves no properties", () => {
-    const { container, rerender } = render(<PropertiesPanel properties={null} />);
+  it("shows no panel for a document without properties, a copy of a source, nor for a server that serves none", () => {
+    const { container, rerender } = render(<PropertiesPanel properties={{}} />);
+    expect(container).toBeEmptyDOMElement();
+    rerender(<PropertiesPanel properties={null} />);
     expect(container).toBeEmptyDOMElement();
     rerender(<PropertiesPanel properties={undefined} />);
     expect(container).toBeEmptyDOMElement();

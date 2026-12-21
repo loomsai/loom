@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "../../test/rtl";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SettingChange, SettingRow, SettingWarning } from "../../api";
+import type { ClickHouseFloor, SettingChange, SettingRow, SettingsList, SettingWarning } from "../../api";
 import { useStore } from "../../lib/state";
 
 const api = vi.hoisted(() => ({
@@ -39,6 +39,11 @@ const ROWS: SettingRow[] = [
   }),
   row({ name: "memory_search_default_mode", value: "rrf", default: "rrf", source: "default", description: "mode" }),
 ];
+const ADMITTED: ClickHouseFloor = { version: "26.9.1.1", floor: "26.8.66.20", admitted: true };
+const listAnswer = (settings: SettingRow[], clickhouse: ClickHouseFloor = ADMITTED): SettingsList => ({
+  settings,
+  clickhouse,
+});
 const CHANGE: SettingChange = {
   ts: "2026-01-02 03:04:05.000",
   actor: "cli:ops",
@@ -50,7 +55,7 @@ const CHANGE: SettingChange = {
 };
 
 beforeEach(() => {
-  api.adminSettingsList.mockResolvedValue(ROWS);
+  api.adminSettingsList.mockResolvedValue(listAnswer(ROWS));
   api.adminSettingsHistory.mockResolvedValue([CHANGE]);
   api.adminSettingSet.mockResolvedValue({ setting: row({ value: 0.4 }), warnings: [] });
   api.adminSettingReset.mockResolvedValue({ setting: row({ value: 0.2, source: "default" }), warnings: [] });
@@ -89,6 +94,38 @@ describe("matching", () => {
 });
 
 describe("DeploymentSettings", () => {
+  it("shows the ClickHouse version against the floor when the floor admits it", async () => {
+    render(<DeploymentSettings />);
+    expect(await screen.findByText("26.9.1.1 · floor 26.8.66.20")).toBeTruthy();
+    expect(screen.getByText("Admitted")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("alerts when the ClickHouse version is below the floor", async () => {
+    api.adminSettingsList.mockResolvedValue(
+      listAnswer(ROWS, { version: "26.8.12.3", floor: "26.8.66.20", admitted: false }),
+    );
+    render(<DeploymentSettings />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "ClickHouse 26.8.12.3 is below Loom's floor 26.8.66.20: upgrade ClickHouse",
+    );
+    expect(screen.queryByText("Admitted")).toBeNull();
+  });
+
+  it("says the version is unread when the server could not read it", async () => {
+    api.adminSettingsList.mockResolvedValue(listAnswer(ROWS, { version: null, floor: "26.8.66.20", admitted: null }));
+    render(<DeploymentSettings />);
+    expect(await screen.findByText("version unread · floor 26.8.66.20")).toBeTruthy();
+    expect(screen.queryByText("Admitted")).toBeNull();
+  });
+
+  it("shows no ClickHouse line for a server that does not report it", async () => {
+    api.adminSettingsList.mockResolvedValue({ settings: ROWS });
+    render(<DeploymentSettings />);
+    expect(await screen.findAllByText("memory_ask_recency_weight")).toHaveLength(2);
+    expect(screen.queryByText("ClickHouse")).toBeNull();
+  });
+
   it("lists the changed settings with their source and records", async () => {
     render(<DeploymentSettings />);
     expect(await screen.findAllByText("memory_ask_recency_weight")).toHaveLength(2); // the list and the record
@@ -97,6 +134,22 @@ describe("DeploymentSettings", () => {
     expect(screen.getByText("0.2 (undo: reset) → 0.35")).toBeTruthy();
     // A setting read at startup offers no change.
     expect(screen.queryByRole("button", { name: "Change ch_host" })).toBeNull();
+  });
+
+  it("offers the MCP reply ceiling as a live setting, with what it bounds", async () => {
+    const ceiling = row({
+      name: "mcp_reply_max_chars",
+      env: "LOOM_MCP_REPLY_MAX_CHARS",
+      value: 20000,
+      default: 48000,
+      description: "Most characters one MCP tool reply holds, from 8,000 to 1,000,000",
+    });
+    api.adminSettingsList.mockResolvedValue(listAnswer([ceiling]));
+    render(<DeploymentSettings />);
+    expect(await screen.findByText("mcp_reply_max_chars")).toBeTruthy();
+    expect(screen.getByText(/one MCP tool reply holds/)).toBeTruthy();
+    expect(screen.getByText("Live")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Change mcp_reply_max_chars" })).toBeTruthy();
   });
 
   it("changes a live setting, naming the value it replaces", async () => {
@@ -115,7 +168,7 @@ describe("DeploymentSettings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Change memory_ask_recency_weight" }));
     fireEvent.change(screen.getByLabelText("New value for memory_ask_recency_weight"), { target: { value: "0.4" } });
     // Another admin sets 0.5 while the field is open; Refresh shows it.
-    api.adminSettingsList.mockResolvedValue([row({ value: 0.5 }), ROWS[1]]);
+    api.adminSettingsList.mockResolvedValue(listAnswer([row({ value: 0.5 }), ROWS[1]]));
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: /refresh/i }));
     });
@@ -130,7 +183,7 @@ describe("DeploymentSettings", () => {
   it("moves focus to the list when a reset takes the row off it", async () => {
     render(<DeploymentSettings />);
     const reset = await screen.findByRole("button", { name: "Reset memory_ask_recency_weight" });
-    api.adminSettingsList.mockResolvedValue([row({ value: 0.2, source: "default" }), ROWS[1]]);
+    api.adminSettingsList.mockResolvedValue(listAnswer([row({ value: 0.2, source: "default" }), ROWS[1]]));
     reset.focus();
     fireEvent.click(reset);
     await waitFor(() => expect(api.adminSettingReset).toHaveBeenCalled());
@@ -140,15 +193,15 @@ describe("DeploymentSettings", () => {
 
   /** Holds every list read from here on until the returned function gives its rows. */
   function heldList(): (rows: SettingRow[]) => Promise<void> {
-    let land: (rows: SettingRow[]) => void = () => {};
+    let land: (list: SettingsList) => void = () => {};
     api.adminSettingsList.mockReturnValue(
-      new Promise<SettingRow[]>((resolve) => {
+      new Promise<SettingsList>((resolve) => {
         land = resolve;
       }),
     );
     return (rows) =>
       act(async () => {
-        land(rows);
+        land(listAnswer(rows));
       });
   }
 
@@ -229,9 +282,9 @@ describe("DeploymentSettings", () => {
   it("a reset answered in the same turn as an earlier list read waits for its own read", async () => {
     render(<DeploymentSettings />);
     const reset = await screen.findByRole("button", { name: "Reset memory_ask_recency_weight" });
-    let landRefresh: (rows: SettingRow[]) => void = () => {};
+    let landRefresh: (list: SettingsList) => void = () => {};
     api.adminSettingsList.mockReturnValue(
-      new Promise<SettingRow[]>((resolve) => {
+      new Promise<SettingsList>((resolve) => {
         landRefresh = resolve;
       }),
     );
@@ -252,7 +305,7 @@ describe("DeploymentSettings", () => {
     });
     await waitFor(() => expect(api.adminSettingReset).toHaveBeenCalled());
     await act(async () => {
-      landRefresh([...ROWS]);
+      landRefresh(listAnswer([...ROWS]));
       answer({ setting: row({ value: 0.2, source: "default" }), warnings: [] });
     });
     await waitFor(() => expect(api.adminSettingsList).toHaveBeenCalledTimes(3));
@@ -371,12 +424,12 @@ describe("DeploymentSettings", () => {
   /** The page after a change of the bound to an hour that answered `warning`; the list
    *  read after it answers `listed`. */
   async function warnedChange(warning: SettingWarning, listed = 3600) {
-    api.adminSettingsList.mockResolvedValue([bound({ value: 7200, source: "override" })]);
+    api.adminSettingsList.mockResolvedValue(listAnswer([bound({ value: 7200, source: "override" })]));
     api.adminSettingSet.mockResolvedValue({ setting: bound({ value: 3600, source: "override" }), warnings: [warning] });
     render(<DeploymentSettings />);
     fireEvent.click(await screen.findByRole("button", { name: `Change ${BOUND}` }));
     fireEvent.change(screen.getByLabelText(`New value for ${BOUND}`), { target: { value: "3600" } });
-    api.adminSettingsList.mockResolvedValue([bound({ value: listed, source: "override" })]);
+    api.adminSettingsList.mockResolvedValue(listAnswer([bound({ value: listed, source: "override" })]));
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
@@ -488,14 +541,14 @@ describe("DeploymentSettings", () => {
   // Fails when a reset to the default that warns takes its row off "Changed only", and
   // with the row the notice and its Undo.
   it("a reset that warns keeps its row and its notice", async () => {
-    api.adminSettingsList.mockResolvedValue([bound({ value: 2592000, source: "override" })]);
+    api.adminSettingsList.mockResolvedValue(listAnswer([bound({ value: 2592000, source: "override" })]));
     api.adminSettingReset.mockResolvedValue({
       setting: bound({ value: 129600, source: "default" }),
       warnings: [{ ...WARNING, previous: 2592000, previous_source: "override" }],
     });
     render(<DeploymentSettings />);
     const reset = await screen.findByRole("button", { name: `Reset ${BOUND}` });
-    api.adminSettingsList.mockResolvedValue([bound({})]);
+    api.adminSettingsList.mockResolvedValue(listAnswer([bound({})]));
     await act(async () => {
       fireEvent.click(reset);
     });

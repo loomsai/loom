@@ -774,6 +774,9 @@ async def _rationale_section(
         return rb.failed_section("decisions_for_paths", read.error)
     if read.rows is None:
         return rb.rationale_section([], None, no_repo=True, budget_tokens=0)
+    if read.rows.narrowed:
+        # no path was read, so the counts of what a read left out say nothing here
+        return rb.rationale_section([], "", narrowed=True, budget_tokens=0)
     most = settings.code_review_brief_rationale_paths
     paths_sec = (payload.get("sections") or {}).get("paths") or {}
     rows = paths_sec.get("rows") or []

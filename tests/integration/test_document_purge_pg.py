@@ -81,7 +81,7 @@ async def _doc_ids(org: str, ns: str, uri: str) -> set[str]:
 
 async def test_a_purge_leaves_no_head_and_fences_the_ids_it_finds(pg_conn: Any) -> None:
     from server.knowledge.app import document_removals
-    from server.knowledge.domain.removals import NoHolds
+    from server.knowledge.domain.removals import Decided, NoHolds
     from server.knowledge.store import documents as documents_repo
     from server.knowledge.store import pg_documents
     from server.knowledge.workers import document_purge as worker
@@ -94,7 +94,15 @@ async def test_a_purge_leaves_no_head_and_fences_the_ids_it_finds(pg_conn: Any) 
     assert first is not None and read is not None and first.doc_id != read.doc_id
 
     removed = await document_removals.privacy_remove(
-        org, ns, [uri], cause="optout", source=None, pass_id="p1", actor="worker:t", held=NoHolds()
+        org,
+        ns,
+        [uri],
+        cause="optout",
+        source=None,
+        pass_id="p1",
+        actor="worker:t",
+        held=NoHolds(),
+        decided=Decided("opt_out"),
     )
     assert removed.removed == [uri]
     records = await document_removals.removals_where(org, ns, state="removed", limit=10)

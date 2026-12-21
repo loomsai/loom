@@ -21,7 +21,7 @@ OPERATOR = "lco_" + "7" * 128
 
 @pytest.fixture(autouse=True)
 def _code_org_reader(monkeypatch):
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
 
 
 class DirectoryConnection:

@@ -38,18 +38,17 @@ def manifest_sha(files: list[dict[str, str]]) -> str:
     return hashlib.sha256(manifest).hexdigest()
 
 
-def draft_no_publisher() -> str:
-    """What the server under test answers as `no_publisher` for a draft of a namespace
-    that holds no admin grant. Read from this process's settings and launch environment,
-    which are the server's only when the suite runs in the environment the server was
-    launched with, as CI's jobs run both (`_resources.decides_as_single_user`)."""
-    from server.auth.single_user import reachable_only_locally
-    from server.settings import settings
+def draft_hint(namespace: str) -> dict[str, Any]:
+    """The fields a save or a fork answers about who may publish its draft, for a draft of
+    a namespace that holds no admin grant, saved with a token by a caller who may not
+    publish it themselves. A call with a token is judged by its person whatever the
+    server's sign-in (`server.identity.app.skill_publishers.publishing_of`), so the draft
+    waits for another administrator."""
+    from server.identity.domain.skill_decide import draft_next
 
-    if settings.auth_actually_required():
-        return "no_other_admin"
-    single_user = settings.effective_identity_provider() == "single-user"
-    return "" if single_user and reachable_only_locally() else "sign_in_off"
+    code = "no_other_admin"
+    told = draft_next(namespace, code=code, self_publish=False, publishers=[], more=False)
+    return {"no_publisher": code, "self_publish": False, "publishers": [], "next": told}
 
 
 class Space:

@@ -22,6 +22,10 @@ METHOD_OPS = {
 # The constructor's two calls choose the automatic client and send nothing.
 CONSTRUCTOR_CALLS = {"withAutomaticCapture", "holdsSessionProtection"}
 
+# A getter the window calls outside its constructor: the agent the client writes as,
+# which sends nothing.
+GETTERS = {"agent"}
+
 # The two variables that hold a client: the one given and its automatic copy.
 CLIENT_VARIABLES = {"client", "writer"}
 
@@ -41,7 +45,7 @@ def _check_window(source: str) -> None:
     calls = [
         (field, method)
         for field, method in re.findall(r"\b(client|writer)\.(\w+)\(", code)
-        if method not in CONSTRUCTOR_CALLS
+        if method not in CONSTRUCTOR_CALLS | GETTERS
     ]
     assert calls, "the window calls no client method"
     unknown = sorted({method for _, method in calls} - METHOD_OPS.keys())
@@ -106,6 +110,9 @@ POINTER_WRITE = "    writer.conversationCreate(threadId, extra);\n"
         pytest.param(
             '    var plain = client;\n    plain.call("conversation.create", extra);\n',
             id="an-inferred-third-client-variable",
+        ),
+        pytest.param(
+            '    client.call("conversation.create", extra);\n', id="a-method-the-table-lacks"
         ),
     ],
 )

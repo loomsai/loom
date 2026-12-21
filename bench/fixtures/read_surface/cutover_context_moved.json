@@ -1,0 +1,81 @@
+{
+  "instructions": "Search first with loom_search, then read a hit in full with loom_fetch.",
+  "tools": [
+    {
+      "name": "loom_search",
+      "description": "Search every source this connection reads.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "top_k": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "query"
+        ]
+      },
+      "_meta": {
+        "anthropic/alwaysLoad": true
+      }
+    },
+    {
+      "name": "loom_fetch",
+      "description": "Read one search hit in full by its ref.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ref"
+        ]
+      },
+      "_meta": {
+        "anthropic/alwaysLoad": true
+      }
+    },
+    {
+      "name": "loom_query",
+      "description": "Run a named query against a live source and page its rows.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "query": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "query"
+        ]
+      }
+    },
+    {
+      "name": "loom_op",
+      "description": "Call any other Loom operation by name.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "op": {
+            "type": "string"
+          },
+          "arguments": {
+            "type": "object"
+          }
+        },
+        "required": [
+          "op"
+        ]
+      }
+    }
+  ]
+}

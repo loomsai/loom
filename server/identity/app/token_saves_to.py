@@ -57,11 +57,12 @@ async def saves_to_target(
     from server.identity.app.namespace_kinds import kind_map
 
     kinds = await kind_map(org, fail_closed=True)
+    may_write = delegated.writable_namespaces()
     # A collection is shared reading, never where one token's calls land unasked.
     writable = [
         ns
         for ns in delegated.namespaces
-        if is_memory_home(kinds, ns) and not is_collection(ns) and delegated.writes(ns)
+        if is_memory_home(kinds, ns) and not is_collection(ns) and ns in may_write
     ]
     if asked:
         if asked not in writable:

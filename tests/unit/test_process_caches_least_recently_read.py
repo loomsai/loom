@@ -12,7 +12,7 @@ from pydantic import ValidationError
 
 from server.code.app import index_status
 from server.code.app.index import bootstrap, gitrepo
-from server.core import ttl_cache
+from server.core import registry_snapshots, ttl_cache
 from server.memory.app import coverage_sweep_gate
 from server.memory.app import namespace_retrieval_defaults as retrieval_defaults
 from server.observability import capture_consent
@@ -33,7 +33,7 @@ class _Cfg:
 def clock(monkeypatch: pytest.MonkeyPatch) -> ManualClock:
     """One manual clock for the caches and the modules that stamp a read's start."""
     c = ManualClock(t=10_000.0)
-    for mod in (ttl_cache, bootstrap, coverage_sweep_gate, capture_consent):
+    for mod in (ttl_cache, bootstrap, registry_snapshots):
         monkeypatch.setattr(mod, "time", c)
     return c
 
@@ -126,16 +126,17 @@ async def test_a_lag_pair_read_again_stays_and_the_least_recent_is_counted_again
     assert counted == ["a", "b", "c", "b"]
 
 
+# Each module, the TtlCache under its override cache, and its read.
 _OVERRIDE_CACHES = [
-    (coverage_sweep_gate, coverage_sweep_gate.resolve),
-    (capture_consent, capture_consent.resolve),
+    (coverage_sweep_gate, coverage_sweep_gate._cache._cache, coverage_sweep_gate.resolve),
+    (capture_consent, capture_consent._cache._cache, capture_consent.resolve),
 ]
 
 
-@pytest.mark.parametrize(("mod", "resolve"), _OVERRIDE_CACHES)
+@pytest.mark.parametrize(("mod", "cache", "resolve"), _OVERRIDE_CACHES)
 @pytest.mark.asyncio
 async def test_a_namespace_override_read_again_stays_past_the_bound(
-    monkeypatch: pytest.MonkeyPatch, clock: ManualClock, mod: Any, resolve: Any
+    monkeypatch: pytest.MonkeyPatch, clock: ManualClock, mod: Any, cache: Any, resolve: Any
 ) -> None:
     loaded: list[str] = []
 
@@ -144,16 +145,16 @@ async def test_a_namespace_override_read_again_stays_past_the_bound(
         return None
 
     monkeypatch.setattr(mod, "_load", load)
-    monkeypatch.setattr(mod._cache, "_maxsize", 2)
+    monkeypatch.setattr(cache, "_maxsize", 2)
     for ns in ("a", "b", "a", "c", "a", "b"):
         await resolve("o", ns)
     assert loaded == ["a", "b", "c", "b"]
 
 
-@pytest.mark.parametrize(("mod", "resolve"), _OVERRIDE_CACHES)
+@pytest.mark.parametrize(("mod", "cache", "resolve"), _OVERRIDE_CACHES)
 @pytest.mark.asyncio
 async def test_a_namespace_override_is_kept_its_ttl_from_its_reads_start(
-    monkeypatch: pytest.MonkeyPatch, clock: ManualClock, mod: Any, resolve: Any
+    monkeypatch: pytest.MonkeyPatch, clock: ManualClock, mod: Any, cache: Any, resolve: Any
 ) -> None:
     loaded: list[float] = []
 
@@ -163,7 +164,7 @@ async def test_a_namespace_override_is_kept_its_ttl_from_its_reads_start(
         return None
 
     monkeypatch.setattr(mod, "_load", load)
-    ttl = mod._cache.ttl_s
+    ttl = cache.ttl_s
     started = clock.t
     await resolve("o", "n")
     clock.t = started + ttl - 0.1
@@ -185,7 +186,7 @@ async def test_retrieval_defaults_read_again_stay_past_the_bound(
             read.append(params["ns"])
             return {"retrieval_defaults": ""}
 
-    monkeypatch.setattr(retrieval_defaults._cache, "_maxsize", 2)
+    monkeypatch.setattr(retrieval_defaults._cache._cache, "_maxsize", 2)
     for ns in ("a", "b", "a", "c", "a", "b"):
         assert await retrieval_defaults.resolve("o", ns, ch=_Ch()) == {}
     assert read == ["a", "b", "c", "b"]

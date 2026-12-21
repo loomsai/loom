@@ -20,6 +20,8 @@ from server.code.domain.index.remote import written_ref
 from server.code.store.index import CodeRepo
 from server.core.error_summary import error_summary
 from server.core.errors import NotFoundError, OverloadedError, ValidationError
+from server.identity.app.policy_gate import gate_row
+from server.identity.app.request_scope import request_narrowed
 from server.knowledge.app import code_drafts, document_rules
 from server.knowledge.app import drafts as drafts_app
 from server.knowledge.app.code_drafts import CodeDraftState
@@ -33,7 +35,9 @@ async def handle_code_draft_targets(input: CodeDraftTargetsInput) -> CodeDraftTa
     # The op reads one trunk: the read check on it files the call's ledger row there.
     rr = await repo_scope.readable_repository(org, repo=input.repo, namespace="", files_row=True)
     if rr is None:
-        raise NotFoundError(f"No repository {written_ref(input.repo)} here, or you can't read it.")
+        named = written_ref(input.repo) or "of that name"
+        raise NotFoundError(f"No repository {named} here, or you can't read it.")
+    await gate_row("code.draft_targets")
     trunk, label = rr.repository.code_namespace, rr.repository.name
     try:
         path = dd.normalize_path(input.path)
@@ -62,7 +66,7 @@ async def handle_code_draft_targets(input: CodeDraftTargetsInput) -> CodeDraftTa
         if indexed and _at(code, i) > 0
     ]
     uris = [dd.address(scope=s, in_trunk=True, repo_ref="") for s, _, _ in kept]
-    # Drafts are read only for the people the Library lists them to, the trunk's
+    # Drafts are read only for the people the Documents page lists them to, the trunk's
     # maintainers: a reader's answer never says whether one waits.
     states: dict[str, CodeDraftState] | None = None
     degraded: list[str] = []
@@ -77,7 +81,8 @@ async def handle_code_draft_targets(input: CodeDraftTargetsInput) -> CodeDraftTa
     return CodeDraftTargetsOutput(
         repo=label,
         namespace=trunk,
-        may_draft=reach,
+        # `code.draft_doc` refuses a token narrowed below the namespace.
+        may_draft=reach and not request_narrowed(),
         targets=[
             _target(trunk, label, s, kind, n, uri, states)
             for (s, kind, n), uri in zip(kept, uris, strict=True)

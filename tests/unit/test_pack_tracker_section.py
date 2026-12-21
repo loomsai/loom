@@ -13,6 +13,7 @@ import pytest
 import server.code.app.index.packs as packs
 import server.identity.app.namespace_classification as ncls
 import server.tracker.app.binding as binding
+from server.tracker.domain.contract import REL_BACKPORT_OF
 from server.tracker.domain.errors import TrackerUnavailable
 
 ORG, NS, QA = "clickhouse", "code-clickhouse", "tracker-clickhouse"
@@ -38,14 +39,22 @@ class _Source:
         return {n: self.pr for n in nums if self.pr}
 
     async def edges_from(self, org, ns, refs, rels=None):
-        return [
+        edges = [
             {
                 "src_ref": f"{REPO}#77",
                 "rel_type": "fixes",
                 "dst_ref": f"{REPO}#12",
                 "direction": "out",
-            }
+            },
+            {
+                "src_ref": f"{REPO}#77",
+                "rel_type": REL_BACKPORT_OF,
+                "dst_ref": f"{REPO}#90",
+                "direction": "in",
+            },
         ]
+        # the store reads only the relations asked for (`rel_type IN {rels}`)
+        return [e for e in edges if not rels or e["rel_type"] in rels]
 
 
 @pytest.fixture
@@ -95,7 +104,7 @@ async def test_section_renders_pr_line_and_open_issues_naming_frames(wired) -> N
     )
     lines = await packs._tracker_lines(ORG, NS, 77, SYMS)
     assert lines[:2] == ["", packs.SECTION_HEADERS["qa"]]
-    assert lines[2].startswith("- [tracker] #77: adds no test; CI success; fixes #12")
+    assert lines[2] == "- [tracker] #77: adds no test; CI success; fixes #12; backported by #90."
     assert lines[3] == "- open #300 [critical, bisect CONVERGED]: Crash in loadDataParts on restart"
     assert src.naming_calls == [["loadDataParts"]]  # `get` is generic, never a token
     pack = "\n".join(["# PR #77: t", *lines, "", "## Changed files", "- src/x.cpp"])

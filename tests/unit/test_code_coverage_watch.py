@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import json
 import subprocess
 from datetime import UTC, datetime
@@ -21,6 +22,7 @@ from server.code.app import watches as svc
 from server.code.app.index import commit_coverage as cc
 from server.code.domain.coverage_watch import CoverageWatch
 from server.code.store import coverage_watches as wrepo
+from server.code.store import pg_coverage_watches as pg_watches
 from server.code.workers import coverage_notify as code_coverage_notify
 from server.core.errors import AuthInsufficientError, NotFoundError, ValidationError
 from server.operations.registry import OPERATIONS_BY_NAME
@@ -418,3 +420,263 @@ def test_the_event_id_is_fixed_per_commit_and_inbox() -> None:
 
 def test_a_watch_carries_every_column_of_the_table() -> None:
     assert tuple(f.name for f in dataclasses.fields(CoverageWatch)) == wrepo.WATCH_FIELDS
+
+
+class PgWatches:
+    """Postgres's loom.code_coverage_watches: one row a key, whose undelivered watch starts
+    its 30 days again at each watch, deleted by unwatch, marked delivered once."""
+
+    def __init__(self) -> None:
+        self.rows: dict[tuple[str, str, str, str], CoverageWatch] = {}
+        self.expired = 0
+
+    async def watch(self, org, ns, sha, inbox, created_by):
+        key = (org, ns, sha, inbox)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        row = self.rows.get(key)
+        if row is None:
+            row = CoverageWatch(org, ns, sha, inbox, created_by, now, None, 0, 0)
+        elif row.delivered_at is None:
+            row = dataclasses.replace(row, created_at=now)
+        self.rows[key] = row
+        return row
+
+    async def unwatch(self, org, ns, sha, inbox):
+        return self.rows.pop((org, ns, sha, inbox), None) is not None
+
+    async def mark_delivered(self, watch):
+        key = pg_watches.key_of(watch)
+        row = self.rows.get(key)
+        if row is None or row.delivered_at is not None:
+            return None
+        at = datetime.now(UTC).replace(tzinfo=None)
+        self.rows[key] = dataclasses.replace(row, delivered_at=at)
+        return at
+
+    async def pending(self, after, *, limit, refused):
+        keys = sorted(
+            k
+            for k, r in self.rows.items()
+            if r.delivered_at is None
+            and k[0] not in refused
+            and (after is None or k > tuple(after))
+        )
+        return [self.rows[k] for k in keys[:limit]]
+
+    async def expire(self):
+        self.expired += 1
+        return 0
+
+
+@pytest.fixture()
+def pg_fake(fake: Fake, monkeypatch: pytest.MonkeyPatch) -> PgWatches:
+    """The Postgres authority: the watches are Postgres's, and no statement reaches the
+    ClickHouse watch table."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(svc, "_walked_to", None)
+    p = PgWatches()
+    for name in ("watch", "unwatch", "mark_delivered", "pending", "expire"):
+        monkeypatch.setattr(pg_watches, name, getattr(p, name))
+
+    async def clickhouse_watch_table(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the ClickHouse watch table was used under Postgres")
+
+    for name in ("fetch_watch", "pending_watches", "insert_watch_version"):
+        monkeypatch.setattr(wrepo, name, clickhouse_watch_table)
+    return p
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_watch_is_delivered_from_postgres_once(
+    fake: Fake, pg_fake: PgWatches, history: tuple[str, list[str]]
+) -> None:
+    _, (a, b, c) = history
+    fake.set_heads(fast=c, clang=a)
+    out = await h.handle_code_coverage_watch(_watch(b))
+    again = await h.handle_code_coverage_watch(_watch(b))
+    assert not out.ready and out.delivered_at is None and again.delivered_at is None
+    assert list(pg_fake.rows) == [(ORG, NS, b, INBOX)]
+
+    got = await code_coverage_notify.run_pass()
+    assert (got.pending, got.delivered, got.emitted) == (1, 0, 0) and not fake.events
+
+    fake.set_heads(fast=c, clang=b)
+    got = await code_coverage_notify.run_pass()
+    assert (got.delivered, got.emitted) == (1, 1) and len(fake.events) == 1
+    delivered_at = pg_fake.rows[(ORG, NS, b, INBOX)].delivered_at
+    assert delivered_at is not None
+
+    # A delivery racing the pass finds the row marked: the mark stays the first.
+    watch = pg_fake.rows[(ORG, NS, b, INBOX)]
+    posted, _ = await svc.deliver(dataclasses.replace(watch, delivered_at=None), {"tiers": []})
+    assert not posted and len(fake.events) == 1
+    assert pg_fake.rows[(ORG, NS, b, INBOX)].delivered_at == delivered_at
+
+    got = await code_coverage_notify.run_pass()
+    assert got.pending == 0 and pg_fake.expired == 3  # each pass deletes what is past its time
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_the_walk_reaches_watches_behind_a_page_never_covered(
+    fake: Fake, pg_fake: PgWatches, history: tuple[str, list[str]]
+) -> None:
+    """A page of two, both on a namespace no tier will cover: the next pass reads past
+    them and delivers a later org's covered watch, then the walk starts again."""
+    _, (a, _b, c) = history
+    fake.set_heads(fast=c, clang=c)
+    for sha in (a, c):
+        await pg_fake.watch("a-org", "code-gone", sha, INBOX, "")
+    await pg_fake.watch(ORG, NS, a, INBOX, "")
+
+    first = await svc.notify_once(limit=2)
+    second = await svc.notify_once(limit=2)
+    third = await svc.notify_once(limit=2)
+
+    assert (first.pending, first.unknown_namespace, first.delivered) == (2, 2, 0)
+    assert (second.pending, second.delivered, second.emitted) == (1, 1, 1)
+    assert (third.pending, third.unknown_namespace) == (2, 2)
+    assert [e["task_id"] for e in fake.events] == [wrepo.event_id(ORG, NS, a, INBOX)]
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_full_page_of_another_pods_watches_is_no_idle_pass(
+    fake: Fake,
+    pg_fake: PgWatches,
+    history: tuple[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page of two, both of an org another workers pod delivers: the pass checks
+    nothing yet is not idle, so the next one reads on at the interval and delivers this
+    pod's watch; only the short page past it is idle."""
+    from server.code.app.index import shards
+    from server.workers import pass_context
+
+    _, (a, _b, c) = history
+    fake.set_heads(fast=c, clang=c)
+    for sha in (a, c):
+        await pg_fake.watch("a-org", NS, sha, INBOX, "")
+    await pg_fake.watch(ORG, NS, a, INBOX, "")
+
+    async def mine(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        return [p for p in pairs if p[0] == ORG]
+
+    monkeypatch.setattr(shards, "owned_namespaces", mine)
+    monkeypatch.setattr(
+        code_coverage_notify, "notify_once", functools.partial(svc.notify_once, limit=2)
+    )
+    passes: list[tuple[int, int, bool]] = []
+    for _ in range(4):
+        ctx = pass_context.begin("code_coverage_notify")
+        try:
+            got = await code_coverage_notify.run_pass()
+        finally:
+            pass_context.clear()
+        passes.append((got.pending, got.delivered, ctx.idle))
+
+    assert passes == [(0, 0, False), (1, 1, False), (0, 0, False), (0, 0, True)]
+    assert [e["task_id"] for e in fake.events] == [wrepo.event_id(ORG, NS, a, INBOX)]
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_pass_that_fails_reads_its_page_again(
+    fake: Fake,
+    pg_fake: PgWatches,
+    history: tuple[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The walk moves past a page only once a pass handled it: a state read that fails
+    leaves the next pass on the same page, not past it."""
+    from server.code.store import index as code_repo
+
+    _, (a, _b, c) = history
+    fake.set_heads(fast=c, clang=c)
+    for sha in (a, c):
+        await pg_fake.watch(ORG, NS, sha, INBOX, "")
+    await pg_fake.watch("z-org", NS, a, INBOX, "")  # past the first page
+    stub = code_repo.CodeRepo
+    read = stub.all_state_many
+    calls: list[Any] = []
+
+    async def down_once(self: Any, pairs: Any) -> Any:
+        calls.append(pairs)
+        if len(calls) == 1:
+            raise ConnectionError("ClickHouse did not answer")
+        return await read(self, pairs)
+
+    monkeypatch.setattr(stub, "all_state_many", down_once)
+    with pytest.raises(ConnectionError):
+        await svc.notify_once(limit=2)
+    got = await svc.notify_once(limit=2)
+
+    assert (got.pending, got.delivered, got.emitted) == (2, 2, 2)
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_a_pass_cut_by_its_deadline_goes_on_past_the_cut(
+    fake: Fake,
+    pg_fake: PgWatches,
+    history: tuple[str, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watch whose check outlasts every pass's deadline: the pass cut on it moves
+    past it, so the next pass reaches the watch after it, and the lap after that checks
+    the slow watch again."""
+    _, shas = history
+    first, slow, last = sorted(shas)
+    for sha in shas:
+        await pg_fake.watch(ORG, NS, sha, INBOX, "")
+    checked: list[str] = []
+
+    async def check(cfg: Any, sha: str, state: Any) -> dict[str, Any]:
+        checked.append(sha)
+        if sha == slow:
+            await asyncio.Event().wait()  # outlasts the pass's deadline
+        return {"ready": False}
+
+    monkeypatch.setattr(svc, "coverage_for", check)
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.5):  # how the supervisor cuts a pass
+            await svc.notify_once()
+    async with asyncio.timeout(5):
+        after = await svc.notify_once()
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.5):
+            await svc.notify_once()
+
+    assert after.pending == 1
+    assert checked == [first, slow, last, first, slow]
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_unwatch_deletes_the_row(
+    fake: Fake, pg_fake: PgWatches, history: tuple[str, list[str]]
+) -> None:
+    _, (a, _b, c) = history
+    fake.set_heads(fast=a, clang=a)
+    await h.handle_code_coverage_watch(_watch(c))
+    args = {"org": ORG, "namespace": NS, "commit": c, "inbox": INBOX}
+    out = await h.handle_code_coverage_unwatch(ops.CodeCoverageUnwatchInput(**args))
+    assert out.removed and not pg_fake.rows
+    out = await h.handle_code_coverage_unwatch(ops.CodeCoverageUnwatchInput(**args))
+    assert not out.removed
+
+
+@pytest.mark.asyncio
+async def test_the_clickhouse_authority_sends_no_postgres_statement(
+    fake: Fake, history: tuple[str, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def postgres(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a Postgres statement under the ClickHouse authority")
+
+    for name in ("watch", "unwatch", "mark_delivered", "pending", "expire"):
+        monkeypatch.setattr(pg_watches, name, postgres)
+    _, (a, b, c) = history
+    fake.set_heads(fast=c, clang=a)
+    await h.handle_code_coverage_watch(_watch(b))
+    fake.set_heads(fast=c, clang=c)
+    got = await code_coverage_notify.run_pass()
+    assert (got.delivered, got.emitted, got.expired) == (1, 1, 0)
+    args = {"org": ORG, "namespace": NS, "commit": b, "inbox": INBOX}
+    assert (await h.handle_code_coverage_unwatch(ops.CodeCoverageUnwatchInput(**args))).removed

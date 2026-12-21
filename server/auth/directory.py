@@ -53,6 +53,11 @@ class NamespaceDirectory(Protocol):
         """Namespaces the directory rows restrict; raises like `is_restricted`."""
         ...
 
+    async def restricted_sets(self, orgs: Sequence[str]) -> dict[str, frozenset[str]]:
+        """`restricted_set` of each of `orgs`, read together; raises like `is_restricted`
+        when the set of one of them cannot be answered."""
+        ...
+
     def is_restricted_cached(self, org: str, namespace: str) -> bool:
         """The repo config plus the org's cached snapshot, stale or not; no
         I/O, False with no snapshot. For writers that run after the gate."""
@@ -71,12 +76,22 @@ class NamespaceDirectory(Protocol):
         """The configured code-plane entry for (org, namespace). No I/O."""
         ...
 
-    async def is_repository(self, org: str, namespace: str) -> bool:
+    async def is_repository(
+        self, org: str, namespace: str, *, self_service_off_too: bool = False
+    ) -> bool:
         """Whether (org, namespace) is a repository: a configured code-plane entry, or an
         active registry row that is not a maintainer's access row, read at the call (one
         this process's snapshot may not hold yet), or inside `repositories_read_once` at
-        the org's first call. Raises `ClassificationUnavailable` when the registry cannot
+        the org's first call. The registry counts only with code self-service on, unless
+        `self_service_off_too`. Raises `ClassificationUnavailable` when the registry cannot
         be read."""
+        ...
+
+    async def repositories(self, org: str) -> frozenset[str]:
+        """Every repository of `org`: its configured code-plane entries and its registry
+        rows that are not a maintainer's access row, whether or not self-service is on, in
+        one registry read (once per org inside `repositories_read_once`). Raises
+        `ClassificationUnavailable` when the registry cannot be read."""
         ...
 
     def restricted_code_namespaces(self, org: str) -> set[str]:
@@ -138,15 +153,17 @@ _repositories: ContextVar[dict[str, frozenset[str]] | None] = ContextVar(
 
 
 @contextmanager
-def repositories_read_once(namespaces: Sequence[str]) -> Iterator[None]:
+def repositories_read_once(namespaces: Sequence[str] | None = None) -> Iterator[None]:
     """For a caller about to ask the gate at writer or above about `namespaces` of an org
     (`learnings.quality` with no namespace, `skills.reach`). With two or more,
     `is_repository` inside it reads an org's repositories in one statement at the org's
     first call and answers the org's later calls from that read, instead of one read per
     check. With fewer than two it does nothing: each check keeps its `LIMIT 1` key read,
-    where the org read reads every registry row of the org. Wrap reads only: a
-    repository registered inside it is not seen."""
-    if len(namespaces) < 2:
+    where the org read reads every registry row of the org. With None, for a request whose
+    org-wide reads each ask for an org's repositories (`repositories`, which reads the org
+    whole anyway), they share one read. Inside an open one it keeps that one's reads.
+    Wrap reads only: a repository registered inside it is not seen."""
+    if (namespaces is not None and len(namespaces) < 2) or _repositories.get() is not None:
         yield
         return
     token = _repositories.set({})

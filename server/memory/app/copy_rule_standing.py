@@ -78,7 +78,7 @@ async def _decided(
         issued_at=issued_at,
     )
     spellings = await aliases.verified_spellings(org, owner)
-    if await revocation.subjects_revoked(spellings, issued_at=issued_at):
+    if await revocation.subjects_revoked(spellings, issued_at=issued_at, org=org):
         return "owner_revoked"
     try:
         await authz.check_acted_for(claims, org)

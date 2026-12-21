@@ -511,6 +511,17 @@ def test_an_external_read_back_row_names_its_author_unverified() -> None:
         assert served_label.UNVERIFIED_PR_PART not in text
 
 
+def test_the_served_hit_keeps_the_source_class_the_label_reads() -> None:
+    """Fails when the hit the handler lays out (`_with_ids` over `_hit`) drops the row's
+    `source_class`, so an unverified PR author's row prints as a member's."""
+    tagged = ["decision", "decision:proposed", "source-kind:pr_description"]
+    row = _read_back("external", tagged) | {"use_guidance": None}
+    asked = MemoryForFileInput(org="o", namespace="code-repo", path="src/a.cpp")
+    hit = mff._with_ids(mff._hit(row, asked), row)
+    text, _, _ = mff.render_block("src/a.cpp", [hit], 10_000, home="me", now=_NOW)
+    assert "): (undecided, from an unverified PR author) Retry with backoff" in text
+
+
 def test_a_row_that_is_not_a_decision_gets_no_decision_marks() -> None:
     # No head or source; its value is printed as text like every row's.
     rule = _decision("rules/r", "Keep 64.", memory_type="semantic", tags=["constraint"])
@@ -1248,7 +1259,7 @@ async def test_the_block_and_the_hit_name_moved_code_only_from_current_readable_
     async def for_paths(*a: Any, **k: Any) -> list[dict[str, Any]]:
         return [link]
 
-    async def heads(org: str, memories: list[Any]) -> list[dict[str, Any]]:
+    async def heads(org: str, memories: list[Any], *, scope: Any) -> list[dict[str, Any]]:
         return [head]
 
     async def readable(org: str, nss: set[str]) -> set[str]:
@@ -1827,7 +1838,7 @@ async def test_the_served_block_names_the_definition_a_fix_record_is_linked_to(
     async def for_paths(*a: Any, **k: Any) -> list[dict[str, Any]]:
         return [link]
 
-    async def heads(org: str, memories: list[Any]) -> list[dict[str, Any]]:
+    async def heads(org: str, memories: list[Any], *, scope: Any) -> list[dict[str, Any]]:
         return [head]
 
     async def readable(org: str, nss: set[str]) -> set[str]:

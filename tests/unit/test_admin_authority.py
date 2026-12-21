@@ -122,6 +122,32 @@ def test_an_org_admin_of_another_org_is_refused(
     assert r.json()["detail"]["code"] == "AUTH_INSUFFICIENT"
 
 
+def test_an_org_admins_third_party_session_adopts_no_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adoption makes a namespace's admin, so it takes an org admin's own token
+    (`authz.org_wide_admin`): its third-party client's session passes the router's role
+    gate and is refused before any read or write."""
+
+    def no_client() -> object:
+        raise AssertionError("refused before any read or write")
+
+    monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
+    monkeypatch.setattr("server.core.ch.get_client", no_client)
+    app = FastAPI()
+    app.include_router(admin.org_admin_router)
+    session = mint_token(
+        subject="ann@x", org="acme", namespaces=["n"], roles=["org_admin"], session_id="s-1"
+    )
+    r = TestClient(app).post(
+        "/v1/admin/namespace.adopt",
+        json={"org": "acme", "namespace": "n", "new_admin": "eve"},
+        headers={"Authorization": f"Bearer {session}"},
+    )
+    assert r.status_code == 403, r.text
+    assert "signed in itself" in r.json()["detail"]["message"]
+
+
 @pytest.mark.parametrize("caller", ["namespace-admin", "scoped-admin", "third-party-session"])
 def test_claim_release_admits_no_namespace_admin(
     monkeypatch: pytest.MonkeyPatch, caller: str

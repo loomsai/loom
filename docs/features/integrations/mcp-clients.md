@@ -38,7 +38,11 @@ every session's prompt. On the `core`, `atomic`, `readonly` and `all` toolsets, 
 newest memories that the token may read, so the first turn can start from them;
 `loom_activate` does not repeat them. A second connection of the same token and client to
 the same server process within five minutes of one whose recall answered or is still
-running, which a client that opens a session for every tool call makes, gets none. The
+running, which a client that opens a session for every tool call makes, gets none. An
+`initialize` sent with a verified token is refused at once, with `RATE_LIMITED` and
+`retry_after_s`, while its subject's slot or the org's `default` budget, which the org's
+calls in that class also draw, is spent; a client that is refused sends `initialize`
+again after `retry_after_s` ([rate limit](../../reference/mcp.md#security)). The
 primer holds no [namespace guide](../namespaces-and-sharing.md#a-namespaces-guide), which
 a session reads in a pack (`loom_context_pack`, its `namespace_guide` section) or with
 `namespace.guide_get`. Loom still records an implicit run per MCP session and names the
@@ -125,7 +129,13 @@ Get a token from the dashboard's **Settings → Tokens** tab (`<server>/settings
 also prints the per-client blocks below, or with
 `loom mint-token --subject you --org <org> --namespaces <ns> --roles writer`. A client
 that only reads can use a `viewer` token; see
-[tokens and grants](../../guides/tokens-and-grants.md).
+[tokens and grants](../../guides/tokens-and-grants.md). Over MCP the sessions of the tokens
+a person makes on that tab and the own sessions of the person count toward one
+[share of the kept session agents](../../reference/mcp.md#sessions-and-identity). The
+share is counted for the root of a token's chain: the person at the root of a token, or
+the workload trust of an agent. The agents of one workload trust keep one share between
+them in each server process, a sixty-fourth of the cap `LOOM_PROCESS_CACHE_ENTRIES` sets
+for `transport.mcp_agents`, and a session under an id the server assigned loses nothing.
 
 ### What it writes per client
 
@@ -649,8 +659,8 @@ result no reach.
 - The client lists `loom_*` tools after a restart. A `401` in the client means the
   bearer is missing or invalid: the server answers with `WWW-Authenticate: Bearer`, so
   most clients report "needs authentication".
-- After the first tool call the client appears on the admin drawer's **Agents** page
-  (`agents.connected`), named after its `clientInfo.name`.
+- After the first tool call the client appears on the **Clients** tab of the admin
+  drawer's **Usage** page (`agents.connected`), named after its `clientInfo.name`.
 - `loom_activate` returns the session primer, the quickest end-to-end check that the
   token resolves to the namespace you expect.
 - `loom install --dry-run` shows exactly what would be written, for comparing with a

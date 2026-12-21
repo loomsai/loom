@@ -9,15 +9,27 @@ live in `server/memory/app/facts.py`.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AfterValidator, BaseModel, Field
 
-from server.core.past_time import Coverage
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import Coverage
 from server.memory.api.models_identity import IdentityEntry, OmitsEmptyIdentity
+from server.operations.reply_shape import ReplyChars
 
 _MAX_LIMIT = 500
 _DEFAULT_LIMIT = 50
+
+
+def _named(relations: list[str]) -> list[str]:
+    return [r for r in relations if r.strip()]
+
+
+# The relations a typed walk or path keeps. A blank entry names none and is left out, so
+# a list of blanks walks as no list does: the edge set, the relation filter and the walk's
+# memo key all read this one list.
+Relations = Annotated[list[str], AfterValidator(_named)]
 
 
 # ============================================================
@@ -25,7 +37,7 @@ _DEFAULT_LIMIT = 50
 # ============================================================
 
 
-class FactsListInput(BaseModel):
+class FactsListInput(ReplyChars):
     org: str
     namespace: str
     # Only triples with this subject, in any spelling a stored node can have for it
@@ -67,9 +79,9 @@ class FactsListInput(BaseModel):
 
 
 class FactRow(BaseModel):
-    subject: str
+    subject: Annotated[str, CONTENT]
     relation: str
-    object: str
+    object: Annotated[str, CONTENT]
     co_occur: int
     last_seen: datetime
     # The type of the subject and of the object among the namespace's accepted entity
@@ -94,7 +106,7 @@ class FactRow(BaseModel):
     current: bool = True
     # Why `current` is false ("identity: <subject> is the same entity as <name>"); null
     # when it is true.
-    not_current_reason: str | None = None
+    not_current_reason: Annotated[str | None, CONTENT] = None
 
 
 class SourceRef(BaseModel):
@@ -128,7 +140,7 @@ class FactsListOutput(OmitsEmptyIdentity):
 # ============================================================
 
 
-class FactsRelatedInput(BaseModel):
+class FactsRelatedInput(ReplyChars):
     org: str
     namespace: str
     # The entity whose neighbours to list, matched as subject or object in any spelling a
@@ -143,7 +155,7 @@ class FactsRelatedInput(BaseModel):
 
 
 class _RelatedEntity(BaseModel):
-    entity: str
+    entity: Annotated[str, CONTENT]
     co_occur: int
     # The neighbour's side of the entity's relations: `object` where the entity is the
     # subject, `subject` where it is the object, `both` for a neighbour on both sides.
@@ -152,7 +164,7 @@ class _RelatedEntity(BaseModel):
 
 class FactsRelatedOutput(OmitsEmptyIdentity):
     # `entity` canonicalised like a write, or "" when it has no canonical form.
-    entity: str
+    entity: Annotated[str, CONTENT]
     # Its type among the namespace's accepted entity types: the one the most rows gave
     # it, of at most 256 rows. "" when it has none.
     entity_type: str = ""
@@ -172,7 +184,7 @@ class FactsRelatedOutput(OmitsEmptyIdentity):
 # ============================================================
 
 
-class FactsTraverseInput(BaseModel):
+class FactsTraverseInput(ReplyChars):
     """Walk the entity co-occurrence graph N hops out from a seed, one
     bounded query per hop. At each hop every frontier
     entity keeps its `top_k_per_hop` strongest unvisited neighbours and
@@ -188,7 +200,7 @@ class FactsTraverseInput(BaseModel):
     # plurals), and walked from every spelling a stored node can have for it (`repo` and
     # `repos`).
     seed_entity: str
-    # How many hops out from the seed to walk (1–4).
+    # How many hops out from the seed to walk (1–4). A closure walks 4 unless sent.
     max_hops: int = Field(default=2, ge=1, le=4)
     # Neighbours each frontier entity keeps per hop, strongest first (1–100).
     top_k_per_hop: int = Field(default=20, ge=1, le=100)
@@ -200,15 +212,14 @@ class FactsTraverseInput(BaseModel):
     max_nodes: int = Field(default=400, ge=1, le=5000)
     # Only edges valid at this time; `None` keeps the edges still valid now.
     as_of: datetime | None = None
-    # Walk the TYPED graph (loom.entity_triples: subject -relation-> object,
-    # with provenance in entity_triple_memories) instead of the co-occurrence
-    # table. `relations` restricts the walk to those labels (canonical,
-    # lower_snake); `labeled=True` walks every typed edge. Either switches
-    # the edge set; each returned node then carries `via_relation`, the label
-    # of the edge that reached it, and `via_direction` ("out" = seed side is
-    # the subject, "in" = seed side is the object). Default off: the
-    # co-occurrence walk.
-    relations: list[str] = Field(default_factory=list, max_length=20)
+    # Walk only these labels of the TYPED graph (loom.entity_triples: subject -relation->
+    # object) instead of the co-occurrence table; a blank entry is ignored, so a list of
+    # only blanks walks as no list does. Each edge's provenance is in
+    # entity_triple_memories, and `labeled=True` walks every typed edge. Either switches
+    # the edge set; each returned node then carries `via_relation`, the label of the edge
+    # that reached it, and `via_direction` ("out" = seed side is the subject, "in" = seed
+    # side is the object). Default off: the co-occurrence walk.
+    relations: Relations = Field(default_factory=list, max_length=20)
     # True walks every typed edge a live memory states (see `relations` above); False
     # walks co-occurrence.
     labeled: bool = False
@@ -238,14 +249,34 @@ class FactsTraverseInput(BaseModel):
     # (via_co_occur / sqrt(degree)). None = the deployment default
     # `LOOM_FACTS_TRAVERSE_RANK_BY`.
     rank_by: Literal["co_occur", "specificity", "cosine"] | None = None
+    # Follow ONE transitive relation (relations=[name]) from the seed in one direction:
+    # "out" = what the seed reaches (everything it depends on), "in" = what reaches it
+    # (everything that depends on it). Up to max_hops (4 unless sent), cycle-safe, no
+    # top-K or hub trimming; each node carries the chain of stored facts behind it, and
+    # `truncated` says when max_nodes ended the walk. The relation must be marked
+    # transitive. Walks facts recorded in memories, not code imports: for code use
+    # code.impact or code.callers.
+    closure: Literal["out", "in"] | None = None
+
+
+class _PathEdge(BaseModel):
+    entity_a: Annotated[str, CONTENT]  # the end nearer `entity_a` of the request
+    entity_b: Annotated[str, CONTENT]  # the end nearer `entity_b`
+    relation: str = ""  # typed walk only
+    direction: str = ""  # typed walk only: "out" | "in" relative to entity_a
+    co_occur: int  # observations of this pair inside the validity window
+    # The span of the edge's observations' intervals; None for a bound any observation
+    # leaves open, as on _TraversalNode.
+    valid_from: datetime | None = None
+    valid_to: datetime | None = None
 
 
 class _TraversalNode(BaseModel):
     # The node's name: the display name of its cluster in the namespace's identity.
-    entity: str
+    entity: Annotated[str, CONTENT]
     # The stored names of the cluster the walk reached for this node, in the order it
     # reached them.
-    spellings: list[str] = Field(default_factory=list)
+    spellings: Annotated[list[str], CONTENT] = Field(default_factory=list)
     hop: int
     cumulative_weight: float
     via_co_occur: int  # the strongest edge that brought this node in
@@ -262,9 +293,10 @@ class _TraversalNode(BaseModel):
     # Typed walk only: provenance tier of the edge that reached
     # this node — "extracted", "inferred" or "facet"; "" on the co-occurrence walk.
     via_provenance: str = ""
-    # The validity window of the edge that reached this node:
-    # ISO text, empty when the edge carries no bound. The facts block prints
-    # them so the reader sees when a fact held, not only that it holds.
+    # The validity window of the edge that reached this node, as ISO text: the span of its
+    # observations' intervals, a bound empty when any observation leaves it open. The
+    # observations are those `via_co_occur` sums: those of a deleted row and of a replaced
+    # value count while a live row keeps the edge (docs/features/entity-graph.md).
     valid_from: str = ""
     valid_to: str = ""
     # Community of the node in the latest entity_communities pass; None when the worker
@@ -274,11 +306,15 @@ class _TraversalNode(BaseModel):
     # last. It starts at the stored name of the seed its first edge is stored on, which
     # may not be `seed`; hop == len(path) - 1. Lets a reader draw the walk as a tree
     # instead of a star, and lets an agent cite the route.
-    path: list[str] = Field(default_factory=list)
+    path: Annotated[list[str], CONTENT] = Field(default_factory=list)
+    # Closure only: the stored facts from the seed to this node, in order; entity_a is the
+    # end nearer the seed, direction "out" when entity_a is the subject.
+    chain: list[_PathEdge] = Field(default_factory=list)
 
 
 class FactsTraverseOutput(OmitsEmptyIdentity):
-    seed: str  # the first name of the seed's cluster with an edge, else its canonical form
+    # the first name of the seed's cluster with an edge, else its canonical form
+    seed: Annotated[str, CONTENT]
     # Community of the seed in the latest community pass; `None` when unclustered.
     seed_community_id: int | None = None
     nodes: list[_TraversalNode]  # ordered by hop ASC, then cumulative_weight DESC
@@ -287,7 +323,7 @@ class FactsTraverseOutput(OmitsEmptyIdentity):
     # Entities the hub policy reported but did not expand,
     # in the order the walk met them; empty when the policy is off or no
     # node crossed the threshold.
-    hubs: list[str] = Field(default_factory=list)
+    hubs: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # One entry for each asked name the namespace's identity widened to more stored
     # names or hides; omitted when there is none.
     identity: list[IdentityEntry] | None = None
@@ -301,7 +337,7 @@ class FactsTraverseOutput(OmitsEmptyIdentity):
 # ============================================================
 
 
-class FactsPathInput(BaseModel):
+class FactsPathInput(ReplyChars):
     """Find how two entities are connected: a bounded bidirectional
     breadth-first search over the same validity-filtered edge set
     `facts.traverse` walks, meeting in the middle. `max_hops` bounds the
@@ -323,34 +359,25 @@ class FactsPathInput(BaseModel):
     min_co_occur: int = Field(default=1, ge=1)
     # Only edges valid at this time; `None` keeps the edges still valid now.
     as_of: datetime | None = None
-    # Typed graph (loom.entity_triples) instead of co-occurrence: `relations`
-    # restricts to those labels, `labeled=True` walks every typed edge. Each
-    # returned edge then carries `relation` and `direction` ("out" = entity_a
-    # is the subject). Same switch, same meaning as facts.traverse.
-    relations: list[str] = Field(default_factory=list, max_length=20)
+    # Typed graph (loom.entity_triples) instead of co-occurrence: `relations` restricts
+    # to those labels and ignores a blank entry, so a list of only blanks searches as no
+    # list does; `labeled=True` walks every typed edge. Each returned edge then carries
+    # `relation` and `direction` ("out" = entity_a is the subject). Same switch, same
+    # meaning as facts.traverse.
+    relations: Relations = Field(default_factory=list, max_length=20)
     # True walks every typed edge (see `relations` above); False walks co-occurrence.
     labeled: bool = False
 
 
-class _PathEdge(BaseModel):
-    entity_a: str  # the end nearer `entity_a` of the request
-    entity_b: str  # the end nearer `entity_b`
-    relation: str = ""  # typed walk only
-    direction: str = ""  # typed walk only: "out" | "in" relative to entity_a
-    co_occur: int  # observations of this pair inside the validity window
-    valid_from: datetime | None = None
-    valid_to: datetime | None = None
-
-
 class FactsPathOutput(OmitsEmptyIdentity):
-    entity_a: str  # canonical form searched
+    entity_a: Annotated[str, CONTENT]  # canonical form searched
     # Canonical form searched for the other end.
-    entity_b: str
+    entity_b: Annotated[str, CONTENT]
     # True when a path within `max_hops` exists; also True when both ends canonicalise alike.
     found: bool
     # The nodes from entity_a to entity_b when found, each by its cluster's display name;
     # [] otherwise. `edges` hold the stored names.
-    path: list[str]
+    path: Annotated[list[str], CONTENT]
     edges: list[_PathEdge]  # len(path) - 1 when found
     hops: int  # len(edges) when found; hops explored when not
     # True when the answer may be incomplete: the hop budget ran out with

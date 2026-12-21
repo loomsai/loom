@@ -157,6 +157,22 @@ describe("TokenGate", () => {
     }
   });
 
+  // The page an org's owner claim ends on links here with its org, so the owner signs in
+  // to that org, not the default one.
+  it("fills the Org field from the address's org", async () => {
+    vi.mocked(loginWithPassword).mockReturnValue(new Promise(() => undefined));
+    history.replaceState(null, "", "/?org=acme");
+    try {
+      render(<TokenGate onLogin={() => undefined} />);
+      expect(screen.getByLabelText("Org")).toHaveValue("acme");
+      await userEvent.type(screen.getByLabelText("Email or namespace"), "ann");
+      await userEvent.type(screen.getByLabelText("Password"), "a-password{Enter}");
+      expect(loginWithPassword).toHaveBeenLastCalledWith("ann", "a-password", "acme");
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
   it("sends one self-signup when Enter is pressed again while the first is in flight", async () => {
     vi.mocked(selfSignup).mockReturnValue(new Promise(() => undefined));
     render(<TokenGate onLogin={() => undefined} />);

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from server.core import governance_journal
 from server.erasure.app import org_delete
 from server.workers.status import record_pass
 
@@ -18,7 +19,8 @@ async def run_pass() -> dict[str, Any]:
     from server.workers.registry import pass_deadline_seconds
 
     budget_s = pass_deadline_seconds(org_delete.WORKER) * _BUDGET_SHARE
-    with record_pass(org_delete.WORKER) as rec:
+    # Its erasures are covered by the record each org's deletion wrote first (`_wait`).
+    with record_pass(org_delete.WORKER) as rec, governance_journal.journalled_by("org.delete"):
         counts = await org_delete.run(budget_s)
         rec.outcome = dict(counts)
     return counts

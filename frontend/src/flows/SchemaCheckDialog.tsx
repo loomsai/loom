@@ -12,14 +12,13 @@ import { toast, toastError } from "../components/Toast";
 import { Alert, Loading, Unavailable } from "../components/ui";
 import { BusyButton } from "../components/ui/BusyButton";
 import { Modal, ModalFooter } from "../components/ui/Modal";
-import { ApiError } from "../lib/errors";
+import { ApiError, firstFieldError } from "../lib/errors";
 import { asSentence, errorLine } from "../lib/errorWords";
 import { isModifiedClick } from "../lib/graphLink";
-import { isRecord } from "../lib/guards";
 import { useAbortableEffect, useMounted } from "../lib/hooks";
 import { isOpAbsent } from "../lib/opAbsent";
 import { ABSENT, CONTENT_CHANGED, rowOfRefusal } from "../lib/schemaChecks";
-import { navigationHref, useStore } from "../lib/state";
+import { loadHref, useStore } from "../lib/state";
 
 interface Row {
   /** Stable across edits: a row keeps its fields when another is removed. */
@@ -209,11 +208,11 @@ export function SchemaCheckDialog({
       {sources.kind === "ready" && registered.length === 0 && (
         <>
           <p className="m-0 text-sm text-text-muted">
-            No source is registered for this namespace. Register one under Query history in the Library.{" "}
+            No source is registered for this namespace. Register one under Query history in Documents.{" "}
             <Link
-              href={navigationHref("knowledge", {}, place.namespace)}
+              href={loadHref("knowledge", {}, place.namespace)}
               size="sm"
-              // A plain click opens the Library here; a modified one is the browser's.
+              // A plain click opens Documents here; a modified one is the browser's.
               onClick={(e: MouseEvent) => {
                 if (isModifiedClick(e)) return;
                 e.preventDefault();
@@ -221,7 +220,7 @@ export function SchemaCheckDialog({
                 useStore.getState().navigate("knowledge", { query: {}, namespace: place.namespace });
               }}
             >
-              Open the Library
+              Open Documents
             </Link>
           </p>
           <ModalFooter>
@@ -367,12 +366,12 @@ function refused(e: unknown, kind: ItemTarget["kind"], sent: Row[]): Refusal {
   if (!(e instanceof ApiError) || e.status !== 422) return beside(null, errorLine(e));
   // A refusal of the request's shape carries its field apart from its message, as a path:
   // `["objects", 1, "type"]` is a row's, `["objects"]` the list's.
-  const first: unknown = Array.isArray(e.detail.errors) ? e.detail.errors[0] : null;
-  if (isRecord(first) && Array.isArray(first.loc)) {
+  const first = firstFieldError(e);
+  if (first) {
     const [field, row] = first.loc;
     return beside(
       field === "objects" && typeof row === "number" ? row : null,
-      asSentence(`${first.loc.join(".")}: ${String(first.msg)}`),
+      asSentence(`${first.loc.join(".")}: ${first.msg}`),
     );
   }
   return beside(rowOfRefusal(e.serverMessage), errorLine(e));

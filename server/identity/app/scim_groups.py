@@ -4,13 +4,16 @@ service in front of Loom pushes for its org, which grants name as `group:<id>`.
 The credential is a token of an org admin of exactly one org: the group lands
 in that org and nowhere else. A member is one of the service's end users,
 `{"value": "<user id>"}`, held as the principal `user:<id>`; a nested group is
-refused. The deployment's own SCIM token (`LOOM_SCIM_TOKEN`)
-names no org: it reads an empty list, as an identity provider's connection test
-expects, and writes nothing.
+refused. The deployment's own SCIM token (`LOOM_SCIM_TOKEN`), and an org's own SCIM token
+on its host (`server.auth.org_scim_tokens`), which provisions users alone, push no group:
+each reads an empty list, as an identity provider's connection test expects, and writes
+nothing.
 
 `loom.principal_groups` holds one whole row per group, so every change rewrites
 it and moves the org's grant watermark: a member removed is refused everywhere
-at the next poll.
+at the next poll. Under the Postgres authority the group is a head with one row a
+member (`server.core.pg_groups`): a change writes the members it changes, and moves
+the org's groups generation in its transaction.
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 
-from server.auth import scim
+from server.auth import authz, org_scim_tokens, scim
 from server.auth.bearer import bearer_token
 from server.auth.gateway import is_end_user
 from server.auth.grant_claims import group_change
@@ -42,12 +45,11 @@ from server.auth.scim_routes import (
     patch_operations,
     read_body,
 )
-from server.core import grant_cache
+from server.core import governance_journal, grant_cache, pg, pg_groups
 from server.core.ch import get_client, own_write_reads, set_query_tag
 from server.core.principals import USER, is_principal_id
 from server.observability import audit
 from server.observability.metrics import record_auth_refusal
-from server.operations.base import Role
 
 GROUP_SCHEMA = "urn:ietf:params:scim:schemas:core:2.0:Group"
 # The path Entra and Okta send to remove one member: members[value eq "<id>"].
@@ -95,6 +97,11 @@ async def _caller(request: Request) -> _Caller:
     except TokenError as e:
         record_auth_refusal(e, transport="scim")
         raise ScimError(401, message) from None
+    if token.startswith(org_scim_tokens.PREFIX):
+        if await org_scim_tokens.org_of(token) is None:
+            record_auth_refusal(TokenError(reason="invalid"), transport="scim")
+            raise ScimError(401, message)
+        return _Caller(org="", actor="scim")
     try:
         auth: AuthInfo = await authenticate_token(token)
     except AuthUnavailable as e:  # the revocation list or keyring is not loaded yet
@@ -102,8 +109,12 @@ async def _caller(request: Request) -> _Caller:
     except TokenError as e:
         record_auth_refusal(e, transport="scim")
         raise ScimError(401, message) from None
-    if not (auth.has_role(Role.ORG_ADMIN) and auth.org not in ("", "*")) or is_end_user(auth):
-        refused = PermissionError("groups are pushed with a token of one org's admin")
+    # Groups decide who holds a group's grants: only an org admin's token its principal
+    # uses itself pushes them (`authz.org_reach`), as only one changes who administers it.
+    if not authz.org_reach(auth, auth.org) or is_end_user(auth):
+        refused = PermissionError(
+            "groups are pushed with a token of one org's admin signed in itself"
+        )
         record_auth_refusal(refused, transport="scim")
         raise ScimError(403, str(refused))
     return _Caller(org=auth.org, actor=auth.subject)
@@ -154,6 +165,8 @@ async def _stored_version(org: str, group_id: str) -> int:
 
 async def fetch_group(org: str, group_id: str) -> dict[str, Any] | None:
     """The live group `group_id` of `org`, or None."""
+    if pg.enabled():
+        return await pg_groups.group(org, group_id)
     with own_write_reads():
         return await get_client().query_one(
             f"""
@@ -166,13 +179,34 @@ async def fetch_group(org: str, group_id: str) -> dict[str, Any] | None:
 
 async def _write(row: dict[str, Any], *, event: str, actor: str) -> None:
     """The group's row, announced and audited even when the insert's reply is
-    lost: it may have landed, and a client that does not retry never asks again."""
+    lost: it may have landed, and a client that does not retry never asks again. Under
+    Postgres the head's write moves the groups generation in its own transaction, and a
+    row Postgres cannot store is refused before anything is written or audited."""
+    if pg.enabled():
+        pg_groups.check_group(row)
+
+    async def write() -> None:
+        if pg.enabled():
+            await pg_groups.write_group(row)
+            return
+        await get_client().insert(
+            "loom.principal_groups",
+            [row],
+            settings={"async_insert": 0, "wait_for_async_insert": 1},
+        )
+
     try:
-        async with grant_cache.announced(row["org"], kind=grant_cache.GROUPS):
-            await get_client().insert(
+        async with grant_cache.clickhouse_announced(row["org"], kind=grant_cache.GROUPS):
+            await governance_journal.governed_write(
                 "loom.principal_groups",
                 [row],
-                settings={"async_insert": 0, "wait_for_async_insert": 1},
+                write,
+                # Postgres holds the members apart from the group's row.
+                stored=(
+                    (lambda: governance_journal.one_row(fetch_group(row["org"], row["group_id"])))
+                    if pg.enabled()
+                    else None
+                ),
             )
     finally:
         await audit.emit(
@@ -234,6 +268,25 @@ async def _existing(org: str, group_id: str) -> dict[str, Any]:
 _EQ = re.compile(r"(?<!\s)\s+eq\s+", re.IGNORECASE)
 
 
+def _filtered(request: Request) -> tuple[str, str] | None:
+    """The column a list's filter compares and its value; None for no filter."""
+    text = request.query_params.get("filter") or ""
+    if not text:
+        return None
+    # Operators are case-insensitive (RFC 7644 §3.4.2.2).
+    attribute, _, value = _EQ.sub(" eq ", text, count=1).partition(" eq ")
+    column = {"displayname": "display_name", "externalid": "external_id"}.get(
+        attribute.strip().lower()
+    )
+    if column is None or not value.strip().startswith('"'):
+        raise ScimError(
+            400,
+            'the filters served are displayName eq "x" and externalId eq "x"',
+            "invalidFilter",
+        )
+    return column, value.strip().strip('"')
+
+
 @router.get("/Groups")
 async def list_groups(request: Request, caller: _Caller = _CALLER) -> JSONResponse:
     start = min(LAST_INDEX, max(1, int_param(request, "startIndex", 1)))
@@ -241,24 +294,15 @@ async def list_groups(request: Request, caller: _Caller = _CALLER) -> JSONRespon
     rows: list[dict[str, Any]] = []
     total = 0
     org = caller.org
-    if org:
+    if org and pg.enabled():
+        total, rows = await pg_groups.group_page(org, _filtered(request), count, start - 1)
+    elif org:
         where = "org = {org:String} AND NOT deleted"
         params: dict[str, Any] = {"org": org}
-        text = request.query_params.get("filter") or ""
-        if text:
-            # Operators are case-insensitive (RFC 7644 §3.4.2.2).
-            attribute, _, value = _EQ.sub(" eq ", text, count=1).partition(" eq ")
-            column = {"displayname": "display_name", "externalid": "external_id"}.get(
-                attribute.strip().lower()
-            )
-            if column is None or not value.strip().startswith('"'):
-                raise ScimError(
-                    400,
-                    'the filters served are displayName eq "x" and externalId eq "x"',
-                    "invalidFilter",
-                )
+        filtered = _filtered(request)
+        if filtered is not None:
+            column, params["v"] = filtered
             where += f" AND {column} = {{v:String}}"
-            params["v"] = value.strip().strip('"')
         with own_write_reads():
             counted = await get_client().query_one(
                 f"SELECT count() AS n FROM loom.principal_groups FINAL WHERE {where}",
@@ -304,7 +348,8 @@ async def create_group(request: Request, caller: _Caller = _CALLER) -> JSONRespo
             display_name=str(body.get("displayname") or ""),
             external_id=external,
             members=members,
-            after=await _stored_version(org, group_id),  # above a deleted group of this id
+            # Above a deleted group of this id; Postgres versions it under the row lock.
+            after=0 if pg.enabled() else await _stored_version(org, group_id),
         )
         await _write(row, event="scim.group_created", actor=caller.actor)
     resource = _resource(request, row)

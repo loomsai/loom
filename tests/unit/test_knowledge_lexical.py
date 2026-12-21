@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 
 from server.knowledge.app.search import ChunkHit, HybridSearchQuery, fuse_rrf, lexical_search
+from server.knowledge.store.lexical import TOKEN_GUARD
 
 
 @pytest.fixture(autouse=True)
@@ -26,12 +27,17 @@ def _no_keyed_chunks(monkeypatch: pytest.MonkeyPatch) -> None:
 class StubCH:
     def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.settings: list[dict[str, Any]] = []
         self.rows = rows or []
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self.calls.append((" ".join(sql.split()), dict(params or {})))
+        self.settings.append(dict(settings or {}))
         return self.rows
 
     async def query_one(
@@ -75,9 +81,12 @@ async def test_lexical_search_sql_shape_and_cold_corpus_short_circuit() -> None:
         """Answers the ranking with one key and the row read with its columns."""
 
         async def query_all(
-            self, sql: str, params: dict[str, Any] | None = None
+            self,
+            sql: str,
+            params: dict[str, Any] | None = None,
+            settings: dict[str, Any] | None = None,
         ) -> list[dict[str, Any]]:
-            await super().query_all(sql, params)
+            await super().query_all(sql, params, settings)
             if "lexical_bits" in sql:
                 return [{**key, "lexical": 3.2, "lexical_bits": 1}]
             return [
@@ -104,10 +113,12 @@ async def test_lexical_search_sql_shape_and_cold_corpus_short_circuit() -> None:
     assert "arrayMap(tok -> countEqual(words, tok), {toks:Array(String)})" in sql
     assert "* length(words) / {avgdl:Float32}" in sql and "length(content)" not in sql
     assert "PREWHERE" not in sql
-    # a candidate holds a query token among the words the score counts
-    assert "hasAny(words, {toks:Array(String)})" in sql and "hasAnyTokens" not in sql
+    # a candidate holds a query token among the words the score counts; the token guard
+    # lets the text indexes skip what holds none, and direct read stays off
+    assert "hasAny(words, {toks:Array(String)})" in sql and TOKEN_GUARD in sql
+    assert params["itoks"] == ["deploy", "rollback"]
+    assert ch.settings[0] == {"query_plan_direct_read_from_text_index": 0}
     assert "content_lc != ''" in sql  # an empty chunk is not scored on its context alone
-    assert "query_plan_direct_read_from_text_index" not in sql
     assert "positionCaseInsensitive" not in sql and "countSubstrings" not in sql
     # ranked by score, then key; the distance is read with the page's rows
     assert "ORDER BY lexical DESC, namespace, source_uri, chunk_idx, doc_version" in sql

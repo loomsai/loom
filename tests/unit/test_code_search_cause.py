@@ -30,24 +30,17 @@ from server.llm.client import LLMResult
 from server.llm.identity import IdentityUnread
 from server.observability import degradations
 from tests.unit.clock_fake import ManualClock, idle_time
-from tests.unit.test_code_search_pick import (
-    _ISSUE,
-    _handle,
-    _Model,
-    _page,
-    _picks,
-    _Repo,
-    _search,
-)
+from tests.unit.code_search_world import ISSUE, ChunkRepo, PickModel
+from tests.unit.test_code_search_pick import _handle, _page, _picks, _search
 
 _SENTENCE = (
     "close returns before it flushes the last part, so an upload to an empty bucket name times out."
 )
 
 
-def _high(cause: str, *numbers: int) -> _Model:
+def _high(cause: str, *numbers: int) -> PickModel:
     """A pick model that says `high` of `numbers` and answers the cause call `cause`."""
-    return _Model(json.dumps({"picks": list(numbers or (2, 1)), "confidence": "high"}), cause)
+    return PickModel(json.dumps({"picks": list(numbers or (2, 1)), "confidence": "high"}), cause)
 
 
 def _unit(n: int, body: str, symbol: str = "") -> CodeUnit:
@@ -77,7 +70,7 @@ def _served(
     )
 
 
-class _Raises(_Model):
+class _Raises(PickModel):
     """A pick model that says `high` and whose cause call raises `error`."""
 
     def __init__(self, error: Exception) -> None:
@@ -102,7 +95,7 @@ def test_a_high_pick_is_followed_by_one_call_that_states_the_cause() -> None:
 
 @pytest.mark.parametrize("word", ["medium", "low"])
 def test_a_pick_that_is_not_sure_of_its_first_makes_no_cause_call(word: str) -> None:
-    model = _Model(json.dumps({"picks": [2, 1], "confidence": word}), _SENTENCE)
+    model = PickModel(json.dumps({"picks": [2, 1], "confidence": word}), _SENTENCE)
     result = _search(model, rerank_endpoint="builtin:pick")
     assert result.pick_confidence == word and result.pick_cause == ""
     assert len(model.calls) == 1 and model.cause_calls == []
@@ -120,7 +113,7 @@ def test_the_model_reads_the_report_and_the_text_of_the_first_three_picks() -> N
     )
     # the picks in the model's order, the fourth left out; each with the unit's own text
     assert call["user"] == (
-        f"<report>\n{_ISSUE}\n</report>\n\n<places>\n"
+        f"<report>\n{ISSUE}\n</report>\n\n<places>\n"
         "### src/b.py:1-9 app.b::validate\n@retry\ndef validate(bucket, key):\n    return 1\n\n"
         "### src/a.py:40-48 app.a::Uploader::close\n@retry\ndef close(bucket, key):\n    return 1"
         "\n\n### src/a.py:20-28 app.a::retry\n@retry\ndef retry(bucket, key):\n    return 1\n"
@@ -132,10 +125,10 @@ def test_the_model_reads_the_report_and_the_text_of_the_first_three_picks() -> N
 
 def test_the_cause_reads_the_request_as_sent_and_the_pick_its_query() -> None:
     model = _high(_SENTENCE)
-    report = f"{_ISSUE}\n\nTraceback (most recent call last):\n  ...\nTimeoutError"
+    report = f"{ISSUE}\n\nTraceback (most recent call last):\n  ...\nTimeoutError"
     _search(model, rerank_endpoint="builtin:pick", report=report)
     assert model.cause_calls[0]["user"].startswith(f"<report>\n{report}\n</report>\n\n<places>\n")
-    assert model.calls[0]["user"].startswith(f"Bug report:\n{_ISSUE}\n\nCandidates:\n")
+    assert model.calls[0]["user"].startswith(f"Bug report:\n{ISSUE}\n\nCandidates:\n")
 
 
 def test_a_long_report_keeps_its_first_and_its_last_characters() -> None:
@@ -236,7 +229,7 @@ def test_an_answer_that_is_not_one_such_line_is_no_sentence_and_says_so(answer: 
 
 
 def test_an_answer_the_provider_cut_is_no_sentence() -> None:
-    class _Stops(_Model):
+    class _Stops(PickModel):
         async def complete(self, system: str, user: str, **kw: Any) -> LLMResult:
             return replace(await super().complete(system, user, **kw), stop_reason=self.stop)
 
@@ -267,7 +260,7 @@ def test_a_budget_shorter_than_a_model_call_skips_the_cause_and_keeps_the_pick()
     def stage(left_ms: int) -> Any:
         st = _served(model, units[2:], budget=deadline.start(6000))
         with patch.object(deadline.Budget, "left_ms", lambda self: left_ms):
-            asyncio.run(cs_rerank._cause_stage(_ISSUE, units, st))
+            asyncio.run(cs_rerank._cause_stage(ISSUE, units, st))
         return st.result
 
     # what the pick left is 1 ms short of a model call's floor and the page's reserve
@@ -289,7 +282,7 @@ def test_a_page_with_no_pick_to_read_is_not_cut_by_a_short_budget(page: list[Cod
         patch.object(deadline.Budget, "left_ms", lambda self: 0),
         patch.object(cs_rerank, "code_span", side_effect=AssertionError("no stage to time")),
     ):
-        asyncio.run(cs_rerank._cause_stage(_ISSUE, picks, st))
+        asyncio.run(cs_rerank._cause_stage(ISSUE, picks, st))
     assert model.cause_calls == [] and st.work == {}
     assert (st.result.pick_confidence, st.result.pick_cause) == ("high", "")
     assert not st.result.partial and st.result.partial_reason == ""
@@ -298,7 +291,7 @@ def test_a_page_with_no_pick_to_read_is_not_cut_by_a_short_budget(page: list[Cod
 def test_a_cause_call_still_running_at_the_deadline_is_cut(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    class _Slow(_Model):
+    class _Slow(PickModel):
         async def complete(self, system: str, user: str, **kw: Any) -> LLMResult:
             self.cause_calls.append({"system": system, "user": user, **kw})
             await asyncio.sleep(60)
@@ -360,7 +353,7 @@ def test_a_later_page_of_the_pool_does_not_repeat_a_failed_cause_calls_note(
         return {"payload": stored["p"], "indexed_commit": "c" * 40}
 
     async def chunks(self: Any, org: str, ns: str, model: str, keys: Any) -> list[Any]:
-        return [dict(row) for row in _Repo.rows if (row["path"], row["chunk_id"]) in keys]
+        return [dict(row) for row in ChunkRepo.rows if (row["path"], row["chunk_id"]) in keys]
 
     def page(cursor: str) -> tuple[dict[str, Any], list[str]]:
         degradations.begin()  # each page is its own request
@@ -376,7 +369,7 @@ def test_a_later_page_of_the_pool_does_not_repeat_a_failed_cause_calls_note(
     monkeypatch.setattr(paging, "search_scope_digest", lambda *_: "x")
     monkeypatch.setattr(paging, "put_pool", lambda o, n, k, payload, **kw: stored.update(p=payload))
     monkeypatch.setattr(paging, "get_pool", get_pool)
-    monkeypatch.setattr(_Repo, "chunks_by_keys", chunks, raising=False)
+    monkeypatch.setattr(ChunkRepo, "chunks_by_keys", chunks, raising=False)
     # a leg's fallback ranked the pool; the cause call's is the first page's alone
     ranking = "code_index: lexical_leg_dropped (DatabaseError)"
     first, notes = page("")
@@ -478,7 +471,7 @@ def test_a_later_page_searched_again_carries_no_sentence(
         )
 
     monkeypatch.setattr(handler, "handle_code_search", searched)
-    request = CodeSearchInput(org="o", namespace="n", query=_ISSUE, top_k=2, rerank="builtin:pick")
+    request = CodeSearchInput(org="o", namespace="n", query=ISSUE, top_k=2, rerank="builtin:pick")
     page = asyncio.run(handler._page_by_research(request, offset=2, reason="pool_not_found"))
     assert (page.pick_confidence, page.pick_cause) == ("", "")
     first = asyncio.run(handler._page_by_research(request, offset=0, reason="pool_not_found"))
@@ -507,7 +500,7 @@ def test_the_cause_call_is_a_stage_of_its_own() -> None:
 
     seen: list[str] = []
 
-    class _Staged(_Model):
+    class _Staged(PickModel):
         async def complete(self, system: str, user: str, **kw: Any) -> LLMResult:
             seen.append(genai.current_stage())
             return await super().complete(system, user, **kw)

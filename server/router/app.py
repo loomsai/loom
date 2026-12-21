@@ -87,6 +87,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
+from server.clients._http import new_client
 from server.core import cell as cell_state
 from server.core.cell_identity import IDENTITY_BYTES, is_cell_name, is_text
 from server.core.cell_probe import PATH as PROBE_PATH
@@ -1362,7 +1363,7 @@ PROXY_LIMITS = httpx.Limits(  # not a setting: 100 idle connections kept, not a 
 
 def proxy_client(transport: httpx.AsyncBaseTransport | None = None) -> httpx.AsyncClient:
     """The client the forward uses (PROXY_TIMEOUT, PROXY_LIMITS)."""
-    return httpx.AsyncClient(transport=transport, timeout=PROXY_TIMEOUT, limits=PROXY_LIMITS)
+    return new_client(transport=transport, timeout=PROXY_TIMEOUT, limits=PROXY_LIMITS)
 
 
 def _malformed_cell_refusal(request: Request) -> JSONResponse | None:
@@ -1685,7 +1686,7 @@ async def _fetch(
     try:
         async with asyncio.timeout(PROBE_DEADLINE_S):
             async with (
-                httpx.AsyncClient(
+                new_client(
                     timeout=PROBE_TIMEOUT,
                     trust_env=False,
                     verify=_trusted_cas(),

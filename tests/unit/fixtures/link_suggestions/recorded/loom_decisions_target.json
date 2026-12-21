@@ -1,0 +1,63 @@
+{
+  "about": "A decision recorded from a design document is the target of a new requirement.",
+  "synthetic": true,
+  "negative": false,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "cac99b620e7e14ad2674efc449f9cff5c204b8b7af2b7cf601fdafe0882ee05f",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "importer_stable_ids",
+      "value": "The importer must keep row ids stable across reruns, as the ledger id decision says.",
+      "tags": [
+        "source_role:user"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:ledger-ids",
+      "value": "Row ids come from the ledger and never change once issued.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "requirement",
+        "status": "",
+        "reason": "A rule every importer run must meet."
+      }
+    ],
+    "links": [
+      {
+        "from": "N1",
+        "to": "S1",
+        "quote": "as the ledger id decision says",
+        "reason": "The requirement follows from the ledger id decision.",
+        "relation": "derived_from"
+      }
+    ]
+  },
+  "gold": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "requirement",
+        "status": ""
+      }
+    ],
+    "links": [
+      {
+        "from": "N1",
+        "to": "S1",
+        "relation": "derived_from"
+      }
+    ]
+  }
+}

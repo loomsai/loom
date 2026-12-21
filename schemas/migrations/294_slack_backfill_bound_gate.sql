@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads a Slack source's `backfill_days` above 365 (`SLACK_BACKFILL_MIGRATION` in
+-- server/knowledge/domain/sources.py). knowledge.source.add and knowledge.source.update
+-- accept such a window only once every live process runs this version
+-- (`machines.fleet_at`): an older build reads it as unknown and reads nothing before
+-- each channel's read_from.

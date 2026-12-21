@@ -4,12 +4,23 @@ a scripted upstream: the mapped reader, the sitemap reader and the table reader.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+from loom_source_worker.conformance.fake_upstream import (
+    FAULT_KINDS,
+    Fault,
+    FaultKind,
+    Faults,
+    FaultyCaller,
+    FaultyTransport,
+    during,
+)
 from loom_source_worker.mapping import Mapping, definition_digest, digest, load
 from loom_source_worker.readers.mcp_mapped import MappedReader
 from loom_source_worker.sync_types import (
@@ -134,6 +145,10 @@ class _MappedCase:
     def reader(self) -> SourceReader:
         return MappedReader(_mapping(), self.upstream, items=[], scope="space")
 
+    def faulty_reader(self, faults: Faults) -> SourceReader:
+        caller = FaultyCaller(self.upstream, faults)
+        return MappedReader(_mapping(), caller, items=[], scope="space")
+
     def bounded_reader(self) -> SourceReader:
         """A reader whose call stops after two of the listing's three pages."""
         bounded = _raw()
@@ -183,6 +198,9 @@ class _SitemapCase:
     def reader(self) -> SourceReader:
         return self.site.reader()
 
+    def faulty_reader(self, faults: Faults) -> SourceReader:
+        return self.site.reader(transport=FaultyTransport(self.site, faults))
+
     def bounded_reader(self) -> SourceReader:
         """A reader whose call stops after two of the sitemap's three files."""
         return self.site.reader(files_per_call=2)
@@ -228,6 +246,9 @@ class _TableCase:
 
     def reader(self) -> SourceReader:
         return self.table.reader(self.profile)
+
+    def faulty_reader(self, faults: Faults) -> SourceReader:
+        return self.table.reader(self.profile, transport=FaultyTransport(self.table, faults))
 
     def bounded_reader(self) -> SourceReader:
         """A reader whose call stops after two of the listing's three pages."""
@@ -304,6 +325,54 @@ async def test_a_checkpoint_holds_no_document_text(case: Any) -> None:
     for page in pages:
         assert len(page.checkpoint.encode()) <= 4096
         assert not any(text in page.checkpoint for text in case.texts)
+
+
+@pytest.mark.parametrize("kind", FAULT_KINDS)
+async def test_a_transient_error_is_never_gone(case: Any, kind: FaultKind) -> None:
+    """Fails when a 5xx, a 429, a timeout or a refusal reads as a removal: a lookup of a
+    present document under the fault answers anything but `gone`, and a listing whose
+    second call fails reports nothing gone and ends on no complete page."""
+    reader = case.faulty_reader(Faults((Fault(kind, "lookup", nth=-1),)))
+    await _pages(reader)
+    with during("lookup"):
+        try:
+            answer = await reader.removed(case.present, deadline=_soon())
+        except ReaderError as e:
+            # The upstream's rate limit may end the turn; it is no removal either.
+            answer = f"raised:{e.code}"
+    assert answer != "gone"
+
+    pages: list[Page] = []
+    listing = case.faulty_reader(Faults((Fault(kind, "listing", nth=1),)))
+    with during("listing"), contextlib.suppress(ReaderError):
+        async for page in listing.list_since(None, full=True, deadline=_soon()):
+            pages.append(page)
+    assert not any(page.complete or page.gone for page in pages)
+
+
+@pytest.mark.parametrize(
+    ("url", "body"),
+    [
+        ("https://api.example.com/files/doc-0002/permissions", b""),
+        ("https://api.example.com/files?id=doc-0002", b""),
+        ("https://api.example.com/graphql", b'{"variables":{"id":"doc-0002"}}'),
+    ],
+)
+async def test_a_targeted_fault_fails_the_calls_naming_its_id_alone(url: str, body: bytes) -> None:
+    """Fails when a fault aimed at one id misses a call that names it in a path segment, a
+    query value or the body, as a lookup by a resource's address does, or fails a call
+    for another id."""
+    inner = httpx.MockTransport(lambda request: httpx.Response(200, json={}))
+    transport = FaultyTransport(
+        inner, Faults((Fault("server_error", "lookup", target="doc-0002"),))
+    )
+    async with httpx.AsyncClient(transport=transport) as client:
+        with during("lookup"):
+            named = await client.post(url, content=body)
+            other = await client.post(
+                url.replace("doc-0002", "doc-0003"), content=body.replace(b"doc-0002", b"doc-0003")
+            )
+    assert (named.status_code, other.status_code) == (503, 200)
 
 
 def _reordered(value: Any) -> Any:

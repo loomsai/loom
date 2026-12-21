@@ -47,7 +47,7 @@ from server.code.domain.index.state import (
 )
 from server.core.background import gather_or_cancel
 from server.core.ch import sequential_reads
-from server.core.errors import error_kind
+from server.core.errors import EgressRefused, error_kind
 from server.core.ttl_cache import TtlCache
 from server.llm import customer
 from server.settings import settings
@@ -152,13 +152,15 @@ def restrict_dir(path: str) -> None:
     if not path:
         return
     with _chmod_failures(path):
-        st = os.stat(path)
+        st = os.lstat(Path(path))
+        if not stat.S_ISDIR(st.st_mode):
+            return
         mode, want = stat.S_IMODE(st.st_mode), repo_dir_mode(st.st_gid)
         # A private directory only needs fixing when its group or others can use it; a
         # setgid bit or owner bits alone give nobody anything.
         if mode != want and (want != PRIVATE_DIR_MODE or mode & 0o077):
-            os.chmod(path, want)
-            _log_restricted(path, mode, want)
+            applied = set_repo_dir_mode(path)
+            _log_restricted(path, mode, applied)
 
 
 def restrict_entry(cfg: Any) -> None:
@@ -346,6 +348,8 @@ async def clone_mirror(cfg: Any, *, pin: bool = False) -> str:
         return CLONE_TIMED_OUT
     except SandboxRequiredError:
         return SANDBOX_REQUIRED_REFUSAL
+    except EgressRefused as e:
+        return e.message  # a fixed sentence: the host is Health's to name, to an admin
     except GitProxyRefused as e:
         return e.reason  # a fixed sentence: it names settings, no path and no remote
     except OSError as e:
@@ -878,20 +882,24 @@ async def _write_embed_stage(repo: Any, org: str, ns: str, **detail: Any) -> str
     return reached
 
 
-async def enter_embedding(repo: Any, org: str, ns: str) -> bool:
+async def enter_embedding(repo: Any, org: str, ns: str, *, configured: bool = False) -> bool:
     """A full backfill has ended its index phase: an entry still `queued` is `embedding`
-    from here. Written BEFORE the first watermark, so a run that ends after the watermark
-    leaves a stage `maybe_finish_embedding` finishes; a `queued` entry with a watermark
-    and no such write is what an older build's `--limit` sample leaves, and no pass may
-    certify it. Any other stage is left to its writer. Returns whether the entry is
-    `embedding` now, moved here or already there.
+    from here, and so is a `configured` entry still `cloning`: the backfill indexed it
+    from its own checkout, so no worker pass clones it or moves it on, while the worker
+    clones and builds a registry entry itself and owns its `cloning` stage. Written BEFORE
+    the first watermark, so a run that ends after the watermark leaves a stage
+    `maybe_finish_embedding` finishes for a registry entry, and a rerun of the full
+    backfill settles for a configured one; a `queued` entry with a watermark and no such write
+    is what an older build's `--limit` sample leaves, and no pass may certify it. Any other
+    stage is left to its writer. Returns whether the entry is `embedding` now, moved here
+    or already there.
 
     The stage is read with sequential consistency: a replica that has not seen the
     `queued` row of a new entry yet answers with no stage, the run would then write the
     watermark over it, and no pass moves a `queued` entry that has a watermark."""
     with sequential_reads():
         stage = await repo.get_state(org, ns, STAGE_KEY)
-    if stage == "queued":
+    if stage == "queued" or (configured and stage == "cloning"):
         await set_stage(repo, org, ns, "embedding")
         return True
     return bool(stage == "embedding")

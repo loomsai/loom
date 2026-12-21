@@ -1162,6 +1162,35 @@ describe("Recent search after a local write", () => {
     expect(await screen.findByText(noMatch("zzq"))).toBeInTheDocument();
   });
 
+  // Fails when a search with no strong match counts its nearest rows as matches beside the
+  // note that says none matched.
+  it("counts no match and the nearest rows when the search finds no strong match", async () => {
+    vi.mocked(listMemories).mockImplementation(async (_id, _limit, opts) =>
+      opts?.contains
+        ? { entries: [], total: 0, today: 0, truncated: false }
+        : { entries: [entry("milk_note")], total: 1, today: 0, truncated: false },
+    );
+    vi.mocked(searchMemory).mockResolvedValue({
+      results: [
+        {
+          ...writer,
+          memory_key: "milk_note",
+          memory_type: "semantic",
+          content_excerpt: "milk_note",
+          similarity: 0.1,
+          rank_score: 0.1,
+        },
+      ],
+      abstain: true,
+      embedding_model: "m",
+    } as never);
+    render(<Recent />);
+    await screen.findByText("milk_note");
+    await userEvent.type(screen.getByLabelText("Search memories"), "zebra");
+    await waitFor(() => expect(screen.getByLabelText("Search and filters")).toHaveTextContent("0 matches · 1 nearest"));
+    expect(screen.getByLabelText("Search and filters")).not.toHaveTextContent("1 match");
+  });
+
   it("names the searched words in the low-confidence note until the retyped search answers", async () => {
     vi.mocked(listMemories).mockImplementation(async (_id, _limit, opts) =>
       opts?.contains

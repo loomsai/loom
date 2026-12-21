@@ -23,6 +23,7 @@ from server.code.app.index.sandbox import run_job
 from server.code.app.index.tier_health import ToolOutputError, error_text
 from server.code.app.index.untrusted_files import read_checkout_file, read_package_json
 from server.code.domain.index.tier_health import ERROR_CHARS, redact
+from server.core.errors import EgressRefused
 from server.settings import settings
 
 logger = logging.getLogger("loom.code_index.typescript_dependencies")
@@ -204,6 +205,8 @@ async def prepare_dependencies(
                 f"TypeScript dependency installation ({command[0]}) timed out after "
                 f"{timeout_s}s in {_project(checkout, root)}"
             ) from None
+        except EgressRefused as e:  # a fixed sentence: the job named no host to check
+            raise ToolOutputError(e.message) from None
         if done.returncode != 0:
             output = done.stdout.decode("utf-8", "replace")
             logger.warning(

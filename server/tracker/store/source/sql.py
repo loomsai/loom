@@ -1,11 +1,13 @@
 """Statement fragments more than one reader family shares: where an edge's
-other end lives, the original-PR predicate, and the token predicates the
-upstream text index serves in any case.
+other end lives, the earlier refs a current item holds, the original-PR predicate,
+and the token predicates the upstream text index serves in any case.
 """
 
 from __future__ import annotations
 
 from typing import Any
+
+from server.tracker.domain.scope import ITEM_TABLES
 
 # where an edge's other end lives, by its `to_type` / `from_type`
 KIND_TABLES: dict[str, str] = {
@@ -17,7 +19,7 @@ KIND_TABLES: dict[str, str] = {
     "support_case": "support_cases",
     "slack_thread": "slack_threads",
 }
-RESTRICTED_TABLES = frozenset({"core_incidents", "support_cases", "slack_threads"})
+
 # an original PR, not its derivatives: sync, backport and cherry-pick PRs repeat a
 # change already counted (the flags lag the titles upstream — verified live)
 ORIGINAL_PR_PRED = (
@@ -25,6 +27,16 @@ ORIGINAL_PR_PRED = (
     " AND position(title, '[Sync]') = 0 AND NOT startsWith(title, 'Backport')"
     " AND NOT startsWith(title, 'Cherry pick')"
 )
+
+
+def held_refs(database: str, refs: str) -> str:
+    """The refs among `refs` (the right side of an `IN`) that an issue or PR row holds, read
+    by key across every row, in scope or not. A moved item's earlier ref that a current
+    item holds names that item, so no reader takes it as the moved item's."""
+    return " UNION ALL ".join(
+        f"SELECT source_id FROM {database}.{table} FINAL WHERE source_id IN {refs}"
+        for table in sorted(ITEM_TABLES)
+    )
 
 
 def text_tokens(text: str) -> list[str]:

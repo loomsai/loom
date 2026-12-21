@@ -211,8 +211,8 @@ def _prepare(log: str, opts: dict[str, Any]) -> None:
     role = "worker" if opts.get("is_worker") else "command"
     settings.code_self_service_enabled = True
     settings.code_repos_root = opts["root"]
-    os.makedirs(repo_registry.git_dir_for("acme/x"), exist_ok=True)
     row = {"org": "acme", "namespace": "code-x", "repo": "acme/x", "active": True}
+    os.makedirs(repo_registry.row_git_dir(row), exist_ok=True)
 
     class _Client:
         connected = False

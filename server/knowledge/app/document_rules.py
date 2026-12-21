@@ -29,11 +29,11 @@ from datetime import datetime
 from typing import Any, Literal
 
 from server.auth import authz
-from server.auth.machines import fleet_at
+from server.auth.machines import ROLLOUT_INCOMPLETE, fleet_at
 from server.auth.single_user import single_user_person
-from server.code.app.repo_scope import repositories_by_id
+from server.code.app.repo_scope import repositories_by_id, shown_reference
 from server.code.domain.index.remote import written_ref
-from server.code.domain.index.repos import RegistryUnread
+from server.code.domain.index.repos import RegistryUnread, derived_once
 from server.core import ch_params, leases
 from server.core.ch import get_client, sequential_reads
 from server.core.datetimes import as_aware_utc, naive_utc_now_ms
@@ -101,7 +101,8 @@ class NamespaceAnchorRules:
     set_by: str = ""  # who last switched `auto_anchors`
     set_at: datetime | None = None
     channel: str = ""
-    document_repo_ref: str = ""  # `document_repo` as the administrator wrote it
+    # the name of `document_repo` the administrator used, as the registry holds it; ''
+    document_repo_ref: str = ""
 
     @classmethod
     def of(cls, row: RulesRow | None) -> NamespaceAnchorRules:
@@ -113,8 +114,15 @@ class NamespaceAnchorRules:
             set_by=row["auto_anchors_set_by"],
             set_at=row["auto_anchors_set_at"],
             channel=row["auto_anchors_channel"],
-            document_repo_ref=row["document_repo_ref"],
+            document_repo_ref=_reference_of(row),
         )
+
+
+def _reference_of(row: RulesRow) -> str:
+    """The row's `document_repo_ref` as it is answered, handed to a parse or carried into
+    a new row: a name the registry holds for its `document_repo`
+    (`repo_scope.shown_reference`), '' for a stored text that is none."""
+    return shown_reference(row["org"], row["document_repo"], row["document_repo_ref"])
 
 
 async def anchor_rules_of(org: str, namespace: str) -> NamespaceAnchorRules:
@@ -341,17 +349,23 @@ async def _admit_policy(sent: str, *, actor: str) -> None:
 
 
 async def _repo_fields(org: str, ref: str) -> dict[str, str]:
-    """The stored form of a `document_repo` value: its id and the reference as written."""
+    """The stored form of a `document_repo` value: the id of the repository it names and
+    the name the value uses for it, when the code registry holds that name for the
+    repository (`repo_scope.shown_reference`), else ''."""
     if not ref.strip():
         return {"document_repo": "", "document_repo_ref": ""}
     repo = await readable_repo(org, ref)
     if repo is None:
+        named = written_ref(ref) or "the repository named"
         raise ValidationError(
-            f"document_repo: {written_ref(ref)} is unknown to this server, or you cannot read it",
+            f"document_repo: {named} is unknown to this server, or you cannot read it",
             reason="repository_unknown",
             field="document_repo",
         )
-    return {"document_repo": repo.repo_id, "document_repo_ref": written_ref(ref)}
+    return {
+        "document_repo": repo.repo_id,
+        "document_repo_ref": shown_reference(org, repo.repo_id, ref),
+    }
 
 
 CHILDREN_WITHOUT_MAX = 100  # not a setting: the child collections one answer names
@@ -370,9 +384,12 @@ async def copy_rules(org: str, parent: str, namespace: str, *, actor: str, chann
         return False
     # every rule column, with who set it; a parent without a row holds the defaults
     defaults = document_rules.default_rules()
-    source: Mapping[str, Any] = rows.get(parent) or defaults
+    held = rows.get(parent)
+    source: Mapping[str, Any] = held or defaults
     async with _rules_held(org, namespace) as existing:
         fields = {c: source[c] for c in defaults}
+        if held is not None:  # the reference as a read of the parent answers it
+            fields["document_repo_ref"] = _reference_of(held)
         await _store_rules(org, namespace, existing, fields, actor=actor, at=naive_utc_now_ms())
     await _audit_copy(
         org,
@@ -464,9 +481,10 @@ def rule_values(rules: DocumentRulesOut) -> dict[str, Any]:
 
 
 def _held_values(row: RulesRow | None, namespace: str) -> dict[str, Any]:
-    """`rule_values` of a stored rules row; a collection without one holds the defaults."""
+    """`rule_values` of a stored rules row; a collection without one holds the defaults.
+    The values hold no repository name or reference, so the registry is not asked."""
     return rule_values(
-        _served(row, namespace, "") if row else DocumentRulesOut(namespace=namespace)
+        _served(row, namespace, "", "") if row else DocumentRulesOut(namespace=namespace)
     )
 
 
@@ -503,29 +521,44 @@ async def stored_values(org: str, namespace: str) -> dict[str, Any]:
 
 async def served(row: RulesRow | None, namespace: str) -> DocumentRulesOut:
     """The rules as the caller is served them: the repository's name only to a caller
-    who reads it."""
+    who reads it, and its reference as a name the registry holds for it, both over one
+    derivation of the registry."""
     if row is None:
         return DocumentRulesOut(namespace=namespace)
-    return _served(row, namespace, await _readable_name(row["org"], row["document_repo"]))
+    with derived_once():  # the name and the reference each ask the registry
+        name = await _readable_name(row["org"], row["document_repo"])
+        return _served(row, namespace, name, _reference_of(row))
 
 
 async def served_rows(org: str, namespaces: Sequence[str]) -> dict[str, DocumentRulesOut]:
     """namespace -> its rules as `served` serves them, for those of `namespaces` that hold
-    a rules row, in one read; each repository's readability is asked once."""
+    a rules row, in one read; each repository's readability and each distinct reference
+    is asked once, over one derivation of the registry."""
     rows = await document_rules.read(org, namespaces)
-    names = {
-        repo: await _readable_name(org, repo)
-        for repo in sorted({r["document_repo"] for r in rows.values()} - {""})
+    with derived_once():  # each repository and each reference asks the registry
+        names = {
+            repo: await _readable_name(org, repo)
+            for repo in sorted({r["document_repo"] for r in rows.values()} - {""})
+        }
+        pairs = {(r["document_repo"], r["document_repo_ref"]) for r in rows.values()}
+        refs = {pair: shown_reference(org, *pair) for pair in sorted(pairs)}
+    return {
+        ns: _served(
+            row,
+            ns,
+            names.get(row["document_repo"], ""),
+            refs[row["document_repo"], row["document_repo_ref"]],
+        )
+        for ns, row in rows.items()
     }
-    return {ns: _served(row, ns, names.get(row["document_repo"], "")) for ns, row in rows.items()}
 
 
-def _served(row: RulesRow, namespace: str, repo_name: str) -> DocumentRulesOut:
+def _served(row: RulesRow, namespace: str, repo_name: str, repo_ref: str) -> DocumentRulesOut:
     return DocumentRulesOut(
         namespace=namespace,
         document_repo=row["document_repo"],
         document_repo_name=repo_name,
-        document_repo_ref=row["document_repo_ref"],
+        document_repo_ref=repo_ref,
         document_auto_anchors=bool(row["document_auto_anchors"]),
         auto_anchors_set_by=row["auto_anchors_set_by"],
         auto_anchors_set_at=row["auto_anchors_set_at"],
@@ -763,9 +796,7 @@ async def require_review_ready(*, migration: int) -> None:
         )
     if not await fleet_at(get_client(), migration):
         raise OverloadedError(
-            mark_notes.refusal_text("rollout_incomplete"),
-            retry_after_s=ROLLOUT_RETRY_S,
-            reason="rollout_incomplete",
+            ROLLOUT_INCOMPLETE, retry_after_s=ROLLOUT_RETRY_S, reason="rollout_incomplete"
         )
 
 

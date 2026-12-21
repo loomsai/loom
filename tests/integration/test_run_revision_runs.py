@@ -37,6 +37,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 
+from server.core import pg  # noqa: E402
 from tests.integration._eventually import eventually, wait_until  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 from tests.integration._skills import Space, folder  # noqa: E402
@@ -1727,6 +1728,7 @@ async def _logged_report_reads(ch: Any, tag: str) -> list[dict[str, Any]]:
 
 
 @pytest.mark.usefixtures("ch_target_required")
+@pytest.mark.skipif(pg.enabled(), reason="the ClickHouse authority's report rows and statements")
 async def test_five_hundred_reports_on_one_item_are_read_once_and_marked_truncated(
     ch: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -13,10 +13,7 @@ def parsed(line: str) -> argparse.Namespace:
     """The arguments a run of `line` parses: the line split as a POSIX shell splits it,
     less its program words (`loom`, `python -m loom`). A line the parser refuses exits."""
     words = shlex.split(line)
-    parser = cli.build_parser()
-    args, extra = parser.parse_known_args(words[words.index("loom") + 1 :])
-    cli._take_tokens(parser, args, extra)
-    return args
+    return cli.parse(cli.build_parser(), words[words.index("loom") + 1 :])
 
 
 def session_of(line: str) -> tuple[str | None, str | None, str | None]:

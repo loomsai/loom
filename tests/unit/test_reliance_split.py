@@ -528,13 +528,13 @@ def test_admin_consumers_window_carries_the_tagging_rows(monkeypatch: pytest.Mon
     app.include_router(admin_router)
     client = TestClient(app)
 
-    async def _consumers(since, limit, *, orgs=None, operator=False, ch=None):
+    async def _consumers(since, limit, *, orgs=None, hidden=(), operator=False, ch=None):
         return []
 
-    async def _outcomes(since, limit, *, orgs=None, ch=None):
+    async def _outcomes(since, limit, *, orgs=None, hidden=(), ch=None):
         return []
 
-    async def _tagging(since, limit, *, orgs=None, operator=False, ch=None):
+    async def _tagging(since, limit, *, orgs=None, hidden=(), operator=False, ch=None):
         return [
             {
                 "org": "clickhouse",
@@ -557,12 +557,16 @@ def test_admin_consumers_window_carries_the_tagging_rows(monkeypatch: pytest.Mon
     assert row["agent"] == "clickgap" and row["tagged"] == 117 and row["untagged"] == 2808
     assert row["tagged_ratio"] == 0.04 and row["tag"] == "clickgap"
 
-    async def _boom(since, limit, *, orgs=None, ch=None):
+    failed: list[int] = []
+
+    async def _boom(since, limit, *, orgs=None, hidden=(), operator=False, ch=None):
+        failed.append(since)
         raise RuntimeError("no column")
 
     monkeypatch.setattr(admin_repo, "consumer_tagging", _boom)
     body = client.post("/v1/admin/consumers", json={"windows_seconds": [86400]}).json()
     assert body["windows"][0]["tagging"] == []  # additive: a failed read leaves the window intact
+    assert failed == [86400]  # the read that failed is the tagging statement's own
 
 
 # ---------------------------------------------------------------- the SDK payload builder

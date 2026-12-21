@@ -5,7 +5,10 @@ token for a service account (`loom mint-token --platform-admin`).
 The role spans every org, so such a bot is one identity (no agent claim) with
 no namespace roles, its registration is audited with the flag, the trust check
 that keeps two trusts of one issuer from taking one token holds as before, and
-a minted platform-admin token always expires.
+a minted platform-admin token always expires. Over the admin API such a bot is
+registered only for a caller every org of the namespace directory, and on a
+cell every org the cell holds, admits, and with auth off; a bot without the role
+is decided in the org its body names.
 """
 
 from __future__ import annotations
@@ -22,7 +25,9 @@ from fastapi.testclient import TestClient
 
 from server import cli
 from server.auth import machines, revocation
+from server.core.ch import current_query_tag
 from server.identity.app import account_admin, admin_account_routes
+from tests.unit.test_admin_listings_keep_to_admitted_orgs import _client, _directory, _refusing
 
 _ISSUER = "https://cp.example/workload-identity"
 _SECRET = "unit-test-secret-for-platform-admin-tokens"
@@ -313,6 +318,7 @@ def test_only_a_person_registers_a_platform_admin_bot(
     from server.insights.app import admin_routes
 
     monkeypatch.setattr(type(admin_routes.settings), "auth_actually_required", lambda self: True)
+    _directory(monkeypatch, "acme")  # each org is asked before the bot is registered
     token = mint_token(
         subject, "acme", ["*"], ["platform_admin"], is_service_account=service_account, **session
     )
@@ -344,6 +350,222 @@ async def _all_active(org: str, names: list[str]) -> set[str]:
 
 async def _is_active(org: str, namespace: str, **_: Any) -> bool:
     return True
+
+
+_REFUSED_BY_AN_ORG = (
+    "a platform-admin bot acts in every org, and an org refuses the subject this token acts "
+    "for: register it as a person every org admits, or run `loom bot create --platform-admin` "
+    "on the host"
+)
+
+
+def _as_person() -> dict[str, str]:
+    """A person signed in to Loom as a platform admin of `acme`."""
+    from server.auth.jwt import mint_token
+
+    token = mint_token("ops", "acme", ["*"], ["platform_admin"], is_service_account=False)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _two_orgs(
+    monkeypatch: pytest.MonkeyPatch, *refusing: str, unreadable: str = ""
+) -> list[str | None]:
+    """Auth on and a namespace directory of `acme` and `globex`, with the orgs of
+    `refusing` refusing the caller and the decision of `unreadable` unread; the orgs a
+    decision is asked in."""
+    from server.insights.app import admin_routes
+
+    monkeypatch.setattr(type(admin_routes.settings), "auth_actually_required", lambda self: True)
+    _directory(monkeypatch, "acme", "globex")
+    return _refusing(monkeypatch, *refusing, unreadable=unreadable)
+
+
+@pytest.fixture
+def made(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]:
+    """What a create makes beside the registry row and the audit rows: the keys it
+    generates and the subjects whose tokens a replace cuts off."""
+    seen: dict[str, list[Any]] = {"keys": [], "cut": []}
+    generate = machines.generate_key
+
+    def generate_key() -> tuple[bytes, bytes]:
+        seen["keys"].append(1)
+        return generate()
+
+    async def end_tokens(subject: str, *, by: str, reason: str) -> Any:
+        seen["cut"].append(subject)
+        return revocation.from_now_on()
+
+    monkeypatch.setattr(machines, "generate_key", generate_key)
+    monkeypatch.setattr(account_admin, "end_tokens", end_tokens)
+    monkeypatch.setattr(revocation, "wait_out", AsyncMock())
+    return seen
+
+
+def _saved_platform_admin_bot(registry: dict[str, Any]) -> None:
+    """The registry holds `controlplane` of `acme`, a platform-admin bot an operator saved."""
+    bot = _trust("controlplane", claims=["sub=controlplane"], platform_admin=True)
+    registry["bots"]["controlplane"] = {**bot, "updated_by": "cli:root"}
+
+
+def _saved_bots_without_the_role(registry: dict[str, Any]) -> None:
+    """The registry holds `ci` of `acme` and `globex-ci` of `globex`, bots without the role."""
+    for name, org in (("ci", "acme"), ("globex-ci", "globex")):
+        bot = _trust(name, org=org, claims=[f"sub={name}"], namespace_roles=["triage=writer"])
+        registry["bots"][name] = {**bot, "updated_by": "cli:root"}
+
+
+def test_a_platform_admin_bot_is_registered_only_for_a_caller_every_org_admits(
+    registry, made, monkeypatch
+) -> None:
+    """A platform-admin bot's tokens act in every org. Fails when a caller one org refuses
+    registers one, when the refusal differs by the body or names an org or the bot, when
+    a refused call generates a key, saves a row, cuts a token off or audits, when a caller
+    every org admits is refused, or when a call with auth off reads the orgs or asks one."""
+    from server.insights.app import admin_routes
+
+    asked = _two_orgs(monkeypatch, "globex")
+    _saved_platform_admin_bot(registry)
+    _saved_bots_without_the_role(registry)
+    before = dict(registry["bots"])
+    keyed = {
+        "name": "ops-bot",
+        "org": "acme",
+        "namespace_roles": [],
+        "public_key_pem": machines.generate_key()[1].decode(),
+        "platform_admin": True,
+    }
+    made["keys"].clear()
+    generated = {k: v for k, v in keyed.items() if k != "public_key_pem"} | {"generate_key": True}
+    over_a_saved_bot = {**_CP_BODY, "replace": True}
+    bodies = [keyed, {**keyed, "replace": True}, over_a_saved_bot, generated]
+    # A body the route answers 422 where every org admits the caller, a replace that gives
+    # a saved bot the role, and a name a bot of the refusing org holds.
+    bodies += [
+        {**generated, "public_key_pem": keyed["public_key_pem"]},
+        {**keyed, "name": "ci", "replace": True},
+        {**keyed, "name": "globex-ci"},
+    ]
+    client = _client()
+    refused = [
+        client.post("/v1/admin/bots.create", json=body, headers=_as_person()) for body in bodies
+    ]
+    assert [r.status_code for r in refused] == [403] * 7
+    assert len({r.text for r in refused}) == 1  # one message, whatever the body
+    detail = refused[0].json()["detail"]
+    assert (detail["code"], detail["message"]) == ("AUTH_INSUFFICIENT", _REFUSED_BY_AN_ORG)
+    assert "acme" not in refused[0].text and "globex" not in refused[0].text
+    assert "private_key_pem" not in refused[3].text and made == {"keys": [], "cut": []}
+    assert registry["bots"] == before and registry["audits"] == []
+    # The gate's own check, the org the body names, then each org of the directory.
+    assert asked[:2] == [None, "acme"] and sorted(asked[2:4]) == ["acme", "globex"]
+
+    _refusing(monkeypatch)
+    two_keys = client.post("/v1/admin/bots.create", json=bodies[4], headers=_as_person())
+    assert two_keys.status_code == 422, two_keys.text
+    admitted = client.post("/v1/admin/bots.create", json=generated, headers=_as_person())
+    assert admitted.status_code == 200, admitted.text
+    assert "private_key_pem" in admitted.json() and made["keys"] == [1]
+    saved = registry["bots"]["ops-bot"]
+    assert (saved["platform_admin"], saved["updated_by"]) == (True, "admin:ops")
+    assert [(event, kw["org"], kw["actor"]) for event, kw in registry["audits"]] == [
+        ("auth.machine_created", "acme", "admin:ops")
+    ]
+    replaced = client.post("/v1/admin/bots.create", json=over_a_saved_bot, headers=_as_person())
+    assert replaced.status_code == 200, replaced.text
+    assert registry["bots"]["controlplane"]["updated_by"] == "admin:ops"
+    assert made["cut"] == ["sa:controlplane"]
+
+    # With auth off there is no subject to decide for: nothing is read or asked.
+    async def unread(**_: Any) -> list[str]:
+        raise OSError("the statement failed")
+
+    monkeypatch.setattr(type(admin_routes.settings), "auth_actually_required", lambda self: False)
+    monkeypatch.setattr(admin_routes.admin_repo, "directory_orgs", unread)
+    asked = _refusing(monkeypatch, "acme", "globex")
+    local = client.post("/v1/admin/bots.create", json={**keyed, "name": "local-bot"})
+    assert local.status_code == 200, local.text
+    assert registry["bots"]["local-bot"]["platform_admin"] is True and asked == []
+
+
+@pytest.mark.parametrize("unread", ["one decision", "the orgs"])
+def test_a_platform_admin_bot_answers_503_while_it_cannot_tell(
+    registry, made, monkeypatch, unread: str
+) -> None:
+    """Fails when an org's decision or the orgs to ask cannot be read and the bot is
+    registered or a key generated, the answer is anything but 503 `BACKEND_UNAVAILABLE`,
+    or the answer carries the text of what failed."""
+    from server.insights.app import admin_routes
+
+    _two_orgs(monkeypatch, unreadable="globex" if unread == "one decision" else "")
+    if unread == "the orgs":
+
+        async def unread_orgs(**_: Any) -> list[str]:
+            raise OSError("the statement failed")
+
+        monkeypatch.setattr(admin_routes.admin_repo, "directory_orgs", unread_orgs)
+    body = {**_CP_BODY, "generate_key": True}
+    answer = _client().post("/v1/admin/bots.create", json=body, headers=_as_person())
+    assert (answer.status_code, answer.json()["detail"]["code"]) == (503, "BACKEND_UNAVAILABLE")
+    assert "statement failed" not in answer.text
+    assert "provisioning is unavailable" not in answer.text
+    assert "private_key_pem" not in answer.text and made == {"keys": [], "cut": []}
+    assert registry["bots"] == {} and registry["audits"] == []
+
+
+def test_a_bot_without_the_role_is_decided_in_the_org_its_body_names(
+    registry, made, monkeypatch
+) -> None:
+    """A bot without the role acts where it is registered. Fails when a body without the
+    flag, a replace over a platform-admin bot included, asks an org other than the one it
+    names, or when a service account's token sending the flag asks another org before it
+    is answered its own 403."""
+    from server.auth.jwt import mint_token
+    from server.identity.store import namespaces as namespaces_store
+
+    asked = _two_orgs(monkeypatch, "globex")
+    _saved_platform_admin_bot(registry)
+    monkeypatch.setattr(machines, "active_namespaces", _all_active)
+    monkeypatch.setattr(namespaces_store, "is_active", _is_active)
+    plain = {**_CP_BODY, "platform_admin": False, "namespace_roles": ["triage=writer"]}
+    client = _client()
+    for body in ({**plain, "name": "ci", "claims": ["sub=ci"]}, {**plain, "replace": True}):
+        asked.clear()
+        answer = client.post("/v1/admin/bots.create", json=body, headers=_as_person())
+        assert answer.status_code == 200, answer.text
+        assert asked == [None, "acme"]  # the gate's own check, then the org the body names
+        assert registry["bots"][body["name"]]["platform_admin"] is False
+    assert made["cut"] == ["sa:controlplane"]  # the replace took the role and its tokens
+
+    asked = _refusing(monkeypatch, unreadable="globex")
+    token = mint_token("ops", "acme", ["*"], ["platform_admin"], is_service_account=True)
+    body = {**_CP_BODY, "name": "successor", "claims": ["sub=successor"]}
+    answer = client.post(
+        "/v1/admin/bots.create", json=body, headers={"Authorization": f"Bearer {token}"}
+    )
+    assert answer.status_code == 403, answer.text
+    assert "never with a service account's token" in answer.json()["detail"]["message"]
+    assert asked == [None, "acme"] and "successor" not in registry["bots"]
+
+
+def test_a_platform_admin_bots_orgs_are_read_under_the_routes_query_tag(
+    registry, made, monkeypatch
+) -> None:
+    """Fails when the route reads the orgs of the namespace directory under no query tag,
+    or under another route's."""
+    from server.insights.app import admin_routes
+
+    _two_orgs(monkeypatch)
+    tags: list[str] = []
+
+    async def directory_orgs(**_: Any) -> list[str]:
+        tags.append(current_query_tag())
+        return ["acme", "globex"]
+
+    monkeypatch.setattr(admin_routes.admin_repo, "directory_orgs", directory_orgs)
+    body = {**_CP_BODY, "generate_key": True}
+    answer = _client().post("/v1/admin/bots.create", json=body, headers=_as_person())
+    assert answer.status_code == 200, answer.text
+    assert tags == ["admin.bots_create"]
 
 
 def test_a_platform_admin_trust_names_every_claim_exactly(registry, monkeypatch) -> None:

@@ -1,11 +1,12 @@
 """The two keys any answer served over HTTP can carry, as the tests of the SDK's commands
 add them to a scripted answer, and the lines a text command prints for them on standard
-error."""
+error; the answer of an older server to a command that sent a field it does not know; and
+a fake server for each package's commands (`sdk_answers`, `server_answers`)."""
 
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import pytest
@@ -14,6 +15,9 @@ import pytest
 NOTED: dict[str, Any] = {"ignored_args": ["zz_field"], "degraded": ["zz_part"]}
 NOTES = "not applied by the server: zz_field\ndegraded: zz_part\n"
 IGNORED_NOTE, DEGRADED_NOTE = NOTES.splitlines()
+# The answer of a server a release behind to a command that sent `retention`: it names the
+# one field it did not apply.
+UNAPPLIED: dict[str, Any] = {"ignored_args": ["retention"]}
 
 
 def in_calls(note: str, calls: int) -> str:
@@ -75,7 +79,7 @@ def okf_client_over(
     *,
     refuse_from: int = 0,
 ) -> list[dict[str, Any]]:
-    """Make the client of `export-okf` and `import-okf` the real one over a transport that
+    """Make the client of `loom export` and `loom import` the real one over a transport that
     answers each op from `stand_in.post`, with `keys` beside the answer's fields, and
     answers a 500 from request number `refuse_from` on. Returns the list each answer
     given is added to."""
@@ -95,9 +99,9 @@ def okf_client_over(
         answered.append(body)
         return httpx.Response(200, json=body)
 
-    def client(base_url: str, token: str) -> Any:
-        made = real(base_url, token)
-        made._c = httpx.AsyncClient(base_url=base_url, transport=httpx.MockTransport(answer))
+    def client(args: Any, token: str) -> Any:
+        made = real(args, token)
+        made._c = httpx.AsyncClient(base_url=args.server_url, transport=httpx.MockTransport(answer))
         return made
 
     monkeypatch.setattr(okf, "_Client", client)
@@ -121,3 +125,61 @@ def recall_answers(monkeypatch: pytest.MonkeyPatch, keys: dict[str, Any]) -> lis
         httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(answer), **kw)
     )
     return answered
+
+
+# How a fake server answers one call: (op name, or the route of a call that is not an op;
+# the JSON body sent) → (status, answer).
+Answer = Callable[[str, dict[str, Any]], tuple[int, dict[str, Any]]]
+
+
+def _called(method: str, path: str) -> str:
+    """The op a `POST /v1/<op>` calls, or the route of any other request."""
+    op = path.removeprefix("/v1/")
+    return op if method == "POST" and path.startswith("/v1/") and "/" not in op else path
+
+
+def sdk_answers(monkeypatch: pytest.MonkeyPatch, answer: Answer) -> list[tuple[str, dict]]:
+    """Make every HTTP client of the SDK's commands answer each request with `answer`: a
+    `POST /v1/<op>` by its op, any other request (`GET /v1/whoami`) by its route. An answer
+    function that raises `httpx.ConnectError` is a server out of reach. Returns the calls
+    seen, in order."""
+    import httpx
+
+    seen: list[tuple[str, dict]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        called = _called(request.method, request.url.path)
+        sent = json.loads(request.content) if request.content else {}
+        seen.append((called, sent))
+        status, body = answer(called, sent)
+        return httpx.Response(status, json=body)
+
+    real = httpx.AsyncClient
+
+    def client(*args: Any, **kw: Any) -> httpx.AsyncClient:
+        kw["transport"] = httpx.MockTransport(respond)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    return seen
+
+
+def server_answers(monkeypatch: pytest.MonkeyPatch, answer: Answer) -> list[tuple[str, dict]]:
+    """The same for the server package's commands, over the one function that sends their
+    requests (`server.cli._client._send_once`). Status 0 is a server out of reach, as
+    `_send_once` answers one."""
+    import urllib.parse
+    import urllib.request
+
+    from server.cli import _client
+
+    seen: list[tuple[str, dict]] = []
+
+    def send(req: urllib.request.Request, timeout: float) -> tuple[int, dict[str, Any]]:
+        called = _called(req.get_method(), urllib.parse.urlsplit(req.full_url).path)
+        sent = json.loads(req.data) if isinstance(req.data, bytes) and req.data else {}
+        seen.append((called, sent))
+        return answer(called, sent)
+
+    monkeypatch.setattr(_client, "_send_once", send)
+    return seen

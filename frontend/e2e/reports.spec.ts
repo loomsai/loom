@@ -74,7 +74,8 @@ test("an opened report lists its correction, and the link opens it from the keyb
   await page.goto(`/admin/review_queue?tab=reports&report=${REPORT}`);
   const dialog = page.getByRole("dialog", { name: "Problem report", exact: true });
   await expect(dialog.getByRole("heading", { name: "Corrections", exact: true })).toBeVisible();
-  const link = dialog.getByRole("link", { name: `Open correction ${CORRECTION}`, exact: true });
+  // The correction is named by where it stands: the dialog is about its report.
+  const link = dialog.getByRole("link", { name: "Correction · Open", exact: true });
   await expect(link).toBeVisible();
   // The one read of the section names the report and its 20 rows.
   expect(asked).toHaveLength(1);
@@ -92,8 +93,8 @@ test("an opened report lists its correction, and the link opens it from the keyb
   await expect(page).toHaveURL(new RegExp(`tab=corrections&correction=${CORRECTION}`));
   await expect(page.getByRole("heading", { name: "Correction", exact: true })).toBeVisible();
   await expect(page.getByRole("dialog", { name: "Problem report", exact: true })).toHaveCount(0);
-  // The correction's input is the link back to the report.
-  await expect(page.getByRole("link", { name: `report:${REPORT}`, exact: true })).toHaveAttribute(
+  // The correction's input is the link back to the report, named by what it is about.
+  await expect(page.getByRole("link", { name: "Incorrect: policy/refund-window", exact: true })).toHaveAttribute(
     "href",
     new RegExp(`tab=reports&report=${REPORT}`),
   );

@@ -732,3 +732,113 @@ def test_an_item_resting_on_a_report_that_cannot_be_read_has_no_independent_revi
     # The single user has no second person to be independent of.
     you = Reviewer(frozenset({"you"}), single_user=True)
     assert asyncio.run(corrections.not_independent(row, you, None)) == ""
+
+
+def _held(trace: str, value: Any) -> Any:
+    """The row a point read finds under the target, holding `value` with `trace`."""
+    from server.core.hashing import served_content_sha256
+    from server.memory.app.handlers import ReadableRow
+
+    return ReadableRow(8, served_content_sha256(value), "-", "-", "-", "active", False, trace)
+
+
+@pytest.mark.parametrize(
+    ("trace", "moved"),
+    [("correction:c1:price", False), ("session:42", True), (None, True)],
+)
+def test_a_revise_target_that_holds_the_plans_own_write_has_not_moved(
+    monkeypatch: pytest.MonkeyPatch, trace: str | None, moved: bool
+) -> None:
+    """Fails when the plan read serves `target_changed` for the row an interrupted
+    accept of this plan wrote: the page then warns that accepting publishes nothing,
+    while the accept's resume read records that row as published and publishes the
+    rest. A row another writer left at another version has moved."""
+    from server.core.hashing import served_content_sha256
+
+    stored = _stored(_item("price"))
+    value = stored["value"]
+    row = {"org": "o", "namespace": "ns", "correction_id": "c1"}
+
+    async def by_id(_: Any) -> SimpleNamespace:
+        sha = served_content_sha256(value)
+        return SimpleNamespace(
+            found=True, namespace="ns", version=8, content_sha256=sha, value=value
+        )
+
+    async def readable(org: str, namespace: str, memory_id: str) -> Any:
+        assert (org, namespace, memory_id) == ("o", "ns", MEMORY_ID)
+        return None if trace is None else _held(trace, value)
+
+    monkeypatch.setattr("server.memory.app.handlers.handle_memory_get_by_id", by_id)
+    monkeypatch.setattr("server.memory.app.handlers.readable_by_id", readable)
+    current, changed = asyncio.run(plans._existing(row, stored))
+    assert changed is moved
+    assert current == {"value": value, "version": 8, "content_sha256": served_content_sha256(value)}
+
+
+@pytest.mark.parametrize(
+    ("trace", "moved"),
+    [("correction:c1:a", False), ("session:42", True), (None, False)],
+)
+def test_an_add_target_that_holds_the_plans_own_write_has_not_moved(
+    monkeypatch: pytest.MonkeyPatch, trace: str | None, moved: bool
+) -> None:
+    """Fails when the key an interrupted accept of this plan wrote reads as taken by
+    another writer. An empty key has not moved; one another writer holds has."""
+    stored = _stored(_add("a", "pricing/new"))
+
+    async def readable(key: Any, *, exact: bool = False) -> Any:
+        assert exact and key.memory_key == "pricing/new"
+        return None if trace is None else _held(trace, stored["value"])
+
+    monkeypatch.setattr("server.memory.app.handlers.readable_version", readable)
+    row = {"org": "o", "namespace": "ns", "correction_id": "c1"}
+    assert asyncio.run(plans._existing(row, stored)) == (None, moved)
+
+
+@pytest.mark.parametrize("proposed", [True, False])
+def test_a_procedure_that_serves_the_items_graph_has_not_moved(
+    monkeypatch: pytest.MonkeyPatch, proposed: bool
+) -> None:
+    """Fails when a procedure revised to the item's own graph reads as moved: the
+    accept counts it as the item's, whoever revised it."""
+    stored = _stored(_procedure("steps"))
+    graph = plans.proposed_graph(stored) if proposed else _graph("Ask", "Refund", "Log")
+    held = {"graph": pydantic.TypeAdapter(Any).dump_python(graph), "steps": [], "revision": 2}
+
+    async def served(_: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            found=True,
+            agent="cli",
+            user_id="-",
+            session_id="-",
+            memory_type=rules.PROCEDURE_TYPE,
+            value=held,
+        )
+
+    monkeypatch.setattr("server.memory.app.handlers.handle_memory_get", served)
+    row = {"org": "o", "namespace": "ns", "correction_id": "c1"}
+    _, changed = asyncio.run(plans._existing(row, stored))
+    assert changed is not proposed
+
+
+@pytest.mark.parametrize(("version", "redacted", "moved"), [(7, False, False), (8, True, True)])
+def test_a_revise_target_is_read_again_only_when_it_moved_and_the_item_holds_a_value(
+    monkeypatch: pytest.MonkeyPatch, version: int, redacted: bool, moved: bool
+) -> None:
+    """Fails when the plan read pays a second read for a row still at the item's
+    version, or for a redacted item, which holds no value to match a write by."""
+    stored = {**_stored(_item("price")), **({"value": None} if redacted else {})}
+
+    async def by_id(_: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            found=True, namespace="ns", version=version, content_sha256=SHA, value="x"
+        )
+
+    async def readable(*_: Any) -> Any:
+        raise AssertionError("read again")
+
+    monkeypatch.setattr("server.memory.app.handlers.handle_memory_get_by_id", by_id)
+    monkeypatch.setattr("server.memory.app.handlers.readable_by_id", readable)
+    row = {"org": "o", "namespace": "ns", "correction_id": "c1"}
+    assert asyncio.run(plans._existing(row, stored))[1] is moved

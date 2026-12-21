@@ -5,15 +5,17 @@
  * the server needed failed) it says so and the checkbox stays off.
  */
 import { useId } from "react";
+import { Button } from "@clickhouse/click-ui/Button";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
 import { CopyButton } from "../components/CopyButton";
 import { Alert } from "../components/ui/Alert";
 import { ExternalLink } from "../components/ui";
-import { DOCS_SLACK_GUIDE } from "../lib/docsLinks";
+import { docsUrl } from "../lib/docsLinks";
 import {
   ATTESTATION_HELP,
   attestationLabel,
   channelPhrase,
+  noticeChangedLead,
   noticeWithContact,
   TICK_ONCE_POSTED,
 } from "../lib/knowledgeSources";
@@ -50,6 +52,31 @@ export function SlackNotice({
       </pre>
       <CopyButton text={text} label="Copy notice" />
     </section>
+  );
+}
+
+/** The notice a saved change rewrote (the opt-out reaction, retention or mining), shown
+ *  once in the dialog that saved the change; Done closes the dialog. Nothing records that
+ *  it was posted. */
+export function NoticeChanged({
+  notice,
+  names,
+  onDone,
+}: {
+  notice: string;
+  /** The source's readable channels. */
+  names: readonly string[];
+  onDone: () => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <SlackNotice notice={notice} names={names} lead={noticeChangedLead(names)} />
+      <div className="flex justify-end">
+        <Button type="primary" htmlType="button" onClick={onDone}>
+          Done
+        </Button>
+      </div>
+    </div>
   );
 }
 
@@ -95,7 +122,7 @@ export function SlackAttestation({
         {/* A div: the link's icon is a block element, which a paragraph may not hold. */}
         <div id={helpId} className="mt-1 text-xs text-text-muted">
           {ATTESTATION_HELP}{" "}
-          <ExternalLink href={DOCS_SLACK_GUIDE} size="sm">
+          <ExternalLink href={docsUrl("guides/slack-channels.md")} size="sm">
             Slack setup guide
           </ExternalLink>
         </div>

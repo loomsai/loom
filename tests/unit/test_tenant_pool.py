@@ -585,8 +585,14 @@ OUTSIDE_RESERVE = {
     ("server/core/ch.py", "_heartbeat_slots"): "the process's own liveness statements: no org's",
     ("server/core/ch.py", "_proof_slots"): "a coordination proof is shared by every request "
     "waiting on it",
-    ("server/core/pg.py", "_latch_proof_places_by_loop"): "a Postgres session-protection proof is "
-    "shared by every request waiting on it",
+    ("server/core/pg.py", "self.connections"): "the places of a connection a server process "
+    "opens beside its pool (`pg._OwnConnection`), each named in OWN_CONNECTIONS",
+}
+# Each connection a server process opens beside its pool, and why it stays outside the
+# reserve.
+OWN_CONNECTIONS = {
+    "_LATCH_PROOF": "a Postgres session-protection proof is shared by every request waiting on it",
+    "_HEARTBEAT": "the process's own liveness statements: no org's",
 }
 FILES = (
     "server/core/admission.py",
@@ -606,10 +612,26 @@ def _semaphore_lines(path: str) -> list[tuple[int, str]]:
     return found
 
 
+def _own_connections() -> list[str]:
+    """The name each `_OwnConnection(...)` in pg.py is bound to ('' when none)."""
+    tree = ast.parse((ROOT / "server/core/pg.py").read_text())
+    bound = {
+        id(node.value): ast.unparse(node.targets[0])
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+    }
+    return [
+        bound.get(id(node), "")
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_OwnConnection"
+    ]
+
+
 def test_every_per_process_pool_keeps_the_reserve(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fails on a pool a request takes from that bypasses `TenantPool`: an admission pool,
     the ClickHouse slots or their share, or the Postgres places, or a new semaphore in the
-    files that hold them that OUTSIDE_RESERVE does not name with its reason."""
+    files that hold them, or a new connection beside the Postgres pool, that OUTSIDE_RESERVE
+    or OWN_CONNECTIONS does not name with its reason."""
     monkeypatch.setattr(settings, "ch_pool_maxsize", 8)
     client = ch.CHClient()
     pools: dict[str, Any] = {name: admission._POOLS[name] for name in admission.POOLS}
@@ -631,6 +653,10 @@ def test_every_per_process_pool_keeps_the_reserve(monkeypatch: pytest.MonkeyPatc
             assert named, f"{path}:{lineno} builds a pool outside the tenant reserve: {line}"
             seen.update(named)
     assert seen == set(OUTSIDE_RESERVE), f"stale entries: {set(OUTSIDE_RESERVE) - seen}"
+    owned = _own_connections()
+    assert sorted(owned) == sorted(OWN_CONNECTIONS), f"connections beside the pool: {owned}"
+    # `_acquire` takes no request place only for those in `pg._OWN_CONNECTIONS`.
+    assert set(pg._OWN_CONNECTIONS) == {getattr(pg, name) for name in OWN_CONNECTIONS}
 
 
 @pytest.mark.usefixtures("reserve")

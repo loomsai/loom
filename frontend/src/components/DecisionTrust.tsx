@@ -3,14 +3,23 @@ import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { getMemoryById } from "../api";
-import type { DecisionConfirmation, DecisionConfirmer, DecisionOrigin, DecisionQuote, DecisionReview } from "../api";
-import { goToText } from "../lib/discussion";
+import type {
+  DecisionCheckFlag,
+  DecisionConfirmation,
+  DecisionConfirmer,
+  DecisionOrigin,
+  DecisionQuote,
+  DecisionReview,
+} from "../api";
+import { chipLabel, type FlagSpan, flagGroups, flagNote, flagSpans, spanOf } from "../lib/checkFlags";
+import { codePointSlice, goToText, type LowConfidenceSpan, spanPieces } from "../lib/discussion";
 import { isModifiedClick } from "../lib/graphLink";
 import { navigationHref, useStore } from "../lib/state";
 import { ORIGIN_WORDS, REOPENED_WORDS, REVIEW_ACTION_WORDS, TEXT_NOT_KEPT } from "../lib/decisionWords";
 import { parseChTime } from "../lib/chTime";
 import { listTimeTitle, utcDate } from "../lib/format";
 import { actorName } from "../lib/grantSubject";
+import { MarkedPieces, SpanMark } from "./SpanMark";
 import { Alert, TipTarget } from "./ui";
 
 // Where a decision came from, who said its outcome and when, and the link to the words.
@@ -83,6 +92,123 @@ export function QuoteLink({ quote }: { quote: DecisionQuote }) {
         </span>
       )}
     </span>
+  );
+}
+
+/** A quote's words, each check-flag span marked in the wrapper its chips name (`spans`,
+ *  from `flagSpans`), whose hidden note names the flag, and each low-confidence span marked
+ *  where no flag is. */
+export function QuoteWords({
+  text,
+  spans,
+  lowConfidence = [],
+}: {
+  text: string;
+  spans: FlagSpan[];
+  lowConfidence?: LowConfidenceSpan[];
+}) {
+  const length = Array.from(text).length;
+  const parts: ReactNode[] = [];
+  let at = 0;
+  for (const s of spans) {
+    if (s.start > at) parts.push(<MarkedPieces key={`t${at}`} pieces={spanPieces(text, at, s.start, lowConfidence)} />);
+    parts.push(
+      <span key={s.id} id={s.id}>
+        <SpanMark note={flagNote(s.flags)}>{codePointSlice(text, s.start, s.end)}</SpanMark>
+      </span>,
+    );
+    at = s.end;
+  }
+  if (at < length) parts.push(<MarkedPieces key={`t${at}`} pieces={spanPieces(text, at, length, lowConfidence)} />);
+  return <>{parts}</>;
+}
+
+/** Brings the flagged span, or the quote when the flag has no span on screen, into view. */
+function seek(id: string) {
+  document.getElementById(id)?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
+}
+
+/** The Check flags row of a meeting decision: one button per flagged text ("18 · number",
+ *  "Russia · name · may be 'Rusk'") with where to listen as the server serves it ("0:05
+ *  into recording 2 of 2"), a reviewed one muted and "checked". A chip whose span is on
+ *  screen names that span's wrapper (`aria-describedby`), whose hidden note names the flag,
+ *  and brings it into view; a chip with no span on screen names none and brings the quote
+ *  (`quoteId`) into view. Nothing without flags. */
+export function CheckFlagChips({
+  flags,
+  spans,
+  quoteId,
+  onSeek = seek,
+}: {
+  flags: DecisionCheckFlag[];
+  spans: FlagSpan[];
+  quoteId: string;
+  onSeek?: (id: string) => void;
+}) {
+  const groups = flagGroups(flags);
+  if (groups.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+      <span className="text-text-muted">Check flags</span>
+      {groups.map((g) => {
+        const span = spanOf(g, spans);
+        return (
+          <Button
+            key={g.key}
+            type="secondary"
+            htmlType="button"
+            aria-describedby={span?.id}
+            onClick={() => onSeek(span?.id ?? quoteId)}
+          >
+            <span className={g.reviewed ? "text-text-muted" : undefined}>
+              {chipLabel(g)}
+              {g.offsetText && ` · ${g.offsetText}`}
+              {g.reviewed && " · checked"}
+            </span>
+          </Button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** The ids of one rendering of a decision's quote and its flagged spans (`flagSpans`),
+ *  unique to it (`useId`): a chip's `aria-describedby` and its scroll find this rendering's
+ *  words, never those of the queue row under an open drawer. */
+export function useQuoteIds(memoryId: string): { quote: string; flags: string } {
+  const own = useId();
+  return { quote: `quote-${memoryId}${own}`, flags: `flag-${memoryId}${own}` };
+}
+
+/** Who said a mined decision's outcome and when, with the link to the words. A meeting
+ *  decision with check flags also shows the quote's words with the flagged spans marked,
+ *  then the Check flags row; one without flags shows who said it and the link alone. */
+export function DecisionQuoteView({
+  memoryId,
+  quote,
+  origin,
+  flags,
+}: {
+  memoryId: string;
+  quote: DecisionQuote;
+  origin: DecisionOrigin;
+  flags: DecisionCheckFlag[];
+}) {
+  const ids = useQuoteIds(memoryId);
+  if (flags.length === 0) return <SaidBy quote={quote} origin={origin} />;
+  const spans = flagSpans(ids.flags, flags, quote);
+  return (
+    <>
+      <figure className="m-0 mt-2 text-sm">
+        {quote.text && (
+          <blockquote id={ids.quote} className="m-0 my-1 border-l-2 border-border pl-3 [overflow-wrap:anywhere]">
+            <QuoteWords text={quote.text} spans={spans} />
+          </blockquote>
+        )}
+        <SaidBy quote={quote} origin={origin} />
+      </figure>
+      <CheckFlagChips flags={flags} spans={spans} quoteId={ids.quote} />
+    </>
   );
 }
 

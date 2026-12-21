@@ -10,7 +10,7 @@ Three commands answer most questions before you read any log:
 
 ```bash
 curl -s http://localhost:7777/v1/health | jq '{status, ch_ok, ch_error, schema, problems}'
-docker exec loom-server loom doctor              # the same problems, plus pre-boot checks
+docker exec loom-server loom doctor              # the problems it can see from the host, plus pre-boot checks
 curl -s -XPOST http://localhost:7777/v1/ops.health -H "Authorization: Bearer $ADMIN_TOKEN" \
   -H 'Content-Type: application/json' -d '{"org":"<org>"}' | jq   # ClickHouse parts, workers, stubs (ORG_ADMIN)
 ```
@@ -27,6 +27,9 @@ each field means is in [monitoring](./monitoring.md#health-checks).
   migration.
 - **Check:** `curl -s localhost:7777/v1/health | jq .ch_error`, then
   `docker exec loom-server loom doctor` (the `clickhouse_reachable` line).
+- **Busy, not down:** a 503 whose `clickhouse_unreachable` problem names `OVERLOADED` or
+  `BACKEND_TIMEOUT`, or `DatabaseError` with code 202 in the server log, belongs to
+  [Requests fail with BACKEND_TIMEOUT or OVERLOADED](#requests-fail-with-backend_timeout-or-overloaded).
 - **Fix:** correct `LOOM_CH_HOST` / `LOOM_CH_PORT` / `LOOM_CH_USER` / `LOOM_CH_PASSWORD`.
   Port 8443 implies TLS; set `LOOM_CH_SECURE=true` for TLS on any other port. On
   ClickHouse Cloud, check that the service is running (idle services pause) and that its
@@ -68,6 +71,12 @@ each field means is in [monitoring](./monitoring.md#health-checks).
     exclude_materialize_skip_indexes_on_merge = '<existing list>,<index name>';
   ```
 
+  For `content_text` or `context_text` on `loom.chunks`, set
+  `LOOM_KNOWLEDGE_TEXT_INDEX_MERGES=false` on every process and run `loom migrate` instead:
+  each run adds or removes those two names from the setting and would undo an edit of them
+  by hand ([text indexes through merges](upgrades.md#text-indexes-on-document-chunks-through-merges)).
+  Any other `chunks` index is excluded as above, and `loom migrate` keeps it.
+
   Part counts fall within minutes once merges succeed. Do not drop the index first
   (rebuilding it later rewrites the table), and do not only raise
   `parts_to_throw_insert`: with merges stopped the count keeps growing. If no merge is
@@ -103,10 +112,16 @@ each field means is in [monitoring](./monitoring.md#health-checks).
   downloads and long-polls), `body_bytes` (`LOOM_MAX_IN_FLIGHT_BODY_BYTES`, 192 MiB of JSON
   bodies counted at their parsed size), `upload_bytes` or `uploads`
   (`LOOM_MAX_IN_FLIGHT_UPLOAD_BYTES`, `LOOM_MAX_IN_FLIGHT_UPLOADS`). A body that needs more
-  than its whole pool gets 413 `PAYLOAD_TOO_LARGE` instead: send it in parts.
-- **Check:** `loom.admission.in_use` by pool and `loom.admission.refused_total` by reason;
-  the [process admission](../architecture/failure-and-recovery.md#process-admission) page
-  says what each pool counts.
+  than its whole pool gets 413 `PAYLOAD_TOO_LARGE` instead: send it in parts. A refused
+  request's `detail.criticality` names its op's class: bulk writes, imports and re-embeds
+  (`batch`) are refused once `LOOM_ADMISSION_SHARE_BATCH` (0.5) of the request pool is in
+  flight, the source worker protocol and work handed off after a session (`background`)
+  at `LOOM_ADMISSION_SHARE_BACKGROUND` (0.8), and every other op only when the pool is
+  full.
+- **Check:** `loom.admission.in_use` by pool, `loom.admission.refused_total` by reason and
+  `loom.admission.shed_total` by criticality; the [process
+  admission](../architecture/failure-and-recovery.md#process-admission) page says what
+  each pool counts and how each class is shed.
 - **Fix:** more web processes or replicas for sustained refusals. Raise a limit live
   (`loom settings set max_in_flight_requests <n>`) only where the process has the memory:
   the server warns at startup when the two byte pools exceed half of a process's share.
@@ -124,12 +139,17 @@ each field means is in [monitoring](./monitoring.md#health-checks).
   `LOOM_CH_BATCHED_INSERT_BACKGROUND_WAIT_MAX_MS` and the flush
   ([batched inserts](../architecture/clickhouse.md#batched-inserts)). `OVERLOADED` can also
   mean a statement found ClickHouse short of the server's or the ClickHouse user's memory
-  (code 241, shared by every query; the server log has `ClickHouse is short of memory` with
-  ClickHouse's line, once per 5 s). From `conversation.compact`, `OVERLOADED` can also
-  mean writes to the thread's embeddings kept landing for 8 reconcile rounds; resend once
-  the thread's writes settle. From `conversation.delete`, it means a replica still runs a
-  build without session erasure (30 s) or the caller has three session deletes unfinished
-  (60 s).
+  (code 241, shared by every query, or a mutation's code 341 that names that 241 as the
+  error a part failed with; the server log has `ClickHouse is short of memory` with
+  ClickHouse's line, once per 5 s). A statement or health ping refused with code 202
+  (`TOO_MANY_SIMULTANEOUS_QUERIES`, a `DatabaseError` rather than `OVERLOADED`) met one of
+  ClickHouse's concurrent-query limits, a server's or a user's: ClickHouse's line names
+  which, and the rows of `system.query_log` with `exception_code = 202` show when. A bigger
+  Loom pool against a slow ClickHouse reaches it sooner. From `conversation.compact`,
+  `OVERLOADED` can also mean writes to the thread's embeddings kept landing for 8
+  reconcile rounds; resend once the thread's writes settle. From `conversation.delete`, it
+  means a replica still runs a build without session erasure (30 s) or the caller has
+  three session deletes unfinished (60 s).
 - **Check:** the slowest sources in `system.query_log` by `log_comment`
   ([monitoring](./monitoring.md#logs-traces-and-query-attribution)); `ops.health` for part
   pressure; for memory, the statements of `system.query_log` with `exception_code = 241`

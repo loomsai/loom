@@ -4,7 +4,9 @@ A read at module or class level, in a default argument, in `__init__`, in a cach
 function or in a function that assigns a module global keeps the value it saw
 first. A field named by a string (the worker registry builds its specs once, at
 start) is read where the test cannot follow, except as the argument of
-`settings_overrides.row`, which reads the field's row when it is called. A field
+`settings_overrides.row`, which reads the field's row when it is called, as the
+name `readiness.register` gives a check, and as the `setting` an answer's `Applied`
+or a `ValidationError` names, which read no setting. A field
 passed as the fallback of a calibration (`embedder_calibration.effective_*`) is
 replaced by the calibrated value whenever there is one. A field with any of these
 is not LIVE.
@@ -69,20 +71,51 @@ def _row_lookup(node: ast.AST) -> ast.Constant | None:
 
 
 def _reads(tree: ast.Module, fields: frozenset[str]) -> list[tuple[str, int, str]]:
-    """(field, line, where) for every `x.<field>` and every string naming a field but the
-    key of a dict whose value there is `settings.<the same field>`: an answer that names
-    a setting by its own name (`/v1/health`), whose read the attribute is checked as.
+    """(field, line, where) for every `x.<field>` and every string naming a field but
+    four: the key of a dict whose value there is `settings.<the same field>` (an answer
+    that names a setting by its own name, `/v1/health`, whose read the attribute is
+    checked as), the name a readiness check is registered under
+    (`readiness.register("<name>", check)`), the setting an answer's `Applied` names as
+    the bound of an option (`Applied(..., setting="<name>")`) or a refusal names as the
+    bound it hit (`ValidationError(..., setting="<name>")`), and a key of the governance
+    inventory's `GOVERNED_SETTINGS`, which names a setting whose override it classifies:
+    the last three read no setting.
     `where` is "call" for a read in a plain function body."""
     out: list[tuple[str, int, str]] = []
-    keys = {
-        id(key)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Dict)
-        for key, value in zip(node.keys, node.values, strict=True)
-        if isinstance(key, ast.Constant)
-        and isinstance(key.value, str)
-        and ast.unparse(value) == f"settings.{key.value}"
-    }
+    not_reads = (
+        {
+            id(key)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Dict)
+            for key, value in zip(node.keys, node.values, strict=True)
+            if isinstance(key, ast.Constant)
+            and isinstance(key.value, str)
+            and ast.unparse(value) == f"settings.{key.value}"
+        }
+        | {
+            id(node.args[0])
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "readiness.register"
+            and node.args
+        }
+        | {
+            id(keyword.value)
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and ast.unparse(node.func) in ("Applied", "ValidationError")
+            for keyword in node.keywords
+            if keyword.arg == "setting"
+        }
+        | {
+            id(key)
+            for node in tree.body
+            if isinstance(node, ast.AnnAssign)
+            and ast.unparse(node.target) == "GOVERNED_SETTINGS"
+            and isinstance(node.value, ast.Dict)
+            for key in node.value.keys
+        }
+    )
 
     def visit(node: ast.AST, where: str) -> None:
         for child in ast.iter_child_nodes(node):
@@ -116,7 +149,7 @@ def _reads(tree: ast.Module, fields: frozenset[str]) -> list[tuple[str, int, str
     def note(node: ast.AST, where: str) -> None:
         if isinstance(node, ast.Attribute) and node.attr in fields:
             out.append((node.attr, node.lineno, where))
-        elif isinstance(node, ast.Constant) and node.value in fields and id(node) not in keys:
+        elif isinstance(node, ast.Constant) and node.value in fields and id(node) not in not_reads:
             out.append((str(node.value), node.lineno, "a string"))
 
     visit(tree, "module level")
@@ -192,8 +225,15 @@ def m():
 def n():
     return {"n": settings.n}
 SPECS = {"o": spec(), "p": settings.q}
+def r():
+    readiness.register("r", check)
+    register("s", check)
+def t():
+    return Applied(field="x", requested=2, served=1, setting="t"), Refusal(setting="u")
+def v():
+    raise ValidationError("too many", reason="limit_exceeded", setting="v")
 """
-    seen = {(f, w) for f, _, w in _reads(ast.parse(src), frozenset("abcdefghijklmnopq"))}
+    seen = {(f, w) for f, _, w in _reads(ast.parse(src), frozenset("abcdefghijklmnopqrstuv"))}
     assert seen == {
         ("a", "module level"),
         ("b", "class level"),
@@ -213,4 +253,9 @@ SPECS = {"o": spec(), "p": settings.q}
         ("o", "a string"),
         ("p", "a string"),
         ("q", "module level"),
+        # A readiness check's name reads no setting; another call's string still counts.
+        ("s", "a string"),
+        # So does the setting an `Applied` or a `ValidationError` names; another call's
+        # `setting` still counts.
+        ("u", "a string"),
     }

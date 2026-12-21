@@ -4,11 +4,13 @@ corrected the coding agent, which session captures record as private events."""
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import _Identity
+from server.operations.reply_shape import ReplyChars
 
 
 class UserCorrectionEvent(BaseModel):
@@ -25,9 +27,9 @@ class UserCorrectionEvent(BaseModel):
     # The snake_case name of what was wrong, as a memory key names it.
     subject: str
     # What was wrong, one line of at most 80 characters.
-    claim: str
+    claim: Annotated[str, CONTENT]
     # What to do instead, one line of at most 80 characters.
-    instruction: str
+    instruction: Annotated[str, CONTENT]
     # The correcting turn's text, at most 400 characters; '' when the namespace was not
     # recording conversations at capture time.
     excerpt: str = ""
@@ -58,7 +60,7 @@ class UserCorrectionSession(BaseModel):
     # The day of the session's first correction of the offer.
     at: date
     # The goal of the session's run, at most 80 characters; '' when no run is recorded.
-    goal: str = ""
+    goal: Annotated[str, CONTENT] = ""
 
 
 class UserCorrectionOffer(BaseModel):
@@ -69,9 +71,9 @@ class UserCorrectionOffer(BaseModel):
     # How many sessions the correction was given in.
     n: int
     # The newest correction's subject, what was wrong and what to do instead.
-    subject: str
-    claim: str
-    instruction: str
+    subject: Annotated[str, CONTENT]
+    claim: Annotated[str, CONTENT]
+    instruction: Annotated[str, CONTENT]
     # The memory that already states the instruction, which an accept pins or copies.
     stated_key: str = ""
     # The newest sessions the correction was given in, at most 5.
@@ -81,7 +83,7 @@ class UserCorrectionOffer(BaseModel):
     reopened_at: datetime | None = None
 
 
-class UserCorrectionsListInput(BaseModel):
+class UserCorrectionsListInput(ReplyChars):
     """List the user corrections session captures recorded in a namespace, with the
     namespace's totals. A reader sees their own; an admin may ask for every author's; a
     token narrowed below the namespace reads the totals only."""

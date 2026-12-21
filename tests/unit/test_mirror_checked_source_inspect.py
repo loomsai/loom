@@ -400,6 +400,13 @@ def administered(owned, monkeypatch):
     # The handler acts for the principal the plan was prepared for.
     monkeypatch.setattr(app, "current_auth", source_access.current_auth)
     monkeypatch.setattr(app.authz, "row_in_scope", owned.grant)
+    # The card read and the rate read ask the admin grant, and the retirements read asks
+    # it or, for a mirrored source, the platform admin role, tested in
+    # test_catalog_admin.py, test_source_rate_views.py and test_knowledge_sources.py: none
+    # here, so `grant` counts the owner and listing state checks alone.
+    monkeypatch.setattr(app.catalog_admin, "cards_of", AsyncMock(return_value={}))
+    monkeypatch.setattr(app, "_fill_retirements", AsyncMock())
+    monkeypatch.setattr(app, "_fill_rate", AsyncMock())
     monkeypatch.setattr(source_access.settings, "knowledge_mirrored_sources_enabled", True)
     monkeypatch.setattr(
         crawl_sources, "require_operator", AsyncMock(side_effect=crawl_sources.unavailable())

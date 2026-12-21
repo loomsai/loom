@@ -507,8 +507,14 @@ class LoomStore(BaseStore):
         tags = [tag] if tag else None
         want = int(op.offset) + int(op.limit)
         if op.query:
+            # Rank the rows bulk_get reads: the bound agent's, in this namespace.
             res = await self._agent.memory.search(
-                op.query, tags=tags, top_k=min(want * 2, self._cap), include_tags=False
+                op.query,
+                tags=tags,
+                top_k=min(want * 2, self._cap),
+                include_tags=False,
+                agent_id=self._agent.agent,
+                namespace_scope="this",
             )
             ranked = [(h.memory_key, h.similarity) for h in res if parse_memory_key(h.memory_key)]
             return (await self._items(ranked, prefix, op.filter))[int(op.offset) : want]

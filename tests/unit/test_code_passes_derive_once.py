@@ -38,6 +38,12 @@ from server.code.workers import embed_recovery
 from server.identity.api.models import NamespaceBrowseInput
 from server.identity.app import namespace as namespace_app
 from server.identity.app import namespace_classification
+from server.identity.domain.read_scope import (
+    WHOLE_NAMESPACE,
+    ReadFilters,
+    read_filters_bound,
+    row_in_read_scope,
+)
 from server.memory.api.models_search import MemorySearchInput, _MemorySearchHit
 from server.memory.app import (
     code_link_pass,
@@ -54,7 +60,7 @@ from tests.unit import test_code_tier_problem as tier_problem
 from tests.unit import test_repo_listings_derive_once as listings
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.code_fixtures import repo_config
-from tests.unit.principals import acting_as
+from tests.unit.principals import acting_as, principal
 
 pytestmark = pytest.mark.asyncio
 
@@ -115,8 +121,10 @@ def _linked_memories(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
     async def live_links(org: str, idents: list[Any]) -> list[LinkRow]:
         return links
 
-    async def served_heads(org: str, keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
-        return [heads[key] for _, key in keys]
+    async def served_heads(
+        org: str, idents: list[tuple[str, str, str, str, str]], *, scope: ReadFilters
+    ) -> list[dict[str, Any]]:
+        return [heads[key] for *_, key in idents]
 
     async def policies(org: str, namespaces: list[str]) -> dict[str, str]:
         return {}
@@ -248,15 +256,25 @@ async def test_the_directory_derives_the_configured_entries_once_for_its_rows(
     assert derivations == [1], f"one page derived the operator's entries {derivations[0]} times"
 
 
-async def _current(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
-    """(memory id, state) of the links that are of their stored memory as it is now."""
+async def _current(
+    monkeypatch: pytest.MonkeyPatch, scopes: list[ReadFilters] | None = None
+) -> list[tuple[str, str]]:
+    """(memory id, state) of the links that are of their stored memory as it is now. The
+    heads read answers the heads inside the read scope it is handed, as its statement
+    does; `scopes` gains that scope."""
     heads = [_memory(k, "x", repo) for k, (repo, _, _) in LINKED.items()]
     links = [_link(h, LINKED[h["memory_key"]][1], LINKED[h["memory_key"]][2]) for h in heads]
     retagged = _memory("retagged", "x", "acme/gears")
     links.append(_link(_memory("retagged", "x", "acme/widgets"), "code-widgets", "fresh"))
 
-    async def heads_by_identity(org: str, identities: list[Any]) -> list[dict[str, Any]]:
-        return [*heads, retagged]
+    async def heads_by_identity(
+        org: str, identities: list[Any], *, scope: ReadFilters
+    ) -> list[dict[str, Any]]:
+        if scopes is not None:
+            scopes.append(scope)
+        return [
+            h for h in (*heads, retagged) if row_in_read_scope(scope, h["user_id"], h["session_id"])
+        ]
 
     monkeypatch.setattr(code_link_reads.store, "heads_by_identity", heads_by_identity)
     kept = await code_link_reads.current_links("o", links)
@@ -269,6 +287,23 @@ async def test_the_links_kept_are_those_made_from_their_memory_as_it_is_now(
     assert await _current(monkeypatch) == [
         (f"id-{key}", state) for key, (_, _, state) in LINKED.items()
     ]
+
+
+async def test_a_narrowed_caller_keeps_the_links_a_namespace_wide_caller_keeps(
+    derivations: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The heads `current_links` reads only decide which of the links it was handed are
+    current, and none is served: it reads them over the whole namespace under a caller
+    pinned to one user too, and keeps the same links."""
+    pinned = principal(
+        "viewer", org="o", namespaces=("personal",), subject="backend", read_user_id="user-b"
+    )
+    bound = ReadFilters(scope="own_user", user_id="user-b", session_id=None)
+    scopes: list[ReadFilters] = []
+    with acting_as(pinned), read_filters_bound(pinned, bound):
+        kept = await _current(monkeypatch, scopes)
+    assert scopes == [WHOLE_NAMESPACE]
+    assert kept == [(f"id-{key}", state) for key, (_, _, state) in LINKED.items()]
 
 
 async def test_the_links_of_stored_memories_derive_the_configured_entries_once(
@@ -688,7 +723,8 @@ def _restrict_gears() -> None:
 
 async def _host_round(monkeypatch: pytest.MonkeyPatch) -> None:
     """One round of a host's mirror loop; the first mirror's fetch is where the registry
-    gains the maintainer's restriction."""
+    gains the maintainer's restriction. The two sweeps are left out: each derives the
+    entries itself, to read the errors of that derivation."""
 
     async def fetch_round(git_dir: str, cfgs: list[Any]) -> None:
         _restrict_gears()
@@ -696,6 +732,7 @@ async def _host_round(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(mirrors, "_fetch_round", fetch_round)
     monkeypatch.setattr(mirrors, "gc_if_due", _nothing)
     monkeypatch.setattr(mirrors, "sweep", _nothing)
+    monkeypatch.setattr(mirrors, "sweep_caches", _nothing)
     await mirrors.host_round()
 
 
@@ -707,12 +744,12 @@ async def test_a_host_round_closes_the_clone_of_each_restricted_entry(
     assert _modes(clones) == RESTRICTED_MODES
 
 
-async def test_a_host_round_derives_the_configured_entries_once(
+async def test_the_loop_of_a_host_round_derives_the_configured_entries_once(
     derivations: list[int], clones: dict[str, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Each entry of a mirror this host holds is asked whether it is restricted."""
     await _host_round(monkeypatch)
-    assert derivations == [1], f"one round derived the operator's entries {derivations[0]} times"
+    assert derivations == [1], f"the loop derived the operator's entries {derivations[0]} times"
 
 
 async def _ingest_pass(monkeypatch: pytest.MonkeyPatch) -> list[str]:

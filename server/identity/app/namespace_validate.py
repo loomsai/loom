@@ -8,7 +8,9 @@ handler is that call: the same class of invariants, scoped to one
 
 Twenty checks, each a read over existing tables (the four `code_unlinked_*` share
 one). No mutation, no new storage. A check that fails to run is reported in `skipped` and the
-rest still return — the report closes a task, it must never fail one. Under
+rest still return — the report closes a task, it must never fail one. A `keys` list too
+long for one bound parameter, or one UTF-8 cannot encode, is refused before any check:
+every check but `event_stale` binds the list whole. Under
 Postgres the checks start once ClickHouse holds what the namespace committed
 (`pg_validation.published_reads`; as for a search, the wait may publish another
 writer's lapsed deliveries); a wait that runs out, or a Postgres that does not
@@ -37,8 +39,10 @@ from collections import Counter
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from server.core import ch_params
 from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now_seconds
+from server.core.errors import ValidationError
 from server.identity.api.models_namespace_catalog import (
     NamespaceValidateInput,
     NamespaceValidateOutput,
@@ -646,7 +650,31 @@ def meaning(check: str) -> str:
     }.get(check, "")
 
 
+_KEYS_TOO_LONG = "keys is too long for one read; send fewer or shorter keys"
+
+
+def _require_one_parameter(keys: list[str]) -> None:
+    """Refuse `keys` that one bound parameter cannot carry. Every check but `event_stale`
+    binds the list whole, and a check whose parameter is refused lands in `skipped` while
+    the report still reads `healthy`."""
+    # The rendering is never shorter than the characters it renders, so a list whose
+    # characters alone pass the bound is refused unrendered: a list as long as a request
+    # may be takes seconds to render.
+    if sum(map(len, keys)) > ch_params.FIELD_BYTES:
+        raise ValidationError(_KEYS_TOO_LONG, field="keys")
+    # `fits` encodes the list to measure it, so a key UTF-8 cannot encode is refused first.
+    if not ch_params.encodes(keys):
+        raise ValidationError(
+            "`keys` holds a lone surrogate (half of a UTF-16 pair), which UTF-8 cannot encode",
+            field="keys",
+        )
+    # The keys travel as one bound parameter, which ClickHouse refuses past its field limit.
+    if not ch_params.fits(keys):
+        raise ValidationError(_KEYS_TOO_LONG, field="keys")
+
+
 async def handle_namespace_validate(input: NamespaceValidateInput) -> NamespaceValidateOutput:
+    _require_one_parameter(input.keys)
     rules = RuleLog()
     published = pg_validation.published_reads(
         input.org, [input.namespace], lambda reason: rules.skip(pg_validation.PROJECTION, reason)

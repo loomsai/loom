@@ -31,6 +31,7 @@ from loom.cli_docs import (
     add_command,
     line,
     say,
+    sent_reference,
     warn,
 )
 from loom.cli_output import ignored_line, print_note_lines, session_words, shell_command
@@ -67,7 +68,9 @@ def add_parser(actions: Any, common: argparse.ArgumentParser) -> None:
         "path", nargs="?", default=".", help="a directory or file of the repository; . is the root"
     )
     p.add_argument(
-        "--repo", help=f"{REPO_HELP} (default: the repository of this checkout's origin)"
+        "--repo",
+        type=_checkout.without_user_info,
+        help=f"{REPO_HELP} (default: the repository of this checkout's origin)",
     )
     p.add_argument(
         "--tree", action="store_true", help="one document per module under PATH, 10 a call"
@@ -89,7 +92,7 @@ def add_parser(actions: Any, common: argparse.ArgumentParser) -> None:
 
 async def run_from_code(args: argparse.Namespace, agent: Agent) -> int:
     """Draft the path's document, or the next modules of its tree, and print each row."""
-    repo = args.repo or _checkout.origin_repo()
+    repo = sent_reference(args.repo or _checkout.origin_repo(), cmd="from-code")
     if not repo:
         warn("cli.repo_needed", cmd="from-code")
         return EXIT_FAILED
@@ -97,7 +100,7 @@ async def run_from_code(args: argparse.Namespace, agent: Agent) -> int:
         "repo": repo,
         "path": args.path,
         "tree": args.tree,
-        # '' is the repository's trunk, never the token's first namespace
+        # '' is the repository's trunk, never the token's default namespace
         "namespace": args.namespace or "",
         "cursor": args.resume,
         "again": args.again,
@@ -224,9 +227,10 @@ def _purpose(row: Mapping[str, Any]) -> str:
 
 def _print_end(args: argparse.Namespace, answer: Mapping[str, Any], repo: str) -> None:
     """Why a tree call stopped and the command that goes on, or how many modules are left
-    and that command; nothing once the index page was considered. The command repeats the
-    `--namespace` given, which the cursor is bound to, and `--again` and `--replace-edits`,
-    which the rest of the tree and its index page are drafted with."""
+    and that command; nothing once the index page was considered. The command names the
+    repository as it was sent (`repo`) and repeats the `--namespace` given, which the
+    cursor is bound to, and `--again` and `--replace-edits`, which the rest of the tree
+    and its index page are drafted with."""
     cursor = answer.get("next_cursor")
     if not cursor:
         return

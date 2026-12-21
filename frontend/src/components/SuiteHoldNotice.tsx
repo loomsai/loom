@@ -39,7 +39,7 @@ export interface SuiteHold {
   /** "" for a token narrowed below the namespace, which is served no state. */
   state: string;
   /** The deciding set's cases; null when the refusal served none. */
-  counts: { passed: number; failed: number; unavailable: number } | null;
+  counts: { passed: number; failed: number; unavailable: number; drifted: number } | null;
   /** "" when the refusal served no hash: `message` then names the read that answers it. */
   contentSha256: string;
   /** Every key or document the write held, the first included. */
@@ -58,7 +58,8 @@ export function suiteHold(err: unknown): SuiteHold | null {
   const { held, held_total: total } = err.detail;
   const first: unknown = Array.isArray(held) ? held[0] : null;
   if (!isRecord(first)) return null;
-  const { memory_key, source_uri, suite, revision, state, passed, failed, unavailable, content_sha256 } = first;
+  const { memory_key, source_uri, suite, revision, state, passed, failed, unavailable, drifted, content_sha256 } =
+    first;
   if (!(text(memory_key) || text(source_uri)) || !text(suite)) return null;
   const counted = typeof passed === "number" && typeof failed === "number" && typeof unavailable === "number";
   return {
@@ -67,7 +68,8 @@ export function suiteHold(err: unknown): SuiteHold | null {
     suite: text(suite),
     revision: typeof revision === "number" ? revision : 0,
     state: text(state),
-    counts: counted ? { passed, failed, unavailable } : null,
+    // A server a release behind serves no `drifted`: no case drifted.
+    counts: counted ? { passed, failed, unavailable, drifted: typeof drifted === "number" ? drifted : 0 } : null,
     contentSha256: text(content_sha256),
     total: typeof total === "number" ? total : 1,
     message: err.serverMessage,
@@ -155,6 +157,9 @@ export function SuiteHoldNotice({
   const acts = admin && opens;
   const query = suitesQuery(collection, { suite });
   const words = heldWords({ state: hold.state, ...hold.counts });
+  // Results cannot clear a drifted case: only a publish that pins the current evidence
+  // does, and it writes a revision whose results are the ones that count.
+  const repin = (hold.counts?.drifted ?? 0) > 0;
   const more = hold.total - 1;
   const [one, many] = sourceUri ? ["document is", "documents are"] : ["key is", "keys are"];
   const notice = (
@@ -190,8 +195,9 @@ export function SuiteHoldNotice({
             // A div: Click UI draws the external link's icon as one.
             <div>
               {/* Results for a document are recorded with its address in place of a key. */}
-              Record passing results for this hash from a runner{sourceUri ? ", under the document's address" : ""},
-              then {retry} again.{" "}
+              {repin && "Pin the current evidence on the suite's page first: that publish writes a new revision. "}
+              Record passing results for this hash{repin && " at the new revision"} from a runner
+              {sourceUri ? ", under the document's address" : ""}, then {retry} again.{" "}
               <Link
                 href={navigationHref("admin:suites", query)}
                 size="sm"
@@ -209,7 +215,10 @@ export function SuiteHoldNotice({
             </div>
           ) : (
             <p className="m-0">
-              An administrator of the namespace records passing results for this hash. Then {retry} again.
+              {repin
+                ? "An administrator of the namespace pins the suite's current evidence, then records passing results for this hash at the new revision."
+                : "An administrator of the namespace records passing results for this hash."}{" "}
+              Then {retry} again.
             </p>
           )}
         </div>

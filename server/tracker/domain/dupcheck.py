@@ -23,6 +23,7 @@ from server.code.domain.index.risk_calibration import (
     fit_logistic,
     sigmoid,
 )
+from server.tracker.domain.contract import REL_DUPLICATE_OF, REL_REFERENCES
 from server.tracker.domain.similar import RRF_K
 
 # The fit reads the vector leg's evidence: `vector` (the leg found the
@@ -279,11 +280,11 @@ def evidence_lines(
 
 def cap_relation(relation: str, relation_recorded: str) -> str:
     """The tracker graph's word beats the score: a candidate the record links as
-    `related_to` is never promoted to `duplicate` (same pattern, another
+    `references` is never promoted to `duplicate` (same pattern, another
     issue); one it records as `duplicate_of` is one."""
-    if relation_recorded == "related_to" and relation == "duplicate":
+    if relation_recorded == REL_REFERENCES and relation == "duplicate":
         return "related"
-    if relation_recorded == "duplicate_of" and relation != "none":
+    if relation_recorded == REL_DUPLICATE_OF and relation != "none":
         return "duplicate"
     return relation
 

@@ -99,10 +99,11 @@ async def test_the_erasure_wait_needs_the_grant_boot_checks(users: _Users) -> No
     name, user = users.make(", ".join(g for g in server.split(", ") if g != "SYSTEM REFRESH VIEW"))
     org, uid = f"o-{secrets.token_hex(4)}", f"u-{secrets.token_hex(4)}"
     ch: Any = _Async(user)
+    user_spend = (steps_memory._USER_SPEND, {"org": org, "uid": uid})
     assert preflight._missing(user, server) == "SYSTEM REFRESH VIEW"
     with pytest.raises(steps_memory.RefreshGrantMissing):
-        await steps_memory._delete_user_spend(org, uid, ch)
+        await steps_memory._delete_spend(ch, *user_spend)
     users.grant(name, "SYSTEM REFRESH VIEW", quote(database_name()))
     assert preflight._missing(user, server) == ""
     # A failed latest refresh (730) also lets the step go on; this user spent nothing.
-    assert await steps_memory._delete_user_spend(org, uid, ch) == 0
+    assert await steps_memory._delete_spend(ch, *user_spend) == 0

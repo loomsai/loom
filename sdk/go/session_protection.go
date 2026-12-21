@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -82,30 +83,35 @@ const sessionWalkPadding = "\x00\t\n\v\f\r\x1c\x1d\x1e\x1f \u0085\u00a0\u1680" +
 type sessionProtection struct {
 	store   SessionProtectionStore
 	mu      sync.Mutex
-	tainted bool
+	tainted atomic.Bool
 }
 
 // protected reports whether an automatic send is refused. A store that cannot be read,
 // or that reads anything but clean, latches; the store is not read again after that.
 func (p *sessionProtection) protected() bool {
+	if p.tainted.Load() {
+		return true
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.tainted {
+	if p.tainted.Load() {
 		return true
 	}
 	if state, err := p.store.Read(); err != nil || state != SessionClean {
-		p.tainted = true
+		p.latch()
 	}
-	return p.tainted
+	return p.tainted.Load()
 }
+
+func (p *sessionProtection) latch() { p.tainted.Store(true) }
 
 // mark latches first, so no automatic send starts while the store is written, then
 // asks the store to confirm. Every marked answer asks again: nothing is remembered as
 // confirmed. The store's own error is not passed on.
 func (p *sessionProtection) mark() error {
+	p.latch()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.tainted = true
 	if err := p.store.Mark(); err != nil {
 		return ErrSessionProtectionUnavailable
 	}
@@ -140,37 +146,52 @@ func (c *clientTransport) automaticAllowed(ctx context.Context, op string) error
 // is not one JSON object or nests more than sessionWalkDepth arrays and objects inside
 // one another, a mark that is not a Boolean) marks the store and is withheld.
 func (c *clientTransport) observe(op string, raw []byte, readErr error, status int) error {
+	return c.observeResponse(op, raw, readErr, status, nil)
+}
+
+// afterCheck runs before any store write, after the in-memory latch is set if required.
+// An unchecked response cannot be delivered, so its reader can be closed immediately.
+func (c *clientTransport) observeResponse(op string, raw []byte, readErr error, status int, afterCheck func(unchecked bool)) error {
 	if c.protection == nil {
+		if afterCheck != nil {
+			afterCheck(false)
+		}
 		return nil
 	}
-	refuse := func() error {
-		_ = c.protection.mark()
-		return fmt.Errorf("%s: %w", op, ErrSessionProtectionUnavailable)
-	}
-	if readErr != nil {
-		return refuse()
-	}
-	if len(raw) == 0 {
-		if status == http.StatusNoContent || status == http.StatusNotModified {
-			return nil
+	marked, checkErr := responseProtectionMark(raw, readErr, status)
+	if afterCheck != nil {
+		if marked || checkErr != nil {
+			c.protection.latch()
 		}
-		return refuse()
+		afterCheck(checkErr != nil)
 	}
-	value, err := decodeJSON(raw)
-	if err != nil {
-		return refuse()
+	if !marked && checkErr == nil {
+		return nil
 	}
-	if _, object := value.(map[string]any); !object {
-		return refuse()
-	}
-	marked, err := markedEnvelope(value)
-	if err != nil {
-		return refuse()
-	}
-	if marked && c.protection.mark() != nil {
+	if err := c.protection.mark(); err != nil || checkErr != nil {
 		return fmt.Errorf("%s: %w", op, ErrSessionProtectionUnavailable)
 	}
 	return nil
+}
+
+func responseProtectionMark(raw []byte, readErr error, status int) (bool, error) {
+	if readErr != nil {
+		return false, readErr
+	}
+	if len(raw) == 0 {
+		if status == http.StatusNoContent || status == http.StatusNotModified {
+			return false, nil
+		}
+		return false, ErrSessionProtectionUnavailable
+	}
+	value, err := decodeJSON(raw)
+	if err != nil {
+		return false, err
+	}
+	if _, object := value.(map[string]any); !object {
+		return false, ErrSessionProtectionUnavailable
+	}
+	return markedEnvelope(value)
 }
 
 // decodeJSON decodes exactly one JSON value. Numbers stay text, so one of any size

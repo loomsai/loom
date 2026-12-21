@@ -8,9 +8,11 @@ untrusted output.
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -28,23 +30,35 @@ from server.knowledge.domain.extract import (
     parse_artifact,
     refuse_past_source,
 )
+from tests.unit.embedder_tokens import window_spec
 
 TOKEN = "s" * 24
 
 
-def _stub(extract: Callable[[Request], Response], formats: list[str] | None = None) -> Starlette:
+def _stub(
+    extract: Callable[[Request], Response | Awaitable[Response]],
+    formats: list[str] | None = None,
+    *,
+    entries: list[dict[str, Any]] | None = None,
+    capabilities_status: int = 200,
+) -> Starlette:
+    """A service whose /v1/extract runs `extract` (sync or async) on the request, and
+    whose capabilities declare `entries`, else the bare `formats` (PDF alone)."""
+
     async def capabilities(request: Request) -> Response:
         return JSONResponse(
             {
                 "contract_version": 1,
                 "extractor": {"name": "stub"},
                 "max_bytes": 1000,
-                "formats": [{"format": f} for f in formats or ["pdf"]],
-            }
+                "formats": entries or [{"format": f} for f in formats or ["pdf"]],
+            },
+            status_code=capabilities_status,
         )
 
     async def run(request: Request) -> Response:
-        return extract(request)
+        out = extract(request)
+        return await out if inspect.isawaitable(out) else out
 
     return Starlette(
         routes=[
@@ -468,15 +482,15 @@ def test_an_extractor_url_that_is_not_http_is_refused_without_naming_it(
     assert "file:///x" not in str(e.value) and "extractor:8790" not in str(e.value)
 
 
-async def test_the_client_takes_its_timeout_and_token_from_the_settings(
+async def test_the_client_takes_the_calls_timeout_and_its_token_from_the_settings(
     settings_override: Any,
 ) -> None:
-    settings_override(document_extractor_timeout_s=0.5, document_extractor_token=TOKEN)
-    async with extractors._client("http://ref") as client:
+    settings_override(document_extractor_token=TOKEN)
+    async with extractors._client("http://ref", 0.5) as client:
         assert client.timeout.read == client.timeout.connect == 0.5
         assert client.headers["authorization"] == f"Bearer {TOKEN}"
     settings_override(document_extractor_token="")
-    async with extractors._client("http://ref") as client:
+    async with extractors._client("http://ref", 0.5) as client:
         assert "authorization" not in client.headers
 
 
@@ -655,12 +669,12 @@ def test_a_refused_value_is_not_repeated_whole_in_the_error() -> None:
 def test_the_windows_of_a_long_block_share_its_keys_and_chunk_in_linear_time() -> None:
     from server.knowledge.domain.extract import structural
 
-    text = ("word " * 15 + "\n") * 13_000  # about 1 MB, about 850 windows
+    text = ("word " * 15 + "\n") * 13_000  # about 1 MB, about 800 windows
     keys = [f"k{i}" for i in range(10_000)]
     big = _artifact(blocks=[_block(text=text, keys=keys, section_path=["s"] * 64)])
     a = parse_artifact(json.dumps(big).encode(), fmt="pdf", max_bytes=1 << 26)
     start = time.perf_counter()
-    chunks = structural.chunk_artifact(a, size=1500, stride=1230)
+    chunks = structural.chunk_artifact(a, spec=window_spec(300))
     assert time.perf_counter() - start < 5 and len(chunks) > 500
     assert all(c.keys is chunks[0].keys for c in chunks) and len(chunks[0].keys) == 10_000
     assert _parse(_artifact(blocks=[_block(keys=["a", "b", "a"])])).blocks[0].keys == ("a", "b")
@@ -681,6 +695,24 @@ def test_capabilities_of_a_contract_version_that_is_not_the_integer_1_are_refuse
     body = {"contract_version": version, "extractor": {"name": "x"}, "max_bytes": 1, "formats": []}
     with pytest.raises(ValueError, match="contract_version"):
         extractors._capabilities(json.dumps(body).encode())
+
+
+async def test_the_reference_transcriber_declares_audio_and_video_with_their_media(
+    tmp_path: Path,
+) -> None:
+    from loom_extractor.stt.config import SttConfig
+    from loom_extractor.stt.profiles import declared_by_profile
+
+    stt = SttConfig(models_dir=tmp_path, work_dir=tmp_path)
+    app = service.create_app(service.Config(token=TOKEN, stt=stt), declared_by_profile(stt))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://x") as c:
+        r = await c.get("/v1/capabilities", headers={"Authorization": f"Bearer {TOKEN}"})
+    caps = extractors._capabilities(r.content)
+    assert (caps.name, caps.formats) == ("loom-transcriber", frozenset({"audio", "video"}))
+    audio = caps.media["audio"]
+    assert audio == caps.media["video"]
+    assert (audio.backend, audio.max_media_seconds, audio.speakers) == ("local", 7_200, True)
+    assert audio.options == ("language", "diarize", "max_media_seconds", "deadline_factor")
 
 
 async def test_a_listing_logs_no_credential_of_a_service_it_cannot_read(
@@ -725,3 +757,277 @@ async def test_a_compressed_answer_is_unavailable_and_never_inflated(
     with pytest.raises(extractors.ExtractorUnavailable, match="'gzip' encoding"):
         await extractors.extract(b"%PDF-1.7", name="a.pdf")
     assert seen and set(seen) == {"identity"}
+
+
+# ---- audio and video: a transcriber's route, its declarations and a streamed call ----
+
+_MEDIA_BLOCK: dict[str, Any] = {
+    "speakers": True,
+    "word_times": True,
+    "word_confidence": True,
+    "languages": ["en"],
+    "max_media_seconds": 7_200,
+    "backend": "local",
+    "model": "transducer-0.6b-int8",
+    "profile": "cpu",
+}
+_MEDIA_OPTIONS = ["language", "diarize", "max_media_seconds", "deadline_factor"]
+_TRANSCRIBER = [
+    {"format": f, "options": _MEDIA_OPTIONS, "media": _MEDIA_BLOCK} for f in ("audio", "video")
+]
+
+
+def _transcript_artifact(fmt: str = "audio") -> bytes:
+    turn = {"speaker": "Speaker 1", "start": 0, "end": 2, "text": "hello"}
+    return json.dumps(
+        {
+            "schema_version": 1,
+            "format": fmt,
+            "parser": "stub-transcriber",
+            "parser_version": "1",
+            "coverage": {"unit": "seconds", "total": 2, "extracted": 2, "lost": ["speakers"]},
+            "blocks": [],
+            "transcript": {"turns": [turn]},
+        }
+    ).encode()
+
+
+def _with_transcriber(
+    hosts: _Hosts,
+    settings_override: Any,
+    extract: Callable[[Request], Response | Awaitable[Response]],
+    entries: list[dict[str, Any]] = _TRANSCRIBER,
+) -> None:
+    """A transcriber declaring `entries`, whose /v1/extract runs `extract`, as the
+    route of audio and video."""
+    hosts.apps["stt"] = _stub(extract, entries=entries)
+    settings_override(document_extractors_json='{"audio": "http://stt", "video": "http://stt"}')
+
+
+async def _chunks(*parts: bytes) -> Any:
+    for part in parts:
+        yield part
+
+
+@pytest.mark.parametrize(
+    "routes",
+    [{"audio": "http://stt", "video": "http://stt"}, {"audio/mpeg": "http://stt"}],
+)
+def test_a_media_format_or_its_media_type_is_a_route_key(routes: dict[str, str]) -> None:
+    from server.settings import Settings
+
+    loaded = Settings(document_extractors_json=json.dumps(routes))
+    assert loaded.document_extractor_routes() == routes
+
+
+def test_a_media_type_that_names_no_format_is_still_refused_at_load() -> None:
+    from server.settings import Settings
+
+    with pytest.raises(ValueError, match="neither a document format, a media format"):
+        Settings(document_extractors_json='{"audio/x-unknown": "http://stt"}')
+
+
+def test_audio_and_video_never_go_to_the_default_extractor(settings_override: Any) -> None:
+    settings_override(document_extractor_url="http://ref", document_extractors_json="{}")
+    assert extractors.endpoint_for("audio") == "" and extractors.endpoint_for("video") == ""
+    assert extractors._endpoints("audio") == []
+    settings_override(document_extractors_json='{"audio": "http://stt/"}')
+    assert extractors.endpoint_for("audio") == "http://stt"
+    assert extractors.endpoint_for("video", "video/mp4") == ""
+    settings_override(document_extractors_json='{"audio/ogg": "http://stt"}')
+    assert extractors.endpoint_for("audio", "Audio/OGG; codecs=opus") == "http://stt"
+    assert extractors.endpoint_for("audio", "audio/mpeg") == ""
+    assert extractors._endpoints("audio") == ["http://stt"]
+    # A media type's route is for its own format only.
+    assert extractors.endpoint_for("video", "audio/ogg") == ""
+
+
+def _declared(*entries: dict[str, Any]) -> extractors.Capabilities:
+    body = {"contract_version": 1, "extractor": {"name": "x"}, "max_bytes": 10, "formats": entries}
+    return extractors._capabilities(json.dumps(body).encode())
+
+
+def test_a_valid_media_entry_declares_its_format_with_what_it_delivers() -> None:
+    caps = _declared({"format": "audio", "options": _MEDIA_OPTIONS, "media": _MEDIA_BLOCK})
+    assert caps.formats == frozenset({"audio"}) and set(caps.media) == {"audio"}
+    assert caps.media["audio"].model == "transducer-0.6b-int8"
+
+
+def _block_without(key: str) -> dict[str, Any]:
+    return {k: v for k, v in _MEDIA_BLOCK.items() if k != key}
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"format": "audio", "options": _MEDIA_OPTIONS, "media": _block_without("model")},
+        {
+            "format": "audio",
+            "options": _MEDIA_OPTIONS,
+            "media": _MEDIA_BLOCK | {"max_media_seconds": 0},
+        },
+        {"format": "audio", "options": _MEDIA_OPTIONS, "media": _MEDIA_BLOCK | {"backend": "x"}},
+        {"format": "audio", "options": _MEDIA_OPTIONS, "media": _MEDIA_BLOCK | {"languages": []}},
+        {"format": "audio", "options": ["language", "diarize"], "media": _MEDIA_BLOCK},
+        # A transcriber older than its server declares no media.
+        {"format": "audio", "options": _MEDIA_OPTIONS},
+    ],
+)
+def test_an_invalid_or_missing_media_block_leaves_the_format_undeclared(
+    entry: dict[str, Any],
+) -> None:
+    caps = _declared(entry, {"format": "pdf"})
+    assert caps.formats == frozenset({"pdf"}) and caps.media == {}
+
+
+async def test_a_media_route_is_what_its_transcriber_declares(
+    hosts: _Hosts, settings_override: Any
+) -> None:
+    assert await extractors.media_route("audio") is None, "no route"
+    only_video = [{"format": "video", "options": _MEDIA_OPTIONS, "media": _MEDIA_BLOCK}]
+    _with_transcriber(hosts, settings_override, lambda r: Response(), only_video)
+    assert await extractors.media_route("audio") is None, "routed, not declared"
+    video = await extractors.media_route("video")
+    assert video is not None and video.profile == "cpu"
+    settings_override(document_extractors_json='{"audio/mpeg": "http://stt"}')
+    assert await extractors.media_route("video", "audio/mpeg") is None
+    extractors._declared.clear()
+    hosts.apps["stt"] = _stub(lambda r: Response(), entries=_TRANSCRIBER, capabilities_status=500)
+    with pytest.raises(extractors.ExtractorUnavailable, match="500"):
+        await extractors.media_route("audio", "audio/mpeg")
+
+
+async def test_a_stream_is_sent_with_its_size_and_read_back_as_a_transcript(
+    hosts: _Hosts, settings_override: Any
+) -> None:
+    seen: list[tuple[str, bytes, dict[str, str]]] = []
+
+    async def record(r: Request) -> Response:
+        seen.append((r.headers["content-length"], await r.body(), dict(r.query_params)))
+        return Response(_transcript_artifact())
+
+    _with_transcriber(hosts, settings_override, record)
+    a = await extractors.extract(
+        _chunks(b"abc", b"", b"defg"),
+        size=7,
+        name="media.audio",
+        media_type="audio/mpeg",
+        declared_format="audio",
+        options={"max_media_seconds": "60"},
+    )
+    assert seen == [
+        ("7", b"abcdefg", {"max_media_seconds": "60", "format": "audio", "name": "media.audio"})
+    ]
+    assert a.format == "audio" and a.blocks == () and a.transcript is not None
+    assert a.coverage.lost == ("speakers",)
+
+
+@pytest.mark.parametrize("parts", [(b"abc", b"defgh"), (b"abc", b"def")])
+async def test_a_stream_longer_or_shorter_than_its_size_fails_the_call(
+    hosts: _Hosts, settings_override: Any, parts: tuple[bytes, ...]
+) -> None:
+    async def read(r: Request) -> Response:
+        await r.body()
+        return Response(_transcript_artifact())
+
+    _with_transcriber(hosts, settings_override, read)
+    with pytest.raises(extractors.SourceSizeMismatch):
+        await extractors.extract(_chunks(*parts), size=7, name="m", declared_format="audio")
+
+
+async def _failing(error: Exception) -> Any:
+    yield b"abc"
+    raise error
+
+
+@pytest.mark.parametrize("error", [httpx.ReadError("reset"), TimeoutError()])
+async def test_a_stream_that_fails_is_the_sources_failure_not_the_transcribers(
+    hosts: _Hosts, settings_override: Any, error: Exception
+) -> None:
+    """A download feeding the call fails midway: an HTTP error or a timeout of its own
+    is never read as an unreachable or slow transcriber, which is retried for free."""
+
+    async def read(r: Request) -> Response:
+        await r.body()
+        return Response(_transcript_artifact())
+
+    _with_transcriber(hosts, settings_override, read)
+    with pytest.raises(extractors.SourceReadFailed, match=type(error).__name__) as e:
+        await extractors.extract(_failing(error), size=7, name="m", declared_format="audio")
+    assert not isinstance(e.value, extractors.ExtractorUnavailable)
+
+
+async def test_a_size_that_is_not_the_bytes_given_or_a_stream_without_one_is_refused() -> None:
+    with pytest.raises(ValueError, match="size 3"):
+        await extractors.extract(b"ab", size=3, name="a.md")
+    with pytest.raises(ValueError, match="with its size"):
+        await extractors.extract(_chunks(b"ab"), name="m", declared_format="audio")
+
+
+async def test_a_calls_own_timeout_bounds_it_in_place_of_the_setting(
+    hosts: _Hosts, settings_override: Any
+) -> None:
+    import asyncio
+
+    async def hold(r: Request) -> Response:
+        await asyncio.sleep(5)
+        return Response(_transcript_artifact())
+
+    _with_transcriber(hosts, settings_override, hold)
+    settings_override(document_extractor_timeout_s=60.0)
+    started = time.monotonic()
+    with pytest.raises(extractors.ExtractorUnavailable, match="timeout"):
+        await extractors.extract(
+            b"abc", name="m", declared_format="audio", options={}, timeout_s=0.2
+        )
+    assert time.monotonic() - started < 3
+
+
+@pytest.mark.parametrize(("header", "wait"), [("45", 45), (None, 30), ("9999", 300), ("0", 1)])
+async def test_a_busy_transcriber_says_how_long_to_wait(
+    hosts: _Hosts, settings_override: Any, header: str | None, wait: float
+) -> None:
+    headers = {"Retry-After": header} if header is not None else {}
+    busy = Response(b"", status_code=429, headers=headers)
+    _with_transcriber(hosts, settings_override, lambda r: busy)
+    with pytest.raises(extractors.ExtractorBusy) as e:
+        await extractors.extract(b"abc", name="m", declared_format="audio")
+    assert e.value.retry_after_s == wait
+    assert isinstance(e.value, extractors.ExtractorUnavailable)
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["too_long", "no_speech", "corrupt", "format_mismatch", "unsupported_format", "resource_limit"],
+)
+async def test_a_transcribers_refusal_keeps_its_code(
+    hosts: _Hosts, settings_override: Any, code: str
+) -> None:
+    body = json.dumps({"error": {"code": code, "message": "m"}}).encode()
+    _with_transcriber(hosts, settings_override, lambda r: Response(body, 422))
+    with pytest.raises(extractors.ExtractionFailed) as e:
+        await extractors.extract(b"abc", name="m", declared_format="video")
+    assert e.value.code == code
+
+
+async def test_a_transcription_past_its_deadline_is_unavailable(
+    hosts: _Hosts, settings_override: Any
+) -> None:
+    body = b'{"error": {"code": "timeout", "message": "the job ran past its deadline"}}'
+    _with_transcriber(hosts, settings_override, lambda r: Response(body, 503))
+    with pytest.raises(extractors.ExtractorUnavailable, match="503") as e:
+        await extractors.extract(b"abc", name="m", declared_format="audio")
+    assert not isinstance(e.value, extractors.ExtractorBusy)
+
+
+async def test_a_media_name_without_a_declared_format_goes_to_no_service(
+    hosts: _Hosts, settings_override: Any
+) -> None:
+    """Audio and video are sent only as the format a caller declared, with the bound the
+    call carries: a name alone sends no byte to any service."""
+    _with_transcriber(hosts, settings_override, lambda r: Response())
+    assert format_of("talk.mp3") == "audio"
+    with pytest.raises(extractors.ExtractionFailed) as e:
+        await extractors.extract(b"ID3\x04\x00", name="talk.mp3", media_type="audio/mpeg")
+    assert e.value.code == "unsupported_format"
+    assert not [call for call in hosts.calls if call[1] == "/v1/extract"]

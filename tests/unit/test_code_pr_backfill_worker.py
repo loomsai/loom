@@ -499,7 +499,9 @@ async def test_the_sync_answers_false_when_github_does_not_answer() -> None:
     repo, _ = _repo({})
     for exc in (RateLimited("rate limited until 1796210000"), GitHubError("GET /pulls -> 502")):
         with patch.object(w, "_merged_prs", AsyncMock(side_effect=exc)):
-            assert await w._sync_repo(_entry("code-a"), repo, w.CodePrHistoryResult()) is False
+            cfg = _entry("code-a")
+            result = w.CodePrHistoryResult()
+            assert await w._sync_repo(cfg, repo, result, w.KeepOut(cfg, w.WORKER_ACTOR)) is False
 
 
 @pytest.mark.asyncio

@@ -41,15 +41,14 @@ from server.core.hashing import sha256_text
 from server.knowledge.app import source_sync as sync
 from server.knowledge.app import sources as source_ops
 from server.knowledge.domain import convert
-from server.knowledge.domain.sources import KnowledgeSource, home, item_ids, json_object
-from server.knowledge.store import sources as store
+from server.knowledge.domain.sources import KnowledgeSource, item_ids, json_object
 from server.settings import settings
 
 log = logging.getLogger("loom.knowledge.source_sync")
 
 # Requests one page's blocks may take: about two minutes at the store's pace, so one
 # page cannot hold a pass. A page past it is given up as too large.
-_MAX_BLOCK_REQUESTS = 300  # not a setting: a bound on one page's share of a pass
+MAX_BLOCK_REQUESTS = 300  # not a setting: a bound on one page's share of a pass
 # Child pages one source keeps track of. Each is read once a turn for its revision,
 # so this many take about 70 s of a turn at the store's pace; more are left out of
 # their parent and counted in its `skipped_blocks`.
@@ -164,19 +163,16 @@ async def turn(src: KnowledgeSource, state: dict[str, str], run: sync.Pass) -> s
         gone = functools.partial(_page_gone, t)
         await sync.retire_absent(src, listed, gone, run, result)
         if result.complete:
-            await _forget_unlisted_without_documents(t)
+            _forget_unlisted_without_documents(t)
     return result
 
 
-async def _forget_unlisted_without_documents(t: _Turn) -> None:
+def _forget_unlisted_without_documents(t: _Turn) -> None:
     """After a complete full turn: forget the known children this turn found not found
-    or trashed that hold no document (never written, or retired), so a child gone for
-    good costs no read each turn."""
-    src = t.src
-    held = {
-        d["file_id"]
-        for d in await store.source_revisions(src.org, *home(src), searchable_only=False)
-    }
+    or trashed that held no document when the turn read its copies (never written, or
+    retired), so a child gone for good costs no read each turn. One the turn's retirement
+    found gone is forgotten there (`_page_gone`)."""
+    held = {d["file_id"] for d in t.result.copies or ()}
     for child_id in list(t.known):
         if child_id in t.absent and child_id not in held:
             t.known.pop(child_id)
@@ -196,12 +192,18 @@ def _changed(
 
 
 def _item(page: dict[str, Any]) -> dict[str, Any]:
-    """A listed page in the shape the shared turn helpers read, with its parent."""
+    """A listed page in the shape the shared turn helpers read, with its parent and its
+    creation time. A listed page names its creator by id alone (`created_by` holds no
+    `name`), so a page's copy carries no author: `author` is '' unless a listing sends
+    the name."""
     parent = page.get("parent") or {}
+    creator = page.get("created_by")
     return {
         "id": str(page.get("id") or ""),
         "name": notion.title_of(page),
         "modifiedTime": str(page.get("last_edited_time") or ""),
+        "createdTime": str(page.get("created_time") or ""),
+        "author": str(creator.get("name") or "") if isinstance(creator, dict) else "",
         "webViewLink": str(page.get("url") or ""),
         "parent_page": str(parent.get("page_id") or ""),
         # A page under a block (a column, a toggle, a list item, a synced block) names
@@ -458,7 +460,7 @@ async def _fetch_and_write(t: _Turn, f: dict[str, Any], uri: str) -> str:
     result = t.result
     read_at = _now()
     try:
-        blocks = await notion.page_blocks(t.token, f["id"], max_requests=_MAX_BLOCK_REQUESTS)
+        blocks = await notion.page_blocks(t.token, f["id"], max_requests=MAX_BLOCK_REQUESTS)
         content, skipped = convert.page_markdown(blocks)
     except notion.TooLarge:
         return sync.give_up(f, result, "too_large")
@@ -581,4 +583,4 @@ async def _add_new_children(t: _Turn, children: list[str]) -> None:
             t.add(page)
 
 
-__all__ = ["turn"]
+__all__ = ["MAX_BLOCK_REQUESTS", "turn"]

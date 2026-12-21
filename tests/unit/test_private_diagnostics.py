@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from server.core import ch_request_cost, diagnostics, request_work
 from server.observability import cost_accumulator, genai, metrics, otel
 from server.observability.events import AgentEvent, EventEmitter
+from tests.unit.not_public import NOT_PUBLIC, NotPublic, not_public, unfiltered_lines
 
 MIRROR = "acl-" + "a" * 24
 
@@ -129,10 +131,11 @@ def test_private_policy_prevents_request_scoped_embedding_cache_identity() -> No
     token = genai._identity.set(None)
     try:
         genai.set_identity(org="org", namespace="team", operation="memory.set")
-        assert genai.request_org() == "org"
+        assert genai.cache_org() == "org"
         with diagnostics.private_work():
-            assert genai.request_org() == ""
-        assert genai.request_org() == "org"
+            assert genai.cache_org() == ""
+            assert genai.admitted_org() == "org"  # whom its model calls are for
+        assert genai.cache_org() == "org"
     finally:
         genai._identity.reset(token)
 
@@ -280,15 +283,25 @@ async def test_private_http_calls_emit_no_client_spans_or_http_metrics(spans: An
         meter_provider.shutdown()
 
 
-def test_private_pricing_does_not_consume_an_ordinary_unpriced_model_warning(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+@pytest.mark.parametrize("kind", NOT_PUBLIC)
+def test_pricing_where_diagnostics_are_not_public_does_not_consume_an_unpriced_model_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, kind: NotPublic
 ) -> None:
+    """An unpriced model met under private work, or later in a marked request, writes no
+    line and keeps no key: the next ordinary call names it."""
     monkeypatch.setattr(cost_accumulator, "_UNPRICED_SEEN", set())
-    with diagnostics.private_work():
-        assert cost_accumulator.embed_cost_usd("unpriced-private-model", 17) == 0
-    assert cost_accumulator._UNPRICED_SEEN == set()
-    cost_accumulator.embed_cost_usd("unpriced-private-model", 17)
-    assert len([r for r in caplog.records if "no price for model" in r.message]) == 1
+    caplog.handler.addFilter(diagnostics.public_log)  # as the server's logging config does
+    lines = unfiltered_lines(monkeypatch, cost_accumulator.log)  # what caplog's filter hides
+    with caplog.at_level(logging.WARNING, logger=cost_accumulator.log.name):
+        with not_public(kind):
+            assert cost_accumulator.embed_cost_usd("unpriced-private-model", 17) == 0
+        assert lines == []
+        assert cost_accumulator._UNPRICED_SEEN == set()
+        cost_accumulator.embed_cost_usd("unpriced-private-model", 17)
+    assert [r.getMessage() for r in caplog.records] == [
+        "no price for model 'unpriced-private-model': its calls bill $0 in "
+        "agent_events.upstream_cost_usd and on spans until PRICE_PER_1K_TOKENS learns it"
+    ]
 
 
 def test_private_sql_omits_application_capture_without_changing_database_policy(

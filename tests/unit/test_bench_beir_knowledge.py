@@ -40,6 +40,20 @@ def test_a_dataset_loads_as_documents_judged_queries_and_qrels(tmp_path: Path) -
     assert qrels == {"q1": {"d1": 2, "d2": 0}}
 
 
+def test_only_discussion_metadata_reaches_a_document(tmp_path: Path) -> None:
+    root = _dataset(tmp_path)
+    plain, _, _ = bk.load(root)
+    rows = [json.loads(line) for line in (root / "corpus.jsonl").read_text().splitlines()]
+    rows[0]["metadata"] = {"url": "https://docs.example.com/refunds"}
+    rows[1]["metadata"] = {"source_item_type": "issue_thread", "url": "https://example.com/1"}
+    (root / "corpus.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    docs, _, _ = bk.load(root)
+    # a public corpus's link stays out of the document, so its tag is the plain one's
+    assert "metadata" not in docs[0]
+    assert bk.corpus_tag([docs[0]], "m") == bk.corpus_tag([plain[0]], "m")
+    assert docs[1]["metadata"] == rows[1]["metadata"]
+
+
 def test_a_documents_chunks_count_once_and_the_query_itself_never() -> None:
     hits = [{"source_uri": u} for u in ("beir:a", "beir:q1", "beir:b", "beir:a", "beir:c")]
     # a hit on the query's own id is dropped, as BEIR's evaluation does (ArguAna)

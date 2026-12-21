@@ -48,8 +48,8 @@ def _insert_settings(path: Path, table: str) -> list[dict[str, int]]:
     `mirrored_insert_settings()`, `unawaited_insert_settings()`,
     `batched_insert_settings()` resolved to its value under the current switch and
     `async_insert_settings()` (a `background=` that is not a constant reads as False),
-    the session defaults for an insert that passes none, and `{"unresolved": 1}` for any
-    other value."""
+    each of those wrapped in `dedup_settings(token, ...)`, the session defaults for an
+    insert that passes none, and `{"unresolved": 1}` for any other value."""
     files = sorted(path.rglob("*.py")) if path.is_dir() else [path]
     found: list[dict[str, int]] = []
     for f in files:
@@ -95,6 +95,13 @@ def _module_insert_settings(tree: ast.Module, table: str) -> list[dict[str, int]
             if kw.arg != "settings":
                 continue
             value = kw.value
+            # A dedup token changes no batching: the settings it wraps decide.
+            if (
+                isinstance(value, ast.Call)
+                and getattr(value.func, "id", "") == "dedup_settings"
+                and len(value.args) == 2
+            ):
+                value = value.args[1]
             name = getattr(value.func, "id", "") if isinstance(value, ast.Call) else ""
             if name == "batched_insert_settings":
                 found.append(batched_insert_settings())
@@ -149,9 +156,10 @@ def test_default_read_path_tables_are_written_synchronously(rel_path: str, table
 
 
 # (module, table, window). "switched": batched_insert_settings(), committed with the switch
-# off; "audit" adds an op's audit row, which nobody waits for (unawaited_insert_settings);
-# "brief": a deletion's tombstone is batched, and a save under its claim is committed so
-# the next holder's head read sees it (mirrored_insert_settings, for its revisions view).
+# off; "audit" adds the rows nobody waits for, an op's audit row and the live broker's
+# (unawaited_insert_settings); "brief": a deletion's tombstone is batched, and a save
+# under its claim is committed so the next holder's head read sees it
+# (mirrored_insert_settings, for its revisions view).
 # The others are waited async inserts whether or not batching is on
 # (async_insert_settings): "request" takes the short window, "background" the long one,
 # "either" is written with both (a request's flush and the timer's).
@@ -173,8 +181,9 @@ BATCHED_TABLES = [
     ("server/memory/app/projections.py", "loom.entity_triple_rows", "request"),
     ("server/memory/store/entity_type_rows.py", "loom.entity_type_rows", "request"),
     ("server/memory/store/entity_identity.py", "loom.entity_name_keys", "request"),
-    # The read batch's flush, and the catch-up position a request writes and waits on.
-    ("server/memory/store/read_receipts.py", "loom.read_receipts", "either"),
+    # The catch-up position a request writes and waits on. The read batch's flush names its
+    # table by parameter, which this scan does not resolve: its own test is below.
+    ("server/memory/store/read_receipts.py", "loom.read_receipts", "request"),
     ("server/memory/store/exposure_ledger.py", "loom.memory_exposures", "background"),
     ("server/memory/store/served.py", "loom.memory_served_daily", "background"),
     ("server/memory/store/usage.py", "loom.memory_usage_events", "either"),
@@ -218,10 +227,37 @@ def test_tables_written_on_every_request_are_batched(
         )
 
 
-def test_only_the_op_audit_row_is_unawaited() -> None:
+@pytest.mark.parametrize("switch", [True, False])
+@pytest.mark.parametrize("name", ["TABLE", "PRIVATE_TABLE"])
+def test_the_read_batch_flush_takes_the_background_window(
+    monkeypatch: pytest.MonkeyPatch, name: str, switch: bool
+) -> None:
+    """The read batch writes either receipt table as a waited async insert on the
+    background window, whether or not batching is on: no read waits on it."""
+    import asyncio
+
+    from server.memory.store import read_receipts
+
+    monkeypatch.setattr(settings, "ch_batched_inserts", switch)
+    table = getattr(read_receipts, name)
+    sent: list[tuple[str, dict]] = []
+
+    class _CH:
+        async def insert(self, table: str, rows: list[dict], **kw: dict) -> None:
+            sent.append((table, kw["settings"]))
+
+    asyncio.run(read_receipts.insert([{"org": "o"}], table=table, ch=_CH()))  # type: ignore[arg-type]
+    assert sent == [(table, async_insert_settings(background=True))]
+
+
+def test_only_the_op_and_live_broker_audit_rows_are_unawaited() -> None:
     """The "audit" window above lets audit.py send `unawaited_insert_settings()`; only the
-    op's audit row may (`_insert_unawaited`). `emit`, `emit_many` and the rest write their
-    rows before the call answers, and some are read right after it."""
+    op's audit row (`_insert_unawaited`) and the live broker's rows (`emit_many` with a
+    `wait` other than True) may. The broker's leg outcomes and breaker changes are read by
+    the leg states summary (`broker.leg_states`), and its service runs only by readers of
+    the whole audit log; none is read by the request that writes it. `emit` and every
+    other `emit_many` write their rows before the call answers, and some are read right
+    after it."""
     tree = ast.parse((ROOT / "server/observability/audit.py").read_text())
     users = [
         fn.name
@@ -231,7 +267,21 @@ def test_only_the_op_audit_row_is_unawaited() -> None:
         if isinstance(node, ast.Call)
         and getattr(node.func, "id", "") == "unawaited_insert_settings"
     ]
-    assert users == ["_insert_unawaited"], f"unawaited_insert_settings() is called in {users}"
+    assert users == ["_insert_unawaited", "emit_many"], (
+        f"unawaited_insert_settings() is called in {users}"
+    )
+    unawaited = {
+        p.relative_to(ROOT).as_posix()
+        for p in (ROOT / "server").rglob("*.py")
+        for node in ast.walk(ast.parse(p.read_text()))
+        if isinstance(node, ast.Call)
+        and getattr(node.func, "attr", getattr(node.func, "id", "")) == "emit_many"
+        and any(
+            k.arg == "wait" and not (isinstance(k.value, ast.Constant) and k.value.value is True)
+            for k in node.keywords
+        )
+    }
+    assert unawaited == {"server/live/app/broker.py"}
 
 
 class _WriteMarksCH:

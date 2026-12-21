@@ -16,7 +16,7 @@ import re
 import sys
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from server.core.document_formats import TRANSCRIPT_JSON_SUFFIX, media_type_of
@@ -68,6 +68,7 @@ class UploadWord:
 
 @dataclass(frozen=True, slots=True)
 class UploadTurn:
+    index: int  # its place in the form's `turns`, blank turns counted
     speaker: str
     speaker_email: str  # lower-cased; '' when none
     start: float  # seconds from the recording's start
@@ -167,7 +168,8 @@ def _word(value: object, path: str) -> UploadWord:
     return UploadWord(text, start, score if any(c.isalnum() for c in text) else None)
 
 
-def _turn(value: object, path: str) -> UploadTurn:
+def _turn(value: object, index: int) -> UploadTurn:
+    path = f"turns[{index}]"
     t = _object(value, path)
     start = _seconds(t.get("start"), f"{path}.start")
     end = _seconds(t.get("end"), f"{path}.end")
@@ -175,6 +177,7 @@ def _turn(value: object, path: str) -> UploadTurn:
         raise _invalid(f"{path}.end", "the end is before the start")
     words = _list(t.get("words"), f"{path}.words", limit=MAX_WORDS_PER_TURN)
     return UploadTurn(
+        index=index,
         speaker=_text(t.get("speaker"), f"{path}.speaker", limit=MAX_NAME_CHARS),
         speaker_email=_text(
             t.get("speaker_email"), f"{path}.speaker_email", limit=MAX_EMAIL_CHARS
@@ -187,7 +190,8 @@ def _turn(value: object, path: str) -> UploadTurn:
     )
 
 
-def _participant(value: object, path: str) -> Participant:
+def participant_of(value: object, path: str) -> Participant:
+    """A participant `{name, email}` of the upload form; TranscriptInvalid names `path`."""
     p = _object(value, path)
     name = _text(p.get("name"), f"{path}.name", limit=MAX_NAME_CHARS, required=True)
     if not name:
@@ -196,7 +200,8 @@ def _participant(value: object, path: str) -> Participant:
     return Participant(name, email, "")
 
 
-def _started_at(value: object) -> datetime | None:
+def started_at_of(value: object) -> datetime | None:
+    """The upload form's `started_at` in UTC, or None for none."""
     if value is None:
         return None
     stored = source_fields.stored_date(value) if isinstance(value, str) else None
@@ -209,7 +214,8 @@ def _started_at(value: object) -> datetime | None:
     return datetime.fromisoformat(stored)
 
 
-def _link(value: object) -> str:
+def recording_link_of(value: object) -> str:
+    """The upload form's `recording_link`, passcode-free; '' for none."""
     link = _text(value, "recording_link", limit=source_fields.MAX_LINK_CHARS)
     if link and source_fields.display_link(link) is None:
         raise _invalid("recording_link", "an https link with a host and no user name is required")
@@ -218,8 +224,8 @@ def _link(value: object) -> str:
 
 def parse_transcript_json(data: bytes) -> TranscriptUpload:
     """A `.transcript.json` file (docs/guides/transcript-uploads.md): UTF-8 JSON, a byte
-    order mark allowed, keys it does not name ignored. TranscriptInvalid names the first
-    field that breaks the format."""
+    order mark allowed, read by `transcript_of`. TranscriptInvalid names the first field
+    that breaks the format."""
     try:
         doc = json.loads(data.decode("utf-8-sig"))
     except UnicodeDecodeError as e:
@@ -233,17 +239,54 @@ def parse_transcript_json(data: bytes) -> TranscriptUpload:
         raise _invalid("file", "a JSON object nested this deep is not read") from e
     if not isinstance(doc, dict):
         raise _invalid("file", "a JSON object is required")
+    return transcript_of(doc)
+
+
+def dumps(upload: TranscriptUpload) -> bytes:
+    """`upload` in the `.transcript.json` form, which `parse_transcript_json` reads back as
+    the same turns, people, start and link: how the server stores a transcriber's
+    transcript."""
+    started = upload.started_at
+    if started is not None and started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    doc = {
+        "title": upload.title,
+        "started_at": None if started is None else started.isoformat(),
+        "recording_link": upload.recording_link,
+        "participants": [{"name": p.name, "email": p.email} for p in upload.participants],
+        "turns": [
+            {
+                "speaker": t.speaker,
+                "speaker_email": t.speaker_email,
+                "start": t.start,
+                "end": t.end,
+                "text": t.text,
+                "confidence": t.confidence,
+                "words": [
+                    {"text": w.text, "start": w.start, "confidence": w.confidence} for w in t.words
+                ],
+            }
+            for t in upload.turns
+        ],
+    }
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).encode()
+
+
+def transcript_of(doc: Mapping[str, Any]) -> TranscriptUpload:
+    """A decoded transcript in the upload form (an uploaded file's, or a transcriber's
+    artifact's `transcript`), keys it does not name ignored. TranscriptInvalid names the
+    first field that breaks the format."""
     raw = _list(doc.get("turns"), "turns", limit=MAX_TURNS)
     if not raw:
         raise _invalid("turns", f"a list of 1 to {MAX_TURNS:,} turns is required")
-    turns = [_turn(t, f"turns[{i}]") for i, t in enumerate(raw)]
+    turns = [_turn(t, i) for i, t in enumerate(raw)]
     people = _list(doc.get("participants"), "participants", limit=MAX_PARTICIPANTS)
     spoken = tuple(t for t in turns if t.text)
     return TranscriptUpload(
         title=_text(doc.get("title"), "title", limit=MAX_TITLE_CHARS),
-        started_at=_started_at(doc.get("started_at")),
-        recording_link=_link(doc.get("recording_link")),
-        participants=tuple(_participant(p, f"participants[{i}]") for i, p in enumerate(people)),
+        started_at=started_at_of(doc.get("started_at")),
+        recording_link=recording_link_of(doc.get("recording_link")),
+        participants=tuple(participant_of(p, f"participants[{i}]") for i, p in enumerate(people)),
         turns=spoken,
         blank_turns=len(turns) - len(spoken),
     )
@@ -337,11 +380,14 @@ def low_confidence(
     return _merged(sorted(found), layout.text)
 
 
-def upload_turn_map(upload: TranscriptUpload, *, threshold: float) -> Converted:
+def upload_turn_map(
+    upload: TranscriptUpload, *, threshold: float, diarized: bool = False
+) -> Converted:
     """An uploaded transcript's text, laid out as a Zoom recording's, and its turn map at
     `turn` precision from one recording file: said at `started_at` plus each offset when
     the file gives a start, each turn's confidence, and its low-confidence spans below
-    `threshold`."""
+    `threshold`. `diarized`: the labels are a transcriber's (`Speaker 1`), which name no
+    one, so no turn is tied to a participant, even one of that name."""
     layout = layout_transcript([Entry(t.start, t.end, t.speaker, t.text) for t in upload.turns])
     people = _people(upload)
     started = upload.started_at
@@ -349,7 +395,7 @@ def upload_turn_map(upload: TranscriptUpload, *, threshold: float) -> Converted:
         Turn(
             turn_id=n,
             speaker=speaker,
-            speaker_ref=_speaker_ref(upload.turns[members[0]], people),
+            speaker_ref=-1 if diarized else _speaker_ref(upload.turns[members[0]], people),
             offset_start_ms=start_ms,
             offset_end_ms=end_ms,
             said_at=started + timedelta(milliseconds=start_ms) if started is not None else None,
@@ -456,6 +502,10 @@ __all__ = [
     "convert",
     "low_confidence",
     "parse_transcript_json",
+    "participant_of",
+    "recording_link_of",
+    "started_at_of",
+    "transcript_of",
     "upload_turn_map",
     "vtt_turn_map",
 ]

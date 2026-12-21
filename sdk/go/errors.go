@@ -4,12 +4,25 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/net/idna"
 )
+
+var errResponseTooLarge = errors.New("response exceeds the size limit")
+
+func readResponseWithLimit(body io.Reader, limit int64) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if int64(len(raw)) > limit {
+		return nil, errResponseTooLarge
+	}
+	return raw, err
+}
 
 // Category says whose move an error is.
 type Category string
@@ -26,6 +39,11 @@ const (
 
 // CodeInvalidResponse is the Code of an Error for a 2xx answer whose body is not JSON.
 const CodeInvalidResponse = "INVALID_RESPONSE"
+
+// CodeSecretRefused is the Code of a 422 Error for a document write whose text holds a
+// credential-shaped value under a secret policy of refuse; nothing was stored. Its detail
+// names the detector kinds, never the values.
+const CodeSecretRefused = "SECRET_REFUSED"
 
 // Error is a server refusal, an invalid response, or a network failure (Status 0).
 // Match on Code, never on Message: the code is the contract.
@@ -48,6 +66,7 @@ type Error struct {
 	// RequestID is the server's X-Request-Id; quote it in a bug report.
 	RequestID      string
 	cause          error
+	notApplied     *notAppliedDetail
 	retryHint      *time.Duration
 	retryableNamed bool
 	redirected     bool
@@ -71,11 +90,42 @@ const serverURLPlaceholder = "<server-url>"
 // host. It names the option and holds no part of the address.
 var errBaseURL = errors.New("loom: Config.BaseURL (or LOOM_BASE_URL) must be an http(s) URL with a host")
 
+// errBaseURLAt is returned by a call on a client whose address is an http(s) URL with
+// a host and holds an "@". It names the option and holds no part of the address. For
+// an "@" that is no user information, atInPathAdvice follows it.
+var errBaseURLAt = errors.New("loom: Config.BaseURL (or LOOM_BASE_URL) must be an http(s) URL without user:password@")
+
+const atInPathAdvice = "; an @ in its path is written %40"
+
+// httpURLWithHost reports whether u is an http(s) URL with a host, the only address
+// the HTTP client is handed a request for.
+func httpURLWithHost(u *url.URL) bool {
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// redirectMessage is the Message of an Error for an answer with a redirect status. It
+// holds no part of the answer's body or of its Location header.
+const redirectMessage = "the server answered a redirect, which the client does not follow: " +
+	"set Config.BaseURL to the address it redirects to"
+
+// redirectStatus reports whether status tells a client to ask another address.
+func redirectStatus(status int) bool {
+	switch status {
+	case 301, 302, 303, 307, 308:
+		return true
+	}
+	return false
+}
+
 // shownAddress returns raw as scheme, host, port and path: without user information,
-// query or fragment, and with the path escaped as given. It returns
-// serverURLPlaceholder for an address that does not parse, that has no host, or that
-// holds an "@" once its user information is cut, where what stands before the "@"
-// cannot be told from a path.
+// query or fragment, and with the path escaped as given. A host name that holds a byte
+// outside ASCII is written in its ASCII form, the name the client connects to and
+// credentialOrigin compares sessions by: percent-escaped, as a URL writes such a name,
+// another client reads it as another host. A bracketed host is an address, which has
+// no such form, and is written as a URL writes it. It returns serverURLPlaceholder for
+// an address that does not parse, that has no host, whose host name outside ASCII has
+// no ASCII form, or that holds an "@" once its user information is cut, where what
+// stands before the "@" cannot be told from a path.
 func shownAddress(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil || u.Host == "" {
@@ -84,6 +134,17 @@ func shownAddress(raw string) string {
 	u.User = nil
 	if strings.Contains(u.String(), "@") {
 		return serverURLPlaceholder
+	}
+	outsideASCII := func(r rune) bool { return r >= utf8.RuneSelf }
+	if host := u.Hostname(); !strings.Contains(host, ":") && strings.IndexFunc(host, outsideASCII) >= 0 {
+		host, err = idna.Lookup.ToASCII(host)
+		if err != nil {
+			return serverURLPlaceholder
+		}
+		if port := u.Port(); port != "" {
+			host += ":" + port
+		}
+		u.Host = host
 	}
 	u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = "", false, "", ""
 	return u.String()
@@ -122,6 +183,10 @@ func networkError(op, requestID string, cause error) *Error {
 }
 
 func (e *Error) Error() string {
+	if e.notApplied != nil {
+		// The message names the op, and the answer was a success.
+		return e.Message
+	}
 	if e.Code == "" {
 		return fmt.Sprintf("%s: HTTP %d: %s", e.Op, e.Status, e.Message)
 	}
@@ -142,6 +207,10 @@ func errorFromResponse(op string, status int, body []byte, requestID, retryAfter
 		Detail json.RawMessage `json:"detail"`
 	}
 	switch {
+	case redirectStatus(status):
+		// The body of a redirect is not the server's error: no code, category or retry
+		// hint is read from it.
+		detail.Message = redirectMessage
 	case json.Unmarshal(body, &envelope) == nil && len(envelope.Detail) > 0:
 		if err := json.Unmarshal(envelope.Detail, &detail); err != nil {
 			// A handler that refused with a plain string detail.
@@ -185,15 +254,15 @@ func errorFromResponse(op string, status int, body []byte, requestID, retryAfter
 
 func permanentErrorCategory(code string) (Category, bool) {
 	switch code {
-	case "ANALYSIS_UNAVAILABLE", "ASSISTANT_UNAVAILABLE", "CODED_WIDTH_MISMATCH",
+	case "ANALYSIS_UNAVAILABLE", "ASSISTANT_UNAVAILABLE", "CODED_WIDTH_MISMATCH", "EGRESS_REFUSED",
 		"GATEWAY_REQUIRED", "TENANCY_REFUSED", "SCHEMA_PENDING", "SESSION_PROTECTION_REQUIRED",
 		"OVERRIDE_NOT_STORED", "INTEGRATION_NOT_CONFIGURED", "MODEL_CALLS_DISABLED",
 		"NO_SIGNING_KEY", "NO_CELL", "NO_OPERATOR_CREDENTIAL", "ADMINISTRATION_UNPROVISIONED",
-		"CELL_NOT_READY":
+		"CELL_NOT_READY", "MODEL_ENDPOINT_INSECURE":
 		return CategoryConfiguration, true
 	case "MODEL_CALL_UNATTRIBUTED":
 		return CategoryInternal, true
-	case "PUBLICATION_PENDING":
+	case "PUBLICATION_PENDING", "RETRY_BUDGET_EXHAUSTED":
 		return CategoryDependency, true
 	}
 	return "", false

@@ -4,12 +4,14 @@ one from a Zoom app without the participants scope, a Meet export and a Slack th
 and decisions mined from the transcripts. The answer lists exactly the documents and
 turns the identifiers reach, the decision that quotes the person and the one that names
 them, the title that names them and what could not be checked; the call writes one
-audit row, with hashed identifiers, and no other row of the org.
+audit row, with hashed identifiers, and the preview record of addresses and hashes, and
+no other row of the org.
 
 A defect these fail on: a statement the schema refuses, a predicate that drops the Meet
 export or the thread from the discussion documents, a turn counted for the wrong
 speaker, a decision that quotes someone else listed as quoting, a census of what could
-not be checked that counts the wrong documents, and a preview that writes a row.
+not be checked that counts the wrong documents, a preview that writes another row, and a
+record that keeps an identifier or a word.
 
 Skips without LOOM_BASE_URL and LOOM_CH_HOST.
 """
@@ -23,7 +25,7 @@ from typing import Any
 
 import httpx
 
-from server.erasure.domain.person_hash import person_hash
+from server.erasure.domain.person_hash import label_hashes, person_hash
 from server.knowledge.domain.discussion import Participant
 from server.knowledge.store import sources as sources_store
 from tests.integration import _lineage, _speakers
@@ -45,6 +47,14 @@ THREAD = "Yes, it ships on Friday."
 _AUDIT = (
     "SELECT namespace, subject FROM loom.audit_log"
     " WHERE org = {org:String} AND event_type = 'erasure.speaker_preview'"
+)
+_TELEMETRY = (
+    "SELECT kind, toJSONString(args) FROM loom.agent_events"
+    " WHERE org = {org:String} AND operation = 'erasure.speaker_preview'"
+)
+_RECORD = (
+    "SELECT kind, key, value FROM loom.speaker_erasure_items FINAL"
+    " WHERE org = {org:String} AND erasure_id = {id:UUID}"
 )
 
 
@@ -160,21 +170,28 @@ def test_a_namespace_preview_lists_exactly_what_the_identifiers_reach_and_writes
 
     before = residue(ch_client, "loom", frozenset({org}))
     answer = _preview(control_plane_url, admin, body)
+    # The telemetry row is sent without waiting for its flush: it may land after the
+    # audit row.
     wait_until(
-        lambda: len(ch_client.query(_AUDIT, parameters={"org": org}).result_rows) >= 1,
-        description="the preview's audit row",
+        lambda: (
+            len(ch_client.query(_AUDIT, parameters={"org": org}).result_rows) >= 1
+            and len(ch_client.query(_TELEMETRY, parameters={"org": org}).result_rows) >= 1
+        ),
+        description="the preview's audit and telemetry rows",
     )
     after = residue(ch_client, "loom", frozenset({org}))
-    # Beside the audit row, the request's own telemetry row, as every op writes one.
+    record = ch_client.query(_RECORD, parameters={"org": org, "id": answer["preview_id"]})
+    kinds = sorted(kind for kind, _key, _value in record.result_rows)
+    # Beside the audit row, the request's own telemetry row, as every op writes one, and
+    # the preview record.
     assert {t: n - before.get(t, 0) for t, n in after.items() if n != before.get(t, 0)} == {
         "audit_log": 1,
         "agent_events": 1,
+        "speaker_erasure_items": len(kinds),
     }
-    [(kind, args)] = ch_client.query(
-        "SELECT kind, toJSONString(args) FROM loom.agent_events"
-        " WHERE org = {org:String} AND operation = 'erasure.speaker_preview'",
-        parameters={"org": org},
-    ).result_rows
+    kept = json.dumps(record.result_rows)
+    assert "@" not in kept and SLACK_ID not in kept and "Ana" not in kept, kept
+    [(kind, args)] = ch_client.query(_TELEMETRY, parameters={"org": org}).result_rows
     assert kind == "request" and "@" not in args and SLACK_ID not in args, args
 
     [block] = answer["namespaces"]
@@ -234,6 +251,35 @@ def test_a_namespace_preview_lists_exactly_what_the_identifiers_reach_and_writes
     ]
     assert seeded["demo_id"] not in json.dumps(answer)
     assert (block["decisions_outside_scope"], block["mentions"]) == (0, 1)
+    # One marker, each document listed, each decision found, and the run hashes of each
+    # document that holds a run of the person's words.
+    runs = kinds.count("preview_runs")
+    assert 0 < runs <= sum(1 for d in docs.values() if d["turns"])
+    assert [k for k in kinds if k != "preview_runs"] == sorted(
+        ["preview_namespace"]
+        + ["preview_doc"] * len(docs)
+        + ["preview_derived"] * (len(block["decisions_quoting"]) + len(block["decisions_naming"]))
+    )
+    rows = {(kind, key): json.loads(value) for kind, key, value in record.result_rows}
+    assert list(rows[("preview_namespace", "")]) == ["at"]
+    # Each listed document's row holds what the answer lists of it, as hashes.
+    assert {k: v for (kind, k), v in rows.items() if kind == "preview_doc"} == {
+        uri: {
+            "rev": d["revision"],
+            "deleted": d["deleted"],
+            "held": d["on_hold"],
+            "matched": label_hashes(org, d["matched_names"]),
+            "turns": [{"hash": h} for h in d["turn_sha256s"]],
+        }
+        for uri, d in docs.items()
+    }
+    derived = [v for (kind, _k), v in rows.items() if kind == "preview_derived"]
+    assert sorted((v["basis"], v["state"], v["namespace"]) for v in derived) == [
+        ("names", "listed", ns),
+        ("quotes", "listed", ns),
+    ]
+    assert all(set(v["source_keys"]) <= set(docs) for v in derived)
+    assert any(seeded["planning"] in v["source_keys"] for v in derived if v["basis"] == "quotes")
     assert [(t["source_uri"], t["title"], t["can_retitle"]) for t in block["titles_naming"]] == [
         (seeded["interview"], "Interview: Ana Ruiz", True)
     ]
@@ -244,7 +290,7 @@ def test_a_namespace_preview_lists_exactly_what_the_identifiers_reach_and_writes
     assert namespace == ns
     assert json.loads(subject) == {
         "namespaces": [ns],
-        "identifiers": {"emails": 1, "slack_user_ids": 1, "speaker_names": 0},
+        "identifiers": {"emails": 1, "slack_user_ids": 1, "speaker_names": 0, "upstream_ids": 0},
         "person_sha256": sorted(
             [person_hash(org, "email", EMAIL), person_hash(org, "slack_id", SLACK_ID)]
         ),

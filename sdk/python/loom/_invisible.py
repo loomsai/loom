@@ -19,6 +19,11 @@ def escape(text: str) -> str:
     return _INVISIBLE.sub(lambda m: f"⟨U+{ord(m.group()):04X}⟩", text)
 
 
+def strip(text: str) -> str:
+    """`text` without the characters that render as nothing, wherever they stand."""
+    return _INVISIBLE.sub("", text)
+
+
 def count(text: str) -> int:
     """How many characters of `text` render as nothing."""
     return len(_INVISIBLE.findall(text))

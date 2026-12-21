@@ -25,7 +25,8 @@ lengthened and whose rows still carry the shorter stamp.
 `loom.memory_usage_events` takes one global window and no namespace's: its readers sum
 credits across namespaces under one bound (`server/memory/store/usage.py::USAGE_WINDOW`),
 so its clause is `ts + INTERVAL N DAY DELETE` whatever the overrides, and it carries no
-stamps.
+stamps. The read receipts (`loom.read_receipts`, `loom.read_receipts_private`) take one
+window the same way: `retention_read_receipts_days`, the same for every namespace.
 
 The memory window reaches `loom.memory_versions`: a key's versions leave
 `created_at + N days` after the key's first write, the instant a read at another
@@ -44,6 +45,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
+from server.core import pg, pg_org_retention, pg_registry
 from server.core.ch_errors import error_code
 from server.core.ch_names import split_table
 from server.core.ch_params import FIELD_BYTES
@@ -150,6 +152,21 @@ TARGETS: tuple[RetentionTarget, ...] = (
         "loom.memory_usage_events",
         "ts",
         lambda s: s.retention_memory_usage_events_days,
+        lambda s: 0,
+        per_namespace=False,
+    ),
+    # Keyed on ts, the partition key of both, so whole monthly parts expire.
+    RetentionTarget(
+        "loom.read_receipts",
+        "ts",
+        lambda s: s.retention_read_receipts_days,
+        lambda s: 0,
+        per_namespace=False,
+    ),
+    RetentionTarget(
+        "loom.read_receipts_private",
+        "ts",
+        lambda s: s.retention_read_receipts_days,
         lambda s: 0,
         per_namespace=False,
     ),
@@ -401,7 +418,14 @@ def _compose_ttl(
 async def fetch_namespace_overrides(ch: Any) -> list[dict[str, Any]]:
     """One dict per (org, namespace) with a non-zero retention/warm. Read with sequential
     consistency, as the recalculation worker reads the lowerings, so a clause planned
-    after that read holds each of them."""
+    after that read holds each of them. Under the Postgres authority the head's rows, which
+    `namespaces_retention` indexes."""
+    if pg.enabled():
+        return await pg_registry.select(
+            ("org", "namespace", "retention_days", "warm_days"),
+            "retention_days > 0 OR warm_days > 0",
+            order=("org", "namespace"),
+        )
     rows: list[dict[str, Any]] = await ch.query_all(
         """
         SELECT org, namespace, retention_days, warm_days
@@ -416,7 +440,9 @@ async def fetch_namespace_overrides(ch: Any) -> list[dict[str, Any]]:
 
 async def fetch_org_defaults(ch: Any) -> dict[str, int]:
     """Each org's default retention, read as consistently as the overrides. Only the
-    Postgres mode has org defaults (`org.set_retention`)."""
+    Postgres mode has org defaults (`org.set_retention`), in its Postgres table."""
+    if pg.enabled():
+        return await pg_org_retention.defaults()
     rows = await ch.query_all(
         "SELECT org, retention_days FROM loom.org_retention FINAL WHERE retention_days > 0"
         " SETTINGS select_sequential_consistency = 1"

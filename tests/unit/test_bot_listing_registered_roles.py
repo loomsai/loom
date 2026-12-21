@@ -1,8 +1,9 @@
 """The bot listing answers a platform admin, and the host command an operator, the
-registry as it is saved: every bot of every org with each `namespace=role` it is
-registered with, a restricted namespace's included. The listing asks no classification,
-reads no grant and writes no audit row. A registration on a restricted namespace admits
-no bot by itself: the gate asks for a live direct grant on the token's own subject."""
+registry as it is saved: every bot of the orgs that admit the caller (the host command:
+of every org) with each `namespace=role` it is registered with, a restricted namespace's
+included. The listing asks no classification, reads no grant and writes no audit row. A
+registration on a restricted namespace admits no bot by itself: the gate asks for a live
+direct grant on the token's own subject."""
 
 from __future__ import annotations
 

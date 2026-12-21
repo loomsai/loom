@@ -1,20 +1,58 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "../test/rtl";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/structure";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
-import { useStore } from "../lib/state";
+import type { OntologyEntry, OntologyRef } from "../api/structure";
+import { urlParam, useStore } from "../lib/state";
+import { arriveAt } from "../lib/place";
 import { resetNamespaceRoleCache } from "../lib/namespaceRole";
 import { NO_STATED_DATE, RECORDED } from "../lib/pastTimeWords";
 import { must } from "../test/must";
 import { StructureTab } from "./StructureTab";
 
 const listMine = vi.hoisted(() => vi.fn());
+// The card's read stays in flight: what it was asked is what is checked.
+const tuneNamespace = vi.hoisted(() => vi.fn((..._args: unknown[]) => new Promise(() => {})));
+/** A listed term with every field at its default. */
+const term = vi.hoisted(
+  () =>
+    (kind: OntologyEntry["kind"], name: string, extra: Partial<OntologyEntry> = {}): OntologyEntry => ({
+      kind,
+      name,
+      status: "accepted",
+      description: "",
+      cardinality: "",
+      created_by: "ana@acme.com",
+      updated_at: "2026-11-02T10:00:00Z",
+      aliases: [],
+      usage_notes: "",
+      code_refs: [],
+      code_refs_declared: [],
+      code_refs_hidden: 0,
+      code_refs_unread: false,
+      transitive: false,
+      rejected: false,
+      ...extra,
+    }),
+);
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
   listMine: (org: string) => listMine(org),
+  tuneNamespace: (...args: unknown[]) => tuneNamespace(...args),
+}));
+vi.mock("../lib/sharedReads", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/sharedReads")>()),
+  sharedCodeRepos: vi.fn(async () => []),
 }));
 vi.mock("../components/ConfirmDialog", () => ({ confirmAction: vi.fn(async () => true) }));
+vi.mock("../lib/assistantDock", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/assistantDock")>()),
+  openAssistantSoon: vi.fn(),
+}));
+import { openAssistantSoon, useDock } from "../lib/assistantDock";
+import { useChat } from "./assistant/chatStore";
+import type { Turn } from "./assistant/conversations";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastError } from "../components/Toast";
 import { ApiError } from "../lib/errors";
@@ -60,16 +98,24 @@ vi.mock("../api/structure", async (importOriginal) => {
       updated_by: "a",
       updated_at: null,
     })),
-    listOntology: vi.fn(async () => [
-      { kind: "relation_verb", name: "works_at", status: "pending", description: "employer", cardinality: "one" },
-    ]),
+    listOntology: vi.fn(async () => ({
+      entries: [term("relation_verb", "works_at", { status: "pending", description: "employer", cardinality: "one" })],
+      delivery: null,
+    })),
+    listOntologyNames: vi.fn(async () => []),
+    // The term dialog's line stays in flight: the page's tests read the dialog's fields.
+    previewOntologyEntry: vi.fn(() => new Promise(() => {})),
+    tryOntology: vi.fn(),
     registerOntologyTerm: vi.fn(async () => ({ registered: true })),
+    confirmOntology: vi.fn(),
     listCategories: vi.fn(async () => [{ category_id: "c1", name: "Billing", description: "", item_count: 4 }]),
     registerCategory: vi.fn(async () => ({ category_id: "c2", embedded: true })),
   };
 });
 
 const scope = { org: "acme", namespace: "team" };
+/** A list answer of `entries`, from a server that says nothing of delivery. */
+const vocabulary = (...entries: OntologyEntry[]) => ({ entries, delivery: null });
 function signIn(role: MyNamespaceEntry["role"]) {
   const whoami: WhoAmI = { authenticated: true, subject: "a@x", org: "acme", roles: ["writer"], namespaces: ["team"] };
   useStore.setState({
@@ -84,6 +130,8 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   useStore.setState({ whoami: null, myNamespaces: null, identity: null });
+  useChat.setState({ id: null, namespace: null, turns: [] });
+  useDock.setState({ working: false });
   window.history.replaceState(null, "", "/");
 });
 
@@ -104,13 +152,21 @@ describe("StructureTab", () => {
       ["Reject", admin],
       ["Save schema", admin],
       ["Accept works_at", admin],
+      ["Edit works_at", admin],
       ["Add term", admin],
+      ["Draft from code", admin],
       ["Add category", writer],
     ]) {
       const control = await screen.findByRole("button", { name });
       expect(control).toHaveAttribute("aria-disabled", "true");
       expect(control).toHaveAccessibleDescription(reason);
     }
+    // A pending term's Reject is in its row's menu, unavailable with the same reason.
+    await userEvent.click(screen.getByRole("button", { name: "Actions for works_at" }));
+    const reject = await screen.findByRole("menuitem", { name: "Reject" });
+    expect(reject).toHaveAttribute("aria-disabled", "true");
+    expect(reject).toHaveAccessibleDescription(admin);
+    await userEvent.keyboard("{Escape}");
     // The forms are for whoever can register.
     expect(screen.queryByLabelText("Name")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Approve" }));
@@ -169,8 +225,10 @@ describe("StructureTab", () => {
           description: "employer",
           cardinality: "one",
         }),
+        { status: "accepted" },
       ),
     );
+    expect(toast).toHaveBeenCalledWith("Accepted works_at.", "ok");
     await userEvent.click(screen.getByRole("button", { name: "New schema" }));
     const dialog = await screen.findByRole("dialog", { name: "New record schema" });
     await userEvent.type(within(dialog).getByLabelText("Name"), "ticket");
@@ -203,21 +261,52 @@ describe("StructureTab", () => {
     // Once per render below: the other tests read the listed rows.
     for (let i = 0; i < 2; i++) {
       vi.mocked(api.listRecordSchemas).mockResolvedValueOnce({ schemas: [] });
-      vi.mocked(api.listOntology).mockResolvedValueOnce([]);
+      vi.mocked(api.listOntology).mockResolvedValueOnce(vocabulary());
       vi.mocked(api.listCategories).mockResolvedValueOnce([]);
     }
     signIn("admin");
     render(<StructureTab />);
     expect(await screen.findByText("No record schema yet. Add one with New schema.")).toBeInTheDocument();
-    expect(await screen.findByText("No term registered. Add one below.")).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "No term yet. Add a term, or use Draft from code to start from your code's domain types.",
+      ),
+    ).toBeInTheDocument();
     expect(await screen.findByText("No category yet. Add one below.")).toBeInTheDocument();
     cleanup();
     resetNamespaceRoleCache();
     signIn("viewer");
     render(<StructureTab />);
     expect(await screen.findByText("No record schema yet.")).toBeInTheDocument();
-    expect(await screen.findByText("No term registered.")).toBeInTheDocument();
+    expect(await screen.findByText("No term yet.")).toBeInTheDocument();
     expect(await screen.findByText("No category yet.")).toBeInTheDocument();
+  });
+
+  it("opens the Assistant on a tune card of code drafts alone, in a conversation about this namespace", async () => {
+    signIn("admin");
+    // A conversation about another namespace gives way to a new one, kept in History.
+    const turn: Turn = { id: "t1", question: "q", answer: "a", state: "done", at: 0 };
+    useChat.setState({ id: "c-other", namespace: "other", turns: [turn] });
+    render(<StructureTab />);
+    const button = await screen.findByRole("button", { name: "Draft from code" });
+    await waitFor(() => expect(button).not.toHaveAttribute("aria-disabled"));
+    await userEvent.click(button);
+    await waitFor(() => expect(openAssistantSoon).toHaveBeenCalledTimes(1));
+    const chat = useChat.getState();
+    expect(chat.id).not.toBe("c-other");
+    expect(chat.namespace).toBe("team");
+    expect(chat.turns).toHaveLength(1);
+    expect(chat.turns[0].question).toBe("Which terms does this namespace's code define?");
+    expect(chat.turns[0].card).toMatchObject({ op: "namespace.tune", args: { sources: ["code"] }, busy: true });
+    expect(tuneNamespace).toHaveBeenCalledTimes(1);
+    expect(tuneNamespace.mock.calls[0][1]).toMatchObject({ sources: ["code"] });
+
+    // While an answer comes in no card can join the conversation: the button says so.
+    useDock.setState({ working: true });
+    await waitFor(() => expect(button).toHaveAttribute("aria-disabled", "true"));
+    expect(button).toHaveAccessibleDescription("An answer is still coming in.");
+    await userEvent.click(button);
+    expect(tuneNamespace).toHaveBeenCalledTimes(1);
   });
 
   it("lets a writer add a category", async () => {
@@ -317,18 +406,13 @@ describe("StructureTab", () => {
     expect(await screen.findByText(/superseded · \{"amount":10\}/)).toBeInTheDocument();
   });
 
-  it("refuses to add a term already listed, and holds Approve while it runs", async () => {
+  it("holds Approve while it runs", async () => {
     signIn("admin");
     vi.mocked(api.decideRecordSchema).mockImplementationOnce(() => new Promise(() => {}));
     render(<StructureTab />);
     await userEvent.click(await screen.findByRole("button", { name: "Approve" }));
     expect(screen.getByRole("button", { name: "Approve" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Reject" })).toBeDisabled();
-    fireEvent.click(screen.getByLabelText("Kind of term"));
-    fireEvent.click(within(screen.getAllByRole("dialog").at(-1) as HTMLElement).getByText("Relation"));
-    await userEvent.type(screen.getByLabelText("Name", { selector: "#ontology-name" }), "works_at");
-    expect(screen.getByText("Already listed")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Add term" })).toBeDisabled();
   });
 
   it("does not register a listed category again, since that would blank its description", async () => {
@@ -350,23 +434,6 @@ describe("StructureTab", () => {
     expect(within(dialog).getByLabelText("Field 2")).toBeInTheDocument();
     await userEvent.click(within(dialog).getByRole("button", { name: "Remove field 2" }));
     expect(within(dialog).queryByLabelText("Field 2")).toBeNull();
-  });
-
-  it("adds an unlisted term with no description or cardinality, and clears the field", async () => {
-    signIn("admin");
-    render(<StructureTab />);
-    const field = await screen.findByLabelText("Name", { selector: "#ontology-name" });
-    await userEvent.type(field, "Vendor");
-    await userEvent.click(screen.getByRole("button", { name: "Add term" }));
-    await waitFor(() =>
-      expect(api.registerOntologyTerm).toHaveBeenCalledWith(expect.objectContaining(scope), {
-        kind: "entity_type",
-        name: "Vendor",
-        description: "",
-        cardinality: "",
-      }),
-    );
-    await waitFor(() => expect(field).toHaveValue(""));
   });
 
   it("asks before replacing a profile schema that exists, and refuses JSON that is not an object", async () => {
@@ -661,5 +728,814 @@ describe("StructureTab", () => {
     expect(await screen.findByText(/its answer carries no coverage/)).toBeInTheDocument();
     expect(screen.queryByRole("table", { name: "Records of invoice" })).toBeNull();
     expect(screen.queryByText("inv-1")).toBeNull();
+  });
+});
+
+describe("StructureTab team vocabulary", () => {
+  const listed = (...entries: OntologyEntry[]) => vi.mocked(api.listOntology).mockResolvedValue(vocabulary(...entries));
+  // A list a test sets stays for every read of that test, and goes back to the one term after it.
+  beforeEach(() =>
+    listed(term("relation_verb", "works_at", { status: "pending", description: "employer", cardinality: "one" })),
+  );
+  const openButton = (name: string) => screen.findByRole("button", { name: `Edit ${name}` });
+  const rowOf = async (name: string) => must((await openButton(name)).closest("li"), `the row of ${name}`);
+  const pick = (choice: string) => userEvent.click(screen.getByRole("radio", { name: choice }));
+  /** The action a toast with `text` offers. */
+  const toastAction = (text: string) => {
+    const call = vi.mocked(toast).mock.calls.find((c) => c[0] === text);
+    return must(call?.[2]?.action, `the action of the toast "${text}"`);
+  };
+
+  it("names the section, says what it is for, and counts its terms", async () => {
+    signIn("admin");
+    render(<StructureTab />);
+    expect(await screen.findByRole("heading", { name: "Team vocabulary" })).toBeInTheDocument();
+    const help = screen.getByText(/Definitions \(Review queue › Definitions\)/);
+    expect(help).not.toHaveTextContent("applies_to");
+    expect(await screen.findByText("1 term")).toBeInTheDocument();
+  });
+
+  it("marks the terms agents are told, and offers Try a prompt under the list", async () => {
+    listed(
+      term("entity_type", "Customer", { usage_notes: "Revenue is in cents.", delivered: true }),
+      term("relation_verb", "works_at", { status: "pending", delivered: false }),
+    );
+    signIn("viewer");
+    render(<StructureTab />);
+    expect(within(await rowOf("Customer")).getByText("Delivered to agents")).toBeInTheDocument();
+    expect(within(await rowOf("works_at")).queryByText("Delivered to agents")).toBeNull();
+    expect(screen.getByRole("button", { name: "Try a prompt" })).toHaveAttribute("aria-expanded", "false");
+    expect(api.tryOntology).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      { enabled: false, deliverable: 0, capped: 0 },
+      "Delivery to agents is off on this server; an operator turns it on (vocabulary_section_tokens).",
+    ],
+    [
+      { enabled: true, deliverable: 43, capped: 3 },
+      "3 terms are past the delivery limit and not delivered; retire some, or ask an operator to raise the limit.",
+    ],
+    [
+      { enabled: true, deliverable: 41, capped: 1 },
+      "1 term is past the delivery limit and not delivered; retire some, or ask an operator to raise the limit.",
+    ],
+  ])("says under the heading what keeps terms from agents (%o)", async (delivery, words) => {
+    vi.mocked(api.listOntology).mockResolvedValue({ entries: [term("entity_type", "Customer")], delivery });
+    signIn("viewer");
+    render(<StructureTab />);
+    expect(await screen.findByText(words)).toBeInTheDocument();
+  });
+
+  it("says nothing of delivery when every deliverable term reaches agents", async () => {
+    vi.mocked(api.listOntology).mockResolvedValue({
+      entries: [term("entity_type", "Customer", { delivered: true })],
+      delivery: { enabled: true, deliverable: 1, capped: 0 },
+    });
+    signIn("viewer");
+    render(<StructureTab />);
+    await openButton("Customer");
+    expect(screen.queryByText(/delivery limit|Delivery to agents is off/)).toBeNull();
+  });
+
+  // Fails if a list from a server before delivery reads as one where no term is delivered.
+  it("says nothing of delivery on a list from a server that does not deliver terms", async () => {
+    listed(term("entity_type", "Customer", { usage_notes: "Revenue is in cents." }));
+    signIn("viewer");
+    render(<StructureTab />);
+    expect(within(await rowOf("Customer")).queryByText("Delivered to agents")).toBeNull();
+    expect(screen.queryByText(/delivery limit|Delivery to agents is off/)).toBeNull();
+  });
+
+  it("says an accepted term reaches agents", async () => {
+    const accepted = term("relation_verb", "works_at", { usage_notes: "x", delivered: true });
+    vi.mocked(api.registerOntologyTerm).mockResolvedValueOnce({ registered: true, entry: accepted });
+    signIn("admin");
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Accept works_at" }));
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("Accepted works_at. Agents are told it when it comes up.", "ok"),
+    );
+  });
+
+  // A register's answer does not check the delivery limit: the list's delivered rows do.
+  it("says a term that sorts after the last delivered one, while some are past the limit, is not delivered", async () => {
+    vi.mocked(api.listOntology).mockResolvedValue({
+      entries: [
+        term("entity_type", "Customer", { usage_notes: "x", delivered: true }),
+        term("relation_verb", "works_at", { status: "pending", usage_notes: "x" }),
+        term("relation_verb", "owns", { usage_notes: "x", delivered: false }),
+      ],
+      delivery: { enabled: true, deliverable: 2, capped: 1 },
+    });
+    const told = (e: OntologyEntry) => ({ registered: true, entry: { ...e, delivered: true } });
+    vi.mocked(api.registerOntologyTerm)
+      .mockResolvedValueOnce(told(term("relation_verb", "works_at", { usage_notes: "x" })))
+      .mockResolvedValueOnce(told(term("relation_verb", "owns", { usage_notes: "y" })));
+    signIn("admin");
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Accept works_at" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Accepted works_at.", "ok"));
+    await userEvent.click(await openButton("owns"));
+    const dialog = await screen.findByRole("dialog", { name: "Relation owns" });
+    fireEvent.change(within(dialog).getByLabelText("Usage notes"), { target: { value: "y" } });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith("Saved owns. Not delivered to agents: it is past the delivery limit.", "ok"),
+    );
+  });
+
+  it("finds a term by its name or an alias, case, -, _ and spaces aside, and says when none matches", async () => {
+    listed(term("entity_type", "Customer", { aliases: ["account-holder"] }), term("relation_verb", "works_at"));
+    signIn("viewer");
+    render(<StructureTab />);
+    await openButton("works_at");
+    const find = screen.getByLabelText("Find a term");
+    await userEvent.type(find, "Works At");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Edit Customer" })).toBeNull());
+    expect(screen.getByRole("button", { name: "Edit works_at" })).toBeInTheDocument();
+    await userEvent.clear(find);
+    await userEvent.type(find, "account holder");
+    expect(await openButton("Customer")).toBeInTheDocument();
+    // The alias Find matched shows on the row.
+    expect(within(await rowOf("Customer")).getByText("Aliases: account-holder")).toBeInTheDocument();
+    await userEvent.clear(find);
+    await userEvent.type(find, "vendor");
+    await waitFor(() =>
+      expect(screen.getAllByRole("status").some((s) => s.textContent === "No term matches vendor.")).toBe(true),
+    );
+  });
+
+  it("lists retired and rejected terms under their own filter, which the address keeps", async () => {
+    listed(
+      term("relation_verb", "works_at", { status: "pending" }),
+      term("relation_verb", "backport_of", { status: "tombstoned", origin: "namespace" }),
+    );
+    signIn("admin");
+    render(<StructureTab />);
+    await openButton("works_at");
+    expect(screen.queryByRole("button", { name: "Edit backport_of" })).toBeNull();
+    await pick("Retired and rejected");
+    expect(await openButton("backport_of")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit works_at" })).toBeNull();
+    expect(window.location.search).toBe("?filter=retired");
+    cleanup();
+    // A reload keeps the filter.
+    render(<StructureTab />);
+    expect(await openButton("backport_of")).toBeInTheDocument();
+    expect(screen.getByRole("radio", { name: "Retired and rejected" })).toBeChecked();
+    await pick("Accepted and pending");
+    expect(await openButton("works_at")).toBeInTheDocument();
+    expect(window.location.search).toBe("");
+  });
+
+  it("says the retired filter is empty", async () => {
+    signIn("admin");
+    render(<StructureTab />);
+    await openButton("works_at");
+    await pick("Retired and rejected");
+    expect(await screen.findByText("No retired or rejected term.")).toBeInTheDocument();
+  });
+
+  it("is one tab stop, drawn 50 rows at a time with the total", async () => {
+    listed(...Array.from({ length: 60 }, (_, i) => term("entity_type", `T${String(i).padStart(2, "0")}`)));
+    signIn("admin");
+    render(<StructureTab />);
+    expect(await screen.findByText("50 of 60 terms")).toBeInTheDocument();
+    expect(await openButton("T00")).toHaveAttribute("tabindex", "0");
+    expect(await openButton("T01")).toHaveAttribute("tabindex", "-1");
+    expect(screen.queryByRole("button", { name: "Edit T50" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show 10 more" }));
+    expect(await openButton("T59")).toBeInTheDocument();
+    expect(screen.getByText("60 terms")).toBeInTheDocument();
+  });
+
+  it("shows a term's notes, aliases and code refs in full, the refs as text, a repository named twice by its id", async () => {
+    listed(
+      term("entity_type", "Customer", {
+        usage_notes: "Revenue is in cents.",
+        code_refs: ["acme/app:src/a.py#Customer", "acme/app:src/b.py", "acme/web:src/c.ts"],
+        code_refs_declared: ["0a1b2c3d4e:src/a.py#Customer", "9f8e7d6c5b:src/b.py", "1234567890:src/c.ts"],
+        code_refs_hidden: 2,
+      }),
+    );
+    signIn("viewer");
+    render(<StructureTab />);
+    const row = await rowOf("Customer");
+    expect(within(row).getByText("Revenue is in cents.")).toBeInTheDocument();
+    const refs = within(within(row).getByRole("list", { name: "Code refs" })).getAllByRole("listitem");
+    expect(refs.map((r) => r.textContent)).toEqual([
+      "acme/app (repo:0a1b2c3d4e)·src/a.py·Customer",
+      "acme/app (repo:9f8e7d6c5b)·src/b.py",
+      "acme/web·src/c.ts",
+    ]);
+    // A chip is text, never a tab stop.
+    for (const r of refs) expect(r.querySelector("a, button, [tabindex]")).toBeNull();
+    expect(within(row).getByText("+2 in repositories you cannot read")).toBeInTheDocument();
+  });
+
+  // Fails if two chips share a React key: one path in two repositories of one owner/name
+  // has one shown form.
+  it("draws one chip for each ref to one path in two repositories of one owner/name", async () => {
+    listed(
+      term("entity_type", "Customer", {
+        code_refs: ["acme/app:src/a.py", "acme/app:src/a.py"],
+        code_refs_declared: ["0a1b2c3d4e:src/a.py", "9f8e7d6c5b:src/a.py"],
+      }),
+    );
+    const logged = vi.spyOn(console, "error");
+    try {
+      signIn("viewer");
+      render(<StructureTab />);
+      const row = await rowOf("Customer");
+      const refs = within(within(row).getByRole("list", { name: "Code refs" })).getAllByRole("listitem");
+      expect(refs.map((r) => r.textContent)).toEqual([
+        "acme/app (repo:0a1b2c3d4e)·src/a.py",
+        "acme/app (repo:9f8e7d6c5b)·src/a.py",
+      ]);
+      expect(logged.mock.calls.filter((call) => String(call[0]).includes("same key"))).toEqual([]);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  it("retires an accepted term with an Undo that sends its status back", async () => {
+    const customer = term("entity_type", "Customer");
+    listed(customer);
+    signIn("admin");
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Retire Customer" }));
+    await waitFor(() =>
+      expect(api.registerOntologyTerm).toHaveBeenCalledWith(expect.objectContaining(scope), customer, {
+        status: "tombstoned",
+      }),
+    );
+    const undo = toastAction("Retired Customer.");
+    expect(undo.label).toBe("Undo");
+    undo.run();
+    await waitFor(() =>
+      expect(api.registerOntologyTerm).toHaveBeenLastCalledWith(expect.objectContaining(scope), customer, {
+        status: "accepted",
+      }),
+    );
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Restored Customer.", "ok"));
+  });
+
+  // Fails if Undo sends the entry of the moment Retire was pressed: the register replaces the
+  // description and cardinality with what it is sent, so an edit made since would be undone.
+  it("undoes a retire over the term as the list last read it, changing only its status", async () => {
+    listed(term("entity_type", "Customer", { description: "A paying account." }));
+    signIn("admin");
+    render(<StructureTab />);
+    const retire = await screen.findByRole("button", { name: "Retire Customer" });
+    const edited = term("entity_type", "Customer", { status: "tombstoned", description: "Pays monthly." });
+    listed(edited);
+    await userEvent.click(retire);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Edit Customer" })).toBeNull());
+    toastAction("Retired Customer.").run();
+    await waitFor(() =>
+      expect(api.registerOntologyTerm).toHaveBeenLastCalledWith(expect.objectContaining(scope), edited, {
+        status: "accepted",
+      }),
+    );
+  });
+
+  // A pending term accepted before is retired by a Reject, not rejected: the toast and the
+  // row follow the answer.
+  it.each([
+    ["never accepted", true, "Rejected", "Restore as pending: works_at"],
+    ["accepted before", false, "Retired", "Restore works_at"],
+  ])(
+    "rejects a pending term %s as the answer says, with an Undo back to pending",
+    async (_, rejected, word, restore) => {
+      const gone = term("relation_verb", "works_at", { status: "tombstoned", rejected });
+      vi.mocked(api.registerOntologyTerm).mockResolvedValueOnce({ registered: true, entry: gone });
+      signIn("admin");
+      render(<StructureTab />);
+      const row = await rowOf("works_at");
+      expect(within(row).getByText("Pending")).toBeInTheDocument();
+      expect(within(row).queryByRole("button", { name: "Retire works_at" })).toBeNull();
+      expect(within(row).getByRole("button", { name: "Accept works_at" })).toBeInTheDocument();
+      listed(gone);
+      await userEvent.click(within(row).getByRole("button", { name: "Actions for works_at" }));
+      await userEvent.click(await screen.findByRole("menuitem", { name: "Reject" }));
+      await waitFor(() =>
+        expect(api.registerOntologyTerm).toHaveBeenCalledWith(
+          expect.objectContaining(scope),
+          expect.objectContaining({ name: "works_at", status: "pending" }),
+          { status: "tombstoned" },
+        ),
+      );
+      await waitFor(() => expect(toast).toHaveBeenCalledWith(`${word} works_at.`, "ok", expect.anything()));
+      await pick("Retired and rejected");
+      const after = await rowOf("works_at");
+      expect(within(after).getByText(word)).toBeInTheDocument();
+      expect(within(after).getByRole("button", { name: restore })).toBeInTheDocument();
+      toastAction(`${word} works_at.`).run();
+      await waitFor(() =>
+        expect(toast).toHaveBeenCalledWith("Restored works_at as pending; accept it to use it.", "ok"),
+      );
+    },
+  );
+
+  it("changes another row's status while one row's write runs, and ignores a second press of that row", async () => {
+    listed(term("entity_type", "Alpha"), term("entity_type", "Beta"));
+    let finish = () => {};
+    vi.mocked(api.registerOntologyTerm).mockImplementationOnce(
+      () => new Promise((resolve) => (finish = () => resolve({ registered: true }))),
+    );
+    signIn("admin");
+    render(<StructureTab />);
+    const alpha = await screen.findByRole("button", { name: "Retire Alpha" });
+    await userEvent.click(alpha);
+    expect(alpha).toHaveAttribute("aria-busy", "true");
+    await userEvent.click(alpha);
+    const beta = screen.getByRole("button", { name: "Retire Beta" });
+    expect(beta).not.toHaveAttribute("aria-busy");
+    await userEvent.click(beta);
+    await waitFor(() => expect(api.registerOntologyTerm).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(api.registerOntologyTerm).mock.calls.map((c) => c[1].name)).toEqual(["Alpha", "Beta"]);
+    finish();
+    await waitFor(() => expect(alpha).not.toHaveAttribute("aria-busy"));
+  });
+
+  it("restores a retired term as accepted and a rejected one as pending, with no dialog", async () => {
+    listed(
+      term("entity_type", "Old", { status: "tombstoned" }),
+      term("entity_type", "Never", { status: "tombstoned", rejected: true }),
+    );
+    signIn("admin");
+    render(<StructureTab />);
+    await pick("Retired and rejected");
+    const retired = await rowOf("Old");
+    expect(within(retired).getByText("Retired")).toBeInTheDocument();
+    await userEvent.click(within(retired).getByRole("button", { name: "Restore Old" }));
+    await waitFor(() =>
+      expect(api.registerOntologyTerm).toHaveBeenCalledWith(
+        expect.objectContaining(scope),
+        expect.objectContaining({ name: "Old" }),
+        { status: "accepted" },
+      ),
+    );
+    expect(toast).toHaveBeenCalledWith("Restored Old.", "ok");
+    const rejected = await rowOf("Never");
+    expect(within(rejected).getByText("Rejected")).toBeInTheDocument();
+    await userEvent.click(within(rejected).getByRole("button", { name: "Restore as pending: Never" }));
+    await waitFor(() =>
+      expect(api.registerOntologyTerm).toHaveBeenCalledWith(
+        expect.objectContaining(scope),
+        expect.objectContaining({ name: "Never" }),
+        { status: "pending" },
+      ),
+    );
+    expect(toast).toHaveBeenCalledWith("Restored Never as pending; accept it to use it.", "ok");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("moves the focus to the next row, else the one before, else the heading, as rows leave", async () => {
+    const [a, b, c] = ["Alpha", "Beta", "Gamma"].map((n) => term("entity_type", n));
+    vi.mocked(api.listOntology)
+      .mockResolvedValueOnce(vocabulary(a, b, c))
+      .mockResolvedValueOnce(vocabulary(b, c))
+      .mockResolvedValueOnce(vocabulary(b))
+      .mockResolvedValueOnce(vocabulary());
+    signIn("admin");
+    render(<StructureTab />);
+    await userEvent.click(await screen.findByRole("button", { name: "Retire Alpha" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Edit Beta" })).toHaveFocus());
+    await userEvent.click(screen.getByRole("button", { name: "Retire Gamma" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Edit Beta" })).toHaveFocus());
+    await userEvent.click(screen.getByRole("button", { name: "Retire Beta" }));
+    await waitFor(() => expect(screen.getByRole("heading", { name: "Team vocabulary" })).toHaveFocus());
+  });
+
+  it("adds a term in the dialog, whose Kind select names every kind, and reads the list again", async () => {
+    signIn("admin");
+    render(<StructureTab />);
+    await openButton("works_at");
+    await userEvent.click(screen.getByRole("button", { name: "Add term" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add term" });
+    await userEvent.click(within(dialog).getByLabelText("Kind"));
+    const kinds = (await screen.findAllByRole("dialog")).at(-1) as HTMLElement;
+    for (const word of ["Entity type", "Relation", "Attribute"])
+      expect(within(kinds).getByText(word)).toBeInTheDocument();
+    await userEvent.click(within(kinds).getByText("Attribute"));
+    await userEvent.type(within(dialog).getByLabelText("Name"), "employer");
+    const reads = vi.mocked(api.listOntology).mock.calls.length;
+    await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.registerOntologyTerm).toHaveBeenCalledWith(
+        expect.objectContaining(scope),
+        expect.objectContaining({ kind: "attribute", name: "employer" }),
+        { description: "", cardinality: "", status: "accepted" },
+      ),
+    );
+    await waitFor(() => expect(api.listOntology).toHaveBeenCalledTimes(reads + 1));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add term" })).toBeNull());
+  });
+
+  it("opens the term a new name belongs to: an accepted one in its dialog, a retired one at its Restore", async () => {
+    listed(term("entity_type", "Customer"), term("entity_type", "Old", { status: "tombstoned" }));
+    signIn("admin");
+    render(<StructureTab />);
+    await openButton("Customer");
+    await userEvent.click(screen.getByRole("button", { name: "Add term" }));
+    let dialog = await screen.findByRole("dialog", { name: "Add term" });
+    await userEvent.type(within(dialog).getByLabelText("Name"), "Customer");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Open Customer" }));
+    dialog = await screen.findByRole("dialog", { name: "Entity type Customer" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+    await userEvent.click(screen.getByRole("button", { name: "Add term" }));
+    dialog = await screen.findByRole("dialog", { name: "Add term" });
+    await userEvent.type(within(dialog).getByLabelText("Name"), "Old");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Open Old" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Restore Old" })).toHaveFocus());
+    expect(screen.getByRole("radio", { name: "Retired and rejected" })).toBeChecked();
+  });
+
+  // Fails if the accepted term's row is not drawn when the dialog closes: its dialog opens
+  // with no opener, and the focus is lost when it closes. A Find that matches it stays.
+  it.each([
+    ["under the Retired and rejected filter", "/?filter=retired", "", "1 term", ""],
+    ["under that filter with a Find that matches it", "/?filter=retired", "Cust", "No term matches Cust.", "Cust"],
+    ["with a Find that hides it", "/", "Old", "No term matches Old.", ""],
+  ])("opens an accepted term a new name belongs to %s at its row", async (_, address, findText, shown, findAfter) => {
+    listed(term("entity_type", "Customer"), term("entity_type", "Old", { status: "tombstoned" }));
+    window.history.replaceState(null, "", address);
+    signIn("admin");
+    render(<StructureTab />);
+    if (findText) await userEvent.type(screen.getByLabelText("Find a term"), findText);
+    expect(await screen.findByText(shown)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit Customer" })).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Add term" }));
+    let dialog = await screen.findByRole("dialog", { name: "Add term" });
+    await userEvent.type(within(dialog).getByLabelText("Name"), "Customer");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Open Customer" }));
+    dialog = await screen.findByRole("dialog", { name: "Entity type Customer" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("button", { name: "Edit Customer" })).toHaveFocus();
+    expect(screen.getByRole("radio", { name: "Accepted and pending" })).toBeChecked();
+    expect(screen.getByLabelText("Find a term")).toHaveValue(findAfter);
+  });
+
+  it("marks each relation seed or namespace, with its inverse and last change, and edits one in its dialog", async () => {
+    const relation = { ...api.RELATION_DEFAULTS };
+    listed(
+      term("relation_verb", "fixes", {
+        ...relation,
+        origin: "seed",
+        inverse: "fixed_by",
+        created_by: "",
+        updated_at: "1970-01-01T00:00:00Z",
+      }),
+      term("relation_verb", "supersedes", { ...relation, origin: "namespace" }),
+    );
+    signIn("admin");
+    render(<StructureTab />);
+    const seed = await rowOf("fixes");
+    expect(within(seed).getByText("Seed")).toBeInTheDocument();
+    expect(within(seed).getByText("inverse fixed_by")).toBeInTheDocument();
+    // A seed relation was never changed here: no 1970 date, no author.
+    expect(within(seed).getByText("—")).toBeInTheDocument();
+    expect(seed).not.toHaveTextContent("1970");
+    const own = await rowOf("supersedes");
+    expect(within(own).getByText("Namespace")).toBeInTheDocument();
+    expect(own).toHaveTextContent("by ana@acme.com");
+    await userEvent.click(screen.getByRole("button", { name: "Edit fixes" }));
+    const dialog = await screen.findByRole("dialog", { name: "Relation fixes" });
+    expect(within(dialog).getByLabelText("Inverse")).toHaveValue("fixed_by");
+    await userEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The focus is back on the row it opened from.
+    expect(screen.getByRole("button", { name: "Edit fixes" })).toHaveFocus();
+  });
+
+  describe("possibly stale terms", () => {
+    const SHA = "3f2a9c1e0b7d55aa11bb22cc33dd44ee55ff6677";
+    /** A ref as the list serves it: current, never confirmed, unless `extra` says otherwise. */
+    const ref = (path: string, extra: Partial<OntologyRef> = {}): OntologyRef => ({
+      ref: `acme/app:${path}`,
+      declared: `0a1b2c3d4e:${path}`,
+      state: "current",
+      now: "",
+      change: "",
+      commit: "",
+      signature_before: "",
+      signature_now: "",
+      members_before: [],
+      members_now: [],
+      confirmed_by: "",
+      confirmed_at: null,
+      confirmed_note: "",
+      ...extra,
+    });
+    const changedRef = ref("src/customer.py#Customer.charge", {
+      state: "changed",
+      change: "signature",
+      commit: SHA,
+      signature_before: "def charge(self, cents)",
+      signature_now: "def charge(self, cents, currency)",
+    });
+    const renamedRef = ref("src/invoice.py#Invoice", {
+      state: "renamed",
+      now: "acme/app:src/bill.py#Bill",
+      commit: SHA,
+    });
+    /** An accepted term flagged possibly stale by `refs`. */
+    const stale = (name: string, refs: OntologyRef[] = [changedRef], extra: Partial<OntologyEntry> = {}) =>
+      term("entity_type", name, {
+        code_refs: refs.map((r) => r.ref),
+        code_refs_declared: refs.map((r) => r.declared),
+        refs,
+        possibly_stale: true,
+        ...extra,
+      });
+    const whatChanged = (name: string) => screen.getByRole("button", { name: `What changed in ${name}` });
+    /** Whether a status line on the page says `text`. */
+    const says = (text: string) => screen.getAllByRole("status").some((s) => s.textContent?.includes(text));
+    const answer = (cleared: number) => ({
+      confirmed: true,
+      commits: [SHA],
+      cleared,
+      refs: [
+        ref("src/customer.py#Customer.charge", { confirmed_by: "ana@acme.com", confirmed_at: "2026-12-01T10:00:00Z" }),
+      ],
+    });
+
+    it("badges a possibly stale term and lists it under its own filter, which the address keeps without a history entry", async () => {
+      listed(stale("Customer"), term("entity_type", "Plan"), term("relation_verb", "works_at", { status: "pending" }));
+      signIn("admin");
+      render(<StructureTab />);
+      const row = await rowOf("Customer");
+      expect(within(row).getByText("Possibly stale")).toBeInTheDocument();
+      expect(within(await rowOf("Plan")).queryByText("Possibly stale")).toBeNull();
+      // Closed under the default filter: a reviewer opens what changed.
+      expect(whatChanged("Customer")).toHaveAttribute("aria-expanded", "false");
+      expect(within(row).queryByRole("button", { name: "Still accurate: Customer" })).toBeNull();
+      const length = window.history.length;
+      await pick("Possibly stale (1)");
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Edit Plan" })).toBeNull());
+      expect(screen.queryByRole("button", { name: "Edit works_at" })).toBeNull();
+      expect(window.location.search).toBe("?filter=stale");
+      expect(window.history.length).toBe(length);
+      // Open under its filter.
+      expect(whatChanged("Customer")).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("button", { name: "Still accurate: Customer" })).toBeInTheDocument();
+      await userEvent.click(whatChanged("Customer"));
+      expect(whatChanged("Customer")).toHaveAttribute("aria-expanded", "false");
+      expect(whatChanged("Customer")).not.toHaveAttribute("aria-controls");
+    });
+
+    it("says the possibly stale filter is empty", async () => {
+      window.history.replaceState(null, "", "/?filter=stale");
+      signIn("admin");
+      render(<StructureTab />);
+      expect(await screen.findByText("No possibly stale term.")).toBeInTheDocument();
+      expect(screen.getByRole("radio", { name: "Possibly stale (0)" })).toBeChecked();
+    });
+
+    it("shows each chip's state and where its code is now, a current chip with neither, and the last confirmation", async () => {
+      const kept = ref("src/plan.py#Plan", {
+        confirmed_by: "bo@acme.com",
+        confirmed_at: "2026-01-02T10:00:00Z",
+        confirmed_note: "still the plan",
+      });
+      listed(stale("Customer", [changedRef, renamedRef, kept]));
+      signIn("viewer");
+      render(<StructureTab />);
+      const row = await rowOf("Customer");
+      const refs = within(within(row).getByRole("list", { name: "Code refs" })).getAllByRole("listitem");
+      expect(refs.map((r) => r.textContent)).toEqual([
+        "acme/app·src/customer.py·Customer.charge·Changed · signature change",
+        "acme/app·src/invoice.py·Invoice→now atsrc/bill.py·Bill·Renamed",
+        "acme/app·src/plan.py·Plan",
+      ]);
+      expect(within(row).getByText(/^Last confirmed by bo@acme\.com, .+: still the plan$/)).toBeInTheDocument();
+    });
+
+    it("leaves Still accurate unavailable to a viewer, with the role it needs", async () => {
+      window.history.replaceState(null, "", "/?filter=stale");
+      listed(stale("Customer"));
+      signIn("viewer");
+      render(<StructureTab />);
+      const still = await screen.findByRole("button", { name: "Still accurate: Customer" });
+      expect(still).toHaveAttribute("aria-disabled", "true");
+      expect(still).toHaveAccessibleDescription("Needs admin on team. An admin of it can grant that.");
+    });
+
+    // Fails if the confirmation reads the list again before its sentence is read, the status
+    // line spells out a sha, or the sentence goes before another status takes its place.
+    it("says a confirmation in the status line and the row, which keeps it until the next action reads the list", async () => {
+      window.history.replaceState(null, "", "/?filter=stale");
+      listed(stale("Customer"), stale("Order"));
+      vi.mocked(api.confirmOntology).mockResolvedValueOnce(answer(2));
+      signIn("admin");
+      render(<StructureTab />);
+      await userEvent.click(await screen.findByRole("button", { name: "Still accurate: Customer" }));
+      const reads = vi.mocked(api.listOntology).mock.calls.length;
+      await userEvent.click(screen.getByRole("button", { name: "Confirm Customer" }));
+      await waitFor(() => expect(says("Confirmed Customer (2 refs).")).toBe(true));
+      expect(says("3f2a9c1e0b7d")).toBe(false);
+      expect(vi.mocked(api.confirmOntology).mock.calls[0].slice(1)).toEqual([
+        expect.objectContaining({ name: "Customer" }),
+        [SHA],
+        "",
+        { onBusy: expect.any(Function), onRetry: expect.any(Function), signal: expect.any(AbortSignal) },
+      ]);
+      const row = await rowOf("Customer");
+      const sentence = within(row).getByText("Confirmed Customer (2 refs).");
+      expect(sentence).toHaveFocus();
+      expect(within(row).getByText("Commits read: 3f2a9c1e0b7d")).toBeInTheDocument();
+      // The count and the badge follow at once; the row stays until the list is read again.
+      expect(screen.getByRole("radio", { name: "Possibly stale (1)" })).toBeChecked();
+      expect(within(row).queryByText("Possibly stale")).toBeNull();
+      expect(within(row).queryByRole("button", { name: "What changed in Customer" })).toBeNull();
+      expect(api.listOntology).toHaveBeenCalledTimes(reads);
+      listed(term("entity_type", "Customer"), stale("Order"));
+      await userEvent.type(screen.getByLabelText("Find a term"), "o");
+      await waitFor(() => expect(api.listOntology).toHaveBeenCalledTimes(reads + 1));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Edit Customer" })).toBeNull());
+      // Still said after the re-read: no status of Find's own replaces it.
+      expect(says("Confirmed Customer (2 refs).")).toBe(true);
+      // Find that empties the list says so in its place.
+      await userEvent.type(screen.getByLabelText("Find a term"), "x");
+      await waitFor(() => expect(says("No term matches ox.")).toBe(true));
+      expect(says("Confirmed Customer")).toBe(false);
+    });
+
+    // Fails if a term with nothing left to confirm loses its panel, and the focus on Confirm,
+    // to a re-read before the outcome is said.
+    it("keeps the row of a term with nothing left to confirm, saying so with the focus on it", async () => {
+      listed(stale("Customer"), term("entity_type", "Plan"));
+      const nothing = { confirmed: false, commits: [], cleared: 0, refs: [ref("src/customer.py#Customer.charge")] };
+      vi.mocked(api.confirmOntology).mockResolvedValueOnce(nothing);
+      signIn("admin");
+      render(<StructureTab />);
+      await rowOf("Customer");
+      await userEvent.click(whatChanged("Customer"));
+      await userEvent.click(screen.getByRole("button", { name: "Still accurate: Customer" }));
+      const reads = vi.mocked(api.listOntology).mock.calls.length;
+      await userEvent.click(screen.getByRole("button", { name: "Confirm Customer" }));
+      const row = await rowOf("Customer");
+      const sentence = "Customer is not flagged any more; nothing to confirm.";
+      await waitFor(() => expect(within(row).getByText(sentence)).toHaveFocus());
+      expect(says(sentence)).toBe(true);
+      expect(within(row).queryByText("Possibly stale")).toBeNull();
+      expect(within(row).queryByText(/^Commits read/)).toBeNull();
+      expect(api.listOntology).toHaveBeenCalledTimes(reads);
+    });
+
+    // Fails if a refusal whose re-read finds the term settled by someone else drops the
+    // focus to the page with the panel it was in.
+    it("hands the focus to the row when a refusal's re-read no longer flags the term", async () => {
+      listed(stale("Customer"), term("entity_type", "Plan"));
+      vi.mocked(api.confirmOntology).mockRejectedValueOnce(
+        new ApiError({
+          status: 409,
+          code: "PRECONDITION_FAILED",
+          message: "Not confirmed: a ref changed at a commit you did not read.",
+          detail: { reason: "ontology_changed_since_seen", unseen: [] },
+        }),
+      );
+      signIn("admin");
+      render(<StructureTab />);
+      await rowOf("Customer");
+      await userEvent.click(whatChanged("Customer"));
+      await userEvent.click(screen.getByRole("button", { name: "Still accurate: Customer" }));
+      // Another admin confirmed the term before the re-read.
+      listed(term("entity_type", "Customer"), term("entity_type", "Plan"));
+      await userEvent.click(screen.getByRole("button", { name: "Confirm Customer" }));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "What changed in Customer" })).toBeNull());
+      expect(screen.getByRole("button", { name: "Edit Customer" })).toHaveFocus();
+    });
+
+    it("says one ref confirmed in the singular", async () => {
+      window.history.replaceState(null, "", "/?filter=stale");
+      listed(stale("Customer"));
+      vi.mocked(api.confirmOntology).mockResolvedValueOnce(answer(1));
+      signIn("admin");
+      render(<StructureTab />);
+      await userEvent.click(await screen.findByRole("button", { name: "Still accurate: Customer" }));
+      await userEvent.click(screen.getByRole("button", { name: "Confirm Customer" }));
+      await waitFor(() => expect(says("Confirmed Customer (1 ref).")).toBe(true));
+    });
+
+    it("under Possibly stale, moves the focus to the next row as rows leave, then to the filter", async () => {
+      window.history.replaceState(null, "", "/?filter=stale");
+      const [a, b] = [stale("Alpha"), stale("Beta")];
+      vi.mocked(api.listOntology)
+        .mockResolvedValueOnce(vocabulary(a, b))
+        .mockResolvedValueOnce(vocabulary(b))
+        .mockResolvedValueOnce(vocabulary());
+      signIn("admin");
+      render(<StructureTab />);
+      await userEvent.click(await screen.findByRole("button", { name: "Retire Alpha" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit Beta" })).toHaveFocus());
+      await userEvent.click(screen.getByRole("button", { name: "Retire Beta" }));
+      await waitFor(() => expect(screen.getByRole("radio", { name: "Possibly stale (0)" })).toHaveFocus());
+    });
+
+    // Fails if a worklist link lands on a term past Show more without drawing it, or a reload
+    // of the address it leaves moves the focus again.
+    it("opens a worklist link at its term past Show more, with what changed open and the focus on it, then drops the term", async () => {
+      // Refs with no diff to draw: 60 open panels stay quick to render.
+      const light = [ref("src/t.py", { state: "changed", change: "columns" })];
+      listed(...Array.from({ length: 60 }, (_, i) => stale(`T${String(i).padStart(2, "0")}`, light)));
+      window.history.replaceState(null, "", "/?tab=structure&filter=stale&term=entity_type%2FT55");
+      const length = window.history.length;
+      signIn("admin");
+      render(<StructureTab />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit T55" })).toHaveFocus());
+      expect(screen.getByRole("button", { name: "Edit T55" })).toHaveAttribute("tabindex", "0");
+      expect(whatChanged("T55")).toHaveAttribute("aria-expanded", "true");
+      expect(window.location.search).toBe("?tab=structure&filter=stale");
+      expect(window.history.length).toBe(length);
+      cleanup();
+      render(<StructureTab />);
+      expect(await openButton("T00")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Edit T55" })).toBeNull();
+      expect(document.activeElement).toBe(document.body);
+      // Two renders of 50 open panels.
+    }, 15_000);
+
+    // Fails if a worklist link that arrives on an open tab decides on the list read before it,
+    // where a term flagged since reads as no longer stale, or if the arrival the shell runs on
+    // a navigation stops waiting for the row and focuses the page heading.
+    it("reads the list again for a worklist link that arrives on an open tab, and the arrival focuses the term's row", async () => {
+      window.history.replaceState(null, "", "/?tab=structure&filter=stale");
+      listed(term("entity_type", "Customer"), stale("Order"));
+      signIn("admin");
+      render(
+        <main id="main">
+          <h1>Settings</h1>
+          <StructureTab />
+        </main>,
+      );
+      expect(await openButton("Order")).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Edit Customer" })).toBeNull();
+      const reads = vi.mocked(api.listOntology).mock.calls.length;
+      // Customer is flagged after the tab read the list; the worklist card links to it.
+      listed(stale("Customer"), stale("Order"));
+      act(() =>
+        useStore.getState().navigate("setup", {
+          query: { tab: "structure", term: "entity_type/Customer", filter: "stale" },
+          arriveFocus: "term:entity_type/Customer",
+        }),
+      );
+      // What the shell does on a navigation: the arrival waits for the row it names.
+      act(() => arriveAt(null, useStore.getState().arriveFocus));
+      await waitFor(() => expect(screen.getByRole("button", { name: "Edit Customer" })).toHaveFocus());
+      expect(api.listOntology).toHaveBeenCalledTimes(reads + 1);
+      expect(whatChanged("Customer")).toHaveAttribute("aria-expanded", "true");
+      expect(screen.getByRole("radio", { name: "Possibly stale (2)" })).toBeChecked();
+      expect(says("Customer is no longer possibly stale.")).toBe(false);
+      expect([urlParam("term"), urlParam("filter")]).toEqual([null, "stale"]);
+    });
+
+    it("says a linked term is no longer possibly stale, and keeps the filter", async () => {
+      listed(term("entity_type", "Customer"), stale("Order"));
+      window.history.replaceState(null, "", "/?tab=structure&filter=stale&term=entity_type%2FCustomer");
+      const length = window.history.length;
+      signIn("admin");
+      render(<StructureTab />);
+      await waitFor(() => expect(says("Customer is no longer possibly stale.")).toBe(true));
+      expect(window.location.search).toBe("?tab=structure&filter=stale");
+      expect(window.history.length).toBe(length);
+      expect(screen.getByRole("radio", { name: "Possibly stale (1)" })).toBeChecked();
+      expect(await openButton("Order")).toBeInTheDocument();
+    });
+
+    // Fails if a link is decided by one filter's rule under another: the term stays in the
+    // address, and the row a later filter draws takes the focus from the radio just pressed.
+    it("says a linked term its filter does not list, and leaves the focus where the next filter is picked", async () => {
+      listed(term("entity_type", "Customer"));
+      window.history.replaceState(null, "", "/?tab=structure&filter=retired&term=entity_type%2FCustomer");
+      signIn("admin");
+      render(<StructureTab />);
+      await waitFor(() => expect(says("Customer is not under Retired and rejected.")).toBe(true));
+      expect(window.location.search).toBe("?tab=structure&filter=retired");
+      await pick("Accepted and pending");
+      expect(await openButton("Customer")).toBeInTheDocument();
+      expect(screen.getByRole("radio", { name: "Accepted and pending" })).toHaveFocus();
+    });
+
+    it("opens what changed after a save that leaves the term possibly stale, with the focus on Still accurate", async () => {
+      const customer = stale("Customer", [changedRef], { description: "A paying account." });
+      listed(customer);
+      vi.mocked(api.registerOntologyTerm).mockResolvedValueOnce({ registered: true, entry: customer });
+      signIn("admin");
+      render(<StructureTab />);
+      await userEvent.click(await openButton("Customer"));
+      const dialog = await screen.findByRole("dialog", { name: "Entity type Customer" });
+      await userEvent.type(within(dialog).getByLabelText("Description"), " Monthly.");
+      await userEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      await waitFor(() => expect(screen.getByRole("button", { name: "Still accurate: Customer" })).toHaveFocus());
+      expect(whatChanged("Customer")).toHaveAttribute("aria-expanded", "true");
+    });
   });
 });

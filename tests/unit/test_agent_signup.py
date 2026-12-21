@@ -505,7 +505,7 @@ def test_post_json_answers_a_read_timeout_and_a_non_json_body(monkeypatch) -> No
     def _timeout(req, timeout):
         raise TimeoutError("The read operation timed out")
 
-    monkeypatch.setattr(cc.urllib.request, "urlopen", _timeout)
+    monkeypatch.setattr(cc, "open_request", _timeout)
     status, body = ci._post_json("http://x/v1/auth/agent-signup", {})
     assert status == 0 and "TimeoutError" in body["detail"]
     assert "could not reach" in ci.explain_failure(status, body, "http://x")
@@ -513,9 +513,7 @@ def test_post_json_answers_a_read_timeout_and_a_non_json_body(monkeypatch) -> No
     class _Resp(io.BytesIO):
         status = 200
 
-    monkeypatch.setattr(
-        cc.urllib.request, "urlopen", lambda req, timeout: _Resp(b"<html>sign in</html>")
-    )
+    monkeypatch.setattr(cc, "open_request", lambda req, timeout: _Resp(b"<html>sign in</html>"))
     status, body = ci._post_json("http://x/v1/auth/agent-signup", {})
     assert status == 0 and "token" not in body and "not a JSON answer" in body["detail"]
 

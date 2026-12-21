@@ -83,7 +83,7 @@ def test_a_restricted_namespace_is_never_suggested_to_an_outsider(
         ),
     ]
     monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: repos)
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: {})
+    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: [])
     monkeypatch.setattr(
         "server.identity.app.namespace_classification._closed", {"clickhouse": frozenset()}
     )
@@ -98,12 +98,15 @@ def test_a_closed_namespace_is_suggested_only_where_the_claim_names_it(
     """`namespace.join` answers a closed namespace as an absent name to a caller with no
     grant or request there, a tracker namespace as a repository, so no suggestion names
     one unless the claim does."""
-    trackers = {
-        "tracker-ops": SimpleNamespace(org="clickhouse", restricted=False),
-        "tracker-docs": SimpleNamespace(org="clickhouse", restricted=False),
-    }
+    trackers = [
+        SimpleNamespace(org="clickhouse", namespace="tracker-ops", restricted=False),
+        SimpleNamespace(org="clickhouse", namespace="tracker-docs", restricted=False),
+    ]
     monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: [])
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: trackers)
+    monkeypatch.setattr(
+        "server.tracker.domain.namespaces.org_namespaces",
+        lambda org: {t.namespace: t for t in trackers if t.org == org},
+    )
     monkeypatch.setattr(
         "server.identity.app.namespace_classification._closed",
         {"clickhouse": frozenset({"tracker-ops"})},
@@ -313,7 +316,7 @@ def _gate(
     from server.transport import mcp_auth
 
     monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: repos)
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: {})
+    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: [])
     monkeypatch.setattr(
         "server.identity.app.namespace_classification._closed", {"clickhouse": frozenset()}
     )
@@ -424,7 +427,7 @@ def _screened(
     monkeypatch.setattr("server.observability.ledger.get_emitter", lambda: emitter)
     repos = [_index(ns) for ns in namespaces]
     monkeypatch.setattr("server.code.domain.index.repos.configured_repos", lambda: repos)
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: {})
+    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: [])
     _claim_gate(monkeypatch, unchecked)
     auth = principal("viewer", org="clickhouse", namespaces=namespaces)
     args = {"namespace": FULL, "query": "q"}
@@ -494,7 +497,7 @@ def test_the_gates_own_read_check_decides_which_near_miss_counts(
     }
     monkeypatch.setattr(repos, "config_entry", lambda o, ns: entries.get(ns) if o == org else None)
     monkeypatch.setattr(repos, "configured_repos", lambda: list(entries.values()))
-    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: {})
+    monkeypatch.setattr("server.tracker.domain.namespaces.configured_namespaces", lambda: [])
     monkeypatch.setattr(classification, "restricted_set", AsyncMock(return_value=frozenset()))
     auth = principal("viewer", org=org, namespaces=("personal",))
 

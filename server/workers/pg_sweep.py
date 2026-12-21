@@ -43,7 +43,8 @@ _xmin_seen: tuple[str, float] | None = None
 class Sweep:
     # The pass outcome's key for the rows it deleted, and its key in the cursor.
     name: str
-    # The swept table, the gauges' label.
+    # The gauges' label: the swept table, or `<table>:<kind>` where another worker sweeps
+    # the same table.
     table: str
     # (limit, after) -> (rows deleted, the largest order key deleted, None for none).
     delete: Callable[[int, datetime | None], Awaitable[tuple[int, datetime | None]]]
@@ -121,9 +122,22 @@ def decode(text: str, names: Sequence[str]) -> dict[str, _State]:
     return states
 
 
-def encode(states: dict[str, _State]) -> str:
+def others(text: str, names: Sequence[str]) -> dict[str, Any]:
+    """The keys of a stored cursor that none of the sweeps `names` owns: another walk's of
+    the same worker, which the sweeps keep."""
+    try:
+        saved = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    return {k: v for k, v in saved.items() if k not in names}
+
+
+def encode(states: dict[str, _State], kept: dict[str, Any] | None = None) -> str:
     return json.dumps(
-        {name: [s.cursor_us, s.done, s.tried] for name, s in states.items()}, separators=(",", ":")
+        {**(kept or {}), **{name: [s.cursor_us, s.done, s.tried] for name, s in states.items()}},
+        separators=(",", ":"),
     )
 
 
@@ -148,17 +162,30 @@ def _plan(state: _State, now: int) -> _Walk | None:
     return None
 
 
+# A worker's own step after its sweeps, in what is left of the pass's budget (`until`):
+# it adds the rows it deleted to the run's counts and says whether it stopped part way.
+AfterSweeps = Callable[[SweepRun, float], Awaitable[bool]]
+
+
 async def run_worker(
-    worker: str, tables: Sequence[str], sweeps: Sequence[Sweep], *, database: bool = False
+    worker: str,
+    tables: Sequence[str],
+    sweeps: Sequence[Sweep],
+    *,
+    database: bool = False,
+    then: AfterSweeps | None = None,
 ) -> SweepRun:
-    """One pass of a retention worker: the statistics read, then its sweeps. Idle once a
-    pass deleted nothing and left no sweep behind."""
+    """One pass of a retention worker: the statistics read, its sweeps, then `then`. Idle
+    once a pass deleted nothing, left no sweep behind and `then` did not stop part way."""
     until = budget_end(worker)
+    part_way = False
     with record_pass(worker) as rec:
         await read_stats(worker, tables, database=database)
         result = await run(worker, sweeps, settings.pg_delivery_batch_rows, until)
+        if then is not None:
+            part_way = await then(result, until)
         rec.outcome = result.outcome()
-    if not sum(result.deleted.values()) and not result.behind:
+    if not sum(result.deleted.values()) and not result.behind and not part_way:
         pass_context.mark_idle()
     return result
 
@@ -170,7 +197,9 @@ async def run(worker: str, sweeps: Sequence[Sweep], batch: int, until: float) ->
     a rescan's takes its sweep out of the turn, and the pass raises the first such
     error once the other sweeps are done."""
     now = int(_now())
-    states = decode(pass_context.resume_cursor(), [s.name for s in sweeps])
+    names = [s.name for s in sweeps]
+    states = decode(pass_context.resume_cursor(), names)
+    kept = others(pass_context.resume_cursor(), names)
     walks = {}
     # One reading for each sweep of the table, None where the sweep has none.
     rescans: dict[str, list[int | None]] = {}
@@ -185,8 +214,9 @@ async def run(worker: str, sweeps: Sequence[Sweep], batch: int, until: float) ->
             age = await _due_age(worker, s, _time(state.cursor_us))
         ages.setdefault(s.table, []).append(age)
     _export(rescans, ages)
-    # The decoded state, so a cursor this build cannot read is not kept.
-    pass_context.set_cursor(encode(states))
+    # The decoded state, so a cursor this build cannot read is not kept; another walk's
+    # keys are.
+    pass_context.set_cursor(encode(states, kept))
 
     result = SweepRun(deleted={s.name: 0 for s in sweeps})
     failed: Exception | None = None
@@ -204,7 +234,7 @@ async def run(worker: str, sweeps: Sequence[Sweep], batch: int, until: float) ->
                 if failed is None:
                     failed = e
                 more = False
-            pass_context.set_cursor(encode(states))
+            pass_context.set_cursor(encode(states, kept))
             if not more:
                 turn.remove(s)
     result.behind = [s.name for s in turn]
@@ -250,9 +280,9 @@ async def _batch(
 
 
 def _export(rescans: dict[str, list[int | None]], ages: dict[str, list[float | None]]) -> None:
-    """Export one rescan and one backlog reading per table: for a table that two sweeps
-    delete from, the older rescan and the larger backlog, and nothing while either sweep has
-    no reading."""
+    """Export one rescan and one backlog reading per table: for a table that several sweeps
+    delete from, the oldest rescan and the largest backlog among them, and nothing while any
+    of them has no reading."""
     for table, done in rescans.items():
         known = [d for d in done if d is not None]
         if len(known) == len(done):

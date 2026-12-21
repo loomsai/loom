@@ -1,4 +1,4 @@
-"""Read-only inspection of the threshold values in effect for a namespace.
+"""Read-only inspection of the threshold values calibration gives a namespace.
 
 Resolution chain: per-namespace override → cluster-wide singleton → scalar
 settings. The `source` field reports which tier produced the response.
@@ -8,8 +8,10 @@ from __future__ import annotations
 
 from pydantic import BaseModel, Field
 
+from server.operations.reply_shape import ReplyChars
 
-class CalibrationGetInput(BaseModel):
+
+class CalibrationGetInput(ReplyChars):
     org: str
     namespace: str
 

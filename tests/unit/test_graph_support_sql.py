@@ -164,7 +164,7 @@ def test_several_names_share_one_with_and_each_is_read_once() -> None:
     )
 
 
-HOP_COLUMNS = "src, dst, relation, direction, pair_co_occur, provenance"
+HOP_COLUMNS = "src, dst, relation, direction, pair_co_occur, provenance, valid_from, valid_to"
 
 
 def test_a_hop_tests_the_pairs_it_reached_before_it_ranks_them() -> None:

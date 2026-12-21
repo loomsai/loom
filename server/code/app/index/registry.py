@@ -28,6 +28,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
+from server.auth import namespace_rows
 from server.core.ttl_cache import TtlCache
 
 logger = logging.getLogger("loom.code_index.registry")
@@ -107,7 +108,6 @@ async def insert_first_row(
     """Write a code namespace's first directory row. The caller holds the namespace's
     account and admins claims, under which it found no row, or the soft-deleted row it
     `replaces`."""
-    from server.auth.authz import identity_write
     from server.identity.domain.take_back import kept_policy
 
     now = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
@@ -131,8 +131,7 @@ async def insert_first_row(
         # Never behind the row it replaces: on a tie the row inserted last wins.
         "updated_at": max(now, replaces["updated_at"]) if replaces else now,
     }
-    with identity_write(org):
-        await client.insert("loom.namespaces", [row])
+    await namespace_rows.write(org, [row], ch=client)
 
 
 async def register_taken_back(
@@ -204,9 +203,19 @@ async def _register_first_row(cfg: Any, client: Any, *, restricted: bool, public
     )
 
 
+async def _write_again(client: Any, cfg: Any, row: dict[str, Any], changes: dict[str, Any]) -> None:
+    """Write the directory row `row` again with `changes`; under the Postgres authority,
+    onto the head row as it stands under its lock."""
+    await namespace_rows.write(
+        cfg.org,
+        [{**row, **changes}],
+        edit=lambda held: held and {**held, **changes},
+        ch=client,
+    )
+
+
 async def _write_row(cfg: Any, client: Any) -> bool:
     """`ensure_registered`'s directory write; True when a row was inserted."""
-    from server.auth.authz import identity_write
     from server.identity.app.namespace_classification import note_restricted
     from server.identity.app.registration import namespace_row
 
@@ -246,10 +255,9 @@ async def _write_row(cfg: Any, client: Any) -> bool:
         # The access row newer than the row (or, with none, the operator's entry) says
         # public; the row is brought to open + discoverable. Open means joinable, not
         # readable — the row stays visibility=private; reads need the join.
-        opened = dict(row)
-        opened.update(join_policy="open", visibility="private", updated_at=now)
-        with identity_write(cfg.org):
-            await client.insert("loom.namespaces", [opened])
+        await _write_again(
+            client, cfg, row, {"join_policy": "open", "visibility": "private", "updated_at": now}
+        )
         logger.info(
             "code namespace %s/%s directory row set open (%s says public)",
             cfg.org,
@@ -257,12 +265,8 @@ async def _write_row(cfg: Any, client: Any) -> bool:
             "the operator's entry" if access is None else "the access row",
         )
     if narrowing and (access is None or access_restricted):
-        narrowed = dict(row)
-        narrowed["classification"] = "restricted"
-        narrowed["visibility"] = "private"
-        narrowed["updated_at"] = now
-        with identity_write(cfg.org):
-            await client.insert("loom.namespaces", [narrowed])
+        narrowing_to = {"classification": "restricted", "visibility": "private", "updated_at": now}
+        await _write_again(client, cfg, row, narrowing_to)
         note_restricted(cfg.org, cfg.namespace)
         logger.warning(
             "code namespace %s/%s directory row narrowed to restricted "
@@ -274,12 +278,12 @@ async def _write_row(cfg: Any, client: Any) -> bool:
     if widening and follows_access:
         # A maintainer opened the repository; the directory follows the access row,
         # written after it, not the entry's default
-        widened = dict(row)
-        widened["classification"] = "standard"
-        widened["join_policy"] = str((access or {}).get("join_policy") or "approval")
-        widened["updated_at"] = now
-        with identity_write(cfg.org):
-            await client.insert("loom.namespaces", [widened])
+        widened_to = {
+            "classification": "standard",
+            "join_policy": str((access or {}).get("join_policy") or "approval"),
+            "updated_at": now,
+        }
+        await _write_again(client, cfg, row, widened_to)
         logger.warning(
             "code namespace %s/%s directory row widened to standard (a maintainer's "
             "access row says so; the row said restricted)",

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from server.core.ch import sequential_reads_active
 from server.core.errors import OverloadedError
 from server.identity.api.models import NamespaceGetInput, NamespaceListInput
 from server.identity.app import namespace as h
@@ -98,6 +99,27 @@ async def test_forget_drops_the_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     assert await LINK_SUGGESTIONS.on("o", "n") is False and len(reads) == 2
 
 
+async def test_a_read_under_way_across_a_forget_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stored: list[bool | None] = [None]
+    sequential: list[bool] = []  # per read: whether it read with sequential consistency
+
+    async def read(org: str, namespace: str, column: str) -> bool | None:
+        seen = stored[0]
+        if not sequential:  # a register lands after the first read saw the row
+            stored[0] = False
+            h._forget_cached_settings("o", "n")
+        sequential.append(sequential_reads_active())
+        return seen
+
+    monkeypatch.setattr(namespaces_repo, "switch", read)
+    assert await LINK_SUGGESTIONS.on("o", "n") is True
+    # The next capture reads the switch the register wrote, not the value read before it,
+    # and from a replica its insert has reached.
+    assert await LINK_SUGGESTIONS.on("o", "n") is False and sequential == [True, True]
+
+
 async def test_get_and_list_answer_the_switch(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _no_types(org: str, namespace: str) -> list[dict[str, Any]]:
         return []
@@ -105,8 +127,8 @@ async def test_get_and_list_answer_the_switch(monkeypatch: pytest.MonkeyPatch) -
     async def _no_guide(org: str, namespaces: list[str]) -> dict[str, Any]:
         return {}
 
-    async def _every_collection(org: str) -> tuple[str, dict[str, Any]]:
-        return "", {}
+    async def _every_collection(org: str) -> None:
+        return None
 
     async def _no_rules(org: str, namespace: str) -> DocumentRulesOut:
         return DocumentRulesOut(namespace=namespace)
@@ -114,7 +136,7 @@ async def test_get_and_list_answer_the_switch(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr("server.memory.app.namespace_types.list_type_configs", _no_types)
     monkeypatch.setattr(h.document_rules, "served_of", _no_rules)
     monkeypatch.setattr(h.namespace_guides, "summaries", _no_guide)
-    monkeypatch.setattr("server.auth.context.collection_clause", _every_collection)
+    monkeypatch.setattr("server.auth.context.readable_collections", _every_collection)
     for stored, served in ((None, None), (0, False), (1, True)):
         reads = _Reads(_stored(link_suggestions=stored))
         monkeypatch.setattr(h, "get_client", lambda reads=reads: reads)

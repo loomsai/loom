@@ -29,6 +29,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
@@ -252,11 +253,24 @@ class LoomClientTest {
     assertFalse(seen.get(0).body().has("as_of"));
 
     answer(200, "{\"found\":false,\"verdict\":\"no_recorded_assertion\","
-        + "\"coverage\":{\"complete\":true}}");
+        + "\"coverage\":{\"clock\":\"record\",\"complete\":true}}");
     GetResult r = client(null).get("seat_pref", null, at);
     assertFalse(r.found());
     assertEquals("no_recorded_assertion", r.raw().get("verdict").asText());
     assertEquals("2030-01-01T00:00:00Z", seen.get(1).body().get("as_of").asText());
+  }
+
+  @Test
+  void aPresentTimeBlockDoesNotAnswerATimeField() {
+    // search.query answers a coverage block on every request; with no clock it is today's.
+    answer(200, "{\"results\":[],\"coverage\":{\"complete\":true,\"summary\":\"x\"}}");
+    LoomException e =
+        assertThrows(
+            LoomException.class,
+            () ->
+                client(null)
+                    .call("search.query", Map.of("query", "q", "as_of", "2030-01-01T00:00:00Z")));
+    assertEquals(LoomClient.PAST_TIME_NOT_ANSWERED, e.code());
   }
 
   @Test
@@ -366,7 +380,7 @@ class LoomClientTest {
     String dead = url();
     server.stop(0);
     LoomClient c =
-        LoomClient.builder().baseUrl(dead).org("dev").namespace("local").agent("a")
+        LoomClient.builder().baseUrl(dead).token("").org("dev").namespace("local").agent("a")
             .timeout(Duration.ofSeconds(2)).build();
     LoomException e = assertThrows(LoomException.class, () -> c.get("k"));
     assertEquals(0, e.status());
@@ -518,6 +532,26 @@ class LoomClientTest {
     assertEquals(400, body.get("offset").asInt());
     assertEquals("c2", r.threads().get(0).threadId());
     assertEquals(4, r.threads().get(0).msgCount());
+    // Both forms list every agent's threads unless the call names an agent.
+    assertEquals("*", body.get("agent").asText());
+    client(null).conversationThreads(Map.of("limit", 5));
+    assertEquals("*", last().body().get("agent").asText());
+    client(null).conversationThreads(Map.of("limit", 5, "agent", "planner"));
+    assertEquals("planner", last().body().get("agent").asText());
+  }
+
+  @Test
+  void everyAgentReadsSendEveryAgentUnlessTheCallNamesOne() {
+    answer(200, "{\"results\":[]}");
+    client(null).search("which seat?", 5);
+    assertEquals("*", last().body().get("agent").asText());
+    client(null).search("which seat?", 5, Map.of("agent", "planner"));
+    assertEquals("planner", last().body().get("agent").asText());
+    client(null).call("procedure.list", Map.of());
+    assertEquals("*", last().body().get("agent").asText());
+    // A read of the caller's own rows keeps the bound agent.
+    client(null).call("memory.list", Map.of());
+    assertEquals("java-test", last().body().get("agent").asText());
   }
 
   @Test
@@ -535,10 +569,17 @@ class LoomClientTest {
   void theIdentityAndBaseUrlAreRequired() {
     assertThrows(
         IllegalArgumentException.class,
-        () -> LoomClient.builder().baseUrl(url()).namespace("n").agent("a").build());
+        () -> LoomClient.builder().baseUrl(url()).token("").namespace("n").agent("a").build());
     assertThrows(
         IllegalArgumentException.class,
-        () -> LoomClient.builder().baseUrl(url()).org("o").namespace("n").agent(" ").build());
+        () ->
+            LoomClient.builder()
+                .baseUrl(url())
+                .token("")
+                .org("o")
+                .namespace("n")
+                .agent(" ")
+                .build());
   }
 
   private static final String ADDRESS_REFUSED =
@@ -547,9 +588,24 @@ class LoomClientTest {
   /** What follows the op name, or the words that stand for it, in the op-name refusal. */
   private static final String OP_REFUSED = ": not an op name a request can carry";
 
+  private static final String USER_INFORMATION_REFUSED =
+      "baseUrl (or LOOM_BASE_URL) must be an http(s) URL without user:password@";
+
+  private static final String AT_IN_PATH_REFUSED =
+      USER_INFORMATION_REFUSED + "; an @ in its path is written %40";
+
+  private static final String REDIRECT_SENTENCE =
+      "the server answered a redirect, which the client does not follow: set baseUrl to the"
+          + " address it redirects to";
+
   /** The fake server's address with made-up user information. */
   private String urlWithUser() {
     return "http://ci:made-up@127.0.0.1:" + server.getAddress().getPort();
+  }
+
+  /** The fake server's address with a made-up path, query and fragment. */
+  private String urlWithQueryAndFragment() {
+    return url() + "/base?key=word#frag";
   }
 
   /** A builder on {@code address} with no token: an empty option never reads LOOM_API_KEY. */
@@ -599,6 +655,7 @@ class LoomClientTest {
             "http://ci:made-up@loom.example:port",
             "ci:made-up@loom.example",
             "ftp://ci:made-up@loom.example/base",
+            "http://ci%40127.0.0.1:7777",
             "loom.example/base?key=word#frag",
             "localhost:7777",
             "http://",
@@ -627,10 +684,10 @@ class LoomClientTest {
     RecordingStore store = new RecordingStore();
     List<LoomClient> clients =
         List.of(
-            onAddress(urlWithUser()).build(),
-            onAddress(urlWithUser() + "/base?key=word").build(),
-            onAddress(urlWithUser() + "/base#frag").build(),
-            onAddress(urlWithUser()).sessionProtection(store).build());
+            onAddress(url()).build(),
+            onAddress(url() + "/base?key=word").build(),
+            onAddress(url() + "/base#frag").build(),
+            onAddress(urlWithQueryAndFragment()).sessionProtection(store).build());
     for (LoomClient client : clients) {
       for (String op : List.of("memory get", "memory.get%")) {
         String which = "client " + clients.indexOf(client) + ", op " + op;
@@ -673,7 +730,7 @@ class LoomClientTest {
         Path.of(System.getProperty("basedir", ".")).resolve("../testdata/op_name_vectors.json");
     JsonNode vectors = JSON.readTree(file.toFile()).get("vectors");
     RecordingStore store = new RecordingStore();
-    LoomClient client = onAddress(urlWithUser()).sessionProtection(store).build();
+    LoomClient client = onAddress(url()).sessionProtection(store).build();
     List<String> failures = new ArrayList<>();
     int refused = 0;
     for (JsonNode vector : vectors) {
@@ -712,8 +769,8 @@ class LoomClientTest {
     RecordingStore store = new RecordingStore();
     List<LoomClient> clients =
         List.of(
-            onAddress(urlWithUser()).build(),
-            onAddress(urlWithUser()).sessionProtection(store).build());
+            onAddress(urlWithQueryAndFragment()).build(),
+            onAddress(urlWithQueryAndFragment()).sessionProtection(store).build());
     // 64 characters, the longest op name a refusal repeats.
     String longest = "memory get " + "x".repeat(53);
     List<String> ops = List.of("memory.get\nsecond line", "memory.get\033[0m", longest + "x");
@@ -744,19 +801,111 @@ class LoomClientTest {
     IllegalArgumentException e =
         assertThrows(
             IllegalArgumentException.class,
-            () -> onAddress(urlWithUser()).build().call(op, Map.of()));
+            () -> onAddress(urlWithQueryAndFragment()).build().call(op, Map.of()));
     assertRefusedWith("the op name given" + OP_REFUSED, e, "many parts");
     assertEquals(List.of(), seen);
   }
 
   @Test
-  void aClientOnAnAddressWithUserInformationSendsItsCalls() {
+  void anAddressThatHoldsAnAtIsRefusedWhenTheClientIsBuiltAndNothingIsSent() {
     answer(200, "{\"found\":false}");
-    assertFalse(onAddress(urlWithUser()).build().get("k").found());
+    Map<String, String> refusals = new LinkedHashMap<>();
+    for (String address :
+        List.of(
+            urlWithUser(),
+            urlWithUser() + "/",
+            "https://made-up@loom.example/base",
+            "http://@loom.example",
+            "http://:@loom.example",
+            "HTTPS://ci:made-up@loom.example/base?key=word#frag",
+            "https://ci:made-up@loom.example/base/ci@made-up")) {
+      refusals.put(address, USER_INFORMATION_REFUSED);
+    }
+    refusals.put("https://loom.example/base/ci@made-up", AT_IN_PATH_REFUSED);
+    refusals.put("https://loom.example/base?key=ci@made-up", AT_IN_PATH_REFUSED);
+    refusals.put(url() + "/base#ci@made-up", AT_IN_PATH_REFUSED);
+    int row = 0;
+    for (Map.Entry<String, String> refusal : refusals.entrySet()) {
+      String which = "address " + row++;
+      for (String token : List.of("", "tok")) {
+        IllegalArgumentException e =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> onAddress(refusal.getKey()).token(token).build(),
+                which);
+        assertRefusedWith(refusal.getValue(), e, which);
+        for (String part : List.of("loom.example", "127.0.0.1", "/base")) {
+          assertFalse(e.getMessage().contains(part), which);
+        }
+      }
+    }
+    assertEquals(List.of(), seen);
+    // The address alone is sent to, with the same request line and no Authorization.
+    assertFalse(onAddress(url()).build().get("k").found());
     assertEquals(1, seen.size());
     assertEquals("POST", seen.get(0).method());
     assertEquals("/v1/memory.get", seen.get(0).path());
     assertNull(seen.get(0).header("Authorization"));
+  }
+
+  @Test
+  void aPathThatWritesAnAtAsPercent40IsSentTo() {
+    answer(200, "{\"found\":false}");
+    assertFalse(onAddress(url() + "/%40team").build().get("k").found());
+    assertEquals(1, seen.size());
+    assertEquals("/@team/v1/memory.get", seen.get(0).path());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"301", "302", "303", "307", "308"})
+  void aRedirectIsNamedInAFixedSentenceAndSentOnce(int redirect) {
+    answerHeaders = Map.of("Location", "https://other.example/x", "Retry-After", "7");
+    RecordingStore store = new RecordingStore();
+    List<String> bodies =
+        List.of(
+            "moved to https://other.example/x",
+            "{\"detail\":{\"code\":\"RATE_LIMITED\",\"message\":\"word-a\",\"category\":\"capacity\","
+                + "\"retryable\":true,\"retry_after_s\":9,\"current_sha256\":\"key-1\"}}",
+            "{\"detail\":\"word-a\"}",
+            "");
+    for (String body : bodies) {
+      String which = "body " + bodies.indexOf(body);
+      answer(redirect, body);
+      LoomException e =
+          assertThrows(LoomException.class, () -> client("tok").set("k", "word-b"), which);
+      assertEquals(REDIRECT_SENTENCE, e.getMessage(), which);
+      assertEquals("memory.set", e.op(), which);
+      assertEquals(redirect, e.status(), which);
+      assertEquals("", e.code(), which);
+      assertEquals("input", e.category(), which);
+      assertFalse(e.retryable(), which);
+      assertEquals(7.0, e.retryAfterSeconds(), which);
+      assertTrue(e.detail().isEmpty(), which);
+      assertNull(e.getCause(), which);
+      StringWriter trace = new StringWriter();
+      e.printStackTrace(new PrintWriter(trace));
+      for (String part : List.of("word-a", "moved", "other.example", "RATE_LIMITED", "key-1")) {
+        assertFalse(trace.toString().contains(part), which);
+      }
+    }
+    assertEquals(bodies.size(), seen.size());
+    // With a store, a redirect whose body is a JSON object is observed and then named the same.
+    answer(redirect, "{\"detail\":{\"code\":\"RATE_LIMITED\",\"message\":\"word-a\"}}");
+    LoomClient stored = onAddress(url()).sessionProtection(store).build();
+    LoomException e = assertThrows(LoomException.class, () -> stored.set("k", "word-b"));
+    assertEquals(REDIRECT_SENTENCE, e.getMessage());
+    assertEquals("", e.code());
+    assertEquals(0, store.marks.get());
+  }
+
+  @Test
+  void anAnswerThatIsNoRedirectKeepsItsBody() {
+    for (int other : List.of(300, 400)) {
+      answer(other, "{\"detail\":{\"code\":\"VALIDATION\",\"message\":\"word-a\"}}");
+      LoomException e = assertThrows(LoomException.class, () -> client(null).get("k"));
+      assertEquals("VALIDATION", e.code());
+      assertEquals("word-a", e.getMessage());
+    }
   }
 
   @Test
@@ -775,9 +924,8 @@ class LoomClientTest {
   }
 
   @Test
-  void theErrorOfARefusedConnectionHoldsNoUserInformationQueryOrFragmentOfTheAddress()
-      throws Exception {
-    List<String> dead = List.of(urlWithUser(), urlWithUser() + "/base?key=word#frag");
+  void theErrorOfARefusedConnectionHoldsNoQueryOrFragmentOfTheAddress() throws Exception {
+    List<String> dead = List.of(url() + "/base?key=word", urlWithQueryAndFragment());
     server.stop(0);
     for (String address : dead) {
       String which = "address " + dead.indexOf(address);
@@ -793,7 +941,8 @@ class LoomClientTest {
   void theStringFormOfAClientAndOfItsBuilderHoldsNoUserInformationQueryOrFragmentOfTheAddress() {
     LoomClient.Builder builder = onAddress(urlWithUser() + "/base?key=word#frag");
     assertNoUserInformationQueryOrFragment(String.valueOf(builder), "the builder");
-    assertNoUserInformationQueryOrFragment(String.valueOf(builder.build()), "the client");
+    LoomClient client = onAddress(urlWithQueryAndFragment()).build();
+    assertNoUserInformationQueryOrFragment(String.valueOf(client), "the client");
   }
 
   private static final String RUN_HEADER = "X-Loom-Run-Id";

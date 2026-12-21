@@ -1,12 +1,17 @@
 {{- if .Values.workers.enabled }}
 {{- $pgFigures := include "loom.pgFigures" . | fromYaml }}
 {{- $pgHost := (include "loom.postgres" . | fromYaml).host }}
-{{- $name := include "loom.suffixed" (dict "root" . "suffix" "workers" "max" 52) }}
-{{- $claim := .Values.workers.claim | default dict }}
 {{- $cache := fromYaml (include "loom.cacheFor" (dict "root" . "workers" true)) }}
 {{- /* Background workers apart from the web pods: no application traffic routes here, the
 pods elect one leader among themselves and run its passes inline. Each pod keeps its git
 mirrors and checkouts on a claim of its own, which outlives rollouts. */}}
+{{- range $i, $g := include "loom.workerSets" . | fromJsonArray }}
+{{- if $i }}
+---
+{{- end }}
+{{- with $ }}
+{{- $name := include "loom.suffixed" (dict "root" . "suffix" (ternary (printf "workers-%s" $g.name) "workers" (ne $g.name "")) "max" 52) }}
+{{- $claim := $g.claim }}
 # The StatefulSet's governing Service; it routes no traffic.
 apiVersion: v1
 kind: Service
@@ -15,11 +20,17 @@ metadata:
   labels:
     {{- include "loom.labels" . | nindent 4 }}
     app.kubernetes.io/component: workers
+{{- if $g.name }}
+    loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
 spec:
   clusterIP: None
   selector:
     {{- include "loom.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: workers
+{{- if $g.name }}
+    loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -28,13 +39,16 @@ metadata:
   labels:
     {{- include "loom.labels" . | nindent 4 }}
     app.kubernetes.io/component: workers
+{{- if $g.name }}
+    loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
   {{- if $pgHost }}
   annotations:
-    loom.clickhouse.com/pg-connections: {{ $pgFigures.workers | int | quote }}
+    loom.clickhouse.com/pg-connections: {{ mul (int $g.replicaCount) (int $pgFigures.workersPod) | quote }}
   {{- end }}
 spec:
   serviceName: {{ $name }}
-  replicas: {{ .Values.workers.replicaCount }}
+  replicas: {{ $g.replicaCount }}
   revisionHistoryLimit: 5
   # OrderedReady waits for every pod to be ready, and after a publish no old pod is.
   podManagementPolicy: Parallel
@@ -52,11 +66,17 @@ spec:
     matchLabels:
       {{- include "loom.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: workers
+{{- if $g.name }}
+      loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
   template:
     metadata:
       labels:
         {{- include "loom.selectorLabels" . | nindent 8 }}
         app.kubernetes.io/component: workers
+{{- if $g.name }}
+        loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
         {{- if ne (include "loom.cellProbePort" .) "0" }}
         loom.clickhouse.com/cell-probe: "true"
         {{- end }}
@@ -92,6 +112,9 @@ spec:
             matchLabels:
               {{- include "loom.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: workers
+{{- if $g.name }}
+              loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
         - maxSkew: {{ .Values.topologySpread.nodeSkew }}
           topologyKey: kubernetes.io/hostname
           whenUnsatisfiable: ScheduleAnyway
@@ -99,6 +122,9 @@ spec:
             matchLabels:
               {{- include "loom.selectorLabels" . | nindent 14 }}
               app.kubernetes.io/component: workers
+{{- if $g.name }}
+              loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
       {{- end }}
       {{- with .Values.affinity }}
       affinity:
@@ -106,7 +132,7 @@ spec:
       {{- end }}
       {{- include "loom.waitForDevClickhouse" . | nindent 6 }}
       containers:
-        {{- include "loom.container" (dict "root" . "serves" false "resources" .Values.workers.resources "resourcesPath" "workers.resources") | nindent 8 }}
+        {{- include "loom.container" (dict "root" . "serves" false "resources" $g.resources "resourcesPath" $g.path "group" $g) | nindent 8 }}
       volumes:
         {{- include "loom.volumes" (dict "root" . "workers" true) | nindent 8 }}
   {{- if eq $cache.volume "claimTemplate" }}
@@ -117,6 +143,9 @@ spec:
         labels:
           {{- include "loom.selectorLabels" . | nindent 10 }}
           app.kubernetes.io/component: workers
+{{- if $g.name }}
+          loom.clickhouse.com/workers-group: {{ $g.name | quote }}
+{{- end }}
       spec:
         accessModes: [ReadWriteOnce]
         {{- with $claim.storageClassName }}
@@ -126,4 +155,6 @@ spec:
           requests:
             storage: {{ required "workers.claim.size is unset: a --reuse-values upgrade from a chart without it keeps none, so upgrade with --reset-then-reuse-values" $claim.size }}
   {{- end }}
+{{- end }}
+{{- end }}
 {{- end }}

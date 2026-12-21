@@ -54,6 +54,9 @@ log = logging.getLogger(__name__)
 
 # The statuses of a row whose text an allow can bind: served, or on trial.
 _CLAIM_STATUSES: Final = (*SERVED_STATUSES, PROPOSED_STATUS)
+# The key pairs an allow records, each with its two content hashes, or None for an
+# exception by key.
+_Pairs = dict[tuple[str, str], tuple[str, str] | None]
 
 # Each count read takes the next ticket when it starts; a cached entry keeps its read's ticket.
 _count_tickets = itertools.count(1)
@@ -63,7 +66,7 @@ _count_tickets = itertools.count(1)
 # holds, unless the namespace is the caller's own (`capture_review.visible_to`).
 _count_cache: TtlCache[
     tuple[str, str, ReadFilters, bool, tuple[str, str]],
-    tuple[float, int, tuple[int, int, dict[str, dict[str, int]] | None]],
+    tuple[float, int, tuple[int, int, int, dict[str, dict[str, int]] | None]],
 ] = TtlCache(
     lambda: settings.memory_conflicts_count_ttl_s, name="memory.review_counts", maxsize=1024
 )
@@ -105,10 +108,11 @@ async def _review_counts_cached(
     *,
     fresh: bool = False,
     backlog: bool = False,
-) -> tuple[int, int, dict[str, dict[str, int]] | None]:
-    """Review counts per read scope and caller, with the row backlog split when `backlog`
-    asks for it (`conflicts.list count_only`); a decision's count reads no split. Whose
-    captures the caller sees is read on a miss only, so a cached count costs no read."""
+) -> tuple[int, int, int, dict[str, dict[str, int]] | None]:
+    """Review counts per read scope and caller: conflicted rows, pending proposals and open
+    conflicts (`count_review`), with the row backlog split when `backlog` asks for it
+    (`conflicts.list count_only`); a decision's count reads no split. Whose captures the
+    caller sees is read on a miss only, so a cached count costs no read."""
     key = (org, namespace, scope, backlog, capture_review.credential())
     hit = _count_cache.get(key)
     now = time.monotonic()
@@ -117,11 +121,11 @@ async def _review_counts_cached(
     ticket = next(_count_tickets)
     visible_to = await capture_review.visible_to(org, namespace)
     with sequential_reads() if fresh else nullcontext():
-        conflicted, proposed = await repo.count_review(
+        conflicted, proposed, open_conflicts = await repo.count_review(
             org, namespace, scope=scope, visible_to=visible_to
         )
         split = await conflict_backlog(org, namespace, scope=scope, repo=repo) if backlog else None
-    counts = (int(conflicted), int(proposed), split)
+    counts = (int(conflicted), int(proposed), int(open_conflicts), split)
     hit = _count_cache.get(key)
     dropped = max(_counts_reset_at, _counts_dropped_at.get((org, namespace), 0))
     if ticket <= dropped or (hit is not None and hit[1] > ticket):
@@ -158,13 +162,16 @@ async def conflict_backlog(
 
 async def conflicted_count(org: str, namespace: str) -> int | None:
     """The live conflicted rows in the caller's read scope: the count the session primer's
-    conflicts line and the Review queue badge read, cached per read scope for
+    conflicts line reads, from the count the Review queue's Conflicts tab reads (which shows
+    its open conflicts, `open_conflicts`), cached per read scope for
     `memory_conflicts_count_ttl_s` in an entry of its own (theirs holds the backlog
     split too). None when it cannot be read, noted as `conflicted_unread`."""
     from server.memory.store import conflicts as conflicts_repo
 
     try:
-        total, _, _ = await _review_counts_cached(conflicts_repo, org, namespace, request_scope())
+        total, _, _, _ = await _review_counts_cached(
+            conflicts_repo, org, namespace, request_scope()
+        )
     except Exception as e:  # noqa: BLE001 — memory.health answers without the count
         degradations.partial("memory.health", "conflicted_unread", e)
         log.warning("memory.health: conflicted count failed for %s/%s: %s", org, namespace, e)
@@ -184,16 +191,17 @@ async def handle_conflicts_list(
         keys = await conflicts_repo.conflicted_keys(input.org, input.namespace, scope=scope)
         return ConflictsListOutput(rows=[], keys=keys)
     if input.count_only:
-        # The sidebar badge wants its numbers every minute from every open tab. One count per
+        # Every open Conflicts tab and session primer asks for these numbers. One count per
         # (org, namespace) per `memory_conflicts_count_ttl_s` serves them all, and the count
-        # reads no value column — reading the rows costs ~33 MB per tick on a large namespace.
-        # The same read counts the pending proposals, so the Review queue badge is one request.
-        total, proposals, backlog = await _review_counts_cached(
+        # reads no value column — reading the rows costs ~33 MB per read on a large namespace.
+        # The same read counts the pending proposals.
+        total, proposals, open_conflicts, backlog = await _review_counts_cached(
             conflicts_repo, input.org, input.namespace, scope, fresh=input.fresh, backlog=True
         )
         return ConflictsListOutput(
             rows=[],
             total=total,
+            open_conflicts=open_conflicts,
             proposals=proposals,
             backlog=None if backlog is None else ConflictBacklog.model_validate(backlog),
         )
@@ -324,10 +332,7 @@ async def handle_conflicts_propose_revision(
                 decision="revise",
                 target_local_id=target_mem.local_id,
                 peer_local_ids=peer_local_ids,
-                rationale=(
-                    "target memory is pinned, so treat it as authoritative "
-                    "unless a reviewer says otherwise"
-                ),
+                rationale="This memory is pinned, so it stands unless a reviewer says otherwise.",
             )
         )
     elif pinned_peers:
@@ -337,8 +342,8 @@ async def handle_conflicts_propose_revision(
                 target_local_id=target_mem.local_id,
                 peer_local_ids=[m.local_id for m in pinned_peers],
                 rationale=(
-                    "a conflicting peer is pinned, so contract the target "
-                    "unless the reviewer confirms the target supersedes it"
+                    "A memory it conflicts with is pinned, so drop this one unless a reviewer "
+                    "confirms it replaces the pinned one."
                 ),
             )
         )
@@ -349,7 +354,8 @@ async def handle_conflicts_propose_revision(
                 target_local_id=target_mem.local_id,
                 peer_local_ids=peer_local_ids,
                 rationale=(
-                    "same memory_key conflict; newest target should usually revise older peers"
+                    "The memories share a key, so this one, when it is the newer, usually "
+                    "replaces the others."
                 ),
             )
         )
@@ -360,8 +366,8 @@ async def handle_conflicts_propose_revision(
                 target_local_id=target_mem.local_id,
                 peer_local_ids=peer_local_ids,
                 rationale=(
-                    "different memory_keys may be compatible distinctions; "
-                    "reviewer should allow if both can coexist"
+                    "The memories have different keys and may both hold: allow both if they "
+                    "can stand together."
                 ),
             )
         )
@@ -532,12 +538,21 @@ async def _resolve_conflict(
         return unresolved
     target, peers, flagged = sides
     own = str(target.memory_id)  # as stored: the request may spell the id another way
+    pairs: _Pairs = {}
     if input.decision == "revise":
         losing, kept = flagged, [own]
     elif input.decision == "contract":
         losing, kept = [own], flagged
     else:  # allow
         losing, kept = [], [own, *flagged]
+        pairs = _wanted_pairs(target, peers)
+        # Refused before the settle: settled without its pair, the conflict would be
+        # flagged again at the next write.
+        if any(conflicts_repo.allowlist_unstorable(input.org, input.namespace, *p) for p in pairs):
+            raise ValidationError(
+                "the two memory keys are longer than the allowlist can index, so the allow "
+                "cannot be recorded; nothing was written"
+            )
 
     def skip(head: Any) -> bool:
         if expected_sha256 is not None:
@@ -583,29 +598,38 @@ async def _resolve_conflict(
         # resolve that is unmade, refused or failed allowlists nothing, since a pair
         # hides the conflict from every later write. When this insert fails the rows are
         # active with no pair, and the next write that conflicts flags them again.
-        await _allow_pairs(input, target, peers, now=now, by=by, reason=reason or audit_note)
-    total: int | None = None
+        await _allow_pairs(input, pairs, now=now, by=by, reason=reason or audit_note)
     if expected_sha256 is not None:
         # A bulk item: the bulk caller reads no per-item count.
         return ConflictsResolveOutput(
             resolved=True, decision=input.decision, affected_memory_ids=affected, resolved_at=now
         )
-    try:
-        # fresh reads with sequential consistency, so the count sees the writes above
-        total, _, _ = await _review_counts_cached(
-            conflicts_repo, input.org, input.namespace, request_scope(), fresh=True
-        )
-    except Exception as e:  # noqa: BLE001 — the count never fails an applied resolve
-        degradations.partial("conflicts.resolve", "total_unread", e)
-        log.warning("conflicts.resolve: conflicted count failed for %s: %s", input.memory_id, e)
+    total, open_conflicts = await _counts_after_resolve(conflicts_repo, input)
     return ConflictsResolveOutput(
         resolved=True,
         decision=input.decision,
         affected_memory_ids=affected,
         resolved_at=now,
         total=total,
+        open_conflicts=open_conflicts,
         ignored_args=definition_allow.unused_args(input),
     )
+
+
+async def _counts_after_resolve(
+    conflicts_repo: Any, input: ConflictsResolveInput
+) -> tuple[int | None, int | None]:
+    """The conflicted rows and the open conflicts once a resolve is applied, or `None`s when
+    the count fails. Fresh reads with sequential consistency, so the count sees its writes."""
+    try:
+        total, _, open_conflicts, _ = await _review_counts_cached(
+            conflicts_repo, input.org, input.namespace, request_scope(), fresh=True
+        )
+    except Exception as e:  # noqa: BLE001 — the count never fails an applied resolve
+        degradations.partial("conflicts.resolve", "total_unread", e)
+        log.warning("conflicts.resolve: conflicted count failed for %s: %s", input.memory_id, e)
+        return None, None
+    return total, open_conflicts
 
 
 async def handle_conflicts_bulk_accept(
@@ -809,34 +833,17 @@ def _bulk_loser_is_locked(row: Any, winner_id: str) -> bool:
     return refuses_retirement(row)
 
 
-async def _allow_pairs(
-    input: ConflictsResolveInput,
-    target: Any,
-    peers: dict[str, Any],
-    *,
-    now: datetime,
-    by: str,
-    reason: str,
-) -> None:
-    """Allowlist the target's key against each live peer's: the conflict check skips the
-    pair while both rows hold the text the resolve read. The keys and the texts are the
-    ones on the heads the resolve read before its settle write, so an edit that lands
-    after that read is judged again at its next write.
-
-    A pair is recorded with the hash of each side's value, computed as the write check
-    computes it, unless it stays an exception by key, which applies to any text: two
-    `definition/` keys (a pair of those with hashes is the decision that two definitions
-    both apply, which only that allow writes), a side labelled `high` (no digest of a
-    sensitive value is kept), two peers under one key that hold different text, a live
-    pair that holds no hash, or a live pair bound to other texts that one writer's rows
-    still hold. One row serves every identity's rows under its two keys, so the second
-    pair of texts allowed under one key pair makes it an exception by key until an
-    administrator removes it. A peer that holds no claim (superseded or a duplicate) is
-    left out, so a replaced text never turns the pair into an exception by key."""
-    from server.memory.store import conflicts as conflicts_repo
-
+def _wanted_pairs(target: Any, peers: dict[str, Any]) -> _Pairs:
+    """The pairs an allow records: the target's key against each live peer's, in (min,
+    max) order, each with the hash of each side's value, computed as the write check
+    computes it, or None when it stays an exception by key, which applies to any text:
+    two `definition/` keys (a pair of those with hashes is the decision that two
+    definitions both apply, which only that allow writes), a side labelled `high` (no
+    digest of a sensitive value is kept), or two peers under one key that hold different
+    text. A peer that holds no claim (superseded or a duplicate) is left out, so a
+    replaced text never turns the pair into an exception by key."""
     target_key = str(getattr(target, "memory_key", "") or "")
-    wanted: dict[tuple[str, str], tuple[str, str] | None] = {}
+    wanted: _Pairs = {}
     for head in peers.values():
         if str(getattr(head, "status", "") or "") not in _CLAIM_STATUSES:
             continue  # the value a later row replaced holds no claim
@@ -849,6 +856,28 @@ async def _allow_pairs(
             None if _by_key_only(first, second) else (_value_sha256(first), _value_sha256(second))
         )
         wanted[pair] = texts if wanted.get(pair, texts) == texts else None
+    return wanted
+
+
+async def _allow_pairs(
+    input: ConflictsResolveInput,
+    wanted: _Pairs,
+    *,
+    now: datetime,
+    by: str,
+    reason: str,
+) -> None:
+    """Allowlist the `wanted` pairs (`_wanted_pairs`): the conflict check skips a pair
+    while both rows hold the text the resolve read. The keys and the texts are the ones
+    on the heads the resolve read before its settle write, so an edit that lands after
+    that read is judged again at its next write.
+
+    A pair also stays an exception by key when the live pair holds no hash, or is bound
+    to other texts that one writer's rows still hold. One row serves every identity's
+    rows under its two keys, so the second pair of texts allowed under one key pair
+    makes it an exception by key until an administrator removes it."""
+    from server.memory.store import conflicts as conflicts_repo
+
     live = await conflicts_repo.allowlist_pairs(
         input.org, input.namespace, [pair for pair, texts in wanted.items() if texts is not None]
     )
@@ -941,8 +970,8 @@ async def handle_conflicts_allowlist_list(
 async def handle_conflicts_allowlist_remove(
     input: ConflictsAllowlistRemoveInput,
 ) -> ConflictsAllowlistRemoveOutput:
-    """Soft-delete an allow pair via tombstoned_at. Canonicalize the
-    pair so callers can pass keys in any order — the stored row has
+    """Soft-delete an allow pair via tombstoned_at, or under the Postgres authority delete
+    it. Canonicalize the pair so callers can pass keys in any order — the stored row has
     (min, max) regardless."""
     from server.memory.store import conflicts as conflicts_repo
 
@@ -951,23 +980,12 @@ async def handle_conflicts_allowlist_remove(
         if input.memory_key_a < input.memory_key_b
         else (input.memory_key_b, input.memory_key_a)
     )
-    # Check existence first so we return removed=False rather than the
-    # mutation silently no-op'ing.
-    if not await conflicts_repo.allowlist_exists(
+    removed = await conflicts_repo.allowlist_remove(
         input.org,
         input.namespace,
         a,
         b,
-    ):
-        return ConflictsAllowlistRemoveOutput(removed=False)
-    now = naive_utc_now()
-    audit_note = f"unallow:{(input.reason or '')[:256]}:{(input.removed_by or '')[:128]}"
-    await conflicts_repo.allowlist_remove(
-        input.org,
-        input.namespace,
-        a,
-        b,
-        audit_note,
-        now,
+        reason=input.reason or "",
+        removed_by=input.removed_by or "",
     )
-    return ConflictsAllowlistRemoveOutput(removed=True)
+    return ConflictsAllowlistRemoveOutput(removed=removed)

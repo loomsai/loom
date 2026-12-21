@@ -13,8 +13,8 @@ from server.core.schema.vector_index_ddl import INDEX_TABLES
 # (`tests/unit/test_schema_baseline.py`). The index tables are the exception: a graph is
 # per part, so a read set shares a graph with no other tenant's rows only in a partition
 # of its own (one model and, for memory, one scope). They hold rows only for the
-# namespaces an index worker selected, at most a cap per org, and their inserts are
-# split into blocks of at most 100 partitions.
+# namespaces whose method is `hnsw`, at most what the vector index memory budget holds,
+# and their inserts are split into blocks of at most 100 partitions.
 TENANT_PARTITIONED = {
     "chunk_vectors": "(org, namespace, embedding_model)",
     "memory_vectors": "(org, namespace, embedding_model, scope)",

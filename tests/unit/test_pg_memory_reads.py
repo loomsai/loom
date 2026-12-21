@@ -45,6 +45,10 @@ class _PG:
         self.calls.append((sql, args))
         return self.status
 
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        self.calls.append((sql, args))
+        return next(iter(self.rows[0].values())) if self.rows else None
+
     def only(self) -> tuple[str, tuple[Any, ...]]:
         (call,) = self.calls
         sql, args = call
@@ -59,6 +63,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> _PG:
     monkeypatch.setattr(pg, "fetch", store.fetch)
     monkeypatch.setattr(pg, "fetchrow", store.fetchrow)
     monkeypatch.setattr(pg, "execute", store.execute)
+    monkeypatch.setattr(pg, "fetchval", store.fetchval)
     return store
 
 
@@ -223,10 +228,19 @@ async def test_parked_heads_of_an_org_read_every_namespace(fake: _PG) -> None:
 
 
 @pytest.mark.asyncio
-async def test_head_by_key_under_the_wildcard_agent_reads_any_agent(fake: _PG) -> None:
+async def test_head_by_key_under_the_wildcard_agent_keeps_a_named_user_and_session(
+    fake: _PG,
+) -> None:
     assert await pg_memory.head_by_key(("o", "n", "*", "u", "s", "k"), scope=OWN_USER) is None
     sql, args = fake.only()
-    assert args == ("o", "n", "k", "u") and "agent =" not in sql and "user_id = $4" in sql
+    assert args == ("o", "n", "k", "u", "s", "u") and "agent =" not in sql
+    assert "AND user_id = $4 AND session_id = $5" in sql
+    # '-' and '*' open the axis: the defaults read as before.
+    for user, session in (("-", "-"), ("*", "*")):
+        fake.calls.clear()
+        await pg_memory.head_by_key(("o", "n", "*", user, session, "k"), scope=WHOLE_NAMESPACE)
+        sql, args = fake.only()
+        assert args == ("o", "n", "k") and "user_id =" not in sql and "session_id =" not in sql
 
 
 @pytest.mark.asyncio
@@ -241,7 +255,8 @@ async def test_head_by_key_of_one_identity(fake: _PG) -> None:
     assert head is not None and head["memory_key"] == "k"
     sql, args = fake.only()
     assert args == ("o", "n", "k", "a", "u", "s")
-    assert "tombstoned_at' IS NULL" not in sql and "AND NOT" in sql  # expired heads left out
+    # tombstoned heads kept, expired ones left out
+    assert "AND row->>'tombstoned_at' IS NULL" not in sql and "AND NOT" in sql
     assert await pg_memory.head_by_key(("o", "n", "a", "u", "s", NUL), scope=OWN_USER) is None
 
 
@@ -252,20 +267,30 @@ async def test_the_search_barrier_reads_the_namespaces_asked_for(fake: _PG) -> N
     assert seen == pg_memory.Barrier({"n": 4})
     sql, args = fake.only()
     assert args == ("o", pg_memory.SEARCHED, ["n"]) and "g.scope = ANY($3::text[])" in sql
-    assert "namespace_write_stamps" not in sql  # no search reads a write stamp
     fake.calls.clear()
     await pg_memory.barrier("o", None, pg_memory.SEARCHED)
     sql, args = fake.only()
     assert len(args) == 2 and "ANY(" not in sql
     # A search's parked probe: the whole org's parked deliveries of live heads, or for a
-    # history search any revision's but one with its payload cleared.
+    # history search any revision's but one with its payload cleared. Whether a parked one
+    # is a live head's is read from the journal, which every partition of plans, only once
+    # the first statement found one parked.
     fake.calls.clear()
     fake.rows = [{"kind": "parked", "scope": None, "generation": None}]
     seen = await pg_memory.barrier("o", None, pg_memory.SEARCHED, parked="heads")
     assert seen == pg_memory.Barrier({}, parked=True)
-    sql, args = fake.only()
+    (sql, args), (live, live_args) = fake.calls
     assert "ANY(" not in sql and len(args) == 2
-    assert "JOIN loom.memory_current c" in sql and pg_memory.PAYLOAD_CLEARED not in sql
+    assert "memory_journal" not in sql and "memory_current" not in sql
+    assert pg_memory.PAYLOAD_CLEARED not in sql
+    assert live_args == ("o", pg_memory.SEARCHED)
+    assert "JOIN loom.memory_journal j ON" in live and "JOIN loom.memory_current c" in live
+    fake.calls.clear()
+    fake.rows = []
+    seen = await pg_memory.barrier("o", ["n"], pg_memory.SEARCHED, parked="heads")
+    assert seen == pg_memory.Barrier({})
+    sql, args = fake.only()  # none parked: the journal is not read
+    assert "memory_journal" not in sql
     fake.calls.clear()
     await pg_memory.barrier("o", ["n"], pg_memory.MEMORY_ROW, parked="history")
     sql, args = fake.only()
@@ -434,26 +459,13 @@ async def test_live_versions_by_ids_sends_nothing_it_cannot_store(fake: _PG) -> 
 
 
 @pytest.mark.asyncio
-async def test_erased_ids_and_kind_writers_skip_what_cannot_be_stored(fake: _PG) -> None:
+async def test_erased_ids_skip_what_cannot_be_stored(fake: _PG) -> None:
     mid = uuid.uuid4()
     assert await pg_memory.erased_ids("o", NUL, [str(mid)]) == set()
     assert await pg_memory.erased_ids("o", "n", []) == set()
-    assert await pg_memory.live_kind_writers("o", "n", [NUL], memory_type="decision") == []
     assert fake.calls == []
     fake.rows = [{"memory_id": mid}]
     assert await pg_memory.erased_ids("o", "n", [str(mid)]) == {str(mid)}
-    fake.calls.clear()
-    fake.rows = [{"memory_key": "k", "agent": "a", "user_id": "u", "session_id": "s"}]
-    writers = await pg_memory.live_kind_writers("o", "n", ["k", NUL], memory_type="hypothesis")
-    assert writers == [("k", "a", "u", "s")]
-    _, args = fake.only()
-    assert args == ("o", "n", ["k"], "hypothesis")
-    fake.calls.clear()
-    # Standing writers only: a superseded head keeps no record a supersede closes.
-    await pg_memory.live_kind_writers("o", "n", ["k"], memory_type="decision", standing=True)
-    sql, args = fake.only()
-    assert "coalesce(row->>'status', 'active') = ANY($5::text[])" in sql
-    assert args == ("o", "n", ["k"], "decision", ["active", "duplicate", "conflicted"])
 
 
 @pytest.mark.asyncio
@@ -805,12 +817,42 @@ async def test_held_revisions_names_the_versions_the_journal_holds_under_the_key
         ["s", "s"],
         [7, 9],
     )
-    assert "FROM loom.memory_revisions r JOIN unnest(" in sql
-    assert "ON r.memory_id = w.memory_id AND r.version = w.version AND r.user_id = w.user_id" in sql
-    assert "WHERE r.org = $1 AND r.namespace = $2" in sql
-    # The id may sit under another key, so the key, its agent and its session are tested.
-    for col in ("memory_key", "agent", "session_id"):
-        assert f"coalesce(r.{col}, r.row->>'{col}'" in sql
+    # Held when the journal holds it under the key's whole identity: the id may sit under
+    # another key, so the key, its agent and its session are tested. The memory's journal
+    # rows are read once for the page, not once for each version.
+    assert (
+        "held AS MATERIALIZED (SELECT j.memory_id, j.version, j.agent, j.user_id, "
+        "j.session_id FROM loom.memory_journal j WHERE j.org = $1 "
+        "AND j.memory_id = ANY($4::uuid[]) AND j.namespace = $2 AND j.memory_key = $3)"
+    ) in sql
+    assert (
+        "OR (w.memory_id, w.version, w.agent, w.user_id, w.session_id) IN (SELECT * FROM held)"
+    ) in sql
+    # Lost only when newer than the key's head or than a revision above the journal's
+    # floor: an older one may be a version the journal dropped past its horizon. Read once
+    # for each identity of the page, over every memory it lists.
+    assert "FROM (SELECT DISTINCT agent, user_id, session_id FROM w) k)" in sql
+    assert pg_memory._dropped_through("k", "$3", "$4::uuid[]") in sql
+    assert "JOIN keys USING (agent, user_id, session_id) WHERE w.version <= keys.dropped" in sql
+
+
+def test_a_version_is_dropped_through_the_head_and_the_lowest_revision_above_the_floor() -> None:
+    """The newest version a drop can have taken: at or below the key's head and below the
+    lowest revision of the key above the namespace's floor among the memories given, read
+    by their ids, either one alone when the other is missing (`least` passes over a
+    NULL)."""
+    sql = pg_memory._dropped_through("w", "$3", "$4::uuid[]")
+    assert sql.startswith(
+        "least(coalesce((SELECT c.version FROM loom.memory_current c "
+        "WHERE c.org = $1 AND c.namespace = $2 "
+        "AND (c.agent, c.user_id, c.session_id, c.memory_key) = "
+        "(w.agent, w.user_id, w.session_id, $3)), 0), "
+        "(SELECT min(j.version) FROM loom.memory_journal j WHERE j.org = $1 "
+        "AND j.memory_id = ANY($4::uuid[]) AND j.namespace = $2 "
+        "AND (j.agent, j.user_id, j.session_id, j.memory_key) = "
+        "(w.agent, w.user_id, w.session_id, $3) "
+        "AND j.seq > coalesce((SELECT f.through_seq FROM loom.memory_journal_floor f "
+    )
 
 
 async def test_held_revisions_sends_nothing_it_cannot_store(fake: _PG) -> None:
@@ -823,35 +865,56 @@ async def test_held_revisions_sends_nothing_it_cannot_store(fake: _PG) -> None:
     assert fake.calls == []
 
 
-async def test_live_versions_judge_a_document_by_the_content_hash_it_carries(fake: _PG) -> None:
+async def test_live_versions_judge_a_document_by_the_content_hash_it_carries(
+    fake: _PG, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A search document that carries its row's content hash is live only while the head
     holds that content: the document of a commit a failover lost carries another hash
-    than the head the authority kept, whatever the journal holds under its version. A
-    document with no hash is judged by the journal alone."""
-    sha = "ab" * 32
+    than the head the authority kept. A document at or above its head is live; one below
+    it with no hash is judged by the journal's newest revision at or below its version,
+    read in a second statement for those alone."""
+    sha, head_sha = "ab" * 32, "cd" * 32
     hashed = ("n", "a", "u", "s", "k", "semantic", 7, sha)
-    bare = ("n", "a", "u", "s", "k2", "", 9, "")
+    above = ("n", "a", "u", "s", "k1", "", 9, "")
+    bare = ("n", "a", "u", "s", "k2", "", 3, "")
     names = "namespace agent user_id session_id memory_key memory_type version content_sha256"
-    fake.rows = [dict(zip(names.split(), hashed, strict=True))]
-    assert await pg_memory.live_versions("o", [hashed, bare]) == {hashed}
-    sql, args = fake.only()
-    assert args == (
+    mid = uuid.uuid4()
+
+    def found(doc: tuple[Any, ...], head_version: int) -> dict[str, Any]:
+        heads = {"memory_id": mid, "head_version": head_version, "head_sha": head_sha}
+        return {**dict(zip(names.split(), doc, strict=True)), **heads}
+
+    answers = [[found(hashed, 8), found(above, 9), found(bare, 5)], [{"i": 1}]]
+
+    async def fetch(sql: str, *args: Any) -> list[dict[str, Any]]:
+        fake.calls.append((sql, args))
+        return answers.pop(0)
+
+    monkeypatch.setattr(pg, "fetch", fetch)
+    assert await pg_memory.live_versions("o", [hashed, above, bare]) == {hashed, above, bare}
+    (heads, heads_args), (journal, journal_args) = fake.calls
+    assert heads_args == (
         "o",
-        ["n", "n"],
-        ["a", "a"],
-        ["u", "u"],
-        ["s", "s"],
-        ["k", "k2"],
-        ["semantic", ""],
-        [7, 9],
-        [sha, ""],
+        ["n", "n", "n"],
+        ["a", "a", "a"],
+        ["u", "u", "u"],
+        ["s", "s", "s"],
+        ["k", "k1", "k2"],
+        ["semantic", "", ""],
+        [7, 9, 3],
+        [sha, "", ""],
     )
-    assert "AND (h.content_sha256 = '' OR c.content_sha256 = h.content_sha256)" in sql
-    # The journal still says which revision a document of that version was built from.
-    assert "AND r.version <= h.version ORDER BY r.version DESC LIMIT 1" in sql
+    assert "AND (h.content_sha256 = '' OR c.content_sha256 = h.content_sha256)" in heads
+    assert "memory_journal" not in heads
     # One head a document, by index, in a probe the planner cannot flatten into a join.
-    assert "CROSS JOIN LATERAL (SELECT 1 FROM loom.memory_current c" in sql
-    assert sql.endswith(" LIMIT 1) head")
+    assert "CROSS JOIN LATERAL (SELECT c.memory_id, c.version, c.content_sha256" in heads
+    assert heads.endswith(" LIMIT 1) head WHERE h.version > 0")
+    # Only the document below its head reads the journal, above its namespace's floor.
+    assert journal_args == ("o", ["n"], ["a"], ["u"], ["s"], ["k2"], [mid], [3], [head_sha])
+    assert "AND j.version <= w.version" in journal and "memory_journal_floor" in journal
+    fake.calls.clear()
+    answers[:] = [[found(bare, 5)], []]
+    assert await pg_memory.live_versions("o", [bare]) == set()
     fake.calls.clear()
     assert await pg_memory.live_versions("o", []) == set()
     assert fake.calls == []

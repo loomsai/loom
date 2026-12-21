@@ -1,0 +1,145 @@
+{
+  "client_message": {
+    "type": "message",
+    "ts": "1796306520.000000",
+    "user": "U0123ABCD",
+    "text": "Ship the <https://docs.example.com/plan|plan> today",
+    "blocks": [
+      {
+        "type": "rich_text",
+        "block_id": "a1",
+        "elements": [
+          {
+            "type": "rich_text_section",
+            "elements": [
+              { "type": "text", "text": "Ship the " },
+              { "type": "link", "url": "https://docs.example.com/plan", "text": "plan" },
+              { "type": "text", "text": " today" }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "link_preview": {
+    "type": "message",
+    "ts": "1796306580.000000",
+    "user": "U0123ABCE",
+    "text": "see <https://docs.example.com/page>",
+    "attachments": [
+      {
+        "from_url": "https://docs.example.com/page",
+        "original_url": "https://docs.example.com/page",
+        "title": "Example page",
+        "title_link": "https://docs.example.com/page",
+        "text": "Words the linked page shows",
+        "fallback": "Example page"
+      }
+    ]
+  },
+  "alert_attachment": {
+    "type": "message",
+    "ts": "1796306640.000000",
+    "subtype": "bot_message",
+    "bot_id": "B0123ALRT",
+    "bot_profile": { "name": "Monitor" },
+    "text": "",
+    "attachments": [
+      {
+        "fallback": "Disk usage high on db-1",
+        "pretext": "Paging <@U0123ABCF>",
+        "title": "Disk usage high",
+        "title_link": "https://status.example.com/alerts/42",
+        "text": "Volume /data is at 91% &amp; rising",
+        "fields": [
+          { "title": "Host", "value": "db-1", "short": true },
+          { "title": "Ticket", "value": "abc-123-x", "short": true }
+        ],
+        "footer": "Monitor"
+      }
+    ]
+  },
+  "fallback_equals_text": {
+    "type": "message",
+    "ts": "1796306700.000000",
+    "subtype": "bot_message",
+    "bot_id": "B0123BILD",
+    "username": "Builds",
+    "text": "Build 512 passed",
+    "attachments": [
+      { "fallback": "Build 512 passed", "color": "good" },
+      { "fallback": "Coverage report for build 512", "title": "Coverage 87%" }
+    ]
+  },
+  "rich_text_lists": {
+    "type": "message",
+    "ts": "1796306760.000000",
+    "user": "U0123ABCD",
+    "text": "",
+    "blocks": [
+      {
+        "type": "rich_text",
+        "block_id": "b1",
+        "elements": [
+          {
+            "type": "rich_text_section",
+            "elements": [
+              { "type": "text", "text": "Release steps for " },
+              { "type": "user", "user_id": "U0123ABCE" },
+              { "type": "text", "text": ":" }
+            ]
+          },
+          {
+            "type": "rich_text_list",
+            "style": "bullet",
+            "indent": 0,
+            "elements": [
+              { "type": "rich_text_section", "elements": [{ "type": "text", "text": "freeze the branch" }] },
+              { "type": "rich_text_section", "elements": [{ "type": "text", "text": "tag the build" }] }
+            ]
+          },
+          {
+            "type": "rich_text_list",
+            "style": "ordered",
+            "indent": 1,
+            "elements": [
+              { "type": "rich_text_section", "elements": [{ "type": "text", "text": "build" }] },
+              { "type": "rich_text_section", "elements": [{ "type": "text", "text": "test" }] }
+            ]
+          },
+          {
+            "type": "rich_text_quote",
+            "elements": [{ "type": "text", "text": "no deploys on Friday" }]
+          },
+          {
+            "type": "rich_text_preformatted",
+            "elements": [{ "type": "text", "text": "make build\nmake test" }]
+          }
+        ]
+      },
+      { "type": "divider", "block_id": "b2" }
+    ]
+  },
+  "preformatted_code": {
+    "type": "message",
+    "ts": "1796306820.000000",
+    "user": "U0123ABCD",
+    "text": "",
+    "blocks": [
+      {
+        "type": "section",
+        "text": { "type": "mrkdwn", "text": "部署完了 — café &amp; crème" },
+        "fields": [{ "type": "plain_text", "text": "Stage: <prod>" }]
+      },
+      {
+        "type": "rich_text",
+        "elements": [
+          {
+            "type": "rich_text_preformatted",
+            "elements": [{ "type": "text", "text": "    if x:\n        y = 'é'\n}\n}\n" }]
+          }
+        ]
+      }
+    ]
+  }
+}

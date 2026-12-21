@@ -477,12 +477,13 @@ def wire(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 def test_with_the_gateway_required_no_redirect_takes_a_call_off_its_hosts(
     required: None, wire: list[str]
 ) -> None:
-    async def follow() -> None:
-        await _http.get_model_client().post("https://gateway.example/v1/moved", json={})
+    async def send() -> httpx.Response:
+        return await _http.get_model_client().post("https://gateway.example/v1/moved", json={})
 
-    with pytest.raises(GatewayRequiredError):
-        asyncio.run(follow())
-    assert wire == ["https://gateway.example/v1/moved"]  # the other host's hop never left
+    answer = asyncio.run(send())
+    # The redirect to a host the gateway does not list is the answer: no request left for it.
+    assert answer.status_code == 307 and answer.next_request is None
+    assert wire == ["https://gateway.example/v1/moved"]
 
 
 def test_only_the_model_client_refuses_a_host_off_the_gateway(
@@ -860,6 +861,7 @@ _HOST_LISTS = (
     "LOOM_INFERENCE_GATEWAY_HOSTS",
     "LOOM_MEMORY_CLASSIFY_PRIVATE_HOSTS",
     "LOOM_MEMORY_WEBHOOK_PRIVATE_HOSTS",
+    "LOOM_CODE_EGRESS_PRIVATE_HOSTS",
 )
 
 
@@ -883,8 +885,10 @@ def test_a_private_host_list_loads_names_and_address_literals(
     listed = "Box.Local., bücher.local, my_classifier, 127.0.0.1, ::1"
     monkeypatch.setenv("LOOM_MEMORY_CLASSIFY_PRIVATE_HOSTS", listed)
     monkeypatch.setenv("LOOM_MEMORY_WEBHOOK_PRIVATE_HOSTS", listed)
+    monkeypatch.setenv("LOOM_CODE_EGRESS_PRIVATE_HOSTS", listed)
     loaded = Settings(_env_file=None)  # type: ignore[call-arg]
     spelled = {"box.local", "xn--bcher-kva.local", "my_classifier", "127.0.0.1", "::1"}
+    assert loaded.code_egress_private_host_set() == spelled
     assert loaded.memory_classify_private_host_set() == spelled
     assert loaded.memory_webhook_private_host_set() == spelled
 

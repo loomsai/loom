@@ -17,7 +17,9 @@ For fewer clusters than a gate trusts the bootstrap with, two small-sample
 readings over the per-cluster means: `paired_sign_flip`, an exact (or seeded
 Monte Carlo) one-sided test under sign symmetry, and `t_interval`, the t(G − 1)
 interval. `two_sample_cluster_bootstrap` and `welch_t_interval` compare two
-independent samples that share no items.
+independent samples that share no items, and `two_sample_ratio_bootstrap` takes the
+ratio of their means. `bootstrap_statistic` resamples clusters of paired rows for a
+statistic that is not a mean of deltas, such as a ratio of percentiles.
 
 Pure Python, deterministic under `seed`, no numpy.
 """
@@ -28,7 +30,7 @@ import math
 import random
 import statistics
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -225,6 +227,117 @@ def two_sample_cluster_bootstrap(
         ties=0,
         losses=0,
         resamples=len(diffs),
+    )
+
+
+def two_sample_ratio_bootstrap(
+    b: Sequence[float],
+    clusters_b: Sequence[str],
+    a: Sequence[float],
+    clusters_a: Sequence[str],
+    *,
+    resamples: int = 10_000,
+    seed: int = 7,
+    alpha: float = 0.05,
+) -> BootResult:
+    """Bootstrap mean(B) / mean(A) for two independent samples that share no items, such
+    as a randomized held-back arm A beside B.
+
+    Each resample draws B's clusters from B and A's clusters from A, with replacement and
+    never from the pooled set, and divides B's item mean by A's. The bounds are
+    percentiles, as in `two_sample_cluster_bootstrap`. A cost-weighted mean is this mean
+    with each item's value its cost. `mean` is the ratio over all items; nothing is
+    paired, so wins, ties and losses are 0. Raises ValueError when an arm is empty, a
+    value is negative or not finite, or A's item mean is 0 in the full sample or in a
+    resample (the ratio is undefined)."""
+    for name, values in (("B", b), ("A", a)):
+        if not values:
+            raise ValueError(f"arm {name} has no item")
+        if not all(math.isfinite(v) and v >= 0 for v in values):
+            raise ValueError(f"arm {name} has a negative or non-finite value")
+    if not any(a):
+        raise ValueError("arm A's mean is 0: the ratio is undefined")
+    sums_b, sizes_b = _cluster_totals(b, clusters_b)
+    sums_a, sizes_a = _cluster_totals(a, clusters_a)
+    rng = random.Random(seed)
+    ratios = []
+    for _ in range(max(1, resamples)):
+        mean_b = _resampled_mean(sums_b, sizes_b, rng)
+        mean_a = _resampled_mean(sums_a, sizes_a, rng)
+        if mean_a == 0:
+            raise ValueError("a resample of arm A has mean 0: the ratio is undefined")
+        ratios.append(mean_b / mean_a)
+    ratios.sort()
+    lb, ub = _percentile_bounds(ratios, alpha)
+    return BootResult(
+        n=len(a) + len(b),
+        clusters=len(sums_a) + len(sums_b),
+        mean=(sum(b) / len(b)) / (sum(a) / len(a)),
+        lb=lb,
+        ub=ub,
+        wins=0,
+        ties=0,
+        losses=0,
+        resamples=len(ratios),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StatResult:
+    n: int
+    clusters: int
+    value: float  # the statistic over all rows
+    lb: float
+    ub: float
+    resamples: int  # the resamples where the statistic is defined
+    undefined: int
+
+
+def bootstrap_statistic[T](
+    rows: Sequence[T],
+    stat: Callable[[Sequence[T]], float | None],
+    clusters: Sequence[str],
+    *,
+    resamples: int = 10_000,
+    seed: int = 7,
+    alpha: float = 0.05,
+    undefined_max: float = 0.01,
+) -> StatResult:
+    """Resample whole clusters of `rows` with replacement and evaluate `stat` on each
+    resample's rows, in the draw order `paired_bootstrap` uses, so a mean of deltas gives
+    its bounds. `stat` returns None where the statistic is undefined (a cost-of-pass with
+    no correct trial). Raises ValueError when more than `undefined_max` of the resamples
+    are undefined, or the statistic over all rows is."""
+    if len(clusters) != len(rows):
+        raise ValueError("clusters must align with the rows")
+    groups: dict[str, list[T]] = defaultdict(list)
+    for key, row in zip(clusters, rows, strict=True):
+        groups[key].append(row)
+    members = list(groups.values())
+    m = len(members)
+    rng = random.Random(seed)
+    total = max(1, resamples)
+    values = []
+    for _ in range(total):
+        value = stat([row for _ in range(m) for row in members[rng.randrange(m)]])
+        if value is not None:
+            values.append(value)
+    undefined = total - len(values)
+    if undefined > undefined_max * total:
+        raise ValueError(f"undefined in {undefined} of {total} resamples")
+    whole = stat(rows)
+    if whole is None:
+        raise ValueError("undefined over all rows")
+    values.sort()
+    lb, ub = _percentile_bounds(values, alpha)
+    return StatResult(
+        n=len(rows),
+        clusters=m,
+        value=whole,
+        lb=lb,
+        ub=ub,
+        resamples=len(values),
+        undefined=undefined,
     )
 
 

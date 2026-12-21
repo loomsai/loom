@@ -108,7 +108,7 @@ def test_apply_promotes_a_related_band_duplicate_and_never_demotes_or_overrides_
         {
             "number": 117441,
             "relation": "related",
-            "relation_recorded": "related_to",
+            "relation_recorded": "references",
             "confidence": 0.09,
             "evidence": [],
         },
@@ -131,7 +131,7 @@ def test_apply_promotes_a_related_band_duplicate_and_never_demotes_or_overrides_
     }
     assert top["evidence"][-1] == "judge: same defect — same lazy-load path hides MergeTreeData"
     assert top["confidence"] == 0.20  # the fit's number is kept; the verdict is the judge's
-    # `different` never demotes; a recorded related_to never promotes
+    # `different` never demotes; a recorded `references` link never promotes
     assert out.items[1]["relation"] == "related" and out.items[1]["judge"]["label"] == "different"
     assert out.items[2]["relation"] == "related" and out.items[2]["judge"]["label"] == "duplicate"
     assert out.judge["promoted"] == [117420] and out.judge["labels"] == {
@@ -265,7 +265,7 @@ def test_apply_serves_an_unserved_candidate_the_judge_confirms_and_keeps_top_k()
             "number": 117426,
             "kind": "issue",
             "relation": "none",
-            "relation_recorded": "related_to",
+            "relation_recorded": "references",
             "confidence": 0.03,
         },
         {
@@ -293,7 +293,8 @@ def test_apply_serves_an_unserved_candidate_the_judge_confirms_and_keeps_top_k()
     ]
     assert top["judge"] == {"label": "duplicate", "reason": "same lazy-load defect"}
     assert out.judge["promoted"] == [117420] and out.judge["inserted"] == [117420]
-    # a recorded related_to under the line is never served as a duplicate; `different` is never served
+    # a recorded `references` link under the line is never served as a duplicate; `different`
+    # is never served
     assert under[1].get("relation") == "none" and "judge" not in under[1]
     out2 = dj.apply(_out(list(served)), j, unserved=under, top_k=5)
     assert [it["number"] for it in out2.items] == [117420, 117440]

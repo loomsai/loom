@@ -55,6 +55,7 @@ from typing import Any
 
 import yaml  # stubs: types-PyYAML (dev extra)
 
+from server.core.hashing import sha256_value
 from server.knowledge.domain.section_split import frontmatter_block
 from server.memory.domain.sensitivity import LEVELS, is_high
 
@@ -191,7 +192,9 @@ def _one_line(text: str, limit: int) -> str:
 
 def value_to_body(value: Any) -> str:
     if isinstance(value, str):
-        return value.strip()
+        # A reader opens the file in text mode and gets `\n` back for `\r\n` and `\r`: the
+        # text planned, hashed and digested here is what it reads.
+        return value.replace("\r\n", "\n").replace("\r", "\n").strip()
     return "```json\n" + json.dumps(value, indent=2, ensure_ascii=False, default=str) + "\n```"
 
 
@@ -202,7 +205,7 @@ def body_to_value(body: str) -> Any:
     if m:
         try:
             return json.loads(m.group(1))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):  # nested past the interpreter's limit
             return text
     return text
 
@@ -310,6 +313,12 @@ def memory_to_concept(
         "verification": entry.get("verification") or "none",
         "entities": [str(e) for e in (entry.get("entities") or [])],
     }
+    # A body loses a value's outer whitespace, and a reader strips a leading `# <title>`
+    # line or a `# Related` section the value holds. When that changes the hash, the hash
+    # of what a reader gets back tells an unedited file from an edited one.
+    carried = [sha256_value(v) for v in carried_values(body_text, title)]
+    if loom_extra["content_sha256"] and loom_extra["content_sha256"] not in carried:
+        loom_extra["body_sha256"] = carried[0]
     if entry.get("valid_at"):
         loom_extra["valid_at"] = _iso(entry["valid_at"])
     if entry.get("updated_at"):
@@ -428,7 +437,7 @@ def parse_concept(rel_path: str, text: str) -> Concept:
     verified_raw = fm.get("verified") or []
     if isinstance(verified_raw, dict):
         verified_raw = [verified_raw]
-    # okf-lint reports a `tags` that is not a list; --force-import still reads the file.
+    # `loom lint` reports a `tags` that is not a list; --force-import still reads the file.
     tags = fm.get("tags")
     return Concept(
         id=cid,
@@ -477,6 +486,17 @@ def _parse_relates_to(raw: Any) -> list[dict[str, str]]:
 # ------------------------------------------------------------------
 # concept → memory.set payload
 # ------------------------------------------------------------------
+
+
+def carried_values(body: str, title: str) -> list[Any]:
+    """The values a concept body stands for, as an import reads it: the body without the
+    generated sections, and, when it then starts with a `# ` heading, without that too
+    (the exporter's heading survives a frontmatter title edit)."""
+    stripped = strip_generated_sections(body.strip("\n"), title)
+    values = [body_to_value(stripped)]
+    if stripped.split("\n", 1)[0].strip().startswith("# "):
+        values.append(body_to_value(stripped.split("\n", 1)[1] if "\n" in stripped else ""))
+    return values
 
 
 def strip_generated_sections(body: str, title: str) -> str:
@@ -543,7 +563,7 @@ def concept_to_memory(
     directory = c.id.rsplit("/", 1)[0] if "/" in c.id else ""
     memory_key = str(loom.get("memory_key") or c.id.rsplit("/", 1)[-1])
     memory_type = str(loom.get("memory_type") or memory_type_for(c.type, directory))
-    value = body_to_value(strip_generated_sections(c.body, c.title))
+    value = carried_values(c.body, c.title)[0]
     tags = list(dict.fromkeys([*c.tags, f"okf:type:{c.type}"] if c.type else c.tags))
     origin = origin_tags(loom, target_org=target_org, target_namespace=target_namespace)
     for t in origin:
@@ -558,7 +578,8 @@ def concept_to_memory(
         "memory_type": memory_type,
         "value": value,
         "tags": tags,
-        "confidence": float(loom.get("confidence", 1.0) or 1.0),
+        # A stored 0.0 is a confidence too.
+        "confidence": 1.0 if loom.get("confidence") in (None, "") else float(loom["confidence"]),
     }
     if origin:
         # The provenance class the ranking term already knows: trusted, and known not to be

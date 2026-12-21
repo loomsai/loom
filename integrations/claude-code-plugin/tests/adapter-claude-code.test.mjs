@@ -244,7 +244,7 @@ test("the entry's static imports reach only Node's built-in modules", () => {
     }
   };
   visit(path.join(PLUGIN, "hooks", "loom-code-shunt.mjs"));
-  const expected = ["allow-output", "code-contract", "hook-client", "hook-stdin", "shell-command"];
+  const expected = ["allow-output", "code-contract", "end-strip", "hook-client", "hook-stdin", "shell-command"];
   assert.deepEqual(
     [...closure].map((file) => path.relative(PLUGIN, file)).sort(),
     expected.map((name) => path.join("lib", `${name}.mjs`)),
@@ -322,6 +322,11 @@ test("an adapter or policy that throws, and one that never finishes, give the al
   const cases = [
     [{ "lib/adapters/claude-code.mjs": "throw new Error('adapter failed to load');\n" }, false],
     [{ "lib/code-policy.mjs": "export async function judge() { throw new Error('policy failed'); }\n" }, false],
+    // The module that writes a refusal's text: a policy that refuses, and no refusal printed.
+    [
+      { "lib/host-text.mjs": "throw new Error('host text failed to load');\n", "lib/code-policy.mjs": DENYING_POLICY },
+      false,
+    ],
     [{ "lib/code-policy.mjs": STALLING_MODULE }, true],
     [{ "lib/adapters/claude-code.mjs": `${STALLING_MODULE}await new Promise(() => {});\n` }, true],
   ];

@@ -156,28 +156,25 @@ async def _adoption(profile: mentor_rules.MentorProfile) -> list[MentorAdoption]
         log.warning("mentor adoption follow-up read failed: %s", exc)
         degradations.partial("mentor.brief", "adoption_unread", exc)
         return []
-    last_call: dict[tuple[str, str], Any] = {
-        (str(r["session_id"]), str(r["operation"])): r["last_ts"] for r in later
-    }
     ops_for: dict[str, tuple[str, ...]] = dict(CALL_HINT_OPS)
     for h in profile.hints:
         ops_for.setdefault(h.code, h.ops)
-    per_code: dict[str, list[int]] = {}
-    for r in shown:
-        code = str(r["code"])
-        sid = str(r["session_id"])
-        hinted_at = r["first_ts"]
-        followed = any(
-            (sid, op) in last_call and last_call[(sid, op)] > hinted_at
-            for op in ops_for.get(code, ())
-        )
-        cell = per_code.setdefault(code, [0, 0])
-        cell[0] += 1
-        cell[1] += 1 if followed else 0
+    per_code = svc.adoption_counts(shown, later, ops_for)
     return [
         MentorAdoption(code=code, shown_sessions=v[0], followed_sessions=v[1])
         for code, v in sorted(per_code.items(), key=lambda kv: (-kv[1][0], kv[0]))
     ]
+
+
+def _listed_to_caller(
+    profile: mentor_rules.MentorProfile, adoption: list[MentorAdoption]
+) -> list[MentorAdoption]:
+    """`adoption` as the caller of this brief is listed it: a code told only on a
+    repository count above none (`REPO_COUNT_CODES`) is listed only where the caller's
+    own count, in `profile`, is above none. An unknown count is none."""
+    if int(profile.facts.get("repos") or 0) > 0:
+        return adoption
+    return [a for a in adoption if a.code not in mentor_rules.REPO_COUNT_CODES]
 
 
 async def _named_keys(profile: mentor_rules.MentorProfile) -> dict[str, dict[str, str]]:
@@ -289,7 +286,11 @@ async def _usage_evidence(org: str, namespace: str, agent: str, window_seconds: 
 async def handle_mentor_brief(inp: MentorBriefInput) -> MentorBriefOutput:
     agent, writers, defaulted = await _resolve_agent(inp)
     window = int(inp.window_seconds)
-    profile = await svc.mentor_profile(inp.org, inp.namespace, agent, window_seconds=window)
+    from server.auth.context import current_auth
+
+    profile = await svc.mentor_profile(
+        inp.org, inp.namespace, agent, auth=current_auth(), window_seconds=window
+    )
     # A cached profile keeps the window it was read over, which the brief
     # reports, so the ladder counts that window. It uses none of the profile's
     # counts, so it answers when the mentor is off too.
@@ -341,7 +342,7 @@ async def handle_mentor_brief(inp: MentorBriefInput) -> MentorBriefOutput:
         # Read here, not in the profile every call refreshes: the split names content hashes.
         conflict_backlog=await _conflict_backlog(profile.org, profile.namespace),
         hints=hints,
-        adoption=await _adoption(profile),
+        adoption=_listed_to_caller(profile, await _adoption(profile)),
         usage_evidence=ladder.rungs,
         ledger_from=ladder.ledger_from,
         ledger_retention_days=ladder.retention_days,

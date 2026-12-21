@@ -1,0 +1,6 @@
+{
+  "outcome": "failed",
+  "probe": "soundness",
+  "rule": "listed_denied",
+  "enumeration_complete": false
+}

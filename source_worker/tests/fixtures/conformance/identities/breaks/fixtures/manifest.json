@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "transport": "mcp",
+  "epochs": [],
+  "expect": {
+    "identities": {
+      "users": ["ana@example.com", "ben@example.com"],
+      "groups": ["platform"],
+      "memberships": [["ana@example.com", "platform"], ["ben@example.com", "platform"]]
+    }
+  }
+}

@@ -134,7 +134,7 @@ describe("LibraryTree", () => {
 
   it("is marked busy when the page says the list is read again", () => {
     const { update } = tree();
-    const nav = screen.getByRole("navigation", { name: "Library places" });
+    const nav = screen.getByRole("navigation", { name: "Document places" });
     expect(nav).not.toHaveAttribute("aria-busy");
     update({ busy: true });
     expect(nav).toHaveAttribute("aria-busy", "true");
@@ -205,6 +205,8 @@ describe("LibraryTree", () => {
     const { onPick } = tree();
     const legal = screen.getByRole("link", { name: "Legal" });
     expect(legal.getAttribute("href")).toContain("collection=col-legal");
+    // A new tab loads Documents as /library, which every build serves.
+    expect(new URL(legal.getAttribute("href")!, location.origin).pathname).toBe("/library");
     await userEvent.click(legal);
     expect(onPick).toHaveBeenLastCalledWith("col-legal", placeFocusKey("col-legal"), "Legal");
     await userEvent.click(screen.getByRole("link", { name: "Namespace bench" }));
@@ -249,7 +251,32 @@ describe("LibraryTree", () => {
     expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
     fireEvent.change(field, { target: { value: "a".repeat(201) } });
     expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
-    expect(field).toHaveAccessibleDescription("At most 200 characters.");
+    expect(field).toHaveAccessibleDescription(
+      "At most 200 characters. A top-level collection belongs to the org, not to bench: only the members you add read it.",
+    );
+  });
+
+  // Fails when the form does not say who can read what it makes: a collection at the top
+  // level is read by its maker alone, is no part of the namespace shown, and one inside
+  // another takes that one's readers.
+  it("says who can read the collection it makes", async () => {
+    tree();
+    await userEvent.click(screen.getByRole("button", { name: "New collection" }));
+    expect(screen.getByRole("textbox", { name: "New collection at the top level" })).toHaveAccessibleDescription(
+      "A top-level collection belongs to the org, not to bench: only the members you add read it.",
+    );
+    cleanup();
+    tree({ current: "col-legal" });
+    await userEvent.click(screen.getByRole("button", { name: "New collection" }));
+    expect(screen.getByRole("textbox", { name: "New collection at the top level" })).toHaveAccessibleDescription(
+      "A top-level collection belongs to the org: only the members you add read it.",
+    );
+    cleanup();
+    tree({ current: "col-eng" });
+    await userEvent.click(screen.getByRole("button", { name: "New collection" }));
+    expect(screen.getByRole("textbox", { name: "New collection in Engineering" })).toHaveAccessibleDescription(
+      "A collection inside another inherits its grants.",
+    );
   });
 
   it("makes one at the top level where the person may not add inside the one shown", async () => {
@@ -513,7 +540,7 @@ describe("LibraryTree", () => {
 
   it("has no axe violations, with New collection's form open too", async () => {
     tree({ current: "col-ingest" });
-    const nav = screen.getByRole("navigation", { name: "Library places" });
+    const nav = screen.getByRole("navigation", { name: "Document places" });
     expect(await axeViolations(nav)).toEqual([]);
     await userEvent.click(screen.getByRole("button", { name: "New collection" }));
     expect(screen.getByRole("textbox", { name: "New collection in Ingest" })).toBeInTheDocument();

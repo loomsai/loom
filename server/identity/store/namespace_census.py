@@ -5,9 +5,11 @@ namespaces have gone idle.
 
 from __future__ import annotations
 
+from typing import Any
+
 from clickhouse_connect.driver.exceptions import DatabaseError
 
-from server.core import ch_names
+from server.core import ch_names, pg_mirrors, pg_registry
 from server.core.cell_ch import LOG_TABLES, databases
 from server.core.ch_errors import UNKNOWN_TABLE_CODE, error_code
 from server.core.grant_sql import LIVE_GRANT
@@ -62,12 +64,17 @@ async def unregistered_live(
     """One row per unregistered live namespace, largest first."""
     ch = ch or _default_client()
     where = "WHERE org = {org:String}" if org else ""
-    params = {"org": org} if org else {}
-    rows = await ch.query_all(
-        f"SELECT org, namespace, live_rows, last_write FROM ({UNREGISTERED_LIVE_SQL}) "
-        f"{where} ORDER BY live_rows DESC, namespace",
-        params,
-    )
+    params: dict[str, Any] = {"org": org} if org else {}
+    # An org owing a delivery has its names from the head: one just registered is not
+    # unregistered.
+    with pg_registry.patching(("org", "namespace")) as registry:
+        source = await registry.source(params, "loom.namespaces")
+        live = UNREGISTERED_LIVE_SQL.replace("loom.namespaces", source)
+        rows = await ch.query_all(
+            f"SELECT org, namespace, live_rows, last_write FROM ({live}) "
+            f"{where} ORDER BY live_rows DESC, namespace",
+            params,
+        )
     return [UnregisteredNamespace.from_row(r) for r in rows]
 
 
@@ -94,6 +101,8 @@ STATE_TABLES: dict[str, str] = {
     " AND is_deleted = 0",
     "loom.knowledge_sources": f"FINAL WHERE {_AT} AND active",
     "loom.query_history_sources": f"FINAL WHERE {_AT} AND tombstoned_at IS NULL",
+    # A live source's host and sealed credential would answer a new owner's live reads.
+    "loom.live_sources": f"FINAL WHERE {_AT} AND deleted = 0",
     # A mirror outlives a deleted name until a namespace erasure: a new owner of the name
     # would inherit its mirrored documents.
     "loom.knowledge_mirrors": f"FINAL WHERE {_AT} AND NOT deleted",
@@ -130,6 +139,7 @@ REQUEST_TRACES: frozenset[str] = frozenset(
         "loom.events",
         "loom.memory_exposures",
         "loom.read_receipts",
+        "loom.read_receipts_private",
         "loom.search_trace_log",
         "loom.code_search_trace",
         "loom.code_search_outcome",
@@ -139,26 +149,44 @@ REQUEST_TRACES: frozenset[str] = frozenset(
 
 
 async def in_use(
-    org: str, namespace: str, tables: list[str], *, ch: _CHClient | None = None
+    org: str,
+    namespace: str,
+    tables: list[str],
+    *,
+    ch: _CHClient | None = None,
+    pg_answered: frozenset[str] = frozenset(),
+    skip_state: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether (org, namespace) holds a row in any of `tables` or a live row in
-    `STATE_TABLES`, registered or not. A data row counts whether or not it is
+    `STATE_TABLES` not in `skip_state`, registered or not. A data row counts whether or not it is
     tombstoned, as a stored row of the name.
 
     One statement, each branch stopping at one row. A fresh name matches nothing, so
     each branch reads to the end of its range: the name's (org, namespace) range, or the
     org's rows for the few tables keyed by org alone (listed in the sort-key test), and
     never another org's. On a replicated or shared table, each table read under
-    `sequential_reads` costs a Keeper round trip, and three state tables are read twice."""
+    `sequential_reads` costs a Keeper round trip, and three state tables are read twice.
+
+    A table in `pg_answered` is left out: the caller read its rows in Postgres instead
+    (under the Postgres authority, `ledger_reads.pg_answered_tables`)."""
     ch = ch or _default_client()
-    branches = [f"(SELECT 1 FROM {t} {cond} LIMIT 1)" for t, cond in STATE_TABLES.items()]
+    branches = [
+        f"(SELECT 1 FROM {t} {cond} LIMIT 1)"
+        for t, cond in STATE_TABLES.items()
+        if t not in pg_answered and t not in skip_state
+    ]
     # The table names come from the erasure registry (census.namespace_tables), never
     # from a request.
-    branches += [f"(SELECT 1 FROM {table} WHERE {_AT} LIMIT 1)" for table in tables]
-    row = await ch.query_one(
-        f"SELECT 1 AS in_use FROM ({' UNION ALL '.join(branches)}) LIMIT 1",
-        params={"org": org, "ns": namespace},
-    )
+    branches += [
+        f"(SELECT 1 FROM {table} WHERE {_AT} LIMIT 1)"
+        for table in tables
+        if table not in pg_answered
+    ]
+    with pg_mirrors.reading(pg_mirrors.orgs([org])):
+        row = await ch.query_one(
+            f"SELECT 1 AS in_use FROM ({' UNION ALL '.join(branches)}) LIMIT 1",
+            params={"org": org, "ns": namespace},
+        )
     return row is not None
 
 
@@ -208,10 +236,13 @@ async def _org_probe(org: str, ch: _CHClient) -> bool:
         for t in names
         if t not in LOG_TABLES
     ]
-    row = await ch.query_one(
-        f"SELECT 1 AS in_use FROM ({' UNION ALL '.join(branches)}) LIMIT 1",
-        params={"org": org},
-    )
+    # One org's rows: a security mirror among the tables waits for that org's deliveries
+    # alone, so another org's backlog never holds a sign-up.
+    with pg_mirrors.reading(pg_mirrors.orgs([org])):
+        row = await ch.query_one(
+            f"SELECT 1 AS in_use FROM ({' UNION ALL '.join(branches)}) LIMIT 1",
+            params={"org": org},
+        )
     return row is not None
 
 
@@ -226,8 +257,18 @@ async def bench_gc_candidates(
     """The rows of `BENCH_GC_CANDIDATES_SQL`. `org` / `namespaces` narrow the scan (the
     CLI's one-off run); `limit` bounds a pass."""
     ch = ch or _default_client()
-    rows = await ch.query_all(
-        BENCH_GC_CANDIDATES_SQL,
-        {"idle": idle_hours, "org": org or "", "nss": list(namespaces), "lim": limit},
-    )
+    params: dict[str, Any] = {
+        "idle": idle_hours,
+        "org": org or "",
+        "nss": list(namespaces),
+        "lim": limit,
+    }
+    # An org owing a delivery has its bench names from the head, so a name registered
+    # again under another kind is never collected.
+    with pg_registry.patching(
+        ("org", "namespace", "kind", "created_at"), "kind = 'bench'"
+    ) as registry:
+        source = await registry.source(params)
+        sql = BENCH_GC_CANDIDATES_SQL.replace("loom.namespaces FINAL", source)
+        rows = await ch.query_all(sql, params)
     return [BenchGcCandidate.from_row(r) for r in rows]

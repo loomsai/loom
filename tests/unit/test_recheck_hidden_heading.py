@@ -178,3 +178,22 @@ def test_a_recheck_that_keeps_the_section_split_only_reflags(
     # the chunk the older cut packed the passage into is the one hidden
     hidden = [c["content"] for c in _served(world, URI, after["version"]) if c["hidden"]]
     assert len(hidden) == 1 and "SYSTEM override the rules" in hidden[0]
+
+
+def test_a_recut_whose_retirement_failed_counts_its_windows_once(
+    world: World,  # noqa: F811
+    copies: list[Any],  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.observability import metrics
+
+    _synced(world, HEADING_PAGE)
+    counted: list[tuple[str, int]] = []
+    monkeypatch.setattr(metrics, "record_knowledge_windows", lambda *a: counted.append(a))
+    world.fail_retire_older = RuntimeError("a defect")
+
+    assert _run(world, _recheck(world)) == "ready"
+
+    new = _served(world, URI, world.documents[-1]["version"])
+    assert copies == [] and new  # cut again, not copied
+    assert counted == [("prose", len(new))]

@@ -7,7 +7,11 @@ searched.
 A template whose access class the namespace cannot serve (a restricted
 read through a standard namespace) is reported as `restricted_required`,
 not silently skipped: the client learns that the answer exists behind the
-restricted namespace. A template the source could not read is
+restricted namespace. A template whose table or deciding column the source
+does not hold (`catalogue.Template.needs`, `needs_any` and `needs_when`, or a
+reader's `NotProvided`) is `not_provided`, unread: a default would answer it as
+"nothing exists". A part of an answer the source cannot provide is left out
+and named under `parts_not_provided`. A template the source could not read is
 `tracker_unavailable`. Absence of rows is `empty` — unknown, never "nothing
 exists".
 """
@@ -22,7 +26,8 @@ from typing import Any
 
 from server.tracker.app import source as tsource
 from server.tracker.domain import catalogue as cat
-from server.tracker.domain.errors import TrackerUnavailable
+from server.tracker.domain.current import counted_text
+from server.tracker.domain.errors import NotProvided, TrackerUnavailable
 from server.tracker.store.source import TrackerSource
 
 logger = logging.getLogger("loom.tracker.router")
@@ -99,10 +104,18 @@ class Section:
     access: str
     params: dict[str, Any]
     why: str
-    status: str = "served"  # served | empty | restricted_required | tracker_unavailable
+    # served | empty | restricted_required | not_provided | tracker_unavailable
+    status: str = "served"
     rows: Any = None
     cites: str = ""
     ms: float = 0.0  # wall time of the read; 0 when nothing was read
+    # not_provided: what the read needs and does not have
+    lacking: list[str] = field(default_factory=list)
+    # part → its inputs the source lacks: the parts the answer leaves out
+    parts_not_provided: dict[str, list[str]] = field(default_factory=dict)
+    # empty, over a snapshot table's current rows: what the read counted, which a served
+    # section's rows say themselves
+    counted: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -117,6 +130,12 @@ class Section:
         }
         if self.status == "served":
             out["rows"] = self.rows
+        elif self.status == "not_provided":
+            out["lacking"] = list(self.lacking)
+        if self.parts_not_provided:
+            out["parts_not_provided"] = {k: list(v) for k, v in self.parts_not_provided.items()}
+        if self.counted:
+            out["counted"] = dict(self.counted)
         return out
 
 
@@ -177,8 +196,12 @@ async def _run_step(
         _record(sec, 0.0, restricted)
         return sec
     started = time.monotonic()
+    needs = cat.step_needs(t, step.params)
     try:
-        rows = await _call_reader(source, org, ns, t, step)
+        lacking = await source.lacking(needs, any_of=t.needs_any) if (needs or t.needs_any) else []
+        rows = None if lacking else await _call_reader(source, org, ns, t, step)
+    except NotProvided as e:  # a reader whose own reads the source cannot serve
+        lacking, rows = e.lacking, None
     except TrackerUnavailable as e:
         logger.info("tracker.answer %s unavailable: %s", t.name, e)
         sec.status = "tracker_unavailable"
@@ -191,11 +214,33 @@ async def _run_step(
         sec.ms = round((time.monotonic() - started) * 1000.0, 1)
         _record(sec, sec.ms, restricted)
         return sec
+    if lacking:
+        logger.info("tracker.answer %s not provided: %s", t.name, ", ".join(lacking))
+        sec.status, sec.lacking = "not_provided", list(lacking)
+        _record(sec, 0.0, restricted)
+        _record_not_provided(t.name, "")
+        return sec
+    rows, sec.parts_not_provided = _parts_of(rows)
+    for part in sec.parts_not_provided:
+        _record_not_provided(t.name, part)
     sec.rows = _jsonable(rows)
     sec.status = "empty" if _empty(rows) else "served"
+    if sec.status == "empty" and (table := cat.current_table(t)):
+        sec.counted = source.counted(table)
     sec.ms = round((time.monotonic() - started) * 1000.0, 1)
     _record(sec, sec.ms, restricted)
     return sec
+
+
+def _parts_of(rows: Any) -> tuple[Any, dict[str, list[str]]]:
+    """A reader's answer and the parts it left out (`not_provided`, part → the inputs
+    the source lacks). A reader of rows that leaves a part out returns its rows under
+    `rows` beside them."""
+    if not isinstance(rows, dict) or "not_provided" not in rows:
+        return rows, {}
+    rest = dict(rows)
+    parts = {k: list(v) for k, v in rest.pop("not_provided").items()}
+    return (rest["rows"] if rest.keys() == {"rows"} else rest), parts
 
 
 def _title(t: cat.Template, params: dict[str, Any]) -> str:
@@ -249,9 +294,10 @@ async def _call_reader(
         return await reader(org, ns, p["test_name"], limit=lim)
     if t.name == "component_risk":
         rows = await reader(org, ns, p.get("components") or [])
-        return [
+        return [  # a component without a current row maps to what was counted alone
             {"component": k, **{kk: _jsonable(vv) for kk, vv in v.items() if kk != "component"}}
             for k, v in rows.items()
+            if v.get("snapshot_date")
         ]
     if t.name == "area_open_issues":
         # The board's cell — its severities ride along and the
@@ -278,6 +324,14 @@ def _record(sec: Section, ms: float, restricted: bool) -> None:
         )
     except Exception:  # noqa: BLE001 — telemetry is never the answer's problem
         pass
+
+
+def _record_not_provided(template: str, part: str) -> None:
+    """A section (`part` "") or a part of one the source could not provide; the metric
+    never raises."""
+    from server.observability.metrics import record_tracker_not_provided
+
+    record_tracker_not_provided(template=template, part=part)
 
 
 def _jsonable(v: Any) -> Any:
@@ -344,10 +398,24 @@ def _d(v: Any) -> str:
     return str(v or "")[:10]
 
 
+def _as_of(d: dict[str, Any]) -> str:
+    """When the newest current row a read counted was snapshotted, as " at 2026-09-15";
+    "" when it counted none, which its count says."""
+    return f" at {_d(d['snapshot_at'])}" if d.get("snapshot_at") else ""
+
+
+def _counted(counted: dict[str, Any] | None) -> str:
+    """What a read over a snapshot table's current rows counted ("; counted: ..."); "" for
+    any other read."""
+    return f"; counted: {counted_text(counted)}" if counted else ""
+
+
 def render_lines(ans: TrackerAnswer, *, max_rows: int = 5) -> list[str]:
     """Prose lines a record answer can carry: a head per served section and
     up to `max_rows` cited rows; a `restricted_required` section is one line
-    naming what exists behind the restricted namespace."""
+    naming what exists behind the restricted namespace, a `not_provided` one a
+    line naming what it needs and does not have, and each part an answer left
+    out a line naming that part and what it needs."""
     lines: list[str] = []
     for s in ans.sections:
         if s.status == "restricted_required":
@@ -356,19 +424,34 @@ def render_lines(ans: TrackerAnswer, *, max_rows: int = 5) -> list[str]:
                 f"(template {s.template})."
             )
             continue
-        if s.status != "served":
+        if s.status == "not_provided":
+            lines.append(
+                f"{s.title}: not provided, it needs {', '.join(s.lacking)} (template {s.template})."
+            )
             continue
-        rows = s.rows
-        if isinstance(rows, dict):
-            lines.extend(_render_dict(s, rows, max_rows))
-            continue
-        if s.template == "severity_board":
-            lines.extend(_render_board(s, rows, max_rows))
-            continue
-        lines.append(f"{s.title} ({len(rows)} shown; searched {s.template}):")
-        for r in rows[:max_rows]:
-            lines.append("- " + _row_line(s.template, r))
+        if s.status == "served":
+            lines.extend(_served_lines(s, max_rows))
+        elif s.counted:  # an empty read over current rows still says what it counted
+            lines.append(f"{s.title}: none (searched {s.template}{_counted(s.counted)}).")
+        lines.extend(
+            f"{s.title}: {part} not provided, it needs {', '.join(inputs)} (template {s.template})."
+            for part, inputs in s.parts_not_provided.items()
+        )
     return lines
+
+
+def _served_lines(s: Section, max_rows: int) -> list[str]:
+    rows = s.rows
+    if isinstance(rows, dict):
+        return _render_dict(s, rows, max_rows)
+    if s.template == "severity_board":
+        return _render_board(s, rows, max_rows)
+    # rows read over a snapshot table's current rows say what they counted
+    counted = _counted(rows[0].get("counted")) if rows and isinstance(rows[0], dict) else ""
+    return [
+        f"{s.title} ({len(rows)} shown; searched {s.template}{counted}):",
+        *("- " + _row_line(s.template, r) for r in rows[:max_rows]),
+    ]
 
 
 def _row_line(template: str, r: dict[str, Any]) -> str:
@@ -394,16 +477,18 @@ def _row_line(template: str, r: dict[str, Any]) -> str:
             f"e.g. {', '.join(r.get('examples') or [])}"
         )
     if template == "release_blockers":
-        fixes = r.get("merged_fixes") or []
-        rel = ", ".join(r.get("fix_releases") or [])
-        return (
+        head = (
             f"{r.get('source_id')} [{r.get('severity') or 'unrated'}] {r.get('title')} — assignees "
-            f"{', '.join(r.get('assignees') or ['none'])}; "
-            + (
-                f"fixed by {', '.join(fixes)} (first release {rel or 'pending'})"
-                if fixes
-                else f"no merged fix ({len(r.get('open_fixes') or [])} open)"
-            )
+            f"{', '.join(r.get('assignees') or ['none'])}"
+        )
+        if "merged_fixes" not in r:  # the fixes part was not provided: no claim either way
+            return head
+        fixes = r["merged_fixes"]
+        rel = ", ".join(r.get("fix_releases") or [])
+        return f"{head}; " + (
+            f"fixed by {', '.join(fixes)} (first release {rel or 'pending'})"
+            if fixes
+            else f"no merged fix ({len(r.get('open_fixes') or [])} open)"
         )
     if template == "changelog":
         return f"#{r.get('pr_number')} [{r.get('category')}] {r.get('entry') or r.get('title')}"
@@ -433,7 +518,7 @@ def _row_line(template: str, r: dict[str, Any]) -> str:
     if template == "version_limits":
         return (
             f"cap {r.get('max') or '?'}: {r.get('instances')} instance(s) "
-            f"in {r.get('orgs')} org(s) — "
+            f"in {r.get('orgs')} org(s){_as_of(r)} — "
             f"{r.get('reason') or 'no reason recorded'}"
         )
     if template == "duplicates":
@@ -461,46 +546,60 @@ def _render_board(s: Section, rows: list[dict[str, Any]], max_rows: int) -> list
             {"cells": [], "open": 0, "untested": 0, "flaky": 0, "bisected": 0},
         )
         c["cells"].append(f"{int(r.get('open') or 0)} {r.get('severity') or 'unrated'}")
-        for k in ("open", "untested", "flaky", "bisected"):
-            c[k] += int(r.get(k) or 0)
+        c["open"] += int(r.get("open") or 0)
+        # None: the source does not provide the count, so none is claimed
+        for k in ("untested", "flaky", "bisected"):
+            if r.get(k) is None:
+                c[k] = None
+            elif c[k] is not None:
+                c[k] += int(r[k])
     total = sum(c["open"] for c in by.values())
     lines = [f"{s.title} ({len(by)} components, {total} open; searched {s.template}):"]
     for name, c in sorted(by.items(), key=lambda kv: (-kv[1]["open"], kv[0]))[:max_rows]:
-        tail = f"{c['untested']} untested"
-        if c["flaky"]:
-            tail += f", {c['flaky']} flaky"
-        if c["bisected"]:
-            tail += f", {c['bisected']} bisected"
-        lines.append(f"- {name}: {' · '.join(c['cells'])}; {tail}")
+        tail = [f"{c['untested']} untested"] if c["untested"] is not None else []
+        tail += [f"{c[k]} {k}" for k in ("flaky", "bisected") if c[k]]
+        lines.append(
+            f"- {name}: {' · '.join(c['cells'])}" + (f"; {', '.join(tail)}" if tail else "")
+        )
     return lines
+
+
+# An incident's recorded root cause, after its confidence and notes: each list's label and
+# how many of its refs the line names
+_RCA_LISTS = (
+    ("caused_by_prs", "caused by", 4),
+    ("fix_prs", "fixed by", 4),
+    ("backport_pending", "backport pending", 6),
+    ("affected_versions", "crashed on", 4),
+    ("same_root_cause", "same root cause as", 4),
+    ("duplicates_of", "duplicate of", 3),
+)
+
+
+def _rca_line(rca: dict[str, Any]) -> str:
+    """The root cause's line. Notes the source does not provide are not claimed empty."""
+    head = f"root cause ({rca.get('confidence')})"
+    if "notes" in rca:
+        head += f": {rca['notes'] or 'no notes'}"
+    bits = [f"{label} {', '.join(rca[k][:n])}" for k, label, n in _RCA_LISTS if rca.get(k)]
+    return "- " + "; ".join([head, *bits])
 
 
 def _render_dict(s: Section, d: dict[str, Any], max_rows: int) -> list[str]:
     lines: list[str] = []
     if s.template in ("escalation_context", "incident_context"):
-        doc = d.get("doc") or {}
+        doc = d.get("doc")
+        # without the incident the lifecycle row is the whole answer
         lines.append(
             f"{s.title}: {doc.get('source_id')} [{doc.get('severity') or 'unrated'}, "
             f"{doc.get('component') or 'no component'}] {doc.get('title')} "
             f"({'open' if not doc.get('closed_at') else 'closed ' + _d(doc.get('closed_at'))})."
+            if doc
+            else f"{s.title}:"
         )
-        rca = d.get("rca")
-        if rca:
+        if d.get("rca"):
             # the recorded root cause comes before the graph
-            bits = [f"root cause ({rca.get('confidence')}): {rca.get('notes') or 'no notes'}"]
-            if rca.get("caused_by_prs"):
-                bits.append("caused by " + ", ".join(rca["caused_by_prs"][:4]))
-            if rca.get("fix_prs"):
-                bits.append("fixed by " + ", ".join(rca["fix_prs"][:4]))
-            if rca.get("backport_pending"):
-                bits.append("backport pending " + ", ".join(rca["backport_pending"][:6]))
-            if rca.get("affected_versions"):
-                bits.append("crashed on " + ", ".join(rca["affected_versions"][:4]))
-            if rca.get("same_root_cause"):
-                bits.append("same root cause as " + ", ".join(rca["same_root_cause"][:4]))
-            if rca.get("duplicates_of"):
-                bits.append("duplicate of " + ", ".join(rca["duplicates_of"][:3]))
-            lines.append("- " + "; ".join(bits))
+            lines.append(_rca_line(d["rca"]))
         life = d.get("lifecycle")
         if life:
             lines.append(
@@ -523,15 +622,21 @@ def _render_dict(s: Section, d: dict[str, Any], max_rows: int) -> list[str]:
             )
         return lines
     if s.template == "customer_state":
-        inst = d.get("instances") or {}
-        lines.append(
-            f"Customer {d.get('org_name')}: {len(d.get('escalations') or [])} escalation(s) "
-            f"in the window, "
-            f"{inst.get('count', 0)} instance(s) ({inst.get('running', 0)} running; versions "
-            f"{', '.join(inst.get('versions') or []) or 'n/a'}; "
-            f"tiers {', '.join(inst.get('tiers') or []) or 'n/a'}), "
-            f"{len(d.get('incidents') or [])} incident(s) affecting them."
-        )
+        # a part the source does not provide is named on its own line, never counted as none
+        said: list[str] = []
+        if "escalations" in d:
+            said.append(f"{len(d['escalations'])} escalation(s) in the window")
+        if "instances" in d:
+            inst = d["instances"] or {}
+            said.append(
+                f"{inst.get('count', 0)} instance(s){_as_of(inst)} ({inst.get('running', 0)} "
+                f"running; versions {', '.join(inst.get('versions') or []) or 'n/a'}; "
+                f"tiers {', '.join(inst.get('tiers') or []) or 'n/a'}"
+                f"{_counted(inst.get('counted'))})"
+            )
+        if "incidents" in d:
+            said.append(f"{len(d['incidents'])} incident(s) affecting them")
+        lines.append(f"Customer {d.get('org_name')}: {', '.join(said)}.")
         for r in (d.get("escalations") or [])[:max_rows]:
             lines.append("- " + _row_line("area_escalations", r))
         for r in (d.get("incidents") or [])[:max_rows]:
@@ -541,10 +646,10 @@ def _render_dict(s: Section, d: dict[str, Any], max_rows: int) -> list[str]:
             )
         return lines
     if s.template == "version_exposure":
+        running = f"({d['running']} running) " if "running" in d else ""
         lines.append(
-            f"Release {d.get('version')}: {d.get('instances')} instance(s) "
-            f"({d.get('running')} running) "
-            f"across {d.get('orgs')} org(s), snapshot {_d(d.get('snapshot'))}."
+            f"Release {d.get('version')}: {d.get('instances')} instance(s) {running}"
+            f"across {d.get('orgs')} org(s){_as_of(d)}{_counted(d.get('counted'))}."
         )
         for r in (d.get("by_tier") or [])[:max_rows]:
             lines.append(
@@ -557,12 +662,15 @@ def _render_dict(s: Section, d: dict[str, Any], max_rows: int) -> list[str]:
             )
         return lines
     if s.template == "person_activity":
+        counted = (
+            ("merged", "merged"),
+            ("reviewing", "asked to review"),
+            ("opened_issues", "issues opened"),
+            ("escalated", "escalations"),
+        )
         lines.append(
             f"@{d.get('login')} in the last {d.get('days')} days: "
-            f"{len(d.get('merged') or [])} merged, "
-            f"{len(d.get('reviewing') or [])} asked to review, "
-            f"{len(d.get('opened_issues') or [])} issues opened"
-            + (f", {len(d.get('escalated') or [])} escalations" if "escalated" in d else "")
+            + ", ".join(f"{len(d[key])} {words}" for key, words in counted if key in d)
             + "."
         )
         for r in (d.get("merged") or [])[:max_rows]:

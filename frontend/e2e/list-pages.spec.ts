@@ -41,7 +41,7 @@ for (const { width, height, top, touch } of BUDGET) {
     test.use({ viewport: { width, height }, hasTouch: touch, isMobile: touch });
 
     // The first row starts at or above y = 300 on a desktop, 360 on a phone.
-    for (const path of ["/memories", "/library", "/conversations", "/profile", "/spaces", "/repositories"]) {
+    for (const path of ["/memories", "/documents", "/conversations", "/profile", "/spaces", "/repositories"]) {
       test(`${path}: the first row starts at or above y = ${top}`, async ({ page }) => {
         await open(page, path);
         const box = await page.locator(LOADED_ROW).first().boundingBox();
@@ -50,7 +50,7 @@ for (const { width, height, top, touch } of BUDGET) {
     }
 
     // Each list's search placeholder fits its field, at desktop and phone width.
-    for (const path of ["/memories", "/library", "/conversations", "/profile", "/spaces", "/repositories"]) {
+    for (const path of ["/memories", "/documents", "/conversations", "/profile", "/spaces", "/repositories"]) {
       test(`${path}: the search's placeholder fits its field`, async ({ page }) => {
         await open(page, path);
         const field = page.locator("main search input").first();
@@ -80,7 +80,7 @@ for (const { width, height, top, touch } of BUDGET) {
     });
 
     test("a library row's More menu is there without a hover, and the row keeps its title", async ({ page }) => {
-      await open(page, "/library");
+      await open(page, "/documents");
       const row = page.locator("main [data-doc-row]").first();
       const more = row.getByRole("button", { name: /^Actions for / });
       await expect(more).toBeVisible();
@@ -98,7 +98,7 @@ for (const { width, height, top, touch } of BUDGET) {
 // and on a phone, where a row's meta takes its own line and the pointer is a finger.
 const LISTS = [
   { path: "/memories", op: "memory.list" },
-  { path: "/library", op: "knowledge.list" },
+  { path: "/documents", op: "knowledge.list" },
   { path: "/conversations", op: "conversation.threads" },
 ];
 for (const { width, touch } of [
@@ -163,7 +163,7 @@ for (const { width, touch } of [
 
 // Only the current row's controls are tab stops: every other row's tag chips and menu
 // triggers are out of the tab order too.
-for (const path of ["/memories", "/library", "/conversations", "/profile", "/spaces", "/repositories"]) {
+for (const path of ["/memories", "/documents", "/conversations", "/profile", "/spaces", "/repositories"]) {
   test(`${path}: no row but the current one has a tab stop`, async ({ page }) => {
     await open(page, path);
     // The roving tab stop is set once a row is current.
@@ -185,7 +185,7 @@ for (const path of ["/memories", "/library", "/conversations", "/profile", "/spa
 }
 
 test("a row list is one tab stop, the arrows move through it, and the ring is drawn on the row", async ({ page }) => {
-  await open(page, "/library");
+  await open(page, "/documents");
   const opens = page.locator("main [data-row-open]");
   await opens.first().focus();
   await page.keyboard.press("ArrowDown");

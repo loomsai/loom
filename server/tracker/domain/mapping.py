@@ -18,10 +18,13 @@ schema has, a literal, or one of a few forms (`concat`, `coalesce`, `eq`,
 backquoted and literals quoted. Reads still run with the tracker's read-only
 credential.
 
-What loom decides, not the mapping: an item's `id` is always
-`uuid5(NAMESPACE_DNS, "<kind>:<source_id>")` — loom derives it locally to walk
-`edges` — so it is rendered from the mapped `source_id`, and an edge's
-`from_id` / `to_id` from its ends' mapped references.
+What loom decides, not the mapping: an issue's or PR's `id` is
+`item_id(family, upstream_id or source_id)` (`item_ids.py`), so a visibility change
+or a move keeps it, and an edge end's id is that formula over the end's mapped
+reference (its `source_id`), the `_private` suffix of its type dropped. Readers match
+an end against every form in `id_forms` from our side, and against an item row's `id`
+and its `source_id` form from the far side (`SourceBase._end_forms`). An incident's or
+a case's `id` is `uuid5(NAMESPACE_DNS, "<kind>:<source_id>")`.
 """
 
 from __future__ import annotations
@@ -31,7 +34,15 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from server.tracker.domain.columns import INSTANCES
 from server.tracker.domain.contract import concrete_type, default_expr, family_ok, uuid5_sql
+from server.tracker.domain.current import retired_from_state
+from server.tracker.domain.item_ids import (
+    FAMILY_OF_TABLE,
+    edge_type_sql,
+    end_id_sql,
+    item_id_sql,
+)
 
 MAPPING_VERSION = 1
 
@@ -283,7 +294,8 @@ def derived_default(logical: str, col: str, tmap: TableMap, cols: dict[str, str]
     ones — generic facts about issues and PRs, not any one tracker's: a PR's
     state from whether it merged and closed, when it merged from when it
     closed, when an item last changed from when it opened and closed, a PR's
-    number from its PR number. None = the typed default."""
+    number from its PR number, whether an instance is retired from its state.
+    None = the typed default."""
 
     def m(c: str, fam: str) -> str:
         return _column_sql(logical, c, fam, tmap, cols)
@@ -312,6 +324,8 @@ def derived_default(logical: str, col: str, tmap: TableMap, cols: dict[str, str]
         created = m("created_at", "DateTime")
         closed = m("closed_at", "DateTime") if _mapped(tmap, "closed_at") else epoch
         return f"greatest({created}, {closed})"
+    if logical == INSTANCES and col == "is_retired" and _mapped(tmap, "state"):
+        return retired_from_state(m("state", "String"))
     return None
 
 
@@ -338,20 +352,23 @@ def table_sql(logical: str, tmap: TableMap, database: str, live: Live, *, final:
     parts: list[str] = []
     for col, want in COLUMNS_READ[logical].items():
         if col == "id" and logical in DERIVED_IDS:
-            kind, twin = DERIVED_IDS[logical]
             ref = _column_sql(logical, "source_id", "String", tmap, cols)
-            prefix = (
-                f"if({_column_sql(logical, 'is_private', 'UInt', tmap, cols)} = 1, "
-                f"'{kind}_private:', '{kind}:')"
-                if twin
-                else f"'{kind}:'"
-            )
-            parts.append(f"{uuid5_sql(f'concat({prefix}, {ref})')} AS `id`")
+            family = FAMILY_OF_TABLE.get(logical)
+            if family is None:
+                expr = uuid5_sql(f"concat('{DERIVED_IDS[logical]}:', {ref})")
+            else:
+                # '' when unmapped: the id follows source_id
+                up = _column_sql(logical, "upstream_id", "String", tmap, cols)
+                expr = item_id_sql(family, f"if({up} != '', {up}, {ref})")
+            parts.append(f"{expr} AS `id`")
         elif logical == "edges" and col in ("from_id", "to_id"):
             end = col.split("_")[0]
             typ = _column_sql(logical, f"{end}_type", "String", tmap, cols)
             ref = _column_sql(logical, f"{end}_ref", "String", tmap, cols)
-            parts.append(f"{uuid5_sql(f'concat({typ}, {chr(39)}:{chr(39)}, {ref})')} AS `{col}`")
+            parts.append(f"{end_id_sql(typ, ref)} AS `{col}`")
+        elif logical == "edges" and col in ("from_type", "to_type"):
+            typ = _column_sql(logical, col, "String", tmap, cols)
+            parts.append(f"{edge_type_sql(typ)} AS `{col}`")
         else:
             parts.append(f"{_column_sql(logical, col, want, tmap, cols)} AS `{col}`")
     fin = " FINAL" if final and tmap.final else ""

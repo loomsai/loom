@@ -18,7 +18,7 @@ import pytest
 
 from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
-from server.core.datetimes import naive_utc_now
+from server.core.datetimes import iso_utc_ms, naive_utc_now
 from server.core.hashing import sha256_value
 from server.memory.domain.graph_relink import Cursor
 from server.operations.base import Role
@@ -315,6 +315,65 @@ async def test_a_path_does_not_cross_a_pair_only_a_deleted_row_named(org) -> Non
     assert (lost.found, lost.path, lost.truncated) == (False, [], False)
     kept = await _path(org, "alice", "bob")
     assert (kept.found, kept.path) == (True, ["alice", "bob"])
+
+
+async def test_walk_and_path_exclude_a_pair_at_its_valid_to(org) -> None:
+    now = naive_utc_now().replace(microsecond=0)
+    began = now - timedelta(days=30)
+    ends = now - timedelta(days=1)
+    before = ends - timedelta(seconds=1)
+
+    await _bulk(
+        org,
+        {
+            "memory_key": "rota",
+            "value": "Alice shares a rota with Dev",
+            "entities": ROTA,
+            "valid_at": began,
+            "valid_to": ends,
+        },
+    )
+
+    # The pair is reachable immediately before its validity ends.
+    assert await _reached(org, as_of=before) == {"dev"}
+    assert (await _path(org, "alice", "dev", as_of=before)).found
+
+    # The upper bound is exclusive for both traversal and path search.
+    assert await _reached(org, as_of=ends) == set()
+    assert not (await _path(org, "alice", "dev", as_of=ends)).found
+
+
+async def test_a_node_and_a_path_edge_carry_the_span_of_their_observations(org: str) -> None:
+    # Fails when a walk leaves a node's validity window empty, or when a window takes a
+    # bound from one observation where another leaves it open: `min` and `max` skip NULL.
+    # Each pair has one open bound, the rota pair its end and the desk pair its start.
+    now = naive_utc_now().replace(microsecond=0)
+    began, later, ends, last = (now + timedelta(days=d) for d in (-30, -10, 1, 5))
+    rota = {"entities": ROTA, "relations": [("alice", "shares_a_rota_with", "dev")]}
+    desk = {"entities": DESK, "relations": [("alice", "sits_beside", "erin")]}
+    await _bulk(
+        org,
+        {"memory_key": "rota", "value": "Alice shares a rota with Dev"}
+        | {"valid_at": began, "valid_to": ends}
+        | rota,
+        {"memory_key": "night-rota", "value": "Alice shares the night rota with Dev"}
+        | {"valid_at": later}
+        | rota,
+        {"memory_key": "desk", "value": "Alice sits beside Erin"}
+        | {"valid_at": later, "valid_to": ends}
+        | desk,
+        {"memory_key": "new-desk", "value": "Alice sits beside Erin at the new desk"}
+        | {"valid_to": last}
+        | desk,
+    )
+    spans = {"dev": (iso_utc_ms(began), ""), "erin": ("", iso_utc_ms(last))}
+    edge_sets: tuple[dict[str, Any], ...] = ({}, {"labeled": True})
+    for edge_set in edge_sets:
+        walk = await _walk(org, **edge_set)
+        assert {n.entity: (n.valid_from, n.valid_to) for n in walk.nodes} == spans, edge_set
+        for entity, span in spans.items():
+            (edge,) = (await _path(org, "alice", entity, **edge_set)).edges
+            assert (iso_utc_ms(edge.valid_from), iso_utc_ms(edge.valid_to)) == span, edge_set
 
 
 async def test_a_past_time_walk_never_follows_a_deleted_rows_pair(org) -> None:

@@ -1,12 +1,22 @@
 import { cleanup, render, screen } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { DecisionConfirmation, DecisionOrigin, DecisionQuote, DecisionReview, MemoryById } from "../api";
+import type {
+  DecisionCheckFlag,
+  DecisionConfirmation,
+  DecisionOrigin,
+  DecisionQuote,
+  DecisionReview,
+  MemoryById,
+} from "../api";
+import { flagSpans } from "../lib/checkFlags";
 import { axeViolations } from "../test/axe";
 import {
   ACTIONS_UNREAD_LINE,
+  CheckFlagChips,
   ConfirmationLabel,
   DecisionDate,
+  DecisionQuoteView,
   OriginBadge,
   QuoteLink,
   REVIEWS_OVER_CAP_LINE,
@@ -148,6 +158,97 @@ describe("SaidBy", () => {
   it("passes axe", async () => {
     const { container } = render(<SaidBy quote={MEETING} origin="meeting" />);
     expect(await axeViolations(container)).toEqual([]);
+  });
+});
+
+// A meeting decision's check flags: a chip per flagged text that names its span's mark,
+// and the drawer's quote with those spans marked.
+describe("CheckFlagChips", () => {
+  const SAID = "We ship to Russia at 18% on Friday.";
+  const flag = (over: Partial<DecisionCheckFlag>): DecisionCheckFlag => ({
+    category: "number",
+    text: "18%",
+    field: "quote",
+    quote_index: 0,
+    char_start: 21,
+    char_end: 24,
+    offset_ms: 5_000,
+    said_at: "2026-11-03T14:20:00Z",
+    suggestion: "",
+    reviewed: false,
+    recording_file: 2,
+    offset_text: "0:05 into recording 2 of 2",
+    ...over,
+  });
+  const outcome = (text: string, start: number) =>
+    flag({ category: "term", text, field: "outcome", quote_index: null, char_start: start, char_end: start + 6 });
+  const FLAGS = [
+    flag({ category: "name", text: "Russia", char_start: 11, char_end: 17 }),
+    flag({ category: "term_near", text: "Russia", char_start: 11, char_end: 17, suggestion: "Rusk" }),
+    flag({}),
+    outcome("Friday", 12),
+    outcome("Monday", 30),
+  ];
+  const later = quote({ text: SAID, offset_start_ms: 5_000, recording_file: 2, recording_files: 2 });
+  const described = (chip: HTMLElement) => document.getElementById(chip.getAttribute("aria-describedby") ?? "");
+
+  it("names each flagged span's mark from its chip, and none for a flag with no span shown", async () => {
+    const { container } = render(<DecisionQuoteView memoryId="m1" quote={later} origin="meeting" flags={FLAGS} />);
+    const number = screen.getByRole("button", { name: "18% · number · 0:05 into recording 2 of 2" });
+    expect(number).toHaveAccessibleDescription(/check flag: number/);
+    expect(described(number)?.textContent).toBe("18% (check flag: number)");
+    expect(screen.getByText("(check flag: number)")).toHaveClass("sr-only");
+    const name = screen.getByRole("button", { name: "Russia · name · may be 'Rusk' · 0:05 into recording 2 of 2" });
+    expect(described(name)?.textContent).toBe("Russia (check flag: name, may be Rusk)");
+    // An outcome's flag marks the quote's same words; one whose words the quote lacks names none.
+    const term = screen.getByRole("button", { name: "Friday · term · 0:05 into recording 2 of 2" });
+    expect(described(term)?.textContent).toBe("Friday (check flag: term)");
+    const absent = screen.getByRole("button", { name: "Monday · term · 0:05 into recording 2 of 2" });
+    expect(absent).not.toHaveAttribute("aria-describedby");
+    expect(screen.getByText("Check flags")).toBeInTheDocument();
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("gives each rendering of one decision its own ids", async () => {
+    const { container } = render(
+      <>
+        <DecisionQuoteView memoryId="m1" quote={later} origin="meeting" flags={FLAGS} />
+        <DecisionQuoteView memoryId="m1" quote={later} origin="meeting" flags={FLAGS} />
+      </>,
+    );
+    const ids = [...container.querySelectorAll("[id]")].map((e) => e.id);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(new Set(ids).size).toBe(ids.length);
+    const [first, second] = screen.getAllByRole("button", { name: /^18% · number/ });
+    expect(described(first)).not.toBe(described(second));
+    expect(await axeViolations(container)).toEqual([]);
+  });
+
+  it("shows who said it and no quote on a decision with no flags", () => {
+    const { container } = render(<DecisionQuoteView memoryId="m1" quote={later} origin="meeting" flags={[]} />);
+    expect(container.querySelector("blockquote")).toBeNull();
+    expect(screen.queryByText("Check flags")).toBeNull();
+    expect(screen.getByText(/Said by Ben/)).toBeInTheDocument();
+  });
+
+  it("brings a span into view, or the quote when the flag has none on screen", async () => {
+    const seek = vi.fn();
+    const spans = flagSpans("flag-m1", FLAGS, later);
+    render(<CheckFlagChips flags={FLAGS} spans={spans} quoteId="quote-m1" onSeek={seek} />);
+    await userEvent.click(screen.getByRole("button", { name: /^18% · number/ }));
+    expect(seek).toHaveBeenLastCalledWith("flag-m1-1");
+    await userEvent.click(screen.getByRole("button", { name: /^Monday · term/ }));
+    expect(seek).toHaveBeenLastCalledWith("quote-m1");
+  });
+
+  it("mutes a checked flag and says so, and shows nothing without flags", () => {
+    const checked = FLAGS.map((f) => ({ ...f, reviewed: true, offset_text: "" }));
+    const { container } = render(<CheckFlagChips flags={checked} spans={[]} quoteId="q" />);
+    const chip = screen.getByRole("button", { name: "18% · number · checked" });
+    expect(chip.querySelector(".text-text-muted")).not.toBeNull();
+    cleanup();
+    expect(render(<CheckFlagChips flags={[]} spans={[]} quoteId="q" />).container).toBeEmptyDOMElement();
+    expect(container).toBeEmptyDOMElement();
   });
 });
 

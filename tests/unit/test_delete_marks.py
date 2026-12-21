@@ -16,6 +16,7 @@ from server.memory.domain import delete_marks as dm
 from server.memory.domain.provenance import classify_trace
 from server.memory.store.rows import MemoryRow
 from server.tasks.domain.session_runs import PASS_AGENT
+from tests.unit.clickhouse_local import CLICKHOUSE, run
 
 _SRC = "11111111-1111-1111-1111-111111111111"
 _NEXT = "22222222-2222-2222-2222-222222222222"
@@ -64,12 +65,69 @@ def test_parsers_ignore_move_marker() -> None:
 
 
 def test_the_sql_trace_body_cuts_at_the_marker() -> None:
-    """The statements that compare a whole trace cut it at the same marker, the
-    namespace check for unsourced rows among them."""
+    """The statements that compare a whole trace cut it at the same marker, after the
+    set-aside prefix, the namespace check for unsourced rows among them."""
     escaped = dm.MOVE_MARK.replace("\n", "\\n")
-    assert dm.TRACE_BODY_SQL == f"splitByString('{escaped}', source_trace)[1]"
+    assert dm.TRACE_BODY_SQL.startswith(f"splitByString('{escaped}', ")
+    assert f"startsWith(source_trace, '{dm.SET_ASIDE_TRACE}')" in dm.TRACE_BODY_SQL
     unsourced = namespace_validate._CHECKS["unsourced_low_confidence"][2]
     assert f"{dm.TRACE_BODY_SQL} = ''" in unsourced
+
+
+# A trace as each writer stores it, and what every reader of the whole trace reads.
+_SET_ASIDE_TRACES = [
+    (dm.set_aside_trace("conversation:t1"), "conversation:t1"),
+    (dm.set_aside_trace(""), ""),
+    (dm.set_aside_trace(dm.move_trace("observed://runbook", _SRC, "old")), "observed://runbook"),
+    ("conversation:memory.set_aside:t1", "conversation:memory.set_aside:t1"),
+    (dm.move_trace("conversation:t1", _SRC, "old"), "conversation:t1"),
+    ("plain", "plain"),
+]
+
+
+def test_trace_body_drops_the_set_aside_prefix() -> None:
+    """memory.set_aside's prefix is the server's: no answer or trace filter shows it, and
+    only at the start of a trace is it one. A moved set-aside decision keeps its marker
+    behind the prefix."""
+    assert dm.set_aside_trace("conversation:t1") == "memory.set_aside:conversation:t1"
+    for stored, body in _SET_ASIDE_TRACES:
+        assert dm.trace_body(stored) == body, stored
+    moved = dm.set_aside_trace(dm.move_trace("observed://runbook", _SRC, "old"))
+    assert dm.moved_from(moved) == (_SRC, "old")
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_the_sql_trace_body_reads_what_trace_body_reads() -> None:
+    values = ", ".join(f"({i}, {_sql_string(t)})" for i, (t, _) in enumerate(_SET_ASIDE_TRACES))
+    rows = run(
+        [],
+        f"SELECT i, {dm.TRACE_BODY_SQL} AS body "
+        f"FROM values('i UInt8, source_trace String', {values}) ORDER BY i",
+    )
+    assert [r["body"] for r in rows] == [body for _, body in _SET_ASIDE_TRACES]
+
+
+def _sql_string(text: str) -> str:
+    return "'" + text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'"
+
+
+def test_carried_trace_drops_the_set_aside_prefix() -> None:
+    """A version that does not set aside or restore, a restore of a deleted row included,
+    carries the trace behind the prefix, so the next set-aside stamps it once."""
+    stored = dm.set_aside_trace("conversation:t1")
+    assert dm.carried_trace(stored) == "conversation:t1"
+    assert dm.copied_trace(stored) == "conversation:t1"
+    again = dm.set_aside_trace(dm.carried_trace(stored))
+    assert again == stored and again.count(dm.SET_ASIDE_TRACE) == 1
+    # A copy rule's run keeps its claim on the text through a set-aside.
+    rule = dm.copy_rule_trace("runbooks", 3)
+    assert dm.copy_rule_of(dm.set_aside_trace(rule)) == "runbooks@3"
+
+
+def test_a_caller_trace_with_the_prefix_is_refused() -> None:
+    with pytest.raises(ValueError, match="memory.set_aside:"):
+        dm.caller_trace(dm.set_aside_trace("conversation:t1"))
+    assert dm.caller_trace("conversation:memory.set_aside:t1") == "conversation:memory.set_aside:t1"
 
 
 def test_a_served_row_answers_the_trace_without_the_marker() -> None:

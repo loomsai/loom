@@ -202,6 +202,7 @@
       "inputSchema": {
         "properties": {
           "namespace": {
+            "description": "The namespace to write to; MCP fills your default one.",
             "type": "string"
           },
           "run_id": {
@@ -315,6 +316,7 @@
             "type": "boolean"
           },
           "proposed": {
+            "description": "Store as a proposal, searchable once an admin of the namespace accepts it; default false.",
             "type": "boolean"
           },
           "citations": {
@@ -519,9 +521,9 @@
           "query": {
             "type": "string"
           },
-          "phrase": {
+          "contains": {
             "type": "string",
-            "description": "Exact phrase past-session turns must hold (an error string, a flag)."
+            "description": "Exact text every hit must hold (an error string, a flag); sections that cannot match text are skipped."
           },
           "top_k": {
             "anyOf": [
@@ -559,7 +561,7 @@
           },
           "page": {
             "type": "string",
-            "description": "`memory.next_page` of a previous response."
+            "description": "The `page` of a previous response's `next`."
           },
           "explain": {
             "type": "boolean",

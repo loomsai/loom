@@ -49,10 +49,13 @@ def quantization(dim: int) -> str:
     )
 
 
-def index_type(dim: int) -> str:
-    """The index's `TYPE` expression for `dim`-wide vectors."""
+def index_type(dim: int, quantized: str = "") -> str:
+    """The index's `TYPE` expression for `dim`-wide vectors, at the quantization their
+    width takes, or at `quantized` where a caller measures another
+    (`bench/vector_loaded_bytes.py`)."""
+    q = quantized or quantization(dim)
     return (
-        f"vector_similarity('hnsw', 'cosineDistance', {dim}, '{quantization(dim)}', "
+        f"vector_similarity('hnsw', 'cosineDistance', {dim}, '{q}', "
         f"{MAX_CONNECTIONS}, {CONSTRUCTION_CANDIDATES})"
     )
 

@@ -9,7 +9,6 @@ import contextlib
 import os
 import shutil
 import signal
-import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +18,7 @@ import pytest
 
 from server.code.app.index import bootstrap, gitrepo, sandbox
 from server.code.app.index.output_mask import Unmasked
+from tests.fixtures.bpf import run_bpf
 from tests.unit.code_fixtures import ample_disk_space, git_config, repo_config
 
 EPERM = sandbox.SECCOMP_RET_ERRNO_EPERM
@@ -31,36 +31,16 @@ def _bwrap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sandbox, "_SEATBELT", False)
 
 
-def _run_bpf(program: bytes, arch: int, nr: int, arg0: int = 0) -> int:
-    """Evaluate the classic-BPF seccomp program for one (arch, syscall nr, first
-    argument): the five instructions it uses — load word, jeq, jge, jset, ret."""
-    ins = [struct.unpack("=HBBI", program[i : i + 8]) for i in range(0, len(program), 8)]
-    data = {0: nr, 4: arch, 16: arg0}
-    acc, pc = 0, 0
-    while True:
-        code, jt, jf, k = ins[pc]
-        if code == 0x20:
-            acc = data[k]
-        elif code in (0x15, 0x35, 0x45):
-            hit = {0x15: acc == k, 0x35: acc >= k, 0x45: bool(acc & k)}[code]
-            pc += jt if hit else jf
-        elif code == 0x06:
-            return k
-        else:
-            raise AssertionError(f"unexpected BPF opcode {code:#x}")
-        pc += 1
-
-
 @pytest.mark.parametrize(("machine", "column"), [("x86_64", 0), ("aarch64", 1)])
 def test_seccomp_refuses_each_denied_syscall_and_allows_the_rest(machine: str, column: int) -> None:
     program = sandbox.seccomp_filter(machine)
     arch = sandbox._AUDIT_ARCH[machine]
     for name, numbers in sandbox._DENIED_SYSCALLS.items():
-        assert _run_bpf(program, arch, numbers[column]) == EPERM, name
+        assert run_bpf(program, arch, numbers[column]) == EPERM, name
     # read, write, openat, clone, execve stay allowed
     allowed = {"x86_64": (0, 1, 257, 56, 59), "aarch64": (63, 64, 56, 220, 221)}[machine]
     for nr in allowed:
-        assert _run_bpf(program, arch, nr) == ALLOW
+        assert run_bpf(program, arch, nr) == ALLOW
 
 
 @pytest.mark.parametrize(
@@ -74,17 +54,17 @@ def test_seccomp_refuses_a_clone_into_a_new_user_namespace(
     program = sandbox.seccomp_filter(machine)
     arch = sandbox._AUDIT_ARCH[machine]
     fork_flags = 0x01200011  # CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD
-    assert _run_bpf(program, arch, clone, fork_flags) == ALLOW
-    assert _run_bpf(program, arch, clone, fork_flags | sandbox.CLONE_NEWUSER) == EPERM
-    assert _run_bpf(program, arch, clone3) == sandbox.SECCOMP_RET_ERRNO_ENOSYS
+    assert run_bpf(program, arch, clone, fork_flags) == ALLOW
+    assert run_bpf(program, arch, clone, fork_flags | sandbox.CLONE_NEWUSER) == EPERM
+    assert run_bpf(program, arch, clone3) == sandbox.SECCOMP_RET_ERRNO_ENOSYS
 
 
 def test_seccomp_kills_another_architecture_and_x32_calls() -> None:
     program = sandbox.seccomp_filter("x86_64")
     i386 = 0x40000003
-    assert _run_bpf(program, i386, 26) == KILL  # ptrace by its i386 number
+    assert run_bpf(program, i386, 26) == KILL  # ptrace by its i386 number
     x32_unshare = 0x40000000 | 272
-    assert _run_bpf(program, sandbox._AUDIT_ARCH["x86_64"], x32_unshare) == EPERM
+    assert run_bpf(program, sandbox._AUDIT_ARCH["x86_64"], x32_unshare) == EPERM
 
 
 def test_seccomp_names_the_syscalls_the_plan_lists() -> None:

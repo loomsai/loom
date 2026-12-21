@@ -15,6 +15,7 @@ import { colorFor, HOP_COLORS, HOP_EMPHASIS } from "./Canvas";
 import { IdentitySection } from "./IdentitySection";
 import {
   asOfInstant,
+  chainFacts,
   edgeSource,
   relationLabel,
   shorten,
@@ -618,7 +619,7 @@ export function Inspector({
   const isCollapsed = collapsed.has(n.entity);
   const firstHit = hits && hits.length ? hits[0] : null;
   const reachedBy =
-    typed && n.via_relation ? (
+    (typed || model.closure) && n.via_relation ? (
       <>
         <DirectionIcon direction={n.via_direction} />
         {relationLabel(n.via_relation)} with {edgeSource(n)}
@@ -682,6 +683,19 @@ export function Inspector({
           </MetaRow>
         )}
       </MetaList>
+
+      {model.closure && n.chain && (
+        <div className="mt-3">
+          <SectionHeading label="Chain of facts" />
+          <ol aria-label={`Chain of facts to ${n.entity}`} className="text-xs font-mono list-decimal pl-5 space-y-0.5">
+            {chainFacts(n.chain, model.closure.relation).map((fact, i) => (
+              <li key={`${i}-${fact}`} className="break-words">
+                {fact}
+              </li>
+            ))}
+          </ol>
+        </div>
+      )}
 
       <div className="mt-3 flex items-center gap-0.5 -mx-1 flex-wrap">
         {!isSeed && <IconButton label="Walk from here" onClick={() => onWalk(n.entity)} icon="arrow-right" size="sm" />}

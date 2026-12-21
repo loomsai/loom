@@ -16,7 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from conformance_fakes import outcome, qualified
 from loom_source_worker import sync
+from loom_source_worker.conformance.fixtures import fixtures_digest
 from loom_source_worker.host import (
     LOOM_OP_TOOL,
     LOOM_REF,
@@ -28,7 +30,8 @@ from loom_source_worker.host import (
     run_once,
 )
 from loom_source_worker.host_backend import HostBackend
-from loom_source_worker.mapping import digest
+from loom_source_worker.mapping import Mapping, definition_digest, digest, load
+from loom_source_worker.mapping_budget import MappingRefused
 from loom_source_worker.sync_binding import SyncBinding
 from loom_source_worker.sync_types import ReaderError, ToolDefinition, ToolResult
 from test_reader_contract import _mapping, _raw, _Upstream
@@ -388,7 +391,7 @@ async def test_a_file_that_is_no_mapping_and_a_mapping_past_the_bound_stop_the_r
 
     stray = directory / "notes.json"
     stray.write_text(json.dumps({"version": 1}))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="^mapping notes.json is refused: "):
         await _run(host, tmp_path)
     stray.unlink()
 
@@ -568,3 +571,166 @@ async def test_what_a_host_function_raises_when_called_is_upstream_unavailable(
             ("done", "upstream_unavailable")
         ]
         assert server.commits[-1]["done"] and server.observed() == [] and server.copies == {}
+
+
+def _follow_up(raw: dict[str, Any]) -> dict[str, Any]:
+    """`raw` as version 2, with a follow-up this build does not run."""
+    call = {"tool": "get", "definition_sha256": raw["fetch"]["definition_sha256"]}
+    return {
+        **raw,
+        "version": 2,
+        "fetch": {**raw["fetch"], "follow_ups": [{"name": "comments", "call": call}]},
+    }
+
+
+def test_a_mapping_with_a_feature_this_build_does_not_run_is_left_out(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Fails when a mapping with a follow-up is held, which would read its documents in
+    part, when the warning does not name its file, or when the version 1 mapping beside
+    it is left out too."""
+    directory = _mappings(tmp_path)
+    (directory / "comments.json").write_text(json.dumps(_follow_up(_raw())))
+    with caplog.at_level(logging.WARNING, logger="loom_source_worker.host"):
+        assert list(load_mappings(directory)) == [_DIGEST]
+    (line,) = [r.getMessage() for r in caplog.records if r.name == "loom_source_worker.host"]
+    assert line == "mapping comments.json is left out: this worker does not run follow_ups"
+
+
+async def test_a_bound_mapping_this_build_does_not_run_is_refused_before_any_call() -> None:
+    """Fails when a backend given a mapping that `load_mappings` leaves out reads it in
+    part instead of refusing it before any call of the host."""
+    host = _Host(_Assigned())
+    raw = _follow_up(_raw())
+    backend = _holding(host, load(json.dumps(raw).encode()))
+    with pytest.raises(ValueError, match="^the mapped reader does not run follow_ups$"):
+        await backend.bind(_binding(raw))
+    assert host.received == []
+
+
+def test_a_mapping_over_the_budget_stops_the_run(tmp_path: Path) -> None:
+    directory = _mappings(tmp_path)
+    over = {**_raw(), "version": 2}
+    over["list"] = {**over["list"], "id_path": "$..id"}
+    (directory / "over.json").write_text(json.dumps(over))
+    with pytest.raises(MappingRefused) as refused:
+        load_mappings(directory)
+    assert (refused.value.rule, refused.value.where) == ("expressions", "over.json:list.id_path")
+
+
+_EXAMPLE = Path(__file__).parent / "fixtures" / "mapped" / "example"
+_COUNT_INPUT = {
+    "type": "object",
+    "properties": {"collection_id": {"type": "string"}},
+    "required": ["collection_id"],
+    "additionalProperties": False,
+}
+# A live operation of the example mapping: how many pages a collection holds.
+_PAGE_COUNT = {
+    "name": "page_count",
+    "description": "How many pages a collection holds.",
+    "call": {
+        "tool": "count-pages",
+        "definition_sha256": definition_digest(
+            ToolDefinition("count-pages", _COUNT_INPUT, None, True)
+        ),
+        "arguments": {"collection_id": {"$param": "collection"}},
+    },
+    "parameters": {
+        "type": "object",
+        "properties": {"collection": {"type": "string", "maxLength": 64}},
+        "required": ["collection"],
+        "additionalProperties": False,
+    },
+    "result_path": "$.pages",
+    "result_schema": {"type": "integer", "minimum": 0},
+    "golden": {"collection": "scope-0001"},
+}
+
+
+def _recording(tmp_path: Path, expect: dict[str, Any], *, count_read_only: bool = True) -> Path:
+    """The example recording as the one epoch of a fixture set, with a recorded call of
+    `count-pages`, which the epoch advertises read-only when `count_read_only`."""
+    fixtures = tmp_path / "fixtures"
+    epoch = fixtures / "e0"
+    epoch.mkdir(parents=True)
+    for recorded in _EXAMPLE.glob("*.json"):
+        if recorded.name != "mapping.json":
+            (epoch / recorded.name).write_bytes(recorded.read_bytes())
+    count = {
+        "name": "count-pages",
+        "inputSchema": _COUNT_INPUT,
+        "annotations": {"readOnlyHint": count_read_only},
+    }
+    tools = json.loads((_EXAMPLE / "tools.json").read_text())
+    (epoch / "tools.json").write_text(json.dumps([*tools, count]))
+    counted = {
+        "name": "count-pages",
+        "arguments": {"collection_id": "scope-0001"},
+        "result": {
+            "content": [{"type": "text", "text": '{"pages":4}'}],
+            "isError": False,
+            "structuredContent": {"pages": 4},
+        },
+    }
+    (epoch / "count.json").write_text(json.dumps(counted))
+    manifest = {"version": 1, "transport": "mcp", "scope": "scope-0001", "epochs": ["e0"]}
+    (fixtures / "manifest.json").write_text(json.dumps({**manifest, "expect": expect}))
+    return fixtures
+
+
+def _claiming(fixtures: Path, words: list[str], **keys: Any) -> dict[str, Any]:
+    """The example mapping as version 2 with `keys`, claiming `words` on `fixtures`."""
+    raw: dict[str, Any] = json.loads((_EXAMPLE / "mapping.json").read_text())
+    block = {
+        "words": words,
+        "fixtures": str(fixtures),
+        "fixtures_sha256": fixtures_digest(fixtures),
+    }
+    return {**raw, "version": 2, "conformance": block, **keys}
+
+
+def _holding(host: _Host, mapping: Mapping) -> HostBackend:
+    return HostBackend(
+        host.call_tool,
+        host.list_tools,
+        mappings={digest(mapping): mapping},
+        allowed_refs=frozenset({"docs"}),
+        home_namespace="team",
+    )
+
+
+async def test_a_mapping_that_claims_words_is_qualified_on_its_recording(tmp_path: Path) -> None:
+    """Fails when a mapping's `conformance` block yields no plan, or the plan's reader
+    does not read the recording the block pins through the mapping."""
+    ids = [f"doc-000{n}" for n in range(1, 5)]
+    raw = _claiming(_recording(tmp_path, {"ids": ids}), ["listing"])
+    mapping = load(json.dumps(raw).encode())
+    host = _Host(_Assigned())
+    plan = _holding(host, mapping).qualification_plan(_binding(raw, items=("scope-0001",)))
+    assert plan is not None
+    assert (plan.spec_digest, plan.credential_mode) == (digest(mapping), "connected")
+    assert outcome(await qualified(plan), "listing") == ("proven", "")
+    # A mapping without the block claims nothing.
+    assert _backend(host).qualification_plan(_binding()) is None
+
+
+@pytest.mark.parametrize(
+    ("read_only", "expected"),
+    [(True, ("proven", "")), (False, ("failed", "reader:mapping_changed"))],
+)
+async def test_a_live_operation_is_qualified_on_its_recording(
+    tmp_path: Path, read_only: bool, expected: tuple[str, str]
+) -> None:
+    """Fails when a mapping's live operation does not run on the recording with its
+    golden parameters in its call and its result read at its path, which the result
+    schema checks, or when it calls a tool the recording does not advertise read-only
+    under the pinned definition."""
+    fixtures = _recording(tmp_path, {"live_ops": ["page_count"]}, count_read_only=read_only)
+    raw = _claiming(fixtures, ["live_ops"], live_ops=[_PAGE_COUNT])
+    mapping = load(json.dumps(raw).encode())
+    host = _Host(_Assigned())
+    plan = _holding(host, mapping).qualification_plan(_binding(raw, items=("scope-0001",)))
+    assert plan is not None and [op.name for op in plan.live_ops] == ["page_count"]
+    assert outcome(await qualified(plan), "live_ops") == expected
+    assert host.received == []

@@ -31,11 +31,15 @@ import { PLACE_PICKER_LABEL } from "../lib/useTreeFocusHandoff";
 import { invalidateSharedCollections, onCollectionsChanged } from "../lib/collectionPlaces";
 import { ALL_DOCUMENTS } from "../lib/libraryPlace";
 import { needsRole, NO_NAMESPACE_PICKED } from "../lib/namespaceRole";
+import { hasPlatformAdminClaim } from "../lib/role";
 import { docsText } from "../lib/docsText";
 import { useStore } from "../lib/state";
 import { REGRESSION_SUITES } from "../lib/suiteCaseWords";
 import { suitesQuery } from "../lib/suitesPlace";
 
+const CollectionSettingsDialog = lazy(() =>
+  import("../flows/CollectionSettingsDialog").then((m) => ({ default: m.CollectionSettingsDialog })),
+);
 const CollectionBudgetDialog = lazy(() =>
   import("../flows/CollectionBudgetDialog").then((m) => ({ default: m.CollectionBudgetDialog })),
 );
@@ -285,10 +289,12 @@ export function LibraryCollections({
 }) {
   const all = place === ALL_DOCUMENTS;
   const navigate = useStore((s) => s.navigate);
+  const whoami = useStore((s) => s.whoami);
   // The namespace the header picked: the `namespace` prop is also null on a code or a
   // tracker namespace, where the Regression suites page opens.
   const picked = useStore((s) => s.identity?.namespace);
   const [moving, setMoving] = useState<CollectionEntry | null>(null);
+  const [setting, setSetting] = useState<CollectionEntry | null>(null);
   const [budgeting, setBudgeting] = useState<CollectionEntry | null>(null);
   const [ruling, setRuling] = useState<CollectionEntry | null>(null);
   const [protecting, setProtecting] = useState<CollectionEntry | null>(null);
@@ -299,11 +305,13 @@ export function LibraryCollections({
   useEffect(() => {
     setCreating(false);
     setMoving(null);
+    setSetting(null);
     setBudgeting(null);
     setRuling(null);
     setProtecting(null);
   }, [place]);
   useEffect(() => {
+    setSetting(null);
     setBudgeting(null);
     setRuling(null);
     setProtecting(null);
@@ -312,15 +320,6 @@ export function LibraryCollections({
   const ordered = useMemo(() => (besideTree ? [] : treeOrder(rows ?? [])), [rows, besideTree]);
   // A phone gets the path as one back button in the select's row, and no chips.
   const phone = useMedia(PHONE_QUERY);
-  // Above the top of a collection's path: the header's namespace, else the user's own files,
-  // the places that list the top-level collections.
-  const own = (rows ?? []).find((c) => c.personal);
-  const home =
-    namespace !== null
-      ? { label: namespaceLabel(namespace), collection: null, open: () => onPick(null) }
-      : own
-        ? { label: collectionTitle(own), collection: own.namespace, open: () => onPick(own.namespace) }
-        : undefined;
   const parents = useMemo(() => (rows ?? []).filter(canHold), [rows]);
 
   const onDelete = async (c: CollectionEntry) => {
@@ -383,15 +382,28 @@ export function LibraryCollections({
   const rowsDrawn = !!(besideTree ? collections.kept : rows);
   // The collection shown, not My files: it has a path, members and a menu.
   const collection = current && !current.personal ? current : null;
+  // A shut item names `collection.role`: the server's answer for this token, capped as the
+  // gate caps it, so a scoped or delegated token reads the role it acts as (`needsRole`).
   const items: RowMenuItem[] = [];
   if (collection) {
     if (onTakeUp && collection.in_sessions === false && !takenUp?.has(collection.namespace)) {
       items.push({ label: docsText("ui.sessions.take_up"), icon: "check", onSelect: () => onTakeUp(collection) });
     }
+    // Its settings' tabs: for its admin, or a platform admin.
+    items.push({
+      label: "Settings…",
+      icon: "gear",
+      reason:
+        collection.role === "admin" || hasPlatformAdminClaim(whoami)
+          ? null
+          : needsRole("admin", collectionTitle(collection), whoami, collection.role),
+      onSelect: () => setSetting(collection),
+    });
     items.push({
       label: "Budget…",
       icon: "pie-chart",
-      reason: collection.role === "admin" ? null : needsRole("admin", collectionTitle(collection)),
+      reason:
+        collection.role === "admin" ? null : needsRole("admin", collectionTitle(collection), whoami, collection.role),
       onSelect: () => setBudgeting(collection),
     });
     // A shared collection's suites open from here: the sidebar's entry opens the picked
@@ -401,7 +413,7 @@ export function LibraryCollections({
       icon: "double-check",
       reason:
         collection.role !== "admin"
-          ? needsRole("admin", collectionTitle(collection))
+          ? needsRole("admin", collectionTitle(collection), whoami, collection.role)
           : picked
             ? null
             : NO_NAMESPACE_PICKED,
@@ -412,7 +424,8 @@ export function LibraryCollections({
     items.push({
       label: docsText("ui.review.menu_protect_all"),
       icon: "lock",
-      reason: collection.role === "admin" ? null : needsRole("admin", collectionTitle(collection)),
+      reason:
+        collection.role === "admin" ? null : needsRole("admin", collectionTitle(collection), whoami, collection.role),
       onSelect: () => setProtecting(collection),
     });
     if (collection.role === "admin") {
@@ -437,20 +450,13 @@ export function LibraryCollections({
             byName={byName}
             repeated={repeated}
             truncated={collections.truncated}
-            home={home}
             onPick={onPick}
             named={besideTree}
           />
         )}
         {lineName && <span className="text-sm">{lineName}</span>}
         {phone && collection && (
-          <CollectionBack
-            current={collection}
-            byName={byName}
-            truncated={collections.truncated}
-            home={home}
-            onPick={onPick}
-          />
+          <CollectionBack current={collection} byName={byName} truncated={collections.truncated} onPick={onPick} />
         )}
         {!besideTree && (
           <Select
@@ -536,6 +542,17 @@ export function LibraryCollections({
             Load collections again
           </Button>
         </p>
+      )}
+      {setting && (
+        <Suspense fallback={null}>
+          <CollectionSettingsDialog
+            key={`${org}/${setting.namespace}`}
+            org={org}
+            collection={setting}
+            open
+            onOpenChange={(open) => !open && setSetting(null)}
+          />
+        </Suspense>
       )}
       {budgeting && (
         <Suspense fallback={null}>

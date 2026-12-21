@@ -51,9 +51,12 @@ class _Table(Chunks):
         return json.dumps({"revision": self.revisions[key]}) if key in self.revisions else ""
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        found = await super().query_all(sql, params)
+        found = await super().query_all(sql, params, settings)
         kind, text, bound = self.calls[-1]
         if kind != "rows":
             return found

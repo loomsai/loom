@@ -58,7 +58,7 @@ test("a place of a finding opens its document's preview", async ({ page }) => {
       },
     });
   });
-  await page.goto("/library?checks=1");
+  await page.goto("/documents?checks=1");
   const place = page.getByRole("button", { name: `${BROKEN} › Drain` });
   await expect(place).toBeVisible();
   expect(asked).toHaveLength(1);
@@ -79,8 +79,8 @@ test("the Checks toggle under the title row opens the check, and the title row k
       },
     }),
   );
-  await page.goto("/library");
-  const heading = page.getByRole("heading", { name: "Library", level: 1 });
+  await page.goto("/documents");
+  const heading = page.getByRole("heading", { name: "Documents", level: 1 });
   const add = page.getByRole("button", { name: "Add document" });
   await expect(add).toBeVisible();
   // The title's actions stay beside the title rather than wrapping under it.
@@ -103,7 +103,7 @@ test("an open preview's header buttons, Leave out of content checks among them, 
   await page.route("**/v1/knowledge.download**", (route) =>
     route.fulfill({ status: 200, contentType: "text/plain; charset=utf-8", body: "Drain the lane.\n" }),
   );
-  await page.goto("/library");
+  await page.goto("/documents");
   await page
     .getByRole("button", { name: /^Preview / })
     .first()

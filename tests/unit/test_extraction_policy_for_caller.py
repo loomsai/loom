@@ -25,7 +25,8 @@ from server.operations.base import Role
 @pytest.fixture
 def admin(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """`reads_rules`' two checks stood in: `org` is the org admin's answer and `ns` the
-    namespace admin's; `checks` lists each check made, in order."""
+    namespace admin's; `checks` lists each check made, in order, and `filed` each
+    namespace a check that passed was asked to file the call's row in."""
     state: dict[str, Any] = {
         "org": True,
         "ns": False,
@@ -33,17 +34,23 @@ def admin(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         "policy": "Never store PINs.",
         "checks": [],
         "noted": [],
+        "filed": [],
     }
 
     async def _org_admin(org: str) -> bool:
         state["checks"].append(("org", org))
         return bool(state["org"])
 
-    async def row_in_scope(org: str, namespace: str, role: Role) -> bool:
+    async def row_in_scope(
+        org: str, namespace: str, role: Role, *, files_row: bool = False
+    ) -> bool:
         state["checks"].append(("namespace", org, namespace, role))
         if state["unreadable"]:
             fail_closed.note_unreadable()
-        return bool(state["ns"]) and not state["unreadable"]
+        admitted = bool(state["ns"]) and not state["unreadable"]
+        if admitted and files_row:
+            state["filed"].append((org, namespace))
+        return admitted
 
     async def effective(org: str, namespace: str) -> str:
         if isinstance(state["policy"], Exception):
@@ -141,24 +148,48 @@ async def test_the_org_scope_never_asks_the_namespace_check(admin: dict[str, Any
 
 
 @pytest.mark.asyncio
+async def test_an_org_admin_token_of_every_org_reads_no_orgs_rules() -> None:
+    """A token of `*` that holds org_admin is the org admin of no org
+    (`authz.org_admin_of`): `extraction_policy.get` of the org's rules refuses it whatever
+    its claim, as it refuses anyone but the org's admin, who reads them."""
+    from dataclasses import replace
+
+    from server.auth.context import set_current_auth
+
+    set_current_auth(replace(_caller(Role.ORG_ADMIN), org="*", namespaces=("*",)))
+    assert await ep._org_admin("o") is False
+    with pytest.raises(AuthInsufficientError):
+        await ep.handle_extraction_policy_get(_get("org"))
+    set_current_auth(_caller(Role.ORG_ADMIN))
+    assert await ep._org_admin("o") is True
+
+
+@pytest.mark.asyncio
 async def test_get_notes_a_restricted_read_only_when_admitted(admin: dict[str, Any]) -> None:
-    """Fails when a refused read, or a read of the org's rules, leaves the note, or an
-    admitted read of a namespace's rules leaves none."""
+    """Fails when a refused read, or a read of the org's rules, leaves the note or files
+    the call's row in a namespace; when the org admin's read of a namespace's rules
+    leaves no note, or files the row in that namespace; or when the read of an admin of
+    the namespace is not filed there by its check, or leaves the handler's note beside
+    the row the transport writes for a namespace a check filed the call in
+    (`tests/unit/test_restricted_access_row_by_id.py`)."""
     from server.auth.context import set_current_auth
 
     set_current_auth(_caller(Role.ADMIN))
     admin.update(org=False, ns=False)
     with pytest.raises(AuthInsufficientError):
         await ep.handle_extraction_policy_get(_get("namespace", "team"))
-    assert admin["noted"] == []
+    assert (admin["noted"], admin["filed"]) == ([], [])
     admin["org"] = True
     assert await ep.handle_extraction_policy_get(_get("org")) == "answer for o/"
-    assert admin["noted"] == []
-    admin.update(org=False, ns=True)
+    assert (admin["noted"], admin["filed"]) == ([], [])
     assert await ep.handle_extraction_policy_get(_get("namespace", "team")) == "answer for o/team"
     assert admin["noted"] == [
         {"op": "extraction_policy.get", "org": "o", "namespace": "team", "transport": "op"}
     ]
+    assert admin["filed"] == []
+    admin.update(org=False, ns=True, noted=[])
+    assert await ep.handle_extraction_policy_get(_get("namespace", "team")) == "answer for o/team"
+    assert (admin["noted"], admin["filed"]) == ([], [("o", "team")])
 
 
 @pytest.mark.asyncio

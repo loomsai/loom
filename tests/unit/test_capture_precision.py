@@ -20,6 +20,7 @@ import pytest
 
 from bench import capture_precision as cp
 from bench.extraction_eval import _norm
+from server.observability.cost_accumulator import turn_cost_usd
 
 FIXTURE = json.loads(cp.FIXTURE.read_text(encoding="utf-8"))
 SESSION = {"turns": [{"role": "user", "content": "x" * 20}, {"role": "assistant", "content": "y"}]}
@@ -598,7 +599,6 @@ def tiny_fixture(**thresholds: float) -> dict[str, Any]:
     return {
         "version": 1,
         "min_window_chars": 10,
-        "usd_per_mtok": {"input": 3.0, "cached_input": 0.3, "output": 15.0},
         "thresholds": {
             "false_rule_rate_max": 0.5,
             "tag_decided_fail_max": 0,
@@ -1401,9 +1401,14 @@ def test_compare_prints_every_flip(tmp_path: Path, capsys: pytest.CaptureFixture
 
 # --- a live run against a stub server ----------------------------------------------
 
+# Models the price table prices, so the run's cost is the table's: the server's model, and
+# the one its extraction runs on.
+LLM = "claude-haiku-4-5"
+EXTRACTOR = "claude-sonnet-4-6"
+
 SETTINGS = {
     "llm_provider": "provider-a",
-    "llm_model": "model-a",
+    "llm_model": LLM,
     "memory_extract_verify_models": "verifier-a",
     "memory_conflict_resolver_enabled": True,
     "memory_extract_compact_prompt_max_chars": 1200,
@@ -1430,7 +1435,7 @@ class StubServer:
     def __init__(self, **health: Any) -> None:
         self.health = {
             "llm_provider": "provider-a",
-            "llm_model": "model-a",
+            "llm_model": LLM,
             "fake_llm": False,
             **health,
         }
@@ -1443,7 +1448,7 @@ class StubServer:
                 "tokens_in": 1000,
                 "cached_tokens_in": 0,
                 "tokens_out": 100,
-                "llm_model": "extractor-a",
+                "llm_model": EXTRACTOR,
             },
         )
         self.entries: Callable[[dict[str, Any]], list[dict[str, Any]]] = lambda body: []
@@ -1557,10 +1562,33 @@ async def test_preflight_env_mismatch_exits_2(
         == cp.EXIT_SETUP
     )
     expected = cp.MSG_ENV_MISMATCH.format(
-        env="provider-a/model-b", url=URL, served="provider-a/model-a"
+        env="provider-a/model-b", url=URL, served=f"provider-a/{LLM}"
     )
     assert capsys.readouterr().out.strip() == expected
     assert server.calls == []
+
+
+async def test_preflight_unpriced_model_exits_2(
+    tmp_path: Path, env_file: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A model the price table lacks would count at $0, so --max-usd could not cap the run."""
+    server = StubServer(llm_model="model-unpriced")
+    settings = {**SETTINGS, "llm_model": "model-unpriced"}
+    assert await run_live(tmp_path, server, settings=settings) == cp.EXIT_SETUP
+    assert capsys.readouterr().out.strip() == cp.MSG_UNPRICED.format(model="model-unpriced")
+    assert server.calls == []
+
+
+async def test_preflight_unpriced_extraction_model_exits_2(
+    tmp_path: Path, env_file: None, capsys: pytest.CaptureFixture[str]
+) -> None:
+    server = StubServer()
+    server.capture = lambda body: httpx.Response(
+        200, json={"tokens_in": 1000, "tokens_out": 100, "llm_model": "extractor-unpriced"}
+    )
+    assert await run_live(tmp_path, server) == cp.EXIT_SETUP
+    assert capsys.readouterr().out.strip() == cp.MSG_UNPRICED.format(model="extractor-unpriced")
+    _only_preflight_wrote(server)
 
 
 async def test_preflight_resolver_off_exits_2(
@@ -1695,7 +1723,7 @@ async def test_report_header_names_models(
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "capture-precision: 5 cases, 7 captures, 7 labelled items, repeats=1"
     assert out[1] == (
-        f"  server            {URL}  llm provider-a/model-a  extraction extractor-a  "
+        f"  server            {URL}  llm provider-a/{LLM}  extraction {EXTRACTOR}  "
         "verify verifier-a  resolver on"
     )
 
@@ -1852,21 +1880,33 @@ async def test_pipeline_error_withholds(
 
 
 def test_max_usd_counts_in_flight() -> None:
-    meter = cp.CostMeter(
-        6.0, {"input": 3.0, "cached_input": 0.3, "output": 15.0}, spent_usd=5.0, answered=10
-    )
+    meter = cp.CostMeter(6.0, EXTRACTOR, spent_usd=5.0, answered=10)
     meter.in_flight = 1
     assert meter.fits_one_more()  # 5.0 + 2 x 0.5 = 6.0
     meter.in_flight = 2
     assert not meter.fits_one_more()  # 5.0 + 3 x 0.5 = 6.5
 
 
-def test_cost_meter_prices_cached_tokens_apart() -> None:
-    meter = cp.CostMeter(6.0, {"input": 3.0, "cached_input": 0.3, "output": 15.0})
+def test_cost_meter_prices_cached_tokens_apart_through_the_price_table() -> None:
+    meter = cp.CostMeter(6.0, EXTRACTOR)
     meter.record({"tokens_in": 1_000_000, "cached_tokens_in": 600_000, "tokens_out": 100_000})
-    assert meter.spent_usd == pytest.approx(0.4 * 3.0 + 0.6 * 0.3 + 0.1 * 15.0)
+    first = turn_cost_usd(
+        EXTRACTOR, input_tokens=400_000, output_tokens=100_000, cache_read_tokens=600_000
+    )
+    assert first > 0 and meter.spent_usd == pytest.approx(first)
     meter.record({"deferred": True})  # no tokens: priced at the mean
-    assert meter.spent_usd == pytest.approx(2 * (1.2 + 0.18 + 1.5)) and meter.estimated == 1
+    assert meter.spent_usd == pytest.approx(2 * first) and meter.estimated == 1
+
+
+def test_cost_meter_prices_a_reply_under_the_model_it_names() -> None:
+    meter = cp.CostMeter(6.0, EXTRACTOR)
+    meter.record({"tokens_in": 1000, "tokens_out": 100, "llm_model": LLM})
+    assert meter.spent_usd == pytest.approx(
+        turn_cost_usd(LLM, input_tokens=1000, output_tokens=100)
+    )
+    assert meter.spent_usd != pytest.approx(
+        turn_cost_usd(EXTRACTOR, input_tokens=1000, output_tokens=100)
+    )
 
 
 async def test_cost_cap_withheld_line(

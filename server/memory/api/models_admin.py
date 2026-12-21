@@ -4,12 +4,14 @@ consolidate_apply, consolidations.list."""
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
 from server.code.domain.event_coverage import EventCoverage
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import IdentityName, _Identity
+from server.operations.reply_shape import ReplyChars
 
 
 class MemoryConsolidateInput(_Identity):
@@ -68,7 +70,7 @@ class MemoryConsolidateResult(BaseModel):
     # cluster's own key instead when that one is taken, or when the summary is 'high'
     # and a merged row sits there.
     canonical_key: str
-    canonical_value: str
+    canonical_value: Annotated[str, CONTENT]
     merged_keys: list[str]
     cluster_size: int
     # Under `dry_run`, the 64 hex digits `memory.consolidate_apply` takes to write this
@@ -94,8 +96,9 @@ class MemoryConsolidateOutput(BaseModel):
     # status='failed' and its cause in `failure_reason`.
     clusters_failed: int = 0
     # Of the failed clusters, those the merge guard refused because the merged
-    # text lost a date, quantity, identifier, name or negation one source
-    # carried; the sources stay as they were.
+    # text lost a date, quantity, identifier or name one source carried, or holds
+    # fewer of a negation than one source (every negation word counts as one "not", a
+    # form of stop or quit as that word); the sources stay as they were.
     clusters_refused_lossy: int = 0
     # Clusters left as they are because a required regression suite covers one of their
     # keys: left out before the merge model is asked (recorded with status='skipped'), or
@@ -190,7 +193,7 @@ class MemoryConsolidateApplyOutput(BaseModel):
 # ============================================================
 
 
-class ConsolidationsListInput(_Identity):
+class ConsolidationsListInput(_Identity, ReplyChars):
     """Namespace-scoped consolidation-run history. agent + user_id are
     optional — runs aggregate across them when omitted."""
 
@@ -229,7 +232,7 @@ class ConsolidationsListOutput(BaseModel):
 # ============================================================
 
 
-class MemoryAgentsListInput(_Identity):
+class MemoryAgentsListInput(_Identity, ReplyChars):
     """Distinct agent names that have ever written into (org, namespace).
     agent + user_id are forced sentinels — we aggregate ACROSS them to discover
     which agents exist."""
@@ -243,7 +246,7 @@ class MemoryAgentsListOutput(BaseModel):
     agents: list[str]
 
 
-class MemoryHealthInput(_Identity):
+class MemoryHealthInput(_Identity, ReplyChars):
     """Knowledge-base health for (org, namespace): how much of what is stored
     is ever recalled, what is silent, what earns its keep. agent + user_id are
     sentinels — the report aggregates across them."""
@@ -290,7 +293,7 @@ class EventStaleSample(BaseModel):
     event_at: datetime  # when the item merged or closed
     cue: str  # the in-flight wording's class, such as `until`
     by: str  # the memory's writer, as its actor names it
-    phrase: str  # "PR #4127 merged 2026-12-09"
+    phrase: Annotated[str, CONTENT]  # "PR #4127 merged 2026-12-09"
 
 
 class MemoryHealthStaleness(BaseModel):
@@ -434,8 +437,9 @@ class MemoryHealthOutput(BaseModel):
     # Summed value length of the live rows and its chars/4 token estimate.
     footprint: MemoryHealthFootprint = Field(default_factory=MemoryHealthFootprint)
     # Live conflicted rows in the caller's read scope, restatements of a replaced value
-    # included: the count the session primer's conflicts line and the Review queue badge
-    # read, cached per read scope for `LOOM_MEMORY_CONFLICTS_COUNT_TTL_S`. Null when the
+    # included: the count the session primer's conflicts line reads, and `total` beside the
+    # Review queue's `open_conflicts`, cached per read scope for
+    # `LOOM_MEMORY_CONFLICTS_COUNT_TTL_S`. Null when the
     # count could not be read, or from a server that does not report it.
     conflicted: int | None = None
     # Where the coding agents saved, over the sessions closed in the last

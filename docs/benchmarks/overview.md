@@ -15,29 +15,30 @@ docstring is its manual: protocol, flags and a run command.
 Harnesses are standalone scripts: argparse plus an HTTP client, no shared fixtures, no
 test runner.
 
-| Area                     | Question                                                                                                 | Main harnesses                                                                                                                       |
-| ------------------------ | -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Retrieval recall         | Did the right memory land in the top K?                                                                  | `quality.py`, `retrieval_recall.py`, `k_curve.py`, `plane_ablation.py`, `hard_distractors.py`                                        |
-| Answer accuracy          | Is the answer built from retrieved memory correct, under a pinned reader and judge?                      | `longmemeval.py`, `locomo_qa.py`, `memoryagentbench.py`, `membench.py`, `beam.py`, `musique.py`, `msc_dmr.py`, …                     |
-| Write-side quality       | Did extraction write what the turns say, and only that?                                                  | `extraction_eval.py`, `graph_eval.py`, `local_relation_extraction.py`, `memory_integrity.py`                                         |
-| Time and revision        | Is a superseded fact hidden after its interval closes and visible inside it, also through a second fact? | `pi_llm.py`, `forget_switch_eval.py`, `fama_forgetting.py`, `supersession_audit.py`, `mutation_sequence.py`, `fact_consolidation.py` |
-| Agents and operations    | Did an agent pick the right op and leave the store in the right shape?                                   | `op_planning.py`, `skill_eval.py`, `op_trajectories.py`, `procedure_replay.py`                                                       |
-| Cost                     | What does an answer, a session or a million memories cost?                                               | `ask_cost_rollup.py`, `session_ab.py`, `route_replay.py`, `ch_cost_by_op.py`, `cost_per_million.py`                                  |
-| Safety and privacy       | Does erasure reach every tier; can a prompt-only attacker extract or poison memory?                      | `erasure_compliance.py`, `memory_extraction_redteam.py`, `memory_poison.py`, `sensitivity_leakage.py`                                |
-| Code index               | Does the code index find definitions, callers and conceptual answers, and abstain on the rest?           | `code_intel_qa.py`, `code_plane_ablation.py`, `code_shunt_tokens.py`, `code_ask_cache_threshold/`                                    |
-| Code-linked staleness    | After the code a note describes changes, does recall still show the note?                                | `stale_recall_loom.py`                                                                                                               |
-| Document parsing         | Does the extractor read a document's text, headings, tables and pages, and lose nothing?                 | `docparse/` (offline)                                                                                                                |
-| Tracker                  | Does `tracker.similar` find the older duplicate an issue was closed against?                             | `tracker_similar_bench.py`                                                                                                           |
-| Latency and index health | Where does search time go; would a vector index return what brute force does?                            | `search_latency.py`, `vector_tenant_recall.py`, `ann_final_staleness.py`, `vector_index_vs_exact.py`, `scripts/ops/benchmark.py`     |
-| Write load               | What latency and how many ClickHouse parts does a sustained write rate cost?                             | `write_rate.py`                                                                                                                      |
-| Write contention         | Do concurrent writes to one namespace over several processes answer without 503s or long lock waits?     | `write_contention.py`                                                                                                                |
-| Fence admission          | Do concurrent extractions with a slow model get their writes and forgets admitted without long waits?    | `fence_admission.py`                                                                                                                 |
-| Scale                    | Which ceiling does memory hit first as namespaces, orgs and keys grow?                                   | `scale_load.py`                                                                                                                      |
-| Web CPU                  | What does each call cost a web process's main thread, and does capacity grow with the processes?         | `web_cpu_per_op.py`                                                                                                                  |
-| Document scale           | Does each document search leg hold its bar in one large namespace?                                       | `documents_scale.py`                                                                                                                 |
-| Graph read cost          | What do the graph reads read and take on a hub and on ten million relations?                             | `graph_read_cost.py`                                                                                                                 |
-| Upstream note cost       | What do upstream notes add to get, search, health and the worklist beside a million edges?               | `upstream_note_cost.py`                                                                                                              |
-| Consumer acceptance      | Does one kind of deployment get precise answers at an acceptable cost?                                   | `acceptance/{code_agent,memory_app,plugin,harness}.py`                                                                               |
+| Area                     | Question                                                                                                 | Main harnesses                                                                                                                                              |
+| ------------------------ | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Retrieval recall         | Did the right memory land in the top K?                                                                  | `quality.py`, `retrieval_recall.py`, `k_curve.py`, `plane_ablation.py`, `hard_distractors.py`                                                               |
+| Answer accuracy          | Is the answer built from retrieved memory correct, under a pinned reader and judge?                      | `longmemeval.py`, `locomo_qa.py`, `memoryagentbench.py`, `membench.py`, `beam.py`, `musique.py`, `msc_dmr.py`, …                                            |
+| Write-side quality       | Did extraction write what the turns say, and only that?                                                  | `extraction_eval.py`, `graph_eval.py`, `local_relation_extraction.py`, `memory_integrity.py`                                                                |
+| Time and revision        | Is a superseded fact hidden after its interval closes and visible inside it, also through a second fact? | `pi_llm.py`, `forget_switch_eval.py`, `fama_forgetting.py`, `supersession_audit.py`, `mutation_sequence.py`, `fact_consolidation.py`, `temporal_adr_e2e.py` |
+| Agents and operations    | Did an agent pick the right op and leave the store in the right shape?                                   | `op_planning.py`, `skill_eval.py`, `op_trajectories.py`, `procedure_replay.py`                                                                              |
+| Cost                     | What does an answer, a session or a million memories cost?                                               | `ask_cost_rollup.py`, `session_ab.py`, `route_replay.py`, `ch_cost_by_op.py`, `cost_per_million.py`                                                         |
+| Safety and privacy       | Does erasure reach every tier; can a prompt-only attacker extract or poison memory?                      | `erasure_compliance.py`, `memory_extraction_redteam.py`, `memory_poison.py`, `sensitivity_leakage.py`                                                       |
+| Code index               | Does the code index find definitions, callers and conceptual answers, and abstain on the rest?           | `code_intel_qa.py`, `code_plane_ablation.py`, `code_shunt_tokens.py`, `code_ask_cache_threshold/`                                                           |
+| Code-linked staleness    | After the code a note describes changes, does recall still show the note?                                | `stale_recall_loom.py`                                                                                                                                      |
+| Document parsing         | Does the extractor read a document's text, headings, tables and pages, and lose nothing?                 | `docparse/` (offline)                                                                                                                                       |
+| Speech to text           | Does the transcriber meet its word, speaker and word-time floors on held-out recordings in real time?    | `transcriber.py` (offline)                                                                                                                                  |
+| Tracker                  | Does `tracker.similar` find the older duplicate an issue was closed against?                             | `tracker_similar_bench.py`                                                                                                                                  |
+| Latency and index health | Where does search time go; would a vector index return what brute force does?                            | `search_latency.py`, `vector_tenant_recall.py`, `ann_final_staleness.py`, `vector_index_vs_exact.py`, `vector_loaded_bytes.py`, `scripts/ops/benchmark.py`  |
+| Write load               | What latency and how many ClickHouse parts does a sustained write rate cost?                             | `write_rate.py`                                                                                                                                             |
+| Write contention         | Do concurrent writes to one namespace over several processes answer without 503s or long lock waits?     | `write_contention.py`                                                                                                                                       |
+| Fence admission          | Do concurrent extractions with a slow model get their writes and forgets admitted without long waits?    | `fence_admission.py`                                                                                                                                        |
+| Scale                    | Which ceiling does memory hit first as namespaces, orgs and keys grow?                                   | `scale_load.py`                                                                                                                                             |
+| Web CPU                  | What does each call cost a web process's main thread, and does capacity grow with the processes?         | `web_cpu_per_op.py`                                                                                                                                         |
+| Document scale           | Does each document search leg hold its bar in one large namespace?                                       | `documents_scale.py`                                                                                                                                        |
+| Graph read cost          | What do the graph reads read and take on a hub and on ten million relations?                             | `graph_read_cost.py`                                                                                                                                        |
+| Upstream note cost       | What do upstream notes add to get, search, health and the worklist beside a million edges?               | `upstream_note_cost.py`                                                                                                                                     |
+| Consumer acceptance      | Does one kind of deployment get precise answers at an acceptable cost?                                   | `acceptance/{code_agent,memory_app,plugin,harness}.py`                                                                                                      |
 
 `documents_scale.py` loads a synthetic document corpus straight into ClickHouse in one
 of two sizes and holds each `knowledge.search` leg to a bar fixed before any run
@@ -51,6 +52,24 @@ of two sizes and holds each `knowledge.search` leg to a bar fixed before any run
 A time bar of the `fifth` size is one fifth of the full bar plus 150 ms, and a bar on
 rows or bytes follows the size's own counts. The `hit-read` leg's 15 ms holds at both
 sizes: reading the hits' documents does not grow with the corpus.
+
+Its `permissioned` leg measures permission-filtered search on a mirror at four reader
+shares on two access models, measures each remedy for it, and picks one remedy per reader
+class by a fixed rule ([permission-filtered search](./results.md#permission-filtered-search)).
+It needs a server with auth on, and real vectors from a listed corpus to be evidence.
+
+Its `analyst-isolation` leg checks that analyst queries stay off the serving compute. It
+loads four orgs of `scale_load.py`'s memory versions (20 million keys, no vectors) when the
+ClickHouse has none, measures the semantic search case at one and ten a second alone, then
+again while every org runs as many `insights.query` aggregations as it may at once, and
+holds the loaded runs to 1,500 ms p95, 3,000 ms p99 and no failed search. It reports
+`not_built` without a server whose `LOOM_CH_ANALYST_HOST` is set and that answers
+`insights.query`, without `--serving-ch-url` and `--analyst-ch-url`, or when the analyst
+load kept fewer than nine tenths of `LOOM_CH_ANALYSIS_MAX_CONCURRENT` statements running,
+a statement a cap cut counting until it was cut. The row records the ClickHouse error codes
+of the analyst statements that failed. An analyst statement on a serving replica is a miss,
+whatever the load. One URL of a compute reads the query log of every replica of its
+cluster `default`; for a server with no such cluster, repeat the flag for each node.
 
 [`bench/memoryarena/`](../../bench/memoryarena/README.md) (an agent gym that scores later
 sessions of dependent tasks) and [`bench/memorydata/`](../../bench/memorydata/README.md)

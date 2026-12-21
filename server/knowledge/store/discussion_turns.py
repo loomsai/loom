@@ -26,13 +26,15 @@ import math
 import time
 from collections.abc import Mapping, Sequence
 from datetime import datetime
-from typing import Any, NamedTuple, Protocol, TypedDict, cast
+from typing import Any, Literal, NamedTuple, Protocol, TypedDict, cast
 
 from server.core import ch_params
 from server.core.datetimes import as_aware_utc
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.knowledge.domain.discussion import (
+    AUTHOR_KINDS,
     DISCUSSION_DOC_SQL,
+    AuthorKind,
     Kind,
     Participant,
     TimePrecision,
@@ -49,7 +51,8 @@ _HEADER = (
 )
 _TURNS = (
     "turn_speaker, turn_speaker_ref, turn_start_ms, turn_end_ms, turn_file, turn_said_at, "
-    "turn_char_start, turn_char_end, turn_permalink, turn_confidence, low_confidence"
+    "turn_char_start, turn_char_end, turn_permalink, turn_confidence, turn_author_kind, "
+    "low_confidence"
 )
 _KEYS = "(namespace, source_uri, revision) IN {keys:Array(Tuple(String, String, UInt64))}"
 # A delete returns once every replica holds its mask, as the retired purge's do.
@@ -114,6 +117,7 @@ class TurnRow(TypedDict):
     turn_char_end: list[int]
     turn_permalink: list[str]
     turn_confidence: list[float]
+    turn_author_kind: list[str]
     low_confidence: list[tuple[int, int, float, int]]
     version: int
 
@@ -122,6 +126,20 @@ def _score(stored: float) -> float:
     """A confidence as written, from its Float32 column: rounded to 7 significant digits,
     about a Float32's precision, so 0.42 reads 0.42 rather than 0.41999998688697815."""
     return float(f"{stored:.7g}")
+
+
+def _participant(p: Participant) -> dict[str, Any]:
+    """A participant as the row's JSON holds it; `non_human`, `store_kind` and
+    `edits_unattributed` only when set, so a map without them is written as a build that
+    does not know the keys writes it."""
+    out: dict[str, Any] = {"name": p.name, "email": p.email, "store_id": p.store_id}
+    if p.non_human:
+        out["non_human"] = True
+    if p.store_kind:
+        out["store_kind"] = p.store_kind
+    if p.edits_unattributed:
+        out["edits_unattributed"] = True
+    return out
 
 
 def turn_row(doc: MapOwner, turn_map: TurnMap, *, version: int) -> TurnRow:
@@ -145,12 +163,7 @@ def turn_row(doc: MapOwner, turn_map: TurnMap, *, version: int) -> TurnRow:
         recording_link=turn_map.recording_link,
         recording_files=turn_map.recording_files,
         topic=turn_map.topic,
-        participants=json.dumps(
-            [
-                {"name": p.name, "email": p.email, "store_id": p.store_id}
-                for p in turn_map.participants
-            ]
-        ),
+        participants=json.dumps([_participant(p) for p in turn_map.participants]),
         participant_emails=list(turn_map.emails()),
         speaker_keys=list(turn_map.speaker_keys()),
         confidence_available=int(turn_map.confidence_available),
@@ -164,6 +177,7 @@ def turn_row(doc: MapOwner, turn_map: TurnMap, *, version: int) -> TurnRow:
         turn_char_end=[t.char_end for t in turns],
         turn_permalink=[t.permalink for t in turns],
         turn_confidence=[math.nan if t.asr_confidence is None else t.asr_confidence for t in turns],
+        turn_author_kind=[t.author_kind for t in turns],
         low_confidence=list(turn_map.low_confidence),
         version=version,
     )
@@ -173,12 +187,27 @@ def _known(ms: int | None) -> int:
     return -1 if ms is None else ms
 
 
+def _author_kinds(row: Mapping[str, Any]) -> list[AuthorKind | Literal[""]]:
+    """Each turn's author kind; '' for every turn of a row whose array does not match its
+    turns (one written before the column, or by a build that does not write it), and
+    for a kind this build does not know."""
+    kinds = list(row.get("turn_author_kind") or [])
+    if len(kinds) != len(row["turn_speaker"]):
+        return [""] * len(row["turn_speaker"])
+    return [k if k in AUTHOR_KINDS else "" for k in kinds]
+
+
 def turn_map_of(row: Mapping[str, Any], *, with_turns: bool) -> TurnMap:
     """The map a row read back holds; without `with_turns`, a read of the header columns
     only, the map has no turn and no low-confidence span."""
     people = tuple(
         Participant(
-            str(p.get("name") or ""), str(p.get("email") or ""), str(p.get("store_id") or "")
+            str(p.get("name") or ""),
+            str(p.get("email") or ""),
+            str(p.get("store_id") or ""),
+            non_human=bool(p.get("non_human")),
+            store_kind=str(p.get("store_kind") or ""),
+            edits_unattributed=bool(p.get("edits_unattributed")),
         )
         for p in json.loads(row.get("participants") or "[]")
     )
@@ -198,6 +227,7 @@ def turn_map_of(row: Mapping[str, Any], *, with_turns: bool) -> TurnMap:
             row["turn_confidence"],
             strict=True,
         )
+        kinds = _author_kinds(row)
         turns = tuple(
             Turn(
                 turn_id=n,
@@ -211,6 +241,7 @@ def turn_map_of(row: Mapping[str, Any], *, with_turns: bool) -> TurnMap:
                 permalink=str(permalink),
                 asr_confidence=None if math.isnan(score) else _score(score),
                 recording_file=int(file),
+                author_kind=kinds[n - 1],
             )
             for n, (
                 speaker,

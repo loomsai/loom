@@ -9,9 +9,11 @@ the views the user no longer reads, then writes the rows that stay and go in
 one insert, then grants, then reads the views back and takes away any that
 another grant gave meanwhile; a revocation takes the rows away before the user
 goes. A step that fails leaves fewer views or a narrower scope than the command
-named, never a view or a namespace it did not name. Two grants of one user at
-once are the exception: each writes the scope rows from the scope it read, so
-both sets of namespaces can stay granted until the next grant.
+named, never a view or a namespace it did not name. Under ClickHouse-only two
+grants of one user at once are the exception: each writes the scope rows from
+the scope it read, so both sets of namespaces can stay granted until the next
+grant. Under Postgres each reads and writes under a lock on the user's name
+(`store.rescope`), so they run one after the other.
 
 `insights.sql_access` is the read beside the command: the SQL users whose
 granted scope rows cover one namespace, with the views each holds and the
@@ -23,6 +25,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from server.code.domain.index.repos import config_entries
@@ -79,6 +82,18 @@ def config_restricted() -> set[tuple[str, str]]:
     }
 
 
+def surface_profiles() -> list[str]:
+    """The statements that write the surface's two profiles from the settings."""
+    caps = surface.Caps(
+        settings.ch_analysis_max_execution_s,
+        settings.ch_analysis_max_rows_to_read,
+        settings.ch_analysis_max_memory_bytes,
+        settings.ch_analysis_max_threads,
+        settings.ch_analysis_max_concurrent,
+    )
+    return surface.profile_sql(caps, settings.ch_profile_analyst)
+
+
 def _reserved() -> set[str]:
     reader = settings.ch_reader_user or DEFAULT_READER
     return {"default", settings.ch_user, reader, boundary.ANALYST_USER}
@@ -121,14 +136,7 @@ async def grant(
         )
     if views is None:
         wanted = await _held_views(user, ch) if kind else surface.EARLIER_VIEWS
-    caps = surface.Caps(
-        settings.ch_analysis_max_execution_s,
-        settings.ch_analysis_max_rows_to_read,
-        settings.ch_analysis_max_memory_bytes,
-        settings.ch_analysis_max_threads,
-        settings.ch_analysis_max_concurrent,
-    )
-    await store.run(surface.profile_sql(caps), ch=ch)
+    await store.run(surface_profiles(), ch=ch)
     again = f"--rotate --views {surface.short_names(wanted)}"
     password: str | None = None
     if not kind:
@@ -207,9 +215,11 @@ async def _set(
     if existing:
         dropped = tuple(view for view in surface.VIEWS if view not in wanted)
         await _on_views(surface.revoke_sql, user, dropped, ch)
-    held, last = await store.held(user, ch=ch)
-    now = surface.next_version(utc_now(), last)
-    await store.write_rows(surface.access_rows(user, scope, held, now), ch=ch)
+
+    def rows(held: set[tuple[str, str]], last: datetime | None) -> list[dict[str, object]]:
+        return surface.access_rows(user, scope, held, surface.next_version(utc_now(), last))
+
+    await store.rescope(user, rows, ch=ch)
     await _on_views(surface.grant_sql, user, wanted, ch)
     if not existing:
         return
@@ -333,10 +343,11 @@ async def revoke(user: str, *, ch: _CHClient | None = None) -> Revoked:
     ch = ch or _default_client()
     if problem := surface.user_name_problem(user, _reserved()):
         raise AccessRefused(problem)
-    held, last = await store.held(user, ch=ch)
-    if held:
-        now = surface.next_version(utc_now(), last)
-        await store.write_rows(surface.revoke_rows(user, held, now), ch=ch)
+
+    def rows(held: set[tuple[str, str]], last: datetime | None) -> list[dict[str, object]]:
+        return surface.revoke_rows(user, held, surface.next_version(utc_now(), last))
+
+    held = await store.rescope(user, rows, ch=ch)
     kind = await store.user_kind(user, ch=ch)
     if kind == "other":
         raise AccessRefused(

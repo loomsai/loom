@@ -192,6 +192,8 @@ class LoggingTest < LoomTest
     ["X-API-KEY", "made-up-first made-up-second", "…cond"],
     ["X-Api-Key", "a b", "…"],
     ["X-Api-Key", "k1 abcd5678", "…"],
+    ["X-Api-Key", "Basic bWFkZTp1cC1wYXNzd29yZA==", "…"],
+    ["X-Api-Key", "basic bWFkZTp1cC1wYXNzd29yZA==", "…"],
     ["Cookie", "sid=made-up-1", "…up-1"],
     ["Cookie", "sid=ab=cd=made-up-0001", "…0001"],
     ["Cookie", "sid=made-up-1; t=made-up-2", "…up-2"],
@@ -227,6 +229,44 @@ class LoggingTest < LoomTest
     end
   end
 
+  # A header name at its edges: the case's label, the name, its value and the text a log
+  # line shows for it. The TypeScript and Python clients' suites hold the same rows. A name
+  # is written with escapes: it can hold a character that does not print.
+  NAME_ROWS = [
+    ["a colon at its end", "X-Api-Key:", "made-up-key-0001", "…0001"],
+    ["a space inside, before another word", "X-Api-Key x", "made-up-key-0001", "…0001"],
+    ["a no-break space at its end", "X-Api-Key\u00a0", "made-up-key-0001", "…0001"],
+    ["an em space at its end", "X-Api-Key\u2003", "made-up-key-0001", "…0001"],
+    ["a zero width space at its end", "X-Api-Key\u200b", "made-up-key-0001", "…0001"],
+    ["a byte order mark at its end", "X-Api-Key\ufeff", "made-up-key-0001", "…0001"],
+    ["a next line character at its end", "X-Api-Key\u0085", "made-up-key-0001", "…0001"],
+    ["a unit separator at its end", "X-Api-Key\u001f", "made-up-key-0001", "…0001"],
+    ["a null character at its end", "X-Api-Key\u0000", "made-up-key-0001", "…0001"],
+    ["a control character at its end", "X-Api-Key\u0001", "made-up-key-0001", "…0001"],
+    ["the empty name", "", "made-up-key-0001", "…0001"],
+    ["another name with a space at its end", "X-Team ", "made-up-team", "…team"],
+    ["another name with a line break at its end", "X-Team\n", "made-up-team", "…team"],
+    ["another name with a colon", "X-Team:", "made-up-team", "…team"],
+    ["another name with a space inside", "X Team", "made-up-team", "…team"],
+    ["another name with a letter outside ASCII", "X-Cl\u00e9", "made-up-team", "…team"],
+    ["a cookie name with a dotted capital I", "COOK\u0130E", "sid=made-up-1", "…up-1"],
+    ["the replay label with a space before it", " Idempotency-Key", "made-up-idem-0001", "…0001"],
+    ["the replay label with a no-break space", "Idempotency-Key\u00a0", "made-up-idem-0001", "…0001"],
+    ["an authorization name with a colon", "Authorization:", "Bearer made-up-token-0001", "…0001"],
+    ["an authorization name with a space at its end", "Authorization ", "Bearer made-up-token-0001", "…0001"],
+    ["an authorization name with a space inside", "Proxy Authorization", "Bearer made-up-token-0001", "Bearer …0001"],
+    ["a Basic credential under Authorization and a space", "Authorization ", "Basic bWFkZTp1cC1wYXNzd29yZA==", "…"],
+    ["a Kelvin sign for the K", "X-Api-\u212aey", "made-up-key-0001", "…0001"],
+    ["an underscore name", "x_api_key", "made-up-key-0001", "…0001"],
+    ["every token character", "!\#\$%&'*+-.^_`|~0aZ", "made-up-team", "made-up-team"],
+  ].freeze
+
+  NAME_ROWS.each_with_index do |(label, name, value, shown), row|
+    define_method(format("test_a_log_line_reads_the_header_name_of_row_%02d_as_given", row + 1)) do
+      assert_equal shown, Loom::Logging.redact_header_value(name, value), label
+    end
+  end
+
   # A binary string joins the line's text only where it is ASCII.
   def test_a_credential_whose_last_characters_are_not_ascii_text_shows_no_character
     key = "made-up-key-\xC3\xA9\xC3\xA9".b
@@ -251,6 +291,7 @@ class LoggingTest < LoomTest
     [5, "made-up-key-0001", "…"],
     [nil, "made-up-key-0001", "…"],
     ["X-Team", 5, 5],
+    ["X-Team:", 5, "…"],
   ].freeze
 
   NOT_TEXT_ROWS.each_with_index do |(name, value, shown), row|
@@ -329,17 +370,15 @@ class LoggingTest < LoomTest
     end
   end
 
-  def test_the_debug_line_drops_the_user_information_from_the_base_url
-    respond_json(200, {})
+  def test_a_base_url_with_user_information_builds_no_client_and_reaches_no_line
     url = @server.base_url.sub("://", "://loom-user:mock_password_0123456789@")
-    client(base_url: url, logger: @log, log_level: :debug).memory.get(memory_key: "k")
 
-    debug = @log.at(:debug).first
-    assert_match(%r{→ POST http://127\.0\.0\.1:\d+/v1/memory\.get attempt 1}, debug)
-    @log.lines.each do |_, text|
-      refute_includes text, "mock_password"
-      refute_includes text, "loom-user"
-    end
+    error = assert_raises(ArgumentError) { client(base_url: url, logger: @log, log_level: :debug) }
+
+    refute_includes error.message, "mock_password"
+    refute_includes error.message, "loom-user"
+    assert_empty @log.lines
+    assert_empty @server.requests
   end
 
   def test_the_debug_line_names_the_server_without_the_query_of_the_base_url
@@ -365,7 +404,9 @@ class LoggingTest < LoomTest
       "not a url" => "not a url",
       "https://loom.example/%40team" => "https://loom.example/%40team",
       "https://ci:made-up@LOOM.example:443/Base" => "https://LOOM.example:443/Base",
-      "HTTPS://ci:made-up@loom.example/base" => "HTTPS://loom.example/base" }.each do |given, shown|
+      "HTTPS://ci:made-up@loom.example/base" => "HTTPS://loom.example/base",
+      # A %40 inside the user information is cut with it.
+      "https://me%40corp:made-up@loom.example/base" => SHOWN }.each do |given, shown|
       assert_equal shown, Loom::Logging.server_shown(given), given
       assert_equal shown, Loom::Logging.server_shown(shown), "#{given}, applied twice"
     end
@@ -373,7 +414,10 @@ class LoggingTest < LoomTest
 
   def test_server_shown_is_the_placeholder_where_it_cannot_tell_an_address
     ["https://loom.example/@team", "https://ci:8443/made-up@loom.example", "https://ci:made-up@loom.example:port",
-     "ci:made-up@loom.example", "not a url?x", "https://me@corp:made-up@loom.example/base"].each do |given|
+     "ci:made-up@loom.example", "not a url?x", "https://me@corp:made-up@loom.example/base",
+     # A %40 in the host part reads as an "@" there.
+     "https://ci:made-up%40git.example", "https://ci%40git.example/acme",
+     "https://ci%40git.example/acme?key=word"].each do |given|
       assert_equal "<server-url>", Loom::Logging.server_shown(given), given
     end
     assert_equal "<server-url>", Loom::Logging.server_shown(Loom::Logging::SERVER_PLACEHOLDER)

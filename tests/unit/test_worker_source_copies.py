@@ -56,6 +56,8 @@ from server.knowledge.domain.mcp_worker_source import (
     encode_worker_source,
     worker_copied,
 )
+from server.knowledge.domain.removals import Decided
+from server.knowledge.store.source_retirements import Retirement
 from server.operations.base import Role
 from server.settings import settings
 from server.workers import pass_context
@@ -225,6 +227,8 @@ class _World:
         self.unnamed: set[str] = set()
         self.written: list[dict[str, Any]] = []
         self.retired: list[str] = []
+        # Each page retired: its cause and how it was decided.
+        self.pages: list[tuple[str, Decided]] = []
         self.listings: list[datetime] = []
         self.role: Role | None = Role.WRITER
         self.approval: int | None = 7
@@ -257,6 +261,7 @@ class _World:
         monkeypatch.setattr(w.connected_accounts.authz, "grant_role_for", self._grant)
         monkeypatch.setattr(w.sync, "write_document", self._write)
         monkeypatch.setattr(w.sync, "retire", self._retire)
+        monkeypatch.setattr(w.sync, "retire_page", self._retire_page)
         monkeypatch.setattr(w.documents, "publications_owed", AsyncMock(return_value=""))
         monkeypatch.setattr(w.mirror_store, "record_listing", self._listing)
 
@@ -299,10 +304,14 @@ class _World:
         self.unnamed.discard(uri)
         return True
 
-    async def _retire(self, src, uri: str) -> bool:
+    async def _retire(self, src, uri: str, *, decided) -> bool:
         self.retired.append(uri)
         self.stored.discard(uri)
         return True
+
+    async def _retire_page(self, src, uris, *, cause: str, decided: Decided, pass_id: str):
+        self.pages.append((cause, decided))
+        return {uri for uri in uris if await self._retire(src, uri, decided=decided)}
 
     async def _listing(self, org, mirror, source_id, name, started) -> None:
         assert (org, mirror) == ("org", _MIRROR) and self._ids()[source_id] == name
@@ -676,6 +685,8 @@ async def test_a_denied_resource_loses_its_copy_and_the_rest_are_vouched(world) 
     world.worker.refusals["doc:one"] = "denied"
     result, _ = await world.turn(_detail(old))
     assert world.retired == [_uri("doc:one")] and result.removed == 1
+    # The owner's access went upstream: a revocation, under the registration's profile.
+    assert world.pages == [("copy_expired", Decided("revocation", profile_digest=_DIGEST))]
     entries = result.kind_state[WORKER_COPIES]
     assert set(entries[resource_digest("doc:one")]) == {"retry_at"}
     assert "verified_at" in entries[resource_digest("doc:two")]
@@ -824,9 +835,9 @@ def ending(world: _World, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         events.append(("lease", namespace))
         yield
 
-    async def queue(src) -> bool:
+    async def queue(src) -> Retirement:
         events.append(("queue", src.source_id))
-        return True
+        return Retirement(src.org, src.namespace, src.name, src.source_id, src.kind, "mirror")
 
     async def insert(src) -> None:
         events.append(("row", src.active, src.pending_delete, src.worker_history))
@@ -835,7 +846,7 @@ def ending(world: _World, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         events.append(("state", name, detail))
 
     monkeypatch.setattr(w.source_ops, "sources_lease", lease)
-    monkeypatch.setattr(w.source_ops, "_queue_retirement", queue)
+    monkeypatch.setattr(w.source_ops, "_queue_removal", queue)
     from server.knowledge.app import source_push
 
     monkeypatch.setattr(source_push, "retire", AsyncMock())
@@ -988,7 +999,7 @@ _ROW = {
 async def test_the_owner_is_admitted_to_the_copies_and_pinned(gate) -> None:
     plan = _plan(gate)
     rows = [dict(_ROW, credential_mode="worker")]
-    eligible, _ = await source_access._eligible_sources(plan, rows)
+    eligible, _, _ = await source_access._eligible_sources(plan, rows)
     assert eligible == rows
     assert plan._worker_pins[("team", str(_SOURCE))] == gate.latest
 
@@ -1007,7 +1018,7 @@ async def test_a_readers_plan_reads_no_registry_row_of_a_source_it_does_not_own(
         dict(_ROW, credential_mode="worker"),
         dict(_ROW, name="other", source_id=str(UUID(int=6)), credential_mode="worker"),
     ]
-    eligible, _ = await source_access._eligible_sources(plan, rows)
+    eligible, _, _ = await source_access._eligible_sources(plan, rows)
     assert eligible == [] and gate.latest_reads == 0
     # The reader's own subject is read once for the plan, not once per row.
     assert gate.subject_reads == 1
@@ -1191,7 +1202,7 @@ async def test_owner_erasure_queues_the_copies_before_the_rows_go(monkeypatch) -
     from server.erasure.app import connected_accounts as erasure_accounts
 
     monkeypatch.setattr(erasure_accounts, "require_worker_sources_erased", AsyncMock())
-    await connected_accounts._erase_worker_sources("org", "alice", 100)
+    await connected_accounts.erase_worker_sources("org", "alice", 100)
     assert events == [("lease", "team"), ("queue", str(_SOURCE)), ("erase", "team")]
 
 
@@ -1443,8 +1454,10 @@ async def test_a_copy_unconfirmed_for_the_whole_stale_window_is_retired(world) -
     detail[WORKER_COPIES][resource_digest("doc:one")]["verified_at"] = lapsed.isoformat()
     world.worker.refusals["doc:one"] = "unsupported"
     result, _ = await world.turn(detail)
-    # Served no more, it would hold back every other copy's listing: it goes and waits.
+    # Served no more, it would hold back every other copy's listing: it goes and waits,
+    # retired by its own lookups.
     assert world.retired == [_uri("doc:one")] and result.note == "copy_unconfirmable"
+    assert world.pages == [("store_retired", Decided("lookup", profile_digest=_DIGEST))]
     entries = result.kind_state[WORKER_COPIES]
     assert set(entries[resource_digest("doc:one")]) == {"retry_at"}
     [listed] = world.listings
@@ -2154,6 +2167,7 @@ async def test_a_sweep_retires_only_copies_outside_the_selection(world, monkeypa
     world.worker.texts["doc:three"] = "text of doc:three"
     result, _ = await world.turn(_detail(now, listed=now.isoformat()))
     assert world.retired == [_uri("doc:one")] and result.removed == 1
+    assert world.pages == [("store_retired", Decided("scope_change", profile_digest=_DIGEST))]
     assert world.worker.calls == [("copy", "doc:three")]
     assert result.kind_state[source_sync_worker._SWEPT] == 2
     kept = result.kind_state[WORKER_COPIES]
@@ -2186,7 +2200,8 @@ async def test_a_cut_sweep_records_nothing_and_goes_on(world, monkeypatch) -> No
     now = datetime.now(UTC)
     world.stored = {_uri(i) for i in ("doc:one", "doc:two", "doc:four", "doc:five")}
     world.src = _source(ids=("doc:two",), selection_generation=3)
-    # Out of time once the first copy is retired.
+    # Out of time once the first page, of one copy here, is retired.
+    monkeypatch.setattr(source_sync_worker, "SWEEP_PAGE", 1)
     monkeypatch.setattr(PassBudget, "exhausted", lambda self: bool(world.retired))
     detail = _detail(now, listed=now.isoformat()) | {source_sync_worker._SWEPT: 2}
     result, run = await world.turn(detail)

@@ -30,6 +30,8 @@ from server.knowledge.domain.sources import KnowledgeSource
 from server.operations.base import Role, grant_rank
 from tests.unit.principals import acting_as
 
+pytestmark = pytest.mark.usefixtures("draw_scope")
+
 _ACCESS = "source-private-access"
 _REFRESH = "source-private-refresh"
 _ROTATED = "source-private-rotated-refresh"
@@ -145,7 +147,10 @@ class _World:
         )
 
     async def query_all(self, query: str, params: dict[str, Any], **_kw: Any):
-        assert "FROM loom.namespaces" in query and params["org"] == "team"
+        if "FROM loom.namespaces" not in query:  # the person holds no email alias
+            assert "FROM loom.person_aliases" in query and params["org"] == "team"
+            return []
+        assert params["org"] == "team"
         self.directory_reads += 1
         return [
             {
@@ -198,6 +203,10 @@ class _World:
         assert (org, namespace) == ("team", "shared-space")
         return False
 
+    async def is_repository(self, org: str, namespace: str, **_: bool) -> bool:
+        assert (org, namespace) == ("team", "shared-space")
+        return False
+
     def code_entry(self, _org: str, _namespace: str) -> None:
         return None
 
@@ -205,14 +214,14 @@ class _World:
         assert org == "team" and "person" in spellings
         return self.account_active
 
-    async def deactivated(self, email: str) -> bool:
+    async def deactivated(self, email: str, *, org: str = "") -> bool:
         assert email == "person@example.com"
         return self.scim_ended
 
-    async def any_deactivated(self, emails: list[str]) -> bool:
+    async def any_deactivated(self, emails: list[str], *, org: str = "") -> bool:
         return any([await self.deactivated(email) for email in emails])
 
-    async def revoked(self, subjects: list[str]) -> dict[str, int | None]:
+    async def revoked(self, subjects: list[str], *, org: str = "") -> dict[str, int | None]:
         return {key: self.cutoffs[key] for key in subjects if key in self.cutoffs}
 
     async def erasures(self, org: str, **_kw: Any) -> list[dict[str, Any]]:

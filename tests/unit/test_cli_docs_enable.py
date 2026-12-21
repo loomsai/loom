@@ -274,7 +274,7 @@ def test_a_repository_whose_files_have_no_address_is_refused_before_the_prompt(
     assert _enable(capsys, "--repo", "widgets") == (
         2,
         "",
-        "loom docs enable: widgets: its remote names no host, owner and name, so its files "
+        "loom docs enable: widgets: its entry names no host, owner and name, so its files "
         "have no document address\n",
     )
     assert shown == []

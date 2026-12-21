@@ -138,6 +138,20 @@ def _run(
         return asyncio.run(reclaim.run_pass()), ctx
 
 
+def _fail(
+    ch: _CH, monkeypatch: pytest.MonkeyPatch, cursor: str = ""
+) -> tuple[Exception, pass_context.PassContext]:
+    """One look that raises: its error and its pass."""
+    import server.core.ch as ch_mod
+
+    monkeypatch.setattr(ch_mod, "get_client", lambda: ch)
+    with pass_context.ensure_pass(reclaim.WORKER) as ctx:
+        ctx.resume_cursor = cursor
+        with pytest.raises(Exception) as raised:
+            asyncio.run(reclaim.run_pass())
+        return raised.value, ctx
+
+
 def _cursor(last: int, clean: int | None = None) -> str:
     return json.dumps([last, last if clean is None else clean])
 
@@ -575,8 +589,9 @@ def test_a_mask_one_server_lists_finished_and_another_does_not_list_neither_runs
 
 
 class _Restarting(_CH):
-    """A server of the cluster restarts: after the first `answered` reads of system.parts
-    and system.mutations it does not answer the next `silent` ones (`error`)."""
+    """A server of the cluster restarts: after the first `answered` reads of
+    system.databases, system.parts and system.mutations it does not answer the next `silent`
+    ones (`error`)."""
 
     def __init__(
         self,
@@ -590,7 +605,7 @@ class _Restarting(_CH):
         self.answered, self.silent, self.error = answered, silent, error
 
     def _read(self, sql: str) -> None:
-        if "FROM system.parts" not in sql and "FROM system.mutations" not in sql:
+        if not any(f"FROM system.{t}" in sql for t in ("databases", "parts", "mutations")):
             return
         if self.answered > 0:
             self.answered -= 1
@@ -607,19 +622,23 @@ class _Restarting(_CH):
         return await super().query_one(sql, params)
 
 
-# The reads answered before the server restarts: the listing's and the busy listing's,
-# then the turn's wait for running mutations, its count of masked parts, its read of the
+# The reads answered before the server restarts. The pass opens with the cluster's read,
+# the listing and the busy listing.
+_OPENING = {"the cluster": 0, "the listing": 1, "the busy listing": 2}
+# Then the turn's wait for running mutations, its count of masked parts, its read of the
 # earlier masks, and its wait for its own mask.
 _RESTARTS = {
-    "waiting out": 2,
-    "the masked parts": 3,
-    "the earlier masks": 4,
-    "waiting for the mask": 5,
+    "waiting out": 3,
+    "the masked parts": 4,
+    "the earlier masks": 5,
+    "waiting for the mask": 6,
 }
 
 
-@pytest.mark.parametrize("answered", _RESTARTS.values(), ids=_RESTARTS.keys())
-def test_a_server_that_does_not_answer_during_a_turn_is_asked_again(
+@pytest.mark.parametrize(
+    "answered", [*_OPENING.values(), *_RESTARTS.values()], ids=[*_OPENING, *_RESTARTS]
+)
+def test_a_server_that_does_not_answer_during_a_pass_is_asked_again(
     monkeypatch: pytest.MonkeyPatch, stamps: list[Any], answered: int
 ) -> None:
     """Such as a replica restarting: the read is sent again a poll later, and the table gets
@@ -657,6 +676,25 @@ def test_a_server_that_still_does_not_answer_at_the_deadline_fails_the_leg(
     assert ctx.cursor == _cursor(_NOW, _NOW - _DAY)
     # the stamp's read of the newest masks gets no answer either: the receipts wait
     assert ctx.count == 2 and stamps == []
+
+
+@pytest.mark.parametrize("answered", _OPENING.values(), ids=_OPENING.keys())
+def test_a_server_that_still_does_not_answer_an_opening_read_at_the_deadline_fails_the_pass(
+    monkeypatch: pytest.MonkeyPatch, stamps: list[Any], answered: int
+) -> None:
+    clock = ManualClock()
+
+    async def poll(seconds: float) -> None:
+        clock.advance(600.0)  # ten minutes a poll
+
+    monkeypatch.setattr(reclaim.asyncio, "sleep", poll)
+    monkeypatch.setattr(reclaim.time, "monotonic", clock.monotonic)
+    ch = _Restarting({"loom.memory"}, answered=answered, silent=10**6)
+    error, ctx = _fail(ch, monkeypatch, cursor=_cursor(_NOW - _DAY))
+    assert "All connection tries failed" in str(error)
+    assert clock.monotonic() > reclaim._TABLES_DEADLINE_S
+    assert ("apply", "loom.memory") not in ch.ops and stamps == []
+    assert ctx.cursor == ""  # the next look starts a pass again
 
 
 def test_a_read_error_that_is_an_answer_fails_the_leg_at_once(
@@ -701,10 +739,43 @@ def test_the_gauge_counts_from_the_last_pass_that_left_nothing_masked(
     # an idle look: the next pass is due an interval after the last clean one
     _run(_CH(set()), monkeypatch, cursor=_cursor(_NOW - 3600, _NOW - 3 * _DAY))
     assert published == [_NOW - 3 * _DAY + _DAY]
-    # no cursor yet: nothing until the pass has gone through its tables
+    # no cursor yet: from this first look, and again once the pass has gone through
     published.clear()
     _run(_CH(set()), monkeypatch)
-    assert published == [_NOW + _DAY]
+    assert published == [_NOW + _DAY, _NOW + _DAY]
+
+
+def test_a_pass_that_never_gets_through_its_tables_counts_the_gauge_from_the_first_look(
+    monkeypatch: pytest.MonkeyPatch, stamps: list[Any]
+) -> None:
+    """Such as a fresh install whose remote replica refuses the listing (code 497): the first
+    look leaves its time as the start of the last clean pass, so the gauge reports the pass
+    overdue an interval after it, at every look and after a handover, and a pass that then
+    gets through with a failed mask counts from it too."""
+    _, wall = _walled(monkeypatch)
+    published: list[float] = []
+
+    def publish(due: float, *, fresh_for: float) -> None:
+        published.append(due)
+
+    monkeypatch.setattr(reclaim.metrics_gauges, "set_compaction_due", publish)
+    denied = "Code: 497. DB::Exception: Not enough privileges."
+    cursor = ""
+    for look in range(3):
+        wall[0] = _NOW + look * 600
+        ch = _Restarting({"loom.memory"}, answered=_OPENING["the listing"], silent=1, error=denied)
+        error, ctx = _fail(ch, monkeypatch, cursor=cursor)
+        assert "Code: 497" in str(error) and ch.ops == []
+        cursor = ctx.cursor or cursor  # what the supervisor leaves the next look
+        assert cursor == json.dumps([0, _NOW]), look
+    assert published == [_NOW + _DAY] * 3
+    # the grants are fixed, and a table's mask fails
+    wall[0] += 600
+    oom = "Code: 241. DB::Exception: Memory limit exceeded"
+    ch = _Restarting({"loom.memory"}, answered=_RESTARTS["waiting out"], silent=1, error=oom)
+    outcome, ctx = _run(ch, monkeypatch, cursor=cursor)
+    assert outcome == {"tables": 0, "left": 1, "stamped": 0}
+    assert ctx.cursor == _cursor(wall[0], _NOW)
 
 
 def test_the_overdue_gauge_reports_until_its_reading_goes_stale(

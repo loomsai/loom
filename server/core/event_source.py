@@ -44,6 +44,11 @@ EVENT_COLUMNS = (
     "llm_calls",
     "response_tokens",
     "status_class",
+    "prompt_id",
+    "tool_call_id",
+    "bot",
+    "unpriced_calls",
+    "cost_by_model",
 )
 
 
@@ -57,3 +62,11 @@ def event_source(db: str = "loom") -> str:
 
 
 ALL_EVENTS = event_source()
+
+
+def not_egress_sql(column: str = "kind") -> str:
+    """A WHERE term that leaves out the deployment's outbound host refusal rows (org '',
+    kind 'egress', `server/observability/egress.py`), which no tenant made: a read across
+    orgs that counts rows as operations, errors or usage adds it. A read scoped to an org
+    never meets them."""
+    return f"{column} != 'egress'"

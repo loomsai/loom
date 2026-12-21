@@ -309,7 +309,7 @@ def test_an_auto_cell_process_with_a_matching_state_takes_the_lease(
 ) -> None:
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(settings, "public_base_url", "https://eu-1.example.test")
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     monkeypatch.setattr(leader, "newer_build", lambda _name: 0)
     _rows(monkeypatch, "enforced", current=cell.as_value(cell.mine()))
     lease = _auto(_Lock([True]))
@@ -322,7 +322,7 @@ def test_a_cell_on_process_with_a_matching_state_starts_its_workers_at_boot(
 ) -> None:
     monkeypatch.setattr(settings, "cell", "eu-1")
     monkeypatch.setattr(settings, "public_base_url", "https://eu-1.example.test")
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     _rows(monkeypatch, "enforced", current=cell.as_value(cell.mine()))
     assert asyncio.run(leader.decide_supervisor("on")).held is True
 

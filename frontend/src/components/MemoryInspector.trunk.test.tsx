@@ -172,11 +172,11 @@ describe("MemoryInspector on a trunk", () => {
       await open();
       await waitFor(() => expect(screen.queryByRole("button", { name: "Still true" })).toBeNull());
       const items = await menu();
-      await within(items).findByRole("menuitem", { name: "Copy" });
+      await within(items).findByRole("menuitem", { name: "Copy as text" });
       const names = within(items)
         .getAllByRole("menuitem")
         .map((i) => i.textContent);
-      expect(names).toEqual(["Pin and decide", "Copy", "This helped", "This misled"]);
+      expect(names).toEqual(["Pin and decide", "Copy as text", "This helped", "This misled"]);
     });
   }
 
@@ -198,7 +198,7 @@ describe("MemoryInspector on a trunk", () => {
       seed(role, { ...ROW, origin: "document", content_sha256: "abc", ...review });
       await open();
       const items = await menu();
-      await within(items).findByRole("menuitem", { name: "Copy" });
+      await within(items).findByRole("menuitem", { name: "Copy as text" });
       expect(within(items).queryByRole("menuitem", { name: "Verify" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull();
       expect(screen.queryByText(/write access/)).toBeNull();
@@ -248,7 +248,7 @@ describe("MemoryInspector on a trunk", () => {
     expect(edit).toHaveAttribute("aria-disabled", "true");
     expect(edit).toHaveAccessibleDescription(MAINTAINER);
     const items = await menu();
-    await within(items).findByRole("menuitem", { name: "Copy" });
+    await within(items).findByRole("menuitem", { name: "Copy as text" });
     for (const name of ["Verify", "Stewardship…"]) expect(within(items).queryByRole("menuitem", { name })).toBeNull();
   });
 

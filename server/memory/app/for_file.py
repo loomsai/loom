@@ -53,6 +53,7 @@ from server.memory.domain import (
     served_label,
     session_change,
 )
+from server.memory.domain.check_flags import check_lines
 from server.memory.domain.context_layout import author_label
 from server.memory.domain.decision_schema import (
     CONSTRAINT_TAG,
@@ -499,7 +500,14 @@ def _team_line(hit: dict[str, Any], now: datetime, st: _Stage, *, decision: bool
     head = f"{kind} ({who})" if who else kind
     marks = _marker(hit, show_decision=False) + _status_notes(hit, decision=decision)
     body = _body(hit, st, decision=decision, whole=not named)
-    return f"- {head}{marks}: {body} [id: {hit['memory_key']}]"
+    return _with_checks(f"- {head}{marks}: {body} [id: {hit['memory_key']}]", hit)
+
+
+def _with_checks(line: str, hit: dict[str, Any]) -> str:
+    """A row's line, then under it one `Check …` line for each text of a meeting
+    decision that no person checked (`check_flags.check_lines`): the row prints with them
+    or is left out with them."""
+    return "\n".join([line, *(f"  {c}" for c in check_lines(hit.get("check_flags") or ()))])
 
 
 def _removal_footer(hits: list[dict[str, Any]], home: str) -> str:
@@ -581,7 +589,8 @@ def _row_line(
         marks += f" (superseded by {_key_named(newer)})"
     # An out-of-date row the caller did not write names its writer: it is theirs to fix.
     by = author_label([writer]) if (writer := _event(h).get("writer")) else ""
-    return f"- {_own_name(h, home)}{marks}{by}: {_body(h, st, decision=decision, whole=whole)}"
+    body = _body(h, st, decision=decision, whole=whole)
+    return _with_checks(f"- {_own_name(h, home)}{marks}{by}: {body}", h)
 
 
 def _key_named(hit: dict[str, Any]) -> str:
@@ -1608,10 +1617,12 @@ def _with_ids(hit: _MemoryForFileHit, row: dict[str, Any]) -> dict[str, Any]:
     `code_changed_since` (the commit that put its worst link in a changed, unresolved or
     missing state), `code_rev` (the commit that link was anchored at), `created_at`
     (when the row was first written), `links` (its links to code in the file, which
-    the line of a fix record names) and `contradicted_by_user` (the day a user said the
-    row is wrong, `user_contradicted.mark_rows`)."""
+    the line of a fix record names), `contradicted_by_user` (the day a user said the
+    row is wrong, `user_contradicted.mark_rows`) and `source_class` (which marks an
+    unverified PR author's row, `_unverified_pr`)."""
     return hit.model_dump() | {
         "memory_id": str(row.get("memory_id") or ""),
+        "source_class": str(row.get("source_class") or ""),
         "supersedes_ids": row.get("supersedes_ids") or [],
         "code_changed_since": row.get("code_changed_since", ""),
         "code_rev": row.get("code_rev", ""),

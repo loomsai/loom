@@ -79,6 +79,38 @@ async def test_list_reports_configuration_separately_from_own_connection_status(
     assert not any(entry.stored for entry in result.connections)
 
 
+@pytest.mark.parametrize(
+    ("base", "url"),
+    [
+        ("https://app.example/", "https://app.example/settings/connected-accounts?kind=x"),
+        ("", "/settings/connected-accounts?kind=x"),
+    ],
+)
+def test_the_connect_link_is_the_dashboard_page_for_the_kind(
+    monkeypatch: pytest.MonkeyPatch, base: str, url: str
+) -> None:
+    monkeypatch.setattr(connections.settings, "public_base_url", base)
+    assert connections.connect_url("x") == url
+
+
+async def test_list_links_each_kind_to_its_connect_page(
+    configured: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def own_subject(_auth: Any) -> tuple[str, str]:
+        return "team", "person"
+
+    async def owned(subjects: list[str], *, org: str) -> list[Any]:
+        return []
+
+    monkeypatch.setattr(accounts, "own_subject", own_subject)
+    monkeypatch.setattr(connections.store, "owned", owned)
+    result = await connections.handle_connection_list(ConnectionListInput(org="team"))
+    assert [entry.connect_url for entry in result.connections] == [
+        f"https://app.example/settings/connected-accounts?kind={kind}"
+        for kind in ("gdrive", "linear", "notion")
+    ]
+
+
 @pytest.mark.parametrize("active", [True, False])
 async def test_list_reports_a_stored_connection_the_server_cannot_use(
     configured: None, monkeypatch: pytest.MonkeyPatch, active: bool
@@ -157,7 +189,7 @@ def normal_source_list(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, list[Knowl
 
     monkeypatch.setattr(sources.store, "list_sources", listed)
     monkeypatch.setattr(sources.store, "read_states", states)
-    monkeypatch.setattr(sources, "_source_refusal", refusal)
+    monkeypatch.setattr(sources, "place_refusal", refusal)
     monkeypatch.setattr(sources.ch, "set_query_tag", lambda _tag: None)
     monkeypatch.setattr(sources, "_answered_include", lambda _source: ["pdf"])
     monkeypatch.setattr(sources.domain, "id_list_config", lambda _source: {"selected": "file"})

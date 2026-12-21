@@ -198,3 +198,24 @@ def test_predicates_at_a_time_keep_the_terms_of_the_plain_query() -> None:
     assert {k: v for k, v in params.items() if k != "k"} == plain_params
     with pytest.raises(HTTPException):
         _build_record_query_at(_inp(filters={"bad-name!": "x"}), _K, None)
+
+
+def test_a_record_rewritten_since_the_bound_is_judged_by_the_json_it_served() -> None:
+    """Fails when a record whose JSON changed after the bound is judged by its current
+    field rows, or one whose JSON did not change by anything else."""
+    input = _inp(
+        filters={"city": "NYC"},
+        predicates=[
+            RecordPredicate(field="age", op="gte", number=21),
+            RecordPredicate(field="email", value_state="unknown"),
+        ],
+    )
+    sql, params = _build_record_query_at(input, _K, None)
+    assert "argMax(cityHash64(record_json), version) AS latest_hash" in sql
+    rows, held = sql.split("if(cityHash64(r.record_json) = r.latest_hash, ", 1)[1].split(", (", 1)
+    assert rows.startswith("r.record_id IN (") and "f.value_string = {v0:String}" in rows
+    assert "JSONExtractString(r.record_json, {fn0:String})" in held
+    assert "= {v0:String}" in held and ">= {v1:Float64}" in held and "f." not in held
+    # The JSON holds no unknown state: an empty field reads absent.
+    assert "'absent', 'value') = 'unknown'" in held
+    assert "NYC" not in sql and params["fn2"] == "email"

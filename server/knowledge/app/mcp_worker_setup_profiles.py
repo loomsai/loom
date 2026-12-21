@@ -12,6 +12,7 @@ from server.core.diagnostics import private_work
 from server.knowledge.api.models_worker_setup import (
     WorkerProfileChoice,
     WorkerProfileCursor,
+    WorkerProfileFields,
     WorkerProfilesInput,
     WorkerProfilesOutput,
 )
@@ -93,6 +94,7 @@ def _choice(
     provisioned = [mode for mode in approvals.MODE_BITS if mode in modes]
     approved_modes = [mode for mode in provisioned if approved & approvals.MODE_BITS[mode]]
     team = profile is not None and profile.team_access
+    stated = profile.fields if profile is not None else None
     return WorkerProfileChoice(
         worker_id=key[0],
         profile_digest=key[1],
@@ -103,4 +105,7 @@ def _choice(
         enrollment_configured=enrolls,
         approval_active=approval is not None and approval.active,
         approval_generation=str(approval.generation) if approval is not None else "0",
+        fields=WorkerProfileFields(keep=list(stated.keep), redact=list(stated.redact))
+        if stated is not None
+        else None,
     )

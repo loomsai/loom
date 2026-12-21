@@ -11,7 +11,7 @@ backups and erasure. The job makes no model or embedding calls.
 Prepare and initialize the record as for the
 [GitHub feed](github-feed.md#prepare-the-record). A schema version 1 record holds only
 GitHub repositories; running the same `init` command again upgrades it: `init` creates
-the `feed_providers` table and then marks the record as schema version 5, the current
+the `feed_providers` table and then marks the record as schema version 7, the current
 one. A CLI build that reads only an earlier version refuses an upgraded record, so
 upgrade every scheduled job before rerunning `init`.
 
@@ -62,6 +62,7 @@ apart, within the same 120-second turn limit and response size bounds.
 
 | Contract column       | From Linear                                                                                             |
 | --------------------- | ------------------------------------------------------------------------------------------------------- |
+| `upstream_id`         | the issue's own id, which a move to another team keeps; the item's `id` follows it                      |
 | `title`, `body`       | title and description, cut at 1,024 and 65,536 characters                                               |
 | `author`, `assignees` | the creator's and assignee's display names, never email addresses                                       |
 | `labels`              | up to 100 label names                                                                                   |

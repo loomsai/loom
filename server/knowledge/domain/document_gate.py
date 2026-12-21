@@ -39,6 +39,8 @@ class SuiteCheck(Protocol):
     def failed(self) -> int: ...
     @property
     def unavailable(self) -> int: ...
+    @property
+    def drifted(self) -> int: ...
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,7 @@ class HeldDocument:
     failed: int
     unavailable: int
     content_sha256: str
+    drifted: int = 0
 
     def wire(self, *, narrowed: bool) -> dict[str, Any]:
         """The served entry. A narrowed request reads no state and no counts. The hash
@@ -65,7 +68,12 @@ class HeldDocument:
             "state": "" if narrowed else self.state,
         }
         if not narrowed:
-            out.update(passed=self.passed, failed=self.failed, unavailable=self.unavailable)
+            out.update(
+                passed=self.passed,
+                failed=self.failed,
+                unavailable=self.unavailable,
+                drifted=self.drifted,
+            )
         out["content_sha256"] = self.content_sha256
         return out
 
@@ -86,6 +94,7 @@ def held_record(entry: HeldDocument, *, revision: str) -> dict[str, Any]:
         "passed": entry.passed,
         "failed": entry.failed,
         "unavailable": entry.unavailable,
+        "drifted": entry.drifted,
     }
 
 
@@ -141,5 +150,6 @@ def decide(
                 failed=check.failed,
                 unavailable=check.unavailable,
                 content_sha256=sha,
+                drifted=check.drifted,
             )
     return DocumentAdmission(org, namespace, frozenset(passed), tuple(held.values()))

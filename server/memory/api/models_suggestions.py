@@ -4,23 +4,38 @@ apart from the edges until a writer accepts or rejects it.
 
 `memory.suggestions` lists the pending ones in the caller's read scope, newest first. A
 suggestion is listed only while the caller can read both its ends at the text it was made
-from; any other is counted in `hidden`, never named.
+from; any other is counted in `hidden`, never named. `memory.suggestion_decide` accepts
+them, writing the kind or the edge as the caller, or rejects them, so the pair is not
+suggested again.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
-from server.memory.domain.link_suggestions import Direction, SuggestionSaidBy, SuggestionType
+from server.core.content_tag import CONTENT
+from server.core.naming import SENTINEL
+from server.memory.api.models_common import IdentityName
+from server.memory.domain.link_suggestions import (
+    DECIDE_IDS,
+    NOTE_CHARS,
+    WIRE_ID_HEX,
+    Direction,
+    SuggestionSaidBy,
+    SuggestionType,
+)
+from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 
-class MemorySuggestionsInput(BaseModel):
+class MemorySuggestionsInput(ReplyChars):
     """Pending link and kind suggestions in the caller's read scope, newest first.
 
-    Those naming a row the caller cannot read are counted, never listed."""
+    Those naming a row the caller cannot read, or one that changed or was deleted since the
+    suggestion was made, are counted in `hidden`, never listed."""
 
     org: str
     namespace: str
@@ -38,8 +53,12 @@ class MemorySuggestionsInput(BaseModel):
     # Only suggestions from captures on this workstream (the value of their `work:` tag);
     # "" (the default) lists every workstream.
     workstream: str = Field(default="", max_length=200)
-    # Answer `total` alone, with no suggestion read; default false.
+    # Answer `total` and `paused_reason` alone, with no suggestion read; default false.
     count_only: bool = False
+    # Read with sequential consistency, so a list or count asked right after a decision
+    # holds it on whichever replica answers (the dashboard sends it after a decision it
+    # made); default false.
+    fresh: bool = Field(default=False, json_schema_extra=MCP_HIDDEN)
     # At most this many suggestions returned; default 20.
     limit: int = Field(default=20, ge=1, le=100)
     # The `next_cursor` of the answer before, sent with the same filters, to read the page
@@ -58,7 +77,7 @@ class Suggestion(BaseModel):
     # The row the suggestion is listed under: a row a coding session wrote.
     memory_key: str
     # The start of that row's text; "" for a high-sensitivity row.
-    memory_excerpt: str = ""
+    memory_excerpt: Annotated[str, CONTENT] = ""
     # On a kind suggestion, the kind the row may be; "" on a link.
     suggested_kind: str = ""
     # On a kind suggestion, that kind's status; "" on a link and for a kind with none.
@@ -71,16 +90,16 @@ class Suggestion(BaseModel):
     # On a link, the row at its other end; "" on a kind.
     target_key: str = ""
     # The start of that row's text; "" on a kind and for a high-sensitivity row.
-    target_excerpt: str = ""
+    target_excerpt: Annotated[str, CONTENT] = ""
     # On a link, the other end's kind; "" when it is of no kind.
     target_kind: str = ""
     # On a link, the other end's status; "" when it is of no kind.
     target_status: str = ""
     # On a link, why the other end was set aside; "" when it is not set aside.
-    target_set_aside: str = ""
+    target_set_aside: Annotated[str, CONTENT] = ""
     # Why the model suggested it, in one sentence; "" when either end is a
     # high-sensitivity row.
-    reason: str
+    reason: Annotated[str, CONTENT]
     # On a link, the words of a new row that state it; "" on a kind and when either end is
     # a high-sensitivity row.
     quote: str = ""
@@ -114,5 +133,79 @@ class MemorySuggestionsOutput(BaseModel):
     # Send it as `cursor` to read the next page; "" when the list ended.
     next_cursor: str = ""
     # The suggestions this page read past that name a row the caller cannot read, or one
-    # whose text changed since the suggestion was made; they are never named.
+    # that changed or was deleted since the suggestion was made; they are never named.
     hidden: int = 0
+    # Why no new suggestions are being made: `off` (switched off, or no model call can be
+    # made) or `cost_cap` (the pass's share of the day's cost cap, the rest of the cap, or
+    # an uncapped namespace's allowance is spent); None when they are.
+    paused_reason: str | None = None
+
+
+class MemorySuggestionDecideInput(BaseModel):
+    """Accept or reject link and kind suggestions by id.
+
+    An accept writes each kind and link as the caller; a reject records the refusal, so the
+    pair is not suggested again. Each id is answered on its own."""
+
+    org: str
+    namespace: str
+    # The suggestion ids `memory.suggestions` listed, each decided once.
+    ids: list[Annotated[str, Field(min_length=WIRE_ID_HEX, max_length=WIRE_ID_HEX)]] = Field(
+        min_length=1, max_length=DECIDE_IDS
+    )
+    # `accept` writes each suggestion's kind or link; `reject` refuses its pair for good,
+    # at its keys for every user of the namespace.
+    decision: Literal["accept", "reject"]
+    # The user you act as when the token is not narrowed to one: an accepted kind is set
+    # on team rows and on this user's rows; `'-'` (the default) for team rows only.
+    user_id: IdentityName = Field(default=SENTINEL)
+    # For each id, the `content_sha256` the reviewer read; required to accept, optional
+    # to reject, and an id whose suggestion changed since is left as it is.
+    approved_sha256: dict[str, str] = Field(
+        default_factory=dict, max_length=DECIDE_IDS, fail_fast=True
+    )
+    # Why, kept with each decided suggestion when the call names a person (a token, or the
+    # local user on a server without sign-in); "" (the default) for no note.
+    note: str = Field(default="", max_length=NOTE_CHARS)
+
+
+class SuggestionEdge(BaseModel):
+    # The row the accepted link runs from.
+    from_key: str
+    # The row it runs to.
+    to_key: str
+    # Its relation.
+    relation: str
+
+
+class SuggestionDecided(BaseModel):
+    # The id sent.
+    id: str
+    # True when the decision took: the kind or link is written, or the refusal recorded.
+    decided: bool
+    # The suggestion's state after the call (`pending`, `accepted`, `rejected`, `dropped`
+    # or `stale`); "" when no suggestion the caller can see has the id.
+    state: str = ""
+    # Why the id was left as it is, "" when decided: `not_found` (or a `supersedes` link
+    # with no live decision the caller can read at its older key; it stays pending),
+    # `not_pending`, `expired`, `changed` (the hash is not the suggestion's, or missing on
+    # an accept), `row_changed` (a row it names changed), `row_held` (a row it names waits
+    # for its review), `not_permitted` (a kind on another person's row, a link accepted by
+    # a token narrowed to one user or session, since an edge has no user axis, or a
+    # `supersedes` link whose older decision the caller may not retire: another person's
+    # or session's, pinned or locked, or at a key that holds another live decision),
+    # `needs_kind` (its hypothesis or experiment kind is not accepted yet),
+    # `planned_has_outcome` (a planned experiment cannot support or refute) or
+    # `write_failed` (retry; also a `supersedes` link of a new decision past the call's
+    # first two, which the same id sent again takes). A client shows a code it does not
+    # know as one to reload for.
+    code: str = ""
+    # The edge an accepted link names, already there or written by this call.
+    edge: SuggestionEdge | None = None
+    # The kind an accepted kind suggestion set on its row; "" otherwise.
+    recorded_kind: str = ""
+
+
+class MemorySuggestionDecideOutput(BaseModel):
+    # One answer per distinct id, in the order first sent.
+    results: list[SuggestionDecided]

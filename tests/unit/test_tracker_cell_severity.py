@@ -28,11 +28,15 @@ REPO, PREPO = "ClickHouse/ClickHouse", "ClickHouse/example-private"
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}', restricted=PRIV),
+        tracker_sources_json(
+            f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}',
+            restricted=PRIV,
+            audience={"containers": [PREPO]},
+            org=ORG,
+        ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -88,7 +92,10 @@ async def test_the_severity_predicate_is_present_only_when_given(monkeypatch) ->
     sql, params, _, budget = up.calls[-1]
     assert "AND severity_level IN {sev:Array(String)}" in sql
     assert params["sev"] == ["low"] and params["limit"] == 300 == src.CELL_LIMIT
-    assert "is_private = 0 AND primary_component = {component:String}" in sql
+    assert (
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} "
+        "AND primary_component = {component:String}"
+    ) in sql
     assert (
         "ORDER BY multiIf(severity_level = 'critical', 0" in sql and "LIMIT {limit:UInt32}" in sql
     )
@@ -132,7 +139,9 @@ async def test_cells_are_cached_apart_from_the_plain_read(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_restricted_namespace_reads_its_cell_without_the_privacy_wall(monkeypatch) -> None:
+async def test_a_restricted_namespace_reads_its_cell_private_rows_in_its_audience(
+    monkeypatch,
+) -> None:
     import server.identity.app.namespace_classification as ncls
 
     async def _restricted(org, ns):
@@ -145,9 +154,8 @@ async def test_a_restricted_namespace_reads_its_cell_without_the_privacy_wall(mo
         ORG, PRIV, "MergeTree", limit=300, severities=["medium"]
     )
     sql, params, _, _ = up.calls[-1]
-    assert (
-        "is_private = 0" not in sql and params["repos"] == [PREPO] and params["sev"] == ["medium"]
-    )
+    assert "(is_private = 0 OR " in sql and params["sev"] == ["medium"]
+    assert params["scope_repos"] == params["scope_containers"] == [PREPO]
 
 
 # ---- the router --------------------------------------------------------------------
@@ -179,6 +187,7 @@ class _Src:
                 return {
                     "MergeTree": {
                         "component": "MergeTree",
+                        "snapshot_date": "2026-09-15",
                         "total_bugs": 1,
                         "open_bugs": 1,
                         "gap_ratio": 0.5,

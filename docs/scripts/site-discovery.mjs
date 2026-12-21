@@ -11,6 +11,32 @@ function escapePattern(path) {
   return path.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+export const siteHeaders = {
+  src: "^/.*$",
+  headers: {
+    "Strict-Transport-Security": "max-age=31536000",
+    "Content-Security-Policy": "base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'self'",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+  },
+  continue: true,
+};
+
+// A rewrite skips the destination's header rules. Set the media type and CORS on each public alias.
+export const agentRoutes = [
+  ["/llms.txt", "text/plain; charset=utf-8"],
+  ["/llms-full.txt", "text/plain; charset=utf-8"],
+  ["/.well-known/ai-catalog.json", "application/ai-catalog+json"],
+  ["/.well-known/mcp.json", "application/json"],
+  ["/.well-known/mcp/server-card.json", "application/mcp-server-card+json"],
+].map(([path, type]) => ({
+  src: `^${escapePattern(path)}$`,
+  dest: `/docs${path}`,
+  headers: { "Content-Type": type, "Access-Control-Allow-Origin": "*" },
+}));
+
 function splitAlternatives(paths, limit) {
   const groups = [];
   let group = "";

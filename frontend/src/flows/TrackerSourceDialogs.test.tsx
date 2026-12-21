@@ -30,7 +30,12 @@ import {
   type TrackerSourceForm,
 } from "../lib/trackerSources";
 import { axeViolations, unlabeledControls } from "../test/axe";
-import { proposeName, RegisterTrackerSourceDialog, RetireSourceDialog } from "./TrackerSourceDialogs";
+import {
+  EditAudienceDialog,
+  proposeName,
+  RegisterTrackerSourceDialog,
+  RetireSourceDialog,
+} from "./TrackerSourceDialogs";
 import { TrackersPanel } from "../views/TrackersPanel";
 import { useStore } from "../lib/state";
 
@@ -44,6 +49,7 @@ vi.mock("../api", async (importOriginal) => {
     rotateTrackerSource: vi.fn(),
     checkTrackerSource: vi.fn(),
     getTrackerContract: vi.fn(),
+    setTrackerAudience: vi.fn(),
   };
 });
 vi.mock("../components/Toast", () => ({ toast: vi.fn() }));
@@ -53,6 +59,7 @@ import {
   getTrackerContract,
   inspectTrackerSource,
   removeTrackerSource,
+  setTrackerAudience,
 } from "../api";
 
 const FORM: TrackerSourceForm = {
@@ -67,6 +74,8 @@ const FORM: TrackerSourceForm = {
   repos: ["Acme/kj"],
   restricted: false,
   join_policy: "open",
+  audience_containers: "",
+  audience_values: "",
 };
 
 const CATALOGUE: TrackerContractCatalogue = {
@@ -241,6 +250,28 @@ describe("the pure part", () => {
       dry_run: true,
       namespaces: [{ namespace: "tracker-kj", repos: ["Acme/kj"], join_policy: "open" }],
     });
+  });
+
+  it("sends a private namespace's audience, one entry per line, and none for a public one", () => {
+    const typed = { ...FORM, audience_containers: " Acme/kj\n\nAcme/cases\nAcme/kj ", audience_values: "fleet\n" };
+    expect(sourceAddBody("dev", typed, true).namespaces).toEqual([
+      expect.not.objectContaining({ audience: expect.anything() }),
+    ]);
+    expect(sourceAddBody("dev", { ...typed, restricted: true }, true).namespaces).toEqual([
+      expect.objectContaining({ audience: { containers: ["Acme/kj", "Acme/cases"], values: ["fleet"] } }),
+    ]);
+    // A private namespace with none is added, and serves nothing until one is declared
+    expect(sourceAddBody("dev", { ...FORM, restricted: true }, true).namespaces).toEqual([
+      expect.objectContaining({ audience: null }),
+    ]);
+  });
+
+  it("takes a repository whose parts are at most 100 characters each, and says the bound for a longer one", () => {
+    expect(sourceFormProblems({ ...FORM, repos: [`${"a".repeat(100)}/${"b".repeat(100)}`] })).toEqual([]);
+    for (const over of [`${"a".repeat(101)}/kj`, `Acme/${"a".repeat(101)}`])
+      expect(sourceFormProblems({ ...FORM, repos: ["Acme/kj", over] })).toEqual([
+        `Repositories are Org/repo, each part at most 100 characters, not “${over}”.`,
+      ]);
   });
 
   it("reads the check table by table, and writes one .sql with what to do on top", () => {
@@ -479,7 +510,7 @@ describe("Add a tracker", () => {
     expect(vi.mocked(addTrackerSource).mock.calls[0][0]).not.toHaveProperty("mapping");
   });
 
-  it("the done step says the admins of a closed namespace add its readers", async () => {
+  it("the done step says the admins of a closed namespace add its readers, and a private namespace without an audience fails", async () => {
     vi.mocked(inspectTrackerSource).mockResolvedValueOnce({
       ...INSPECTED,
       proposal: { mode: "views", roles: {}, fields: {}, mapping: null },
@@ -487,9 +518,24 @@ describe("Add a tracker", () => {
     const namespaces: TrackerSourceAddResult["namespaces"] = [
       { namespace: "tracker-kj", repos: ["Acme/kj"], classification: "restricted", join_policy: "closed" },
     ];
+    const audiences = [
+      {
+        namespace: "tracker-kj",
+        declared: false,
+        ok: false,
+        problem:
+          "private namespace tracker-kj declares no audience; it serves nothing until a namespace admin declares one",
+        containers: 0,
+        values: 0,
+        tables: {},
+        unmatched_containers: [],
+        unmatched_count: 0,
+        notes: [],
+      },
+    ];
     vi.mocked(addTrackerSource)
       .mockResolvedValueOnce(result({ namespaces }))
-      .mockResolvedValueOnce(result({ namespaces, dry_run: false, written: true }));
+      .mockResolvedValueOnce(result({ namespaces, audiences, dry_run: false, written: true }));
     render(
       <RegisterTrackerSourceDialog open org="dev" repo="Acme/kj" onOpenChange={() => {}} onRegistered={() => {}} />,
     );
@@ -501,6 +547,7 @@ describe("Add a tracker", () => {
     expect(await screen.findByText(/^Admins add readers to/)).toHaveTextContent(
       "Admins add readers to tracker-kj (private, closed). You are its admin.",
     );
+    expect(screen.getByText(/private namespace tracker-kj declares no audience/)).toHaveClass("text-danger");
   });
 
   it("check writes nothing and says what loom can do; Add sends the checked mapping; a changed mapping must be checked again", async () => {
@@ -680,6 +727,59 @@ describe("the Trackers list", () => {
     expect(await axeViolations(document.body)).toEqual([]);
   });
 
+  it("a check lists the templates and parts not provided and what each feature's sample held", async () => {
+    vi.mocked(checkTrackerSource).mockResolvedValueOnce({
+      name: "kj",
+      database: "loom_tracker",
+      reachable: true,
+      contract: {
+        ok: true,
+        summary: "ok",
+        features: { vector: false, bisect: true },
+        feature_samples: { vector: { github_issues: "zero", github_prs: "empty" }, bisect: { github_prs: "real" } },
+      },
+      readiness: [
+        {
+          template: "escalation_context",
+          access: "restricted",
+          status: "not_provided",
+          not_provided: ["support_cases"],
+          parts_not_provided: {},
+          when_not_provided: {},
+          inputs: ["support_cases"],
+        },
+        {
+          template: "incident_context",
+          access: "restricted",
+          status: "ready",
+          not_provided: [],
+          parts_not_provided: { lifecycle: ["slack_incidents"] },
+          when_not_provided: {},
+          inputs: ["slack_incidents"],
+        },
+      ],
+    });
+    render(
+      <main>
+        <TrackersPanel org="dev" sources={[src()]} selfService loading={false} onAdd={() => {}} onChanged={() => {}} />
+      </main>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Check now" }));
+    const templates = await screen.findByRole("region", { name: "Answer templates" });
+    expect(templates).toHaveTextContent("Answer templates: 1 ready · 1 not provided");
+    const lacking = within(templates)
+      .getAllByRole("listitem")
+      .map((li) => li.textContent);
+    expect(lacking).toEqual([
+      "escalation_contextneeds support_cases",
+      "incident_context · lifecycleneeds slack_incidents",
+    ]);
+    const features = screen.getByRole("list", { name: "Feature columns" });
+    expect(features).toHaveTextContent("vectornot advertised(github_issues zero, github_prs empty)");
+    expect(features).toHaveTextContent("bisectadvertised(github_prs real)");
+    expect(await axeViolations(document.body)).toEqual([]);
+  });
+
   it.each([
     ["a writer session", { roles: ["writer"] }],
     ["a token holding platform_admin without wielding it", { roles: ["PLATFORM_ADMIN"], wielded_roles: ["WRITER"] }],
@@ -768,6 +868,18 @@ describe("the Trackers list", () => {
     expect(screen.queryByText(UNFILLED_NOTE)).toBeNull();
   });
 
+  it("the mapping editor sends inspect only the stored entries the server's rule accepts, and opens", async () => {
+    vi.mocked(inspectTrackerSource).mockReset().mockResolvedValue(INSPECTED);
+    const over = `Acme/${"a".repeat(101)}`;
+    panel(src({ namespaces: [{ ...src().namespaces[0], repos: [over, "Acme/kj"] }] }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit mapping" }));
+    expect(await screen.findByRole("button", { name: "Items: your table" })).toHaveTextContent("tickets · 42 rows");
+    expect(vi.mocked(inspectTrackerSource).mock.calls.map(([sent]) => sent)).toEqual([
+      { org: "dev", name: "kj", repos: ["Acme/kj"] },
+    ]);
+    expect(screen.getByRole("button", { name: "Check" })).toBeEnabled();
+  });
+
   it("with none connected, says how and offers the one button", () => {
     const onAdd = vi.fn();
     render(
@@ -820,5 +932,130 @@ describe("Retire a tracker", () => {
     fireEvent.click(go);
     await waitFor(() => expect(onRetired).toHaveBeenCalledWith(["tracker-kj"]));
     expect(removeTrackerSource).toHaveBeenCalledWith("dev", "kj", "kj");
+  });
+});
+
+describe("Edit a private namespace's audience", () => {
+  afterEach(cleanup);
+  beforeEach(() => vi.mocked(setTrackerAudience).mockReset());
+
+  const NAMESPACES = [
+    { ...src().namespaces[0], namespace: "tracker-kj" },
+    {
+      ...src().namespaces[0],
+      namespace: "tracker-kj-ops",
+      classification: "restricted" as const,
+      audience_declared: true,
+      audience: { containers: ["Acme/kj"], values: ["ops"] },
+    },
+    {
+      ...src().namespaces[0],
+      namespace: "tracker-kj-billing",
+      classification: "restricted" as const,
+      audience_declared: false,
+    },
+  ];
+  const CHECK = {
+    namespace: "tracker-kj-billing",
+    declared: true,
+    ok: true,
+    problem: "",
+    containers: 1,
+    values: 0,
+    tables: { support_cases: "containers" },
+    unmatched_containers: ["Acme/gone"],
+    unmatched_count: 1,
+    notes: [],
+  };
+  const dialog = (onSaved = vi.fn()) =>
+    render(
+      <EditAudienceDialog
+        open
+        onOpenChange={() => {}}
+        org="dev"
+        name="kj"
+        namespaces={NAMESPACES}
+        choices={["tracker-kj-ops", "tracker-kj-billing"]}
+        onSaved={onSaved}
+      />,
+    );
+
+  it("picks among the private namespaces the caller administers, the one without an audience first", () => {
+    dialog();
+    const picker = screen.getByRole("radiogroup", { name: "Private namespace" });
+    expect(
+      within(picker)
+        .getAllByRole("radio")
+        .map((r) => r.getAttribute("value")),
+    ).toEqual(["tracker-kj-ops", "tracker-kj-billing"]);
+    expect(within(picker).getByRole("radio", { name: /tracker-kj-billing \(no audience\)/ })).toBeChecked();
+    expect(screen.getByLabelText(/Repositories and containers \(one per line\)/)).toHaveValue("");
+    expect(screen.getByLabelText("Audience values (one per line)")).toHaveValue("");
+    expect(screen.getByText(/declares no audience and serves nothing/)).toBeInTheDocument();
+    // Another namespace shows its own declared audience
+    fireEvent.click(within(picker).getByRole("radio", { name: "tracker-kj-ops" }));
+    expect(screen.getByLabelText(/Repositories and containers/)).toHaveValue("Acme/kj");
+    expect(screen.getByLabelText("Audience values (one per line)")).toHaveValue("ops");
+  });
+
+  it("typing sends nothing; Check sends one dry run and shows the check; an edit clears it", async () => {
+    vi.mocked(setTrackerAudience).mockResolvedValue({
+      name: "kj",
+      namespace: "tracker-kj-billing",
+      audience: { containers: ["Acme/gone"], values: [] },
+      check: CHECK,
+      dry_run: true,
+      written: false,
+    });
+    const onSaved = vi.fn();
+    dialog(onSaved);
+    fireEvent.change(screen.getByLabelText(/Repositories and containers/), { target: { value: "Acme/gone\n" } });
+    expect(setTrackerAudience).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("No row carries: Acme/gone")).toBeInTheDocument();
+    expect(screen.getByText("support_cases: by container")).toBeInTheDocument();
+    expect(setTrackerAudience).toHaveBeenCalledTimes(1);
+    expect(setTrackerAudience).toHaveBeenCalledWith(
+      "dev",
+      "kj",
+      "tracker-kj-billing",
+      { containers: ["Acme/gone"], values: [] },
+      true,
+    );
+    expect(onSaved).not.toHaveBeenCalled();
+    fireEvent.change(screen.getByLabelText("Audience values (one per line)"), { target: { value: "billing" } });
+    expect(screen.queryByText("No row carries: Acme/gone")).toBeNull();
+    expect(setTrackerAudience).toHaveBeenCalledTimes(1);
+  });
+
+  it("Save writes, shows the returned check and re-reads the list; a failing check names the namespace", async () => {
+    vi.mocked(setTrackerAudience).mockResolvedValue({
+      name: "kj",
+      namespace: "tracker-kj-billing",
+      audience: null,
+      check: {
+        ...CHECK,
+        declared: false,
+        ok: false,
+        problem:
+          "private namespace tracker-kj-billing declares no audience; it serves nothing until a namespace admin declares one",
+        containers: 0,
+        tables: {},
+        unmatched_containers: [],
+        unmatched_count: 0,
+      },
+      dry_run: false,
+      written: true,
+    });
+    const onSaved = vi.fn();
+    dialog(onSaved);
+    fireEvent.click(screen.getByRole("button", { name: "Save audience" }));
+    expect(await screen.findByText(/private namespace tracker-kj-billing declares no audience/)).toHaveClass(
+      "text-danger",
+    );
+    expect(setTrackerAudience).toHaveBeenCalledWith("dev", "kj", "tracker-kj-billing", null, false);
+    expect(screen.getByText(/other servers at their next sources refresh/)).toBeInTheDocument();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(await axeViolations(document.body)).toEqual([]);
   });
 });

@@ -1,12 +1,14 @@
 """The HTTP calls of `loom ingest-transcript`, over urllib.
 
-Never through `_client`: that client may declare session protection, and this command
-posts stored session text, which a deployment with mirrored sources must keep refusing.
+Through none of `_client`'s senders: they may declare session protection, and this
+command posts stored session text, which a deployment with mirrored sources must keep
+refusing. Each request is opened by `_client.open_request`, which follows no redirect.
 """
 
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import sys
 import time
@@ -17,8 +19,16 @@ from dataclasses import dataclass
 from email.message import Message
 from typing import Any, Final
 
-from server.cli._client import count_notes, error_line, renewed, server_shown
-from server.cli._ingest_off_record import LedgerMark
+from server.cli import _client
+from server.cli._client import (
+    address_refusal,
+    count_notes,
+    error_line,
+    renewed,
+    server_shown,
+    shed_wait_s,
+)
+from server.cli._ingest_off_record import LedgerMark, LedgerRead, LedgerUnread
 
 # not a setting: a 429 is refused before any work, so a resend is safe
 LEDGER_BUSY_RETRIES: Final = 6
@@ -77,11 +87,33 @@ def _retry_after(headers: Mapping[str, str] | Message[str, str] | None) -> float
 
 
 def _open(req: urllib.request.Request, headers: dict[str, str], timeout: float) -> Any:
+    """Open `req` (`_open_signed`). A call the server's request pool refused before it
+    ran (`shed_wait_s`) is sent once more after the wait it names, and the second answer
+    stands: `conversation.import` and `memory.set_from_messages` are batch and background
+    ops, which the pool refuses before it is full."""
+    try:
+        return _open_signed(req, headers, timeout)
+    except urllib.error.HTTPError as e:
+        if e.code != 429:
+            raise
+        raw = _error_body(e)
+        wait = shed_wait_s(e.code, raw)
+        if wait is None:
+            # Its body was read to tell; the caller reads it again from this copy.
+            raise urllib.error.HTTPError(
+                req.full_url, e.code, e.msg, e.hdrs, io.BytesIO(raw)
+            ) from None
+        e.close()
+    time.sleep(wait)
+    return _open_signed(req, headers, timeout)
+
+
+def _open_signed(req: urllib.request.Request, headers: dict[str, str], timeout: float) -> Any:
     """Open `req`. A 401 to a `loom login` session's token is answered by one refresh
     and the same request once more, and the second answer stands; the renewed token is
     left in `headers`, the dict the run's later calls are built from."""
     try:
-        return urllib.request.urlopen(req, timeout=timeout)
+        return _client.open_request(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         scheme, _, sent = (req.get_header("Authorization") or "").partition(" ")
         token = renewed(sent, req.full_url) if e.code == 401 and scheme == "Bearer" else ""
@@ -90,14 +122,18 @@ def _open(req: urllib.request.Request, headers: dict[str, str], timeout: float) 
         e.close()
     headers["Authorization"] = f"Bearer {token}"
     req.add_header("Authorization", headers["Authorization"])
-    return urllib.request.urlopen(req, timeout=timeout)
+    return _client.open_request(req, timeout=timeout)
 
 
 def post_op(
     base: str, headers: dict[str, str], op: str, body: dict[str, Any], *, timeout: float
 ) -> OpReply:
     """POST one op and tell its outcomes apart: an HTTP status (a 404 from an older
-    replica, a 503 to retry), a network failure, no answer, or a JSON object."""
+    replica, a 503 to retry), a network failure, no answer, or a JSON object. Nothing
+    is sent to a `base` that `address_refusal` refuses."""
+    refusal = address_refusal(base)
+    if refusal:
+        return OpReply(0, {}, refusal, 7)
     req = urllib.request.Request(
         f"{base}/v1/{op}", data=json.dumps(body).encode("utf-8"), headers=headers, method="POST"
     )
@@ -128,12 +164,22 @@ def post_op(
 
 
 def capabilities(base: str, headers: dict[str, str]) -> tuple[dict[str, set[str]], OpReply]:
-    """Each op `ops.capabilities` lists, with its request fields, and the reply."""
-    r = post_op(base, headers, "ops.capabilities", {}, timeout=15.0)
-    ops = r.body.get("ops")
-    listed = [o for o in ops if isinstance(o, dict)] if isinstance(ops, list) else []
-    fields = {str(o.get("name")): {str(f) for f in o.get("request_fields") or []} for o in listed}
-    return fields, r
+    """Each op `ops.capabilities` lists, with its request fields, and the last reply: a
+    reply cut to its budget is followed by its `next_cursor`, which lists the rest."""
+    fields: dict[str, set[str]] = {}
+    body: dict[str, Any] = {}
+    while True:
+        r = post_op(base, headers, "ops.capabilities", body, timeout=15.0)
+        ops = r.body.get("ops")
+        listed = [o for o in ops if isinstance(o, dict)] if isinstance(ops, list) else []
+        fields.update(
+            {str(o.get("name")): {str(f) for f in o.get("request_fields") or []} for o in listed}
+        )
+        # A cursor that does not read past the last one ends the walk.
+        after = r.body.get("next_cursor")
+        if r.rc or not isinstance(after, str) or after <= body.get("cursor", ""):
+            return fields, r
+        body = {"cursor": after}
 
 
 def checked_ops(
@@ -169,9 +215,17 @@ def post_turn(
     thread_id: str,
     index: int,
     written: int,
-) -> tuple[int, dict[str, Any]]:
+) -> tuple[int, dict[str, Any], bool]:
     """POST one `conversation.import` (with the turn's source time) or
-    `conversation.append` payload; (exit code, the answer)."""
+    `conversation.append` payload; (exit code, the answer, whether a request was
+    built). Nothing is sent to a `base` that `address_refusal` refuses, and no request
+    is built from it or from an address the standard library refuses: the server
+    cannot have stored the turn."""
+    where = f"thread {thread_id} turn {index}"
+    refusal = address_refusal(base)
+    if refusal:
+        print(f"ERROR: {where}: {refusal}", file=sys.stderr)
+        return 7, {}, False
     data = json.dumps(body).encode("utf-8")
     req = (
         urllib.request.Request(
@@ -182,32 +236,31 @@ def post_turn(
             f"{base}/v1/conversation.append", data=data, headers=headers, method="POST"
         )
     )
-    where = f"thread {thread_id} turn {index}"
     try:
         with _open(req, headers, 15) as resp:
             raw_resp = resp.read()
     except urllib.error.HTTPError as e:
         print(f"ERROR: {where} failed: {http_error_line(e)}", file=sys.stderr)
-        return 6, {}
+        return 6, {}, True
     except http.client.InvalidURL:
         print(f"ERROR: {where}: {_NO_REQUEST}", file=sys.stderr)
-        return 7, {}
+        return 7, {}, False
     except urllib.error.URLError as e:
         print(f"ERROR: {where} network error: {e}", file=sys.stderr)
-        return 7, {}
+        return 7, {}, True
     except OSError as e:  # a read timeout or a dropped connection after connect
         print(
             f"ERROR: {where}: no answer from {server_shown(base)} ({type(e).__name__}: {e}); "
             f"{written} turn(s) were written before it",
             file=sys.stderr,
         )
-        return 1, {}
+        return 1, {}, True
     try:
         parsed = json.loads(raw_resp or b"{}")
     except ValueError:
-        return 0, {}
+        return 0, {}, True
     count_notes(parsed)
-    return 0, parsed if isinstance(parsed, dict) else {}
+    return 0, parsed if isinstance(parsed, dict) else {}, True
 
 
 def post_json_op(
@@ -355,19 +408,20 @@ def ledger_reader(
     headers: dict[str, str],
     *,
     on_wait: Callable[[str], None] | None = None,
-) -> Callable[[str], LedgerMark | None]:
+) -> LedgerRead:
     """A session's off mark across `namespaces` (the import's target, then where the
-    plugin records): off when any marks it, the most spans any counts. None when any
-    ledger cannot be read, or `namespaces` is None (the plugin's cannot be resolved)."""
+    plugin records): off when any marks it, the most spans any counts. `LedgerUnread`
+    naming the first ledger that cannot be read, or naming none when `namespaces` is None
+    (the plugin's cannot be resolved)."""
 
-    def read(session_id: str) -> LedgerMark | None:
+    def read(session_id: str) -> LedgerMark | LedgerUnread:
         if namespaces is None:
-            return None
+            return LedgerUnread("")
         marks = []
         for ns in namespaces:
             mark = ledger_mark(base, org, ns, headers, session_id, on_wait=on_wait)
             if mark is None:
-                return None
+                return LedgerUnread(ns)
             marks.append(mark)
         return LedgerMark(off=any(m.off for m in marks), spans=max(m.spans for m in marks))
 

@@ -2,8 +2,10 @@
  * The Add-repository dialog keeps two questions apart: whether GitHub lets Loom FETCH the
  * source (a token only when GitHub refuses, or when the person says the repository is
  * private), and who may READ the index in Loom (open / restricted) — two different axes.
+ * Under Advanced, its compiler tier select sends the producer `code.repo.add` takes.
  */
 import { cleanup, fireEvent, render, screen, waitFor, within } from "../test/rtl";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ApiError } from "../lib/errors";
@@ -287,6 +289,35 @@ describe("Add repository — fetching versus reading are two questions", () => {
     expect(screen.getByLabelText("Access token")).toBeTruthy();
     // without a listing the single Branch field remains the way in
     expect(screen.getByLabelText("Branch")).toBeTruthy();
+  });
+});
+
+describe("Add repository — the compiler tier", () => {
+  beforeEach(() => {
+    vi.mocked(addCodeRepo).mockReset();
+    // Leaving the Repository field asks the remote for its branches.
+    vi.mocked(remoteBranches).mockReset().mockResolvedValue(REMOTE);
+  });
+  afterEach(cleanup);
+
+  it("offers the JVM tier in the compiler tier select and sends jvm", async () => {
+    vi.mocked(addCodeRepo).mockResolvedValueOnce(added());
+    const { onAdded } = mount();
+    await fillRepo();
+    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    // Click UI's Select opens its options in a popover dialog, the last one open.
+    await userEvent.click(screen.getByLabelText("Compiler tier"));
+    const options = (await screen.findAllByRole("dialog")).at(-1) as HTMLElement;
+    await userEvent.click(within(options).getByText("Java / Kotlin / Scala (scip-java)"));
+    await screen.findByRole("list", { name: "Branches" });
+    fireEvent.click(screen.getByRole("button", { name: /Add and start indexing/ }));
+    await waitFor(() => expect(addCodeRepo).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(addCodeRepo).mock.calls[0][1]).toMatchObject({
+      repo: "acme/app",
+      branch: "master",
+      scip_producer: "jvm",
+    });
+    await waitFor(() => expect(onAdded).toHaveBeenCalled());
   });
 });
 

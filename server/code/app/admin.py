@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-from functools import partial
 from typing import TYPE_CHECKING, Literal
 
 from server.code.api.models_ingest import (
@@ -120,9 +119,13 @@ async def _namespace_probes(org: str, ns: str) -> Probes:
         [Unit(r["path"], r["context_text"]) for r in pool],
         size=size,
     )
-    clip = partial(clip_for_embedding, count_tokens=getattr(embedder, "_count_tokens", None))
-    probes.positives = [(q, clip(text)) for q, text in probes.positives]
-    probes.distractors = [(q, clip(text)) for q, text in probes.distractors]
+
+    async def clipped(pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        texts = await clip_for_embedding([text for _, text in pairs], embedder)
+        return [(q, text) for (q, _), text in zip(pairs, texts, strict=True)]
+
+    probes.positives = await clipped(probes.positives)
+    probes.distractors = await clipped(probes.distractors)
     return probes
 
 

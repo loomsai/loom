@@ -4,7 +4,8 @@ one hit's section, or a section named by its key, reads as (`section_view`,
 
 A defect these fail on: a code detail (place, name, line, commit, author, check commit,
 lag, error) of a repository the caller cannot read served to them, a stored repository
-id printed as a name, a check view of a repository only the document's scope names, a
+id printed as a name, a default repository labelled by a stored text that is no name the
+code registry holds for it, a check view of a repository only the document's scope names, a
 hit on a duplicate heading or below an empty-bodied heading that misses its section's
 mark, a section named by its key that reads a sibling's or the preamble's mark, a
 section that reads fresh while its repository is not checked, or a `replaced` close
@@ -13,6 +14,7 @@ whose history names no replacer, or names one its reader cannot read."""
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import inspect
 import json
@@ -21,6 +23,8 @@ from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import datetime
 from typing import Any
+
+import pytest
 
 from server.code.app.repo_scope import Repository
 from server.knowledge.api.models_knowledge import _SearchHit
@@ -45,6 +49,7 @@ from server.knowledge.store.document_marks import OpenRead
 from server.memory.app import decision_targets
 from server.memory.app.decision_targets import ReaderView
 from server.observability import degradations
+from tests.unit import code_registry_fake
 from tests.unit._served_marks import D, stored_decision_mark
 
 AT = datetime(2026, 12, 1, 9, 0)
@@ -62,6 +67,11 @@ LATEST = "a1b2c3d4e5f6" + "f" * 28
 CHECKED = "0123456789ab" + "c" * 28
 AUTHOR = "Ada Lovelace"
 SECRETS = ("verifyToken", "src/auth", LATEST[:12], ANCHORED[:12], AUTHOR)
+# The code registry's one repository: a namespace's default.
+PAYMENTS = code_registry_fake.entry(
+    "payments-svc", "acme/payments", "https://git.example/acme/payments.git"
+)
+PAYMENTS_ID = code_registry_fake.repo_id(PAYMENTS)
 
 
 def _index(
@@ -327,19 +337,103 @@ def _answer(value: Any) -> Any:
     return run
 
 
-def test_declared_label_names_the_default_as_written() -> None:
-    label = marks_read.declared_label
-    assert label(_index(via="default", ref="payments-svc"), "r1") == "payments-svc"
-    assert label(_index(via="default", ref="github.com/acme/payments"), "r1") == (
-        "github.com/acme/payments"
+def _default(ref: str) -> SectionIndex:
+    """The record of a document under its namespace's default repository, `PAYMENTS`."""
+    return _index((PAYMENTS_ID,), via="default", ref=ref)
+
+
+def _label(org: str, index: SectionIndex | None, repo_id: str) -> str:
+    """`declared_label` over the module's `shown_reference`, as `served` asks it."""
+    return marks_read.declared_label(org, index, repo_id, marks_read.shown_reference)
+
+
+def test_declared_label_names_the_default_by_a_name_of_the_registry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    code_registry_fake.configure(monkeypatch, PAYMENTS)
+    label = _label
+    assert label("acme", _default("payments-svc"), PAYMENTS_ID) == "payments-svc"
+    assert label("acme", _default("git.example/acme/payments"), PAYMENTS_ID) == (
+        "git.example/acme/payments"
     )
-    assert label(_index(via="default", ref=""), "r1") == mark_notes.DEFAULT_REPOSITORY
-    assert label(_index(via="tag", ref=""), "r1") == "repo:r1"
-    assert label(_index(via="frontmatter", ref="acme/widgets"), "r1") == "acme/widgets"
+    assert label("acme", _default(""), PAYMENTS_ID) == mark_notes.DEFAULT_REPOSITORY
+    assert label("acme", _index(via="tag", ref=""), "r1") == "repo:r1"
+    assert label("acme", _index(via="frontmatter", ref="acme/widgets"), "r1") == "acme/widgets"
+
+
+def test_a_default_label_is_a_name_the_registry_holds_for_the_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a default record's `scope_ref` is printed as stored: a record can hold
+    a text that is no name of the registry, and a caller who cannot read the repository
+    is shown the label."""
+    code_registry_fake.configure(monkeypatch, PAYMENTS)
+    label = _label
+    default = mark_notes.DEFAULT_REPOSITORY
+    for stored in ("ci/made-up@git.example/acme", "ci/tok/en", "git.example/acme/other"):
+        assert label("acme", _default(stored), PAYMENTS_ID) == default
+    assert label("acme", _default("made-up@git.example/acme/payments"), PAYMENTS_ID) == (
+        "acme/payments"
+    )
+    # in another org the registry holds no such repository
+    assert label("other", _default("payments-svc"), PAYMENTS_ID) == default
+    change = _change(repo=PAYMENTS_ID, cns="payments-svc")
+    hidden = _page(
+        _mark(AUTH, ("Guide", "Auth"), change),
+        index=_default("ci/made-up@git.example/acme"),
+        reads_code={"payments-svc": False},
+        checks={PAYMENTS_ID: _check(PAYMENTS_ID, "payments-svc")},
+        names={PAYMENTS_ID: "payments-svc"},
+    )
+    assert hidden.marks[0].repo_labels == (default,)
+    assert hidden.checks[PAYMENTS_ID].repo_label == default
+    assert "made" not in _wire(hidden)
+    # an unread registry names nothing
+    code_registry_fake.unread(monkeypatch)
+    assert label("acme", _default("payments-svc"), PAYMENTS_ID) == default
+
+
+def test_a_page_asks_the_registry_once_for_each_distinct_default_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when `served` scans the registry once a mark or a document, or derives it
+    more than once a page. Counted: the calls of `shown_reference`, and the derivations
+    of the registry, which are the reads of its entries outside a `derived_once` block
+    and the blocks that hold one."""
+    registry = code_registry_fake.configure(monkeypatch, PAYMENTS)
+    asked: list[tuple[str, str]] = []
+    shown = marks_read.shown_reference
+
+    def counted(org: str, repo_id: str, ref: str) -> str:
+        asked.append((repo_id, ref))
+        return shown(org, repo_id, ref)
+
+    monkeypatch.setattr(marks_read, "shown_reference", counted)
+    change = _change(repo=PAYMENTS_ID, cns="payments-svc")
+    docs = {}
+    for i in range(6):
+        key = (NS, f"doc://{i}.md")
+        reads = (_read(_mark(AUTH, ("Guide", "Auth"), change)), _read(_mark(mark_id="m2")))
+        index = _default("payments-svc" if i % 2 else "acme/payments")
+        docs[key] = DocumentMarks(key, index, reads, ())
+    page = PageMarks(
+        org="acme",
+        docs=docs,
+        code_reads={"payments-svc": False},
+        checks={PAYMENTS_ID: _check(PAYMENTS_ID, "payments-svc")},
+        names={PAYMENTS_ID: "payments-svc"},
+    )
+    served = marks_read.served(page)
+    assert [d.marks[0].repo_labels for d in served.values()] == [
+        ("acme/payments",),
+        ("payments-svc",),
+    ] * 3
+    assert sorted(asked) == [(PAYMENTS_ID, "acme/payments"), (PAYMENTS_ID, "payments-svc")]
+    assert registry.count == 1
 
 
 def test_declared_label_never_prints_a_stored_id() -> None:
-    label = marks_read.declared_label
+    label = functools.partial(_label, "acme")
     unreadable = mark_notes.UNREADABLE_REPOSITORY
     assert label(None, "r1") == unreadable  # no record
     assert label(_index(("r2",)), "r1") == unreadable  # a repository the record does not name

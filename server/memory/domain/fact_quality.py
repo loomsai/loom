@@ -9,8 +9,6 @@ when it is one of these classes; `None` means it may be returned.
   observe.record slice): evidence of a run, never a claim.
 - ``narration`` — what an agent or the user DID in a session ("User read lines
   1001-2000 …", "Claude ran a command on …"), from `activity_facts`' rule.
-- ``hint`` — a generic tool tip distilled from a session ("Use `grep -n` …",
-  source `observe.extract:hint`): procedure material, not a fact.
 - ``code_location`` — where a symbol or file sits (a path with a line number,
   a plugin-cache path): the code index answers it exactly, and the stored copy
   goes stale with the next merge.
@@ -23,6 +21,14 @@ The classes are conservative by construction: each was checked against every rea
 of a labelled set and must never fire on one. Precision over recall — a junk row that
 slips through is ranked below real ones by the caller; a real row classed as junk is
 lost.
+
+A session's hint note (`hint:<session>`, the environment facts and pitfalls the
+distiller wrote for the next agent in the same place) is a note of several claims, not
+one: no class applies to it ("command 'pytest' was not found" is a pitfall there, a
+tool outcome in a fact), and no fact is tested as its restatement, nor it as a fact's.
+A pool keeps one hint from the vector legs (`search.evidence.keep_one_hint`): sessions
+that worked in one place write hints that restate each other in different words. A hint
+with `source="anchor"` (the anchor and key-match pools) is never capped.
 """
 
 from __future__ import annotations
@@ -32,10 +38,8 @@ from functools import lru_cache
 from typing import Any, NamedTuple
 
 from server.memory.domain.activity_facts import is_activity_narration
-from server.memory.domain.transcript_rows import is_transcript_row
+from server.memory.domain.transcript_rows import is_hint_key, is_transcript_row
 from server.settings import settings
-
-HINT_TRACE = "observe.extract:hint"
 
 _PROBE_KEY_RE = re.compile(
     r"(?:^|[/_:-])(?:probe|probes|smoke|phase1|p1b|fresh_key|bulk_probe|writepath_probe)"
@@ -177,12 +181,12 @@ def junk_class(
 ) -> str | None:
     """The junk class of a stored row, or None when it may be returned."""
     key = str(memory_key or "")
+    if is_hint_key(key):
+        return None
     trace = str(source_trace or "")
     text = _text(value)
     if key.startswith(("event:", "obs:")) or is_transcript_row(tags, trace):
         return "transcript"
-    if trace.startswith(HINT_TRACE) or key.startswith("hint:"):
-        return "hint"
     if _PROBE_VALUE_RE.search(text) or (_PROBE_KEY_RE.search(key) and len(text) < 120):
         return "probe"
     if text.lower().strip(" .!\n") in _PLACEHOLDERS:
@@ -307,8 +311,9 @@ def drop_junk_and_restatements(hits: list[Any]) -> tuple[list[Any], dict[str, in
     """The fused pool without junk-class fact rows and without
     a fact whose claim is contained in a higher-ranked fact's (the same
     statement stored under a second key — "espresso" and "User's coffee type
-    is Espresso"). Chunks and summaries pass untouched (they are not rows this
-    classifier judges). Order is kept; returns (kept, counts by reason)."""
+    is Espresso"). A hint note is never tested as a fact's restatement, nor a fact as
+    its. Chunks and summaries pass untouched (they are not rows this classifier judges).
+    Order is kept; returns (kept, counts by reason)."""
     kept: list[Any] = []
     seen: list[frozenset[str]] = []
     dropped: dict[str, int] = {}
@@ -326,9 +331,13 @@ def drop_junk_and_restatements(hits: list[Any]) -> tuple[list[Any], dict[str, in
             else:
                 kept.append(h)
             continue
+        key = str(getattr(h, "memory_key", "") or "")
+        if is_hint_key(key):
+            kept.append(h)
+            continue
         text = _hit_text(h)
         cls = junk_class(
-            str(getattr(h, "memory_key", "") or ""),
+            key,
             text,
             tags=getattr(h, "_row_tags", None) or getattr(h, "tags", None),
             memory_type=str(getattr(h, "memory_type", "") or ""),
@@ -354,11 +363,15 @@ def drop_junk_and_restatements(hits: list[Any]) -> tuple[list[Any], dict[str, in
 def _drop_redundant_evidence(hits: list[Any], dropped: dict[str, int]) -> list[Any]:
     """A summary or chunk that states a fact ranked above it adds nothing the
     fact does not (the fact was distilled from it): the non-fact whose words
-    contain a higher-ranked kept fact's claim leaves."""
+    contain a higher-ranked kept fact's claim leaves. A hint note is a note of several
+    claims: it neither drops evidence nor is dropped as evidence."""
     out: list[Any] = []
     facts: list[frozenset[str]] = []
     for h in hits:
         src = str(getattr(h, "source", "fact") or "fact")
+        if is_hint_key(getattr(h, "memory_key", "")):
+            out.append(h)
+            continue
         words = content_words(_hit_text(h))
         if src == "fact":
             if words:

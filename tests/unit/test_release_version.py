@@ -15,8 +15,11 @@ def test_every_surface_reports_the_server_version() -> None:
     from server.cli.doctor import _version
     from server.main import app
     from server.transport.mcp_config import SERVER_INFO
+    from server.transport.mcp_server_card import server_card
 
-    assert app.version == _version() == SERVER_INFO["version"] == server.__version__
+    card = server_card("https://loom.example/mcp")
+    assert app.version == _version() == SERVER_INFO["version"] == card["version"]
+    assert card["version"] == server.__version__
 
 
 def test_registry_listing_keeps_its_shape() -> None:

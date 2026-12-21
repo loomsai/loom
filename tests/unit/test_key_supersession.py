@@ -1421,6 +1421,7 @@ async def test_under_postgres_the_proposal_guard_and_the_chunk_check_read_the_he
 
     import server.memory.store as memory_repo
     from server.core.datetimes import naive_utc_now
+    from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters, row_in_read_scope
     from server.memory.store import pg_memory
     from server.settings import settings
 
@@ -1433,8 +1434,14 @@ async def test_under_postgres_the_proposal_guard_and_the_chunk_check_read_the_he
         _head("s5", memory_type="semantic", value="proposed", status="proposed"),
     ]
 
-    async def _live(org: str, namespace: str, keys: list[str], **_: object) -> list:
-        return [h for h in heads if h["memory_key"] in keys]
+    async def _live(
+        org: str, namespace: str, keys: list[str], *, scope: ReadFilters = WHOLE_NAMESPACE
+    ) -> list:
+        return [
+            h
+            for h in heads
+            if h["memory_key"] in keys and row_in_read_scope(scope, h["user_id"], h["session_id"])
+        ]
 
     async def _no_clickhouse(*_a: object, **_k: object) -> object:
         raise AssertionError("read ClickHouse under Postgres")
@@ -1450,10 +1457,30 @@ async def test_under_postgres_the_proposal_guard_and_the_chunk_check_read_the_he
     assert not await memory_repo.key_holds_established_fact("o", "n", key, ch=ch)
     for h in accepted:
         h["status"] = "active"
-    # The deleter's own head (s2) counts too: it is a write that landed above the
-    # delete's tombstone, which ClickHouse may not hold yet.
-    served = await memory_repo.served_key_rows("o", "n", key, besides=("a", "u", "s2"), ch=ch)
+    # The deleter's own head (s2) counts too: it is a write that landed above the delete's
+    # tombstone, which ClickHouse may not hold yet. Another user's head counts only for a
+    # request that may read it.
+    heads.append(_head("s6", user_id="u2", memory_type="semantic", value="theirs"))
+    besides = ("a", "u", "s2")
+    mine = [
+        {"memory_type": "semantic", "value": "mine"},
+        {"memory_type": "semantic", "value": "vim"},
+    ]
+    own_user = ReadFilters(scope="own_user", user_id="u", session_id=None)
+    served = await memory_repo.served_key_rows(
+        "o", "n", key, besides=besides, scope=own_user, ch=ch
+    )
+    assert served == mine
+    own_session = ReadFilters(scope="own_session", user_id="u", session_id="s2")
+    served = await memory_repo.served_key_rows(
+        "o", "n", key, besides=besides, scope=own_session, ch=ch
+    )
+    assert served == [{"memory_type": "semantic", "value": "mine"}]
+    served = await memory_repo.served_key_rows(
+        "o", "n", key, besides=besides, scope=WHOLE_NAMESPACE, ch=ch
+    )
     assert served == [
         {"memory_type": "semantic", "value": "mine"},
+        {"memory_type": "semantic", "value": "theirs"},
         {"memory_type": "semantic", "value": "vim"},
     ]

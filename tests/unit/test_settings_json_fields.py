@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from server.settings import Settings
 from server.settings._env import JsonArray, JsonObject, RoutePrior
+from server.settings.catalog import parse_insecure_allowed
 
 _OBJECTS = [
     "ch_settings_by_traffic_class",
@@ -16,6 +17,7 @@ _OBJECTS = [
     "llm_max_tokens_overrides",
     "ratelimit_class_fractions",
     "rerank_endpoints_json",
+    "model_endpoint_insecure_allowed",
     "document_extractors_json",
     "document_extractor_tokens_json",
     "inference_feature_map_json",
@@ -30,12 +32,15 @@ _OBJECTS = [
     "tracker_restricted_repos_json",
     "process_cache_entries",
     "router_identity_lookup_keys",
+    "code_shard_group_namespaces",
 ]
 # An object whose entries the field also checks needs a sample with real entries.
 _OBJECT_SAMPLES = {
+    "code_shard_group_namespaces": ' {"a": ["code-b"]} ',
     "llm_max_tokens_overrides": ' {"hyde": 64} ',
     "latency_budget_overrides": ' {"memory.search": "2x"} ',
     "rerank_endpoints_json": ' {"gw": "https://rerank.example/v1"} ',
+    "model_endpoint_insecure_allowed": ' {"emb.internal": "lab model server"} ',
     "document_extractors_json": ' {"pdf": "http://pdf-extractor:8790"} ',
     "document_extractor_tokens_json": ' {"http://extractor:8790": "token"} ',
     "inference_feature_map_json": ' {"hyde": "query-expansion"} ',
@@ -94,3 +99,37 @@ def test_the_route_prior_also_takes_its_named_values() -> None:
 def test_every_default_loads() -> None:
     s = _load()
     assert s.ratelimit_class_fractions == '{"bench": 0.5}'
+
+
+@pytest.mark.parametrize(
+    ("value", "why"),
+    [
+        ('{"emb.internal": ""}', "needs a reason"),
+        ('{"emb.internal": "  "}', "needs a reason"),
+        ('{"emb.internal": "' + "r" * 201 + '"}', "needs a reason of 1 to 200"),
+        ('{"emb.internal": 1}', "must map names to strings"),
+        ("{" + ", ".join(f'"h{i}.internal": "r"' for i in range(101)) + "}", "at most 100"),
+        ('{"*": "r"}', "is not a hostname"),
+        ('{"http://h": "r"}', "is not a hostname"),
+        ('{"h:8080": "r"}', "is not a hostname"),
+        ('{"a.internal,b.internal": "r"}', "is not one hostname"),
+    ],
+)
+def test_an_insecure_endpoint_allowance_names_one_host_with_a_reason(value: str, why: str) -> None:
+    with pytest.raises(ValidationError, match=why):
+        _load(model_endpoint_insecure_allowed=value)
+
+
+def test_an_insecure_endpoint_allowance_is_read_as_hosts_and_reasons() -> None:
+    def allowed(value: str) -> dict[str, str]:
+        return dict(
+            parse_insecure_allowed(
+                _load(model_endpoint_insecure_allowed=value).model_endpoint_insecure_allowed
+            )
+        )
+
+    assert allowed("{}") == allowed("") == {}
+    hosts = '{"Emb.Internal.": " lab model server ", "10.0.0.7": "r", "fd00::7": "r"}'
+    assert allowed(hosts) == {"emb.internal": "lab model server", "10.0.0.7": "r", "fd00::7": "r"}
+    full = "{" + ", ".join(f'"h{i}.internal": "{"r" * 200}"' for i in range(100)) + "}"
+    assert len(allowed(full)) == 100

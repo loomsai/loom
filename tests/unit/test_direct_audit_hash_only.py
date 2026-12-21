@@ -31,7 +31,7 @@ from server.transport import post_rows
 _MID = "11111111-1111-1111-1111-111111111111"
 _TARGET_MID = UUID("22222222-2222-4222-8222-222222222222")
 _RATIONALE = "Promoted because Dana Reyes said the vault code is 4417"
-_PROMOTE = {"from_org": "o", "from_namespace": "A", "from_memory_id": _MID, "to_namespace": "B"}
+_PROMOTE = {"from_org": "o", "from_namespace": "A", "from_memory_id": _MID, "to_namespace": "b"}
 
 
 def _row(namespace: str) -> MemoryRow:
@@ -70,6 +70,9 @@ def emitted(monkeypatch: pytest.MonkeyPatch) -> Any:
     async def _noop(*a: Any, **kw: Any) -> None:
         return None
 
+    async def _published(*a: Any, **kw: Any) -> bool:
+        return True
+
     async def _plain(org: str, namespace: str) -> bool:
         return False
 
@@ -81,6 +84,7 @@ def emitted(monkeypatch: pytest.MonkeyPatch) -> Any:
 
     monkeypatch.setattr("server.observability.audit.emit", _emit)
     monkeypatch.setattr(memory_repo, "insert_memory_versions", _noop)
+    monkeypatch.setattr(memory_repo, "insert_documented_versions", _published)
     monkeypatch.setattr(memory_repo, "get_by_id", _by_id)
     monkeypatch.setattr(memory_repo, "get_by_key", _by_key)
     monkeypatch.setattr("server.memory.app.blacklist_guard.enforce_on_insert", _noop)
@@ -90,7 +94,7 @@ def emitted(monkeypatch: pytest.MonkeyPatch) -> Any:
         AuthInfo(
             subject="alice",
             org="o",
-            namespaces=("A", "B"),
+            namespaces=("A", "b"),
             roles=(Role.ADMIN,),
             is_service_account=False,
         )
@@ -126,7 +130,7 @@ async def test_an_empty_rationale_is_audited_as_empty(emitted: list[dict[str, An
 
 @pytest.mark.asyncio
 async def test_copy_to_audits_the_rationale_as_a_hash(emitted: list[dict[str, Any]]) -> None:
-    body = {"from_org": "o", "from_namespace": "A", "memory_key": "k", "to_namespace": "B"}
+    body = {"from_org": "o", "from_namespace": "A", "memory_key": "k", "to_namespace": "b"}
     await copy_ops.handle_memory_copy_to(MemoryCopyToInput(**body, rationale=_RATIONALE))
     (row,) = [r for r in emitted if r["event_type"] == "memory.copy_to"]
     _no_text(row["subject"], _RATIONALE, "4417")
@@ -147,7 +151,7 @@ async def test_a_copy_a_rule_proposed_audits_the_rule_and_no_text(
     monkeypatch.setattr(memory_repo, "insert_versions_over_heads", _inserted)
     out = await copy_ops.copy_one(
         _row("A"),
-        namespace="B",
+        namespace="b",
         origin="copy_rule:shared@2",
         selects=lambda src: True,
         scope=WHOLE_NAMESPACE,
@@ -186,7 +190,7 @@ async def test_a_cross_promote_over_the_transport_holds_the_rationale_in_neither
         transport="http",
         request_id="r",
         org="o",
-        namespace="B",
+        namespace="b",
         agent="a",
         actor="human:alice",
         input_obj=body,

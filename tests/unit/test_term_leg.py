@@ -91,7 +91,7 @@ async def test_a_governed_hit_carries_and_notes_the_shared_copy_it_serves(
     row = {**_row("definition/arr", "ARR"), "version": 41}
     store["rows"] = [row]
     notes: Notes = {}
-    token = read_receipts._notes.set(notes)
+    token = read_receipts._notes.set(read_receipts._Bag(notes))
     try:
         leg = await term_leg._read("o", "n", "what is ARR", set(), None, "m")
     finally:
@@ -115,7 +115,7 @@ async def test_a_later_page_notes_the_copy_its_check_read(store: dict[str, Any])
     [parked] = (await term_leg._read("o", "n", "what is ARR", set(), None, "m")).hits
     row["version"] = 43  # promoted again with the same text
     notes: Notes = {}
-    token = read_receipts._notes.set(notes)
+    token = read_receipts._notes.set(read_receipts._Bag(notes))
     try:
         [served] = await term_leg.refresh_parked("o", "n", "what is ARR", [parked], whole=False)
     finally:
@@ -335,20 +335,16 @@ def test_loom_search_keeps_governed_hits_first_through_its_floors() -> None:
 
 
 def test_governed_hits_count_within_the_tracker_verdicts_memory_cap() -> None:
-    from server.memory.app.loom_search.answer_first import _restore_governed
+    from server.memory.app.loom_search.answer_first import HELD_BACK, _restore_governed
     from server.tracker.domain.defect_answer import VERDICT_MEMORY_MAX
 
     governed = [{"memory_key": f"definition/{i}", "governed": True} for i in range(2)]
     rest = [{"memory_key": f"r{i}"} for i in range(VERDICT_MEMORY_MAX)]
-    payload = {
-        "tracker": {"verdict": "duplicate"},
-        "memory": {"results": rest},
-        "withheld": {"reason": "tracker_verdict_leads"},
-    }
+    payload = {"tracker": {"verdict": "duplicate"}, "memory": {"results": rest}}
     _restore_governed(payload, governed)
     keys = [h["memory_key"] for h in payload["memory"]["results"]]
     assert keys[:2] == ["definition/0", "definition/1"] and len(keys) == VERDICT_MEMORY_MAX
-    assert payload["withheld"]["memory"] == 2
+    assert payload[HELD_BACK] == {"memory": {"tracker_verdict_leads": 2}}
 
 
 def test_a_merged_decision_never_goes_above_a_governed_hit() -> None:
@@ -598,7 +594,7 @@ async def test_a_parked_governed_hit_stays_governed_and_reads_no_tags(
     _, tail = term_leg.merge(
         [_hit("a", 0.5)], [_governed("definition/x"), _governed("definition/y")], [], "n", 1
     )
-    page = [search_pages.unparked(search_pages._parked(h)) for h in tail]
+    page = [search_pages.unparked(search_pages.parked_row(h)) for h in tail]
     assert [(h.memory_key, h.governed) for h in page if h] == [
         ("definition/y", True),
         ("a", None),
@@ -609,7 +605,7 @@ async def test_a_parked_governed_hit_stays_governed_and_reads_no_tags(
 
 
 def test_the_verdict_cap_holds_when_the_verdict_cut_nothing() -> None:
-    from server.memory.app.loom_search.answer_first import _restore_governed
+    from server.memory.app.loom_search.answer_first import HELD_BACK, _restore_governed
     from server.tracker.domain.defect_answer import VERDICT_MEMORY_MAX
 
     governed = [{"memory_key": f"definition/{i}", "governed": True} for i in range(2)]
@@ -617,7 +613,7 @@ def test_the_verdict_cap_holds_when_the_verdict_cut_nothing() -> None:
     payload: dict[str, Any] = {"tracker": {"verdict": "new"}, "memory": {"results": rest}}
     _restore_governed(payload, governed)
     assert len(payload["memory"]["results"]) == VERDICT_MEMORY_MAX
-    assert payload["withheld"] == {"memory": 1, "reason": "tracker_verdict_leads"}
+    assert payload[HELD_BACK] == {"memory": {"tracker_verdict_leads": 1}}
 
 
 async def test_whole_bodies_serve_a_long_definition_whole(store: dict[str, Any]) -> None:

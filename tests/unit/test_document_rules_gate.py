@@ -126,7 +126,9 @@ async def test_an_agents_write_to_a_protected_document_is_refused(rules: _Rules)
         "prefix": None,  # as knowledge.get's protected_prefix: no prefix covers it
     }
     assert "protected by dana (person)" in refused.value.message
-    assert "Library" not in refused.value.message  # no person's tool is named to an agent
+    # No person's tool is named to an agent, by either wording the page goes by.
+    assert "Documents page" not in refused.value.message
+    assert "in Documents" not in refused.value.message
     assert rules.reads == [[NS]]
 
 

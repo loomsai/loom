@@ -12,15 +12,18 @@ pseudonym that the holder of the key can recompute."""
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
+from server.core import pg_registry
 from server.core.ch import CHClient
-from server.core.event_source import ALL_EVENTS
+from server.core.event_source import ALL_EVENTS, not_egress_sql
 from server.core.naming import not_reserved_sql
 
 # One row per (org, namespace, agent, operation, kind, transport, traffic
 # class) of UTC day {day:Date}. `kind` is 'request', 'worker' (a worker pass),
-# 'verdict' or 'settle' (deferred ask and conflict judgements); `users` and
-# `sessions` leave out the '-' of a call that named none. `slow` and the
+# 'verdict' or 'settle' (deferred ask and conflict judgements), never the
+# deployment's 'egress' rows; `users` and `sessions` leave out the '-' of a call
+# that named none. `slow` and the
 # latency quantiles are the SLI rollup's (migration 045): over the rows it
 # reads, `ok` requests only, slow past their budget (a budget of 0 makes every
 # one slow); 0 when none. Rows outside it (`/v1/me/*`, a settle judgement, a
@@ -80,7 +83,7 @@ FROM (
     FROM {ALL_EVENTS} AS raw
     WHERE raw.ts >= toDateTime64({{day:Date}}, 3, 'UTC')
       AND raw.ts < toDateTime64({{day:Date}} + 1, 3, 'UTC')
-      AND {not_reserved_sql("raw.namespace")}
+      AND {not_reserved_sql("raw.namespace")} AND {not_egress_sql("raw.kind")}
 )
 GROUP BY {USAGE_KEY}
 """
@@ -162,7 +165,15 @@ def _hashed(entity: str) -> str:
     return f"SELECT * FROM ({hashed}) ORDER BY {ROW_ORDER[entity]}"
 
 
+# The registry columns `namespaces` reads, an org owing a mirror delivery's from Postgres.
+_REGISTRY_COLUMNS = ("org", "namespace", "kind", "visibility", "active", "created_at")
+
+
 async def parquet(entity: str, day: date, *, name_key: tuple[int, int], ch: CHClient) -> bytes:
     """`entity`'s rows for UTC day `day`, as one Parquet file, names hashed under `name_key`."""
-    params = {"day": day, "k0": name_key[0], "k1": name_key[1]}
-    return await ch.raw_bytes(f"{_hashed(entity)} {STATEMENT_SETTINGS} FORMAT Parquet", params)
+    params: dict[str, Any] = {"day": day, "k0": name_key[0], "k1": name_key[1]}
+    with pg_registry.patching(_REGISTRY_COLUMNS) as registry:
+        sql = _hashed(entity)
+        if entity == "namespaces":
+            sql = sql.replace("loom.namespaces FINAL", await registry.source(params))
+        return await ch.raw_bytes(f"{sql} {STATEMENT_SETTINGS} FORMAT Parquet", params)

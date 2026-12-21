@@ -895,6 +895,34 @@ function runHook(env, payload) {
   });
 }
 
+test("a hook whose token is not printable ASCII exits 0, prints nothing and names the token's source on standard error", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "loom-brief-test-"));
+  const env = hostEnv({
+    PATH: process.env.PATH,
+    HOME: tmp,
+    TMPDIR: tmp,
+    LOOM_BASE_URL: "http://127.0.0.1:9",
+    LOOM_API_KEY: "sk-made\u0001up-key",
+  });
+  try {
+    const child = spawn(process.execPath, [HOOK, "PreCompact"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    const out = { stdout: "", stderr: "" };
+    for (const name of ["stdout", "stderr"]) child[name].setEncoding("utf8").on("data", (text) => (out[name] += text));
+    child.stdin.end(JSON.stringify({ session_id: "s-refused", cwd: tmp }));
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    assert.equal(code, 0);
+    assert.equal(out.stdout, "");
+    assert.equal(
+      out.stderr,
+      "Loom: the token from LOOM_API_KEY must be printable ASCII: " +
+        "it holds a line break or another character outside printable ASCII\n",
+    );
+    assert.doesNotMatch(out.stderr, /sk-made|up-key/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 async function until(pred, ms = 8000) {
   const t0 = Date.now();
   while (Date.now() - t0 < ms) {

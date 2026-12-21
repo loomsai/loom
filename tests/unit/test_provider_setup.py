@@ -60,6 +60,41 @@ def test_compatible_provider_requires_explicit_endpoint() -> None:
 
 
 @pytest.mark.parametrize(
+    "root",
+    [
+        "",
+        "file:///tmp/model",
+        "http://user:pwd@localhost/",
+        "http://localhost:65536",
+        "http://localhost?key=x",
+        "https://localhost/#x",
+    ],
+)
+def test_a_local_llm_requires_an_api_root_without_secrets(root: str) -> None:
+    with pytest.raises(ValidationError):
+        LLMSetup(provider="local", model="test", base_url=root)
+
+
+def test_only_a_local_llm_takes_an_endpoint() -> None:
+    root = "http://[::1]:8080/v1"
+    llm = LLMSetup(provider="local", model="test", base_url=f" {root}/ ")
+    assert llm.base_url == root
+    with pytest.raises(ValidationError):
+        LLMSetup(provider="openai", model="test", base_url=root)
+    assert "base_url" not in LLMSetup(provider="openai", model="test").model_dump()
+
+
+def test_a_local_llm_verifies_captures_only_with_an_explicit_verifier() -> None:
+    root = "http://localhost:8080/v1"
+    setup = LLMSetup(provider="local", model="custom", base_url=root)
+    assert setup.verification_models == []
+    explicit = LLMSetup(
+        provider="local", model="custom", base_url=root, verification_models=["judge"]
+    )
+    assert explicit.verification_models == ["judge"]
+
+
+@pytest.mark.parametrize(
     "base_url", ["https://key@example.com", "https://example.com?key=x", "file:///tmp/model"]
 )
 def test_compatible_endpoint_rejects_unsafe_url_shapes(base_url: str) -> None:

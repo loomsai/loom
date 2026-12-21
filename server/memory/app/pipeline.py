@@ -20,6 +20,7 @@ from server.core.datetimes import parse_iso_dt
 from server.core.errors import PreconditionFailedError, caller_text
 from server.core.hashing import hash_text
 from server.core.naming import SENTINEL
+from server.embedding.documents import fit_inputs
 from server.memory.api.models_bulk import (
     FORGOTTEN,
     REFUSED,
@@ -30,7 +31,7 @@ from server.memory.api.models_bulk import (
     refused_facts,
 )
 from server.memory.api.models_crud import MemoryDeleteInput
-from server.memory.app import capture_review, user_corrections
+from server.memory.app import capture_review, link_suggestions, user_corrections
 from server.memory.app.assistant_learnings import file_assistant_rules
 from server.memory.app.extract import line_isolation
 from server.memory.app.pipeline_state import PipelineStep, StepCallable, WorkflowState
@@ -921,7 +922,8 @@ async def _stored_neighbours(state: WorkflowState, facts: list[dict[str, Any]]) 
 
     try:
         # Document vectors, the space the stored rows are in.
-        vectors = await get_embedder().embed_many(wanted)
+        embedder = get_embedder()
+        vectors = await embedder.embed_many(await fit_inputs(embedder, wanted, path="memory"))
         found = dict(zip(wanted, await asyncio.gather(*map(_near, wanted, vectors)), strict=True))
     except Exception as e:  # noqa: BLE001 — a failed read must not fail the extraction
         degradations.partial("memory.set_from_messages", "durable_check_skipped", e)
@@ -1429,6 +1431,18 @@ def _stand_in_start(
 
 
 async def _step_bulk_write(
+    state: WorkflowState,
+    config: dict[str, Any],
+) -> WorkflowState:
+    """Write the batch (`_bulk_write`), then the job the suggestion pass owes a coding
+    capture that wrote or adopted rows: after the write's every return, an adopt-only
+    capture's included."""
+    state = await _bulk_write(state, config)
+    await link_suggestions.enqueue_after_capture(state)
+    return state
+
+
+async def _bulk_write(
     state: WorkflowState,
     config: dict[str, Any],
 ) -> WorkflowState:

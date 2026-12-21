@@ -442,7 +442,7 @@ for (const width of [1400, 375]) {
       return route.fulfill({ json: CHECKS });
     });
 
-    await page.goto("/library");
+    await page.goto("/documents");
     await page.getByRole("main").getByRole("button", { name: "Add document", exact: true }).first().click();
     const dialog = page.getByRole("dialog", { name: "Add document", exact: true });
     await dialog.getByRole("tab", { name: "Paste text", exact: true }).click();
@@ -485,7 +485,7 @@ for (const width of [1400, 375]) {
       return route.fallback();
     });
 
-    await page.goto("/library?collection=col-handbook");
+    await page.goto("/documents?collection=col-handbook");
     await page.getByRole("button", { name: "Actions for col-handbook", exact: true }).click();
     await page.getByRole("menuitem", { name: "Regression suites", exact: true }).click();
     await expect(page).toHaveURL(/\/admin\/suites\?.*suites_of=col-handbook(&|$)/);

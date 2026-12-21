@@ -22,7 +22,7 @@ from server.clients._vendor import CredentialRefused, RateLimited, TooLarge, Ven
 from server.knowledge.app import crawl_authority
 from server.settings import settings
 
-pytestmark = pytest.mark.asyncio
+pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("draw_scope")]
 
 _SUBJECT = "directory-admin@example.com"
 _ACCESS = "private-delegated-access"

@@ -4,7 +4,9 @@ The list is one state row a source, keyed by the source's name; its `detail` is 
 list of `{source_uri, document_id, title}`. `source_uri` is the address of the copy that
 was excluded, `document_id` the upstream's id of that document (for a source that reads
 the upstream itself, the address), and `title` the copy's title when it was excluded, so
-a person reading the list knows what each entry is.
+a person reading the list knows what each entry is. A mirrored source's entry keeps the
+address alone, both other fields empty: a mirrored copy's title and upstream id are for
+the readers its access admits.
 
 A row that does not decode to such a list is unreadable (`ExclusionsUnreadable`), never
 empty: a reader that took it for empty would store the documents the list refuses.

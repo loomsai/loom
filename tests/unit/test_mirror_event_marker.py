@@ -77,6 +77,8 @@ async def test_logical_mark_reaches_normal_and_waited_event_rows(
             llm_output_tokens=19,
             llm_calls=2,
             dominant_model=lambda: "test-model",
+            unpriced_calls=0,
+            breakdown=list,
         ),
     )
     local_token = request_work._current.set(None)

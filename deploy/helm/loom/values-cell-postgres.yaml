@@ -6,8 +6,11 @@
 #     -f deploy/helm/loom/values-cell.yaml -f deploy/helm/loom/values-cell-postgres.yaml \
 #     --set publicBaseUrl=https://loom.example.com --set clickhouse.host=... \
 #     --set postgres.host=... --set settingsFile.document_s3_bucket=...
-# The cell's Postgres sets max_connections to 5000. A ClickHouse-only deployment that holds
+# The cell's Postgres sets max_connections to 5600. A ClickHouse-only deployment that holds
 # many orgs takes values-cell.yaml without this overlay.
+# Compiler-tier upload parts go to the bucket under `<document_s3_prefix>-scip/`: give it a
+# lifecycle rule that expires them 7 days after they are written
+# (docs/operations/backup-and-recovery.md#compiler-tier-upload-parts).
 
 # One web Deployment serves every op and /mcp, two processes a pod. The HPA's 30% of the
 # pod's 1-CPU request is 0.15 of each process's CPU, and a process's main thread at most 15%
@@ -35,13 +38,15 @@ cache:
   sizeLimit: 2Gi
 
 postgres:
-  # 9 connections a web process: a pool of 2, the 2 the tenant reserve adds, the latch proof
-  # connection, one short and one long session, the retirement proof and the listen session.
+  # 10 connections a web process: a pool of 2, the 2 the tenant reserve adds, the latch proof
+  # and heartbeat connections, one short and one long session, the retirement proof and the
+  # listen session.
   # A call that needs the process's one short session while another call holds it waits
   # LOOM_PG_ACQUIRE_WAIT_MS, then answers 503 OVERLOADED.
   poolMaxSize: 2
   dedicatedMax: 1
   dedicatedLongMax: 1
-  # 1.25 x 422 web processes x 9 + 50 for the workers pods, a hook Job, the workers
-  # election's session and operator commands, under max_connections 5000.
-  connectionBudget: 4798
+  # 1.25 x 422 web processes x 10 + 50 for the workers pods, a hook Job, the workers
+  # election's session and operator commands + 32 for the SQL surface's role, under
+  # max_connections 5600.
+  connectionBudget: 5357

@@ -1,6 +1,5 @@
 import { startTransition, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
-import { ButtonGroup } from "@clickhouse/click-ui/ButtonGroup";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
 import { Select } from "@clickhouse/click-ui/Select";
 import { Switch } from "@clickhouse/click-ui/Switch";
@@ -12,7 +11,6 @@ import {
   THREADS_MAX_OFFSET,
   type ConversationHit,
   type ConversationSearchAnswer,
-  type ConversationSearchMode,
   type ConversationThreadSummary,
 } from "../api";
 import { setViewParam, urlParam, useStore, useIdentity } from "../lib/state";
@@ -68,14 +66,10 @@ const HIT_LINES = 3;
  *  so there is no thread to replay, only the turns around each hit. */
 const KEPT_ONLY = "Kept for memories; this session was not recorded.";
 
-/** How a search reads the box: by its words, as one exact phrase, or by its meaning. */
-type SearchBy = "words" | "phrase" | "meaning";
-/** Meaning reads the embeddings of recorded turns only. It stays available where this
- *  namespace's recording is off: a search also reads the caller's other namespaces, and
- *  turning recording off keeps the sessions recorded before. When no namespace searched
- *  records anything, the server's empty_note says so. */
-const MEANING_RECORDED_ONLY = "Recording is off here; Meaning finds recorded sessions only.";
-/** Mine narrows a search; the recent threads stay every writer's. */
+/** How the box reads: its words rank the turns by words and meaning, and a part in quotes is a
+ *  phrase every hit holds. */
+const QUOTES_HINT = 'Put a phrase in "quotes" to match it exactly.';
+/** Only mine narrows a search; the recent threads stay every writer's. */
 const MINE_SEARCH_ONLY = "Applies to the search.";
 /** More turns matched than one search scores: the newest were scored. */
 const OLDER_NOT_SEARCHED = "Older matches were not searched.";
@@ -86,25 +80,40 @@ const SEARCH_NOT_SERVED = "This server does not support this search yet; try aga
 const PHRASE_MAX_CHARS = 200;
 
 /** The box's text as a phrase the server takes. A longer one, such as a pasted error line,
- *  is cut after its last whole word within the limit: every turn that holds the whole text
- *  holds that start of it too. */
+ *  is cut at its last space within the limit: every turn that holds the whole text holds
+ *  that start of it too, and the rest is ranked by as words. A start with no space in it is
+ *  no phrase. */
 function phraseOf(text: string): string {
   const phrase = text.trim();
   if (phrase.length <= PHRASE_MAX_CHARS) return phrase;
-  // One character past the limit tells a cut at a word's end from a cut through a word.
-  return phrase
-    .slice(0, PHRASE_MAX_CHARS + 1)
-    .replace(/\s+\S*$/, "")
-    .slice(0, PHRASE_MAX_CHARS);
+  // One character past the limit tells a cut between words from a cut through a word. ASCII
+  // whitespace ends a token for both of the server's phrase checks (its word index and its
+  // pattern); cutting at the punctuation they also share would copy both separator sets here.
+  const cut = phrase.slice(0, PHRASE_MAX_CHARS + 1).search(/[ \t\n\v\f\r]+[^ \t\n\v\f\r]*$/);
+  return cut > 0 ? phrase.slice(0, cut) : "";
 }
 
-/** What the search sends for the box's text under each way of searching. */
-function searchArgs(
-  by: SearchBy,
-  text: string,
-): { query: string; phrase?: string; search_mode: ConversationSearchMode } {
-  if (by === "phrase") return { query: "", phrase: phraseOf(text), search_mode: "lexical" };
-  return { query: text, search_mode: by === "meaning" ? "semantic" : "lexical" };
+// Straight, curly and low quote marks; any of them opens or closes a part, as quoting
+// conventions differ in which comes first.
+const MARKS = '"\u201c\u201d\u201e';
+const QUOTE_MARKS = new RegExp(`[${MARKS}]`, "g");
+// The box's quoted parts, paired left to right.
+const QUOTED = new RegExp(`[${MARKS}]([^${MARKS}]*)[${MARKS}]`, "g");
+
+/** What the search sends for the box's text: its first part in quotes as the phrase every hit
+ *  holds, the rest as the words to rank by, under the server's default mode, which fuses the
+ *  words and meaning rankings. Only quotes: the box is searched by phrase alone, newest first.
+ *  A stray quote mark is no word to rank by; a box of marks alone is sent as typed. */
+// ponytail: the server takes one phrase; a second quoted part is searched as words.
+function searchArgs(text: string): { query: string; phrase?: string } {
+  const quoted = [...text.matchAll(QUOTED)].find((m) => m[1].trim());
+  const phrase = quoted ? phraseOf(quoted[1]) : "";
+  // A long quoted part's text past the cut is ranked by as words.
+  const tail = quoted && phrase ? quoted[1].trim().slice(phrase.length) : "";
+  const words =
+    quoted && phrase ? `${text.slice(0, quoted.index)} ${tail} ${text.slice(quoted.index + quoted[0].length)}` : text;
+  const rest = words.replace(QUOTE_MARKS, " ").replace(/\s+/g, " ").trim();
+  return phrase ? { query: rest, phrase } : { query: rest || text };
 }
 
 /** A listed thread's name: its title, else the user's message the list carries (its last
@@ -150,8 +159,7 @@ export function Conversations() {
   const [answer, setAnswer] = useState<ConversationSearchAnswer | null>(null);
   const hits = answer?.hits ?? null;
   const [busy, setBusy] = useState(false);
-  // How the box is searched, and whether only the caller's own sessions are.
-  const [searchBy, setSearchBy] = useState<SearchBy>("words");
+  // Whether only the caller's own sessions are searched.
   const [mine, setMine] = useState(false);
   // Filter the namespace-wide thread list down to one agent (claude-code,
   // claude-desktop, …). Threads are scoped to the namespace; an agent filter
@@ -174,6 +182,9 @@ export function Conversations() {
   const [searchError, setSearchError] = useState<unknown>(null);
   // The query the hits on screen answer, for the matched words' weight.
   const [hitsFor, setHitsFor] = useState("");
+  // The words a hit line bolds: the phrase's and the rest of the box, without the quotes.
+  const searched = searchArgs(hitsFor);
+  const emphasized = `${searched.phrase ?? ""} ${searched.query}`;
   const [threadsRetry, setThreadsRetry] = useState(0);
   // Threads come a page at a time, most recently active first, over the past year.
   const [threadPage, setThreadPage] = useState(0);
@@ -323,14 +334,14 @@ export function Conversations() {
     });
   };
 
-  const run = async (text: string, how: { by: SearchBy; mine: boolean } = { by: searchBy, mine }) => {
+  const run = async (text: string, onlyMine = mine) => {
     if (!text.trim()) return;
     const seq = ++searchSeq.current;
     setBusy(true);
     setSearchError(null);
     try {
-      const { query, ...mode } = searchArgs(how.by, text);
-      const r = await searchConversations(identity, query, { ...mode, mine: how.mine, top_k: 50, agent: agentFilter });
+      const { query, phrase } = searchArgs(text);
+      const r = await searchConversations(identity, query, { phrase, mine: onlyMine, top_k: 50, agent: agentFilter });
       if (seq !== searchSeq.current) return;
       const ignored = r.ignored_args ?? [];
       if (ignored.includes("phrase") || ignored.includes("mine")) {
@@ -435,17 +446,10 @@ export function Conversations() {
       });
   };
 
-  // Another way of searching, or Mine, searches the text on screen again. Click UI's
-  // ButtonGroup calls onClick on the option already pressed too, which changes nothing.
-  const pickSearchBy = (value: string) => {
-    const next = value as SearchBy; // the group's option values
-    if (next === searchBy) return;
-    setSearchBy(next);
-    if (q) void run(q, { by: next, mine });
-  };
+  // Only mine searches the text on screen again.
   const pickMine = (next: boolean) => {
     setMine(next);
-    if (q) void run(q, { by: searchBy, mine: next });
+    if (q) void run(q, next);
   };
 
   // After a session delete: the lists read again, so the session leaves them.
@@ -628,9 +632,9 @@ export function Conversations() {
 
   const phone = useMedia(PHONE_QUERY);
   const loggingWhyId = useId();
-  const meaningNoteId = useId();
+  const quotesHintId = useId();
   const mineNoteId = useId();
-  // Mine filters a search only (conversation.threads has no writer filter, so the recent
+  // Only mine filters a search only (conversation.threads has no writer filter, so the recent
   // threads list every writer's): ticked with no search on screen, a note says so.
   const mineNoteShown = mine && hits === null;
   // A role that cannot set it sees the switch, off-limits: a native switch cannot hold focus
@@ -701,30 +705,16 @@ export function Conversations() {
             }}
             placeholder="Search transcripts"
             aria-label="Search conversation transcripts"
+            aria-describedby={quotesHintId}
           />
         </ListToolbarSearch>
         {agentSelect("hidden w-48 shrink-0 sm:block")}
       </ListToolbar>
-      {/* How the box is searched, under the bar, which keeps its one row for the search and
-          the count; a phone's agent filter sits here too. Where this namespace's recording
-          is off, a note beside Meaning says what it finds. */}
+      {/* Under the bar, which keeps its one row for the search and the count: Only mine, how
+          the box reads, and a phone's agent filter. */}
       <div className="-mt-1 mb-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-        <ButtonGroup
-          aria-label="Search by"
-          selected={searchBy}
-          onClick={pickSearchBy}
-          options={[
-            { value: "words", label: "Words" },
-            { value: "phrase", label: "Exact phrase" },
-            {
-              value: "meaning",
-              label: "Meaning",
-              ...(loggingEnabled === false && { "aria-describedby": meaningNoteId }),
-            },
-          ]}
-        />
         <Checkbox
-          label="Mine"
+          label="Only mine"
           checked={mine}
           onCheckedChange={(checked) => pickMine(checked === true)}
           aria-describedby={mineNoteShown ? mineNoteId : undefined}
@@ -735,11 +725,9 @@ export function Conversations() {
           </span>
         )}
         {agentSelect("w-48 sm:hidden")}
-        {loggingEnabled === false && (
-          <span id={meaningNoteId} className="text-xs text-text-muted">
-            {MEANING_RECORDED_ONLY}
-          </span>
-        )}
+        <span id={quotesHintId} className="text-xs text-text-muted">
+          {QUOTES_HINT}
+        </span>
       </div>
 
       {/* Always mounted, so a screen reader announces each change of its text. */}
@@ -830,7 +818,7 @@ export function Conversations() {
             <ListState
               kind="filtered"
               things="conversations"
-              filter={`"${hitsFor}"`}
+              filter={hitsFor.match(QUOTE_MARKS) ? hitsFor : `"${hitsFor}"`}
               onClear={() => {
                 setSearchBox((n) => n + 1);
                 clearSearch();
@@ -918,7 +906,7 @@ export function Conversations() {
                       )}
                       {/* Spaces for the line's name ("You Are refunds… 3h ago"); the flex gap draws them. */}{" "}
                       <span className="min-w-0 flex-1 truncate">
-                        {emphasize(truncate(h.content_excerpt || "", 280), hitsFor)}
+                        {emphasize(truncate(h.content_excerpt || "", 280), emphasized)}
                       </span>{" "}
                       <span className="shrink-0">
                         <ListTime time={h.ts} quiet />

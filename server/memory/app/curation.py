@@ -19,7 +19,7 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from server.core import namespace_write_marks
+from server.core import governance_journal, namespace_write_marks
 from server.core.ch import CHClient, get_client
 from server.core.cursors import (
     decode_bound_cursor,
@@ -32,6 +32,7 @@ from server.core.errors import ChecksRequiredError, QuotaExceededError, caller_t
 from server.core.hashing import sha256_value_json as _content_sha256_of_stored
 from server.core.naming import named
 from server.core.past_time import bound_time, record_bound_ns
+from server.identity.app.policy_gate import gate_row
 from server.identity.app.request_scope import request_scope
 from server.identity.domain.read_scope import (
     WHOLE_NAMESPACE,
@@ -87,7 +88,7 @@ from server.memory.domain.suite_gate import served_hash
 from server.memory.domain.temporal_sql import served_status_sql
 from server.memory.domain.webhook_events import memory_change
 from server.memory.store.history import HistoryTarget, HistoryVersion
-from server.memory.store.rows import MemoryRow
+from server.memory.store.rows import Identity, MemoryRow
 from server.observability import audit as _audit
 from server.observability import degradations
 from server.observability.budget_shape import note_budget_shape
@@ -333,18 +334,19 @@ async def handle_memory_backlinks(input: MemoryBacklinksInput) -> MemoryBacklink
         "AND has(derived_from, {k:String}) ORDER BY d DESC LIMIT {lim:UInt32}",
         {**base, "lim": lim},
     )
+    # Each link once, at its newest live author row's write.
     links_in = await ch.query_all(
-        "SELECT from_key AS memory_key, relation, toString(created_at) AS created_at "
+        "SELECT from_key AS memory_key, relation, toString(max(created_at)) AS created_at "
         "FROM loom.operator_edges FINAL WHERE org = {o:String} AND namespace = {n:String} "
         "AND to_key = {k:String} AND tombstoned_at IS NULL "
-        "ORDER BY created_at DESC LIMIT {lim:UInt32}",
+        "GROUP BY from_key, relation ORDER BY created_at DESC LIMIT {lim:UInt32}",
         {**base, "lim": lim},
     )
     links_out = await ch.query_all(
-        "SELECT to_key AS memory_key, relation, toString(created_at) AS created_at "
+        "SELECT to_key AS memory_key, relation, toString(max(created_at)) AS created_at "
         "FROM loom.operator_edges FINAL WHERE org = {o:String} AND namespace = {n:String} "
         "AND from_key = {k:String} AND tombstoned_at IS NULL "
-        "ORDER BY created_at DESC LIMIT {lim:UInt32}",
+        "GROUP BY to_key, relation ORDER BY created_at DESC LIMIT {lim:UInt32}",
         {**base, "lim": lim},
     )
     # Both link tables are ReplacingMergeTree(created_at): a tombstone is a newer
@@ -559,9 +561,9 @@ async def _lost_versions(
     input: MemoryHistoryInput, rows: Sequence[HistoryVersion]
 ) -> list[tuple[str, int]]:
     """The (memory_id, version) of each of `rows`, read from ClickHouse's history, that
-    the Postgres authority's journal does not hold: a commit a failover lost, which the
-    history lists no more than a read of the key serves it. No version is lost on the
-    ClickHouse authority."""
+    the Postgres authority lost (`pg_memory.held_revisions`): a commit a failover lost,
+    which the history lists no more than a read of the key serves it. No version is lost
+    on the ClickHouse authority."""
     from server.core import pg
     from server.memory.store import pg_memory
 
@@ -582,7 +584,7 @@ async def handle_memory_history(input: MemoryHistoryInput) -> MemoryHistoryOutpu
     loom.memory_versions; the RMT rows in loom.memory are not a history — a merge keeps only
     the head. Under Postgres it waits until ClickHouse holds the namespace's committed rows,
     a write that answered at its commit among them, reads sequentially when the barrier
-    says so, and lists only the versions the authority's journal holds (`_lost_versions`).
+    says so, and leaves out the versions the authority lost (`_lost_versions`).
 
     `since` and `until` keep the revisions recorded in that period, and `cursor`
     continues below the last revision the page before covered. Every page passes the
@@ -820,6 +822,7 @@ async def handle_memory_redact(input: MemoryRedactInput) -> MemoryRedactOutput:
 
     if not await row_in_scope(input.org, target.namespace, _Role.ADMIN, files_row=True):
         return MemoryRedactOutput(redacted=False)
+    await gate_row("memory.redact")
 
     return await redact_version(
         input.org,
@@ -843,9 +846,10 @@ async def redact_version(
 ) -> MemoryRedactOutput:
     """`memory.redact` of `target`'s `version` once the caller may: the scrub of the
     version, its copies on the key and the profile versions built from it, their derived
-    rows, and the caches and precedents quoting them. With `gated` False (`loom reconcile`
-    running a recorded redaction again) no lock refuses it: the redaction was allowed
-    when it was made. The live head is refused either way."""
+    rows, the link and kind suggestions bound to its text, and the caches and precedents
+    quoting them. With `gated` False (`loom reconcile` running a recorded redaction again)
+    no lock refuses it: the redaction was allowed when it was made. The live head is
+    refused either way."""
     import server.memory.store as memory_repo
 
     # All versions of a memory share one memory_id, so "is this the live head"
@@ -885,6 +889,46 @@ async def redact_version(
 
     require_registry_read()
 
+    async with governance_journal.removal(
+        "memory.redact",
+        org=org,
+        namespace=target.namespace,
+        body={"ids": [memory_id], "version": version},
+        actor=writer_actor(),
+        agent=target.agent,
+        user_id=target.user_id,
+        session_id=target.session_id,
+    ):
+        return await _scrub_version(
+            org,
+            target,
+            version,
+            memory_id=memory_id,
+            identity=identity,
+            head=head,
+            profiles=profiles,
+            through=through,
+            reason=reason,
+            redacted_by=redacted_by,
+        )
+
+
+async def _scrub_version(
+    org: str,
+    target: HistoryTarget,
+    version: int,
+    *,
+    memory_id: str,
+    identity: Identity,
+    head: MemoryRow | None,
+    profiles: list[_ProfileScrub],
+    through: int,
+    reason: str,
+    redacted_by: str,
+) -> MemoryRedactOutput:
+    """`redact_version`'s writes, once nothing refuses it."""
+    import server.memory.store as memory_repo
+
     now = naive_utc_now()
     reason_blob = reason[:512]
     by_blob = redacted_by[:128]
@@ -905,6 +949,7 @@ async def redact_version(
         when=now,
         reason_blob=f"{reason_blob}|{by_blob}",
         head=(str(head.memory_id), head.version) if head is not None else None,
+        profiles=[(p.session_id, p.memory_key) for p in profiles],
     )
     # The key's embedding and chunk rows are per key, not per version: scrub every one
     # whose text is not the live head's, the head read again now (every older one once
@@ -937,6 +982,15 @@ async def redact_version(
 
     await redact_candidates(org, target, head_now, copies)
     await _scrub_profile_derivatives(org, target, profiles, through=through)
+    # Drop the link and kind suggestions bound to the redacted version, which quote or
+    # paraphrase its text, unless the live head still serves that text (a pin, a touch or
+    # a kind adoption copied it there).
+    if target.content_sha256 != _live_sha(head_now):
+        from server.memory.app import link_suggestions
+
+        await link_suggestions.scrub_redacted(
+            org, target.namespace, target.memory_key, target.memory_id, target.content_sha256
+        )
     # A redacted value may already be quoted in a cached answer (7-day TTL), a precedent
     # (30 days) or a cached code.ask answer; each carries the keys of the memory it was
     # shown, so the text leaves with the row it quoted. A failure here is reported, not

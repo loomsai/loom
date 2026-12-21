@@ -3,6 +3,7 @@ import { Button } from "@clickhouse/click-ui/Button";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
 import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import { TextField } from "@clickhouse/click-ui/TextField";
+import { type CodeRepoSummary, listCodeRepos } from "../api";
 import {
   listLegalHolds,
   placeLegalHold,
@@ -18,7 +19,7 @@ import { errorLine } from "../lib/errorWords";
 import { ApiError } from "../lib/errors";
 import { useAbortableEffect, useMounted } from "../lib/hooks";
 import { isWorkerSource, type KnowledgeSource } from "../lib/knowledgeSources";
-import { conflictsLine } from "../lib/legalHolds";
+import { conflictsLine, MIRROR_KEPT, MIRROR_SYNCED_MODES } from "../lib/legalHolds";
 
 const REASON_MAX = 500;
 
@@ -28,6 +29,8 @@ export const NOT_IN_RELEASE =
   "This Loom release can read and release legal holds but not place them; a later release turns placement on.";
 export const NOT_READY =
   "Legal holds can be placed once every Loom server runs this release. Try again in a few minutes.";
+export const TARGETS_NOT_READY =
+  "A hold on a mirrored source or a repository's documents can be placed once every Loom server runs this release. Try again in a few minutes.";
 
 /** A placement refusal in the dialog's words. `blocks`: the refusal replaces **Place**,
  *  the coverage step kept. The server's message is never shown for `table_ttl`: it names
@@ -38,6 +41,7 @@ export function placeErrorCopy(err: unknown): { text: string; blocks: boolean } 
   if (err.code === "PRECONDITION_FAILED" && reason === "holds_not_in_release")
     return { text: NOT_IN_RELEASE, blocks: true };
   if (err.code === "OVERLOADED" && reason === "holds_not_ready") return { text: NOT_READY, blocks: true };
+  if (err.code === "OVERLOADED" && reason === "rollout_incomplete") return { text: TARGETS_NOT_READY, blocks: false };
   if (err.code === "OVERLOADED") return { text: "Loom is busy. Try again in a minute.", blocks: false };
   if (err.code === "HOLDS_UNREADABLE") {
     return { text: "Loom couldn't read this namespace's legal holds. Try again in a minute.", blocks: false };
@@ -70,18 +74,63 @@ export function placeErrorCopy(err: unknown): { text: string; blocks: boolean } 
   return { text: errorLine(err), blocks: false };
 }
 
-/** Whether a hold can name `s`: a source this build serves, as the server's `served` reads
- *  it (it refuses any other with `source_not_held`). Another's copies live elsewhere. */
-function servable(s: KnowledgeSource): boolean {
-  return s.credential_mode === "shared" && s.access === "namespace" && !isWorkerSource(s);
+/** Whether the sync writes `s` into the namespace's mirror, as the server's
+ *  `mirror_synced` reads it: a mirrored folder-store source, or a person's connected
+ *  page or project source. */
+function mirrorSynced(s: KnowledgeSource): boolean {
+  if (isWorkerSource(s) || s.access !== "mirrored") return false;
+  return (MIRROR_SYNCED_MODES[s.kind] ?? []).includes(s.credential_mode);
 }
 
-/** "Covers 38 documents: weekly-planning 31, 7 documents". */
-export function coverageLine(hold: LegalHold): string {
+/** Whether a hold can name `s`, as the server's `holdable` reads it (it refuses any other
+ *  with `source_not_held`): a source whose copies live in the namespace, or in its mirror.
+ *  Another's copies live elsewhere. */
+function holdable(s: KnowledgeSource): boolean {
+  return (s.credential_mode === "shared" && s.access === "namespace" && !isWorkerSource(s)) || mirrorSynced(s);
+}
+
+function sourceLabel(s: KnowledgeSource): string {
+  if (!holdable(s)) return `${s.name} (its copies live elsewhere)`;
+  return mirrorSynced(s) ? `${s.name} (copies in the mirror)` : s.name;
+}
+
+/** A repository whose document set lives in the namespace: what a `repository` target
+ *  names. */
+export interface HeldRepository {
+  id: string;
+  name: string;
+  documents: number;
+}
+
+/** The repositories whose document sets live in `namespace`, once each, by name. */
+export function repositoriesIn(rows: readonly CodeRepoSummary[], namespace: string): HeldRepository[] {
+  const out = new Map<string, HeldRepository>();
+  for (const r of rows) {
+    const docs = r.documents;
+    if (!docs?.repo_id || docs.namespace !== namespace || out.has(docs.repo_id)) continue;
+    out.set(docs.repo_id, { id: docs.repo_id, name: r.repo_key || r.repo, documents: docs.count });
+  }
+  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** "Covers 38 documents: weekly-planning 31, acme/handbook 12, 7 documents"; a mirrored
+ *  source reads "drive: copies in the mirror are kept (not counted)". `names`: a
+ *  repository's name by its id. */
+export function coverageLine(hold: LegalHold, names: Readonly<Record<string, string>> = {}): string {
   const docs = hold.coverage.filter((c) => c.target.startsWith("document:")).reduce((n, c) => n + c.documents, 0);
-  const parts = hold.coverage
-    .filter((c) => c.target.startsWith("source:"))
-    .map((c) => `${c.target.slice("source:".length)} ${c.documents.toLocaleString()}`);
+  const kept = MIRROR_KEPT.toLowerCase();
+  const parts = hold.coverage.flatMap((c) => {
+    if (c.target.startsWith("source:")) {
+      const name = c.target.slice("source:".length);
+      if (c.mirrored && c.documents === 0) return [`${name}: ${kept}`];
+      return [`${name} ${c.documents.toLocaleString()}${c.mirrored ? ` (${kept})` : ""}`];
+    }
+    if (c.target.startsWith("repository:")) {
+      const id = c.target.slice("repository:".length);
+      return [`${names[id] ?? `repository ${id}`} ${c.documents.toLocaleString()}`];
+    }
+    return [];
+  });
   if (docs) parts.push(`${docs.toLocaleString()} document${docs === 1 ? "" : "s"}`);
   const total = `Covers ${hold.documents.toLocaleString()} document${hold.documents === 1 ? "" : "s"}`;
   return parts.length ? `${total}: ${parts.join(", ")}` : total;
@@ -120,6 +169,8 @@ export function PlaceLegalHoldDialog({
   const [reason, setReason] = useState("");
   const [sources, setSources] = useState<KnowledgeSource[] | null>(null);
   const [picked, setPicked] = useState<ReadonlySet<string>>(new Set());
+  const [repositories, setRepositories] = useState<HeldRepository[]>([]);
+  const [pickedRepos, setPickedRepos] = useState<ReadonlySet<string>>(new Set());
   const [addresses, setAddresses] = useState("");
   // From a menu: "new", or the id of the active hold the target joins.
   const [choice, setChoice] = useState<string>("new");
@@ -144,6 +195,10 @@ export function PlaceLegalHoldDialog({
       listKnowledgeSources(scope, { signal })
         .then((r) => live() && setSources(r.sources))
         .catch(() => live() && setSources([]));
+      // A namespace that holds no repository's documents offers none; nor does a failed read.
+      listCodeRepos(org, { signal })
+        .then((rows) => live() && setRepositories(repositoriesIn(rows, namespace)))
+        .catch(() => live() && setRepositories([]));
     },
     [org, namespace, from?.kind, from?.value],
   );
@@ -152,6 +207,7 @@ export function PlaceLegalHoldDialog({
     ? [{ kind: from.kind, value: from.value }]
     : [
         ...[...picked].sort().map((value) => ({ kind: "source" as const, value })),
+        ...[...pickedRepos].sort().map((id) => ({ kind: "repository" as const, value: `repo:${id}` })),
         ...addresses
           .split("\n")
           .map((a) => a.trim())
@@ -255,9 +311,9 @@ export function PlaceLegalHoldDialog({
                 sources.map((s) => (
                   <div key={s.name}>
                     <Checkbox
-                      label={servable(s) ? s.name : `${s.name} (its copies live elsewhere)`}
+                      label={sourceLabel(s)}
                       checked={picked.has(s.name)}
-                      disabled={!servable(s) || busy}
+                      disabled={!holdable(s) || busy}
                       onCheckedChange={(on) => {
                         const next = new Set(picked);
                         if (on === true) next.add(s.name);
@@ -270,6 +326,27 @@ export function PlaceLegalHoldDialog({
                 ))
               )}
             </fieldset>
+            {repositories.length > 0 && (
+              <fieldset className="space-y-2">
+                <legend className="mb-1 text-sm font-medium">Repository documents</legend>
+                {repositories.map((r) => (
+                  <div key={r.id}>
+                    <Checkbox
+                      label={`${r.name} (${r.documents.toLocaleString()} document${r.documents === 1 ? "" : "s"})`}
+                      checked={pickedRepos.has(r.id)}
+                      disabled={busy}
+                      onCheckedChange={(on) => {
+                        const next = new Set(pickedRepos);
+                        if (on === true) next.add(r.id);
+                        else next.delete(r.id);
+                        setPickedRepos(next);
+                        changed();
+                      }}
+                    />
+                  </div>
+                ))}
+              </fieldset>
+            )}
             <TextAreaField
               id={`${id}documents`}
               label="Documents, one address per line"
@@ -285,7 +362,11 @@ export function PlaceLegalHoldDialog({
           </>
         )}
         <p className="text-sm text-text-muted">{PLACE_BODY}</p>
-        {coverage && <p className="text-sm">{coverageLine(coverage)}</p>}
+        {coverage && (
+          <p className="text-sm">
+            {coverageLine(coverage, Object.fromEntries(repositories.map((r) => [r.id, r.name])))}
+          </p>
+        )}
         {coverage && conflictsLine(coverage) && <Alert role="status" state="warning" text={conflictsLine(coverage)} />}
         {line && <Alert role="alert" state="danger" text={line} />}
         {blocked && <Alert role="status" state="warning" text={blocked} />}

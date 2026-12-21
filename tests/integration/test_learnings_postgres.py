@@ -33,7 +33,7 @@ from server.memory.api.models_learnings import (
 from server.memory.app import definition_queue
 from server.memory.app import learnings as learnings_app
 from server.memory.domain.curator import REWRITTEN_PREFIX
-from server.memory.domain.definitions import CURATOR_DRAFT_KIND
+from server.memory.domain.definitions import CURATOR_DRAFT_KIND, PRIVATE_CANDIDATE_KINDS
 from server.memory.store import learnings as learnings_repo
 from server.memory.store import pg_learnings
 from server.settings import settings
@@ -301,6 +301,35 @@ async def test_a_decision_is_a_compare_and_set_on_the_version_its_review_read(
     assert await pg_learnings.decide(org, NS, str(cid), 4, version=5, **decide) == "gone"
 
 
+async def test_the_worklist_counts_and_lists_the_learnings_a_role_is_shown(admin: Any) -> None:
+    """Fails when the worklist's learnings reads count a decided candidate, count a
+    producer the caller is not shown, leave out one it is, or list the oldest first."""
+    org = unique_org("pg-learn")
+    rule, gap, drafted, decided = (uuid.uuid4() for _ in range(4))
+    for cid, kind, at, status in (
+        (rule, "assistant_turn", T0, "pending"),
+        (gap, "knowledge_gap", T0 + timedelta(hours=1), "pending"),
+        (drafted, CURATOR_DRAFT_KIND, T0 + timedelta(hours=2), "pending"),
+        (decided, "assistant_turn", T0 + timedelta(hours=3), "promoted"),
+    ):
+        key = f"rules/{cid.hex[:6]}"
+        await learnings_repo.insert_row(
+            _rule(org, cid, memory_key=key, source_kind=kind, proposed_at=at, status=status)
+        )
+
+    # Below admin: no drafted definition and no drafted answer.
+    hidden = PRIVATE_CANDIDATE_KINDS
+    assert await learnings_repo.open_learnings(org, NS, excluded=hidden, limit=10) == 1
+    rows = await learnings_repo.open_learning_rows(org, NS, excluded=hidden, limit=10)
+    assert [(r["candidate_id"], r["source_kind"]) for r in rows] == [(str(rule), "assistant_turn")]
+    # An admin: every producer but the curator's drafted answers, the newest first.
+    shown = (CURATOR_DRAFT_KIND,)
+    assert await learnings_repo.open_learnings(org, NS, excluded=shown, limit=10) == 2
+    rows = await learnings_repo.open_learning_rows(org, NS, excluded=shown, limit=10)
+    assert [r["candidate_id"] for r in rows] == [str(gap), str(rule)]
+    assert await learnings_repo.open_learnings(org, NS, excluded=shown, limit=1) == 1
+
+
 def _draft(org: str, cid: UUID, **cols: Any) -> dict[str, Any]:
     return {
         "org": org,
@@ -338,6 +367,10 @@ async def test_every_draft_statement_runs_on_the_queue(admin: Any) -> None:
     assert await learnings_repo.open_curator_drafts(org, NS, limit=10) == 3
     rows = await learnings_repo.open_curator_draft_rows(org, NS, limit=10)
     assert {r["candidate_id"] for r in rows} == {str(first), str(second), str(null)}
+    # The worklist's other learnings leave the curator's drafts out.
+    drafted = (CURATOR_DRAFT_KIND,)
+    assert await learnings_repo.open_learnings(org, NS, excluded=drafted, limit=10) == 0
+    assert await learnings_repo.open_learning_rows(org, NS, excluded=drafted, limit=10) == []
     pending = await learnings_repo.pending_curator_drafts(
         org, NS, limit=10, candidate_ids=[str(null), "not-an-id"]
     )

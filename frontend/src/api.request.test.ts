@@ -123,6 +123,83 @@ describe("a call's idempotency key", () => {
   });
 });
 
+describe("a call that may outlive the page", () => {
+  it("reaches fetch with keepalive, and a call without it sends none", async () => {
+    const fetchMock = stubFetch(200, "{}");
+    await post("/v1/namespace.register_ontology", { org: "o" }, undefined, { keepalive: true });
+    await post("/v1/namespace.register_ontology", { org: "o" });
+    expect(fetchMock.mock.calls.map(([, init]) => init?.keepalive)).toEqual([true, undefined]);
+  });
+});
+
+describe("a call the server's request pool refused", () => {
+  const refusal = (criticality: string) =>
+    new Response(
+      JSON.stringify({
+        detail: {
+          code: "SERVER_BUSY",
+          message: `this server is shedding ${criticality} requests to keep room for interactive ones; retry shortly`,
+          reason: "requests",
+          retry_after_s: 2,
+          criticality,
+        },
+      }),
+      { status: 429 },
+    );
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("goes once more after the server's wait and answers what that call answers", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi
+      .fn(async (_url: string, _init?: RequestInit) => new Response('{"total_tombstoned":2}'))
+      .mockResolvedValueOnce(refusal("batch"));
+    vi.stubGlobal("fetch", fetchMock);
+    const answer = post("/v1/knowledge.bulk_delete", { org: "o", source_uris: ["a"] });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(answer).resolves.toEqual({ total_tombstoned: 2 });
+    const [first, again] = fetchMock.mock.calls;
+    expect([again[0], again[1]?.body]).toEqual([first[0], first[1]?.body]);
+  });
+
+  it("is refused for good the second time", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => refusal("batch"));
+    vi.stubGlobal("fetch", fetchMock);
+    const err = rejection(post("/v1/memory.reindex", { org: "o" }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await err).detail.criticality).toBe("batch");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("is not sent again once its caller stops waiting", async () => {
+    vi.useFakeTimers();
+    const fetchMock = vi.fn(async () => refusal("batch"));
+    vi.stubGlobal("fetch", fetchMock);
+    const ctrl = new AbortController();
+    const stopped = post("/v1/memory.import_curated", { org: "o" }, ctrl.signal).catch((e: unknown) => e);
+    await vi.advanceTimersByTimeAsync(1000);
+    ctrl.abort();
+    expect(await stopped).toBe(ctrl.signal.reason);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a refusal of another pool to its caller", async () => {
+    const fetchMock = stubFetch(
+      429,
+      '{"detail":{"code":"SERVER_BUSY","message":"this server is at its limit of in-flight body bytes; retry shortly","reason":"body_bytes","retry_after_s":1}}',
+    );
+    const err = await rejection(post("/v1/memory.set", { org: "o" }));
+    expect(err.detail.reason).toBe("body_bytes");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
 /** A token whose claims name `sub` in org o (boot.ts reads them; the signature is not). */
 function jwtFor(sub: string, iat = 1): string {
   const part = (o: object) => btoa(JSON.stringify(o)).replace(/=+$/, "");

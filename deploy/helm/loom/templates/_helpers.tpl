@@ -48,6 +48,58 @@ app.kubernetes.io/name: {{ include "loom.name" . | trunc 53 | trimSuffix "-" }}-
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
+{{/* The token the Loom pods and the extractor's or transcriber's share is the Secret key
+those pods read; one set anywhere else would reach the Loom pods alone, and every format
+would read as unavailable. LOOM_DOCUMENT_EXTRACTOR_TOKENS_JSON stays open: it gives an
+operator's own services, routed by LOOM_DOCUMENT_EXTRACTORS_JSON, their own tokens. */}}
+{{- define "loom.extractorTokenChecked" -}}
+{{- $refused := "the extractor's token is the release Secret's LOOM_DOCUMENT_EXTRACTOR_TOKEN: set it through secrets.extractorToken (or secrets.existingSecret)" }}
+{{- $k := "LOOM_DOCUMENT_EXTRACTOR_TOKEN" }}
+{{- if hasKey .Values.env $k }}{{ fail (printf "%s, not env.%s" $refused $k) }}{{ end }}
+{{- range .Values.extraEnv }}{{ if eq .name $k }}{{ fail (printf "%s, not extraEnv %s" $refused $k) }}{{ end }}{{ end }}
+{{- $settingsFile := dict }}
+{{- $_ := include "loom.settingsFileMap" (list . $settingsFile) }}
+{{- if hasKey $settingsFile "document_extractor_token" }}{{ fail (printf "%s, not document_extractor_token in settingsFile or settingsFileWithPostgres" $refused) }}{{ end }}
+{{- end }}
+
+{{/* The transcriber's pods are named and labelled apart, as the extractor's are, so no
+policy or Service that selects Loom's pods takes them in. They are also apart per backend: a
+changed backend is a new Service URL, so no Loom pod calls the new backend's pods with the
+old one's capabilities, which it keeps up to a minute by URL, and no Service holds pods of
+both while they roll. */}}
+{{- define "loom.transcriberSuffix" -}}
+{{- if eq (toString (dig "backend" "" (.Values.transcriber | default dict))) "openai_compatible" }}transcriber-remote{{ else }}transcriber{{ end }}
+{{- end }}
+
+{{- define "loom.transcriberName" -}}
+{{- include "loom.suffixed" (dict "root" . "suffix" (include "loom.transcriberSuffix" .)) }}
+{{- end }}
+
+{{- define "loom.transcriberSelectorLabels" -}}
+{{- $suffix := include "loom.transcriberSuffix" . }}
+app.kubernetes.io/name: {{ include "loom.name" . | trunc (int (sub 62 (len $suffix))) | trimSuffix "-" }}-{{ $suffix }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{/* "true" with transcriber.enabled. A release upgraded with --reuse-values from a chart
+without the block has none. */}}
+{{- define "loom.transcriberEnabled" -}}
+{{- if dig "enabled" false (.Values.transcriber | default dict) }}true{{ end }}
+{{- end }}
+
+{{/* "true" when the operator sets the setting `name` (an env name) for the Loom pods:
+through env, extraEnv, secrets.extra or the settings file. Takes (dict "root" $ "name"
+<env name>). */}}
+{{- define "loom.operatorSets" -}}
+{{- $root := .root -}}
+{{- $file := dict -}}
+{{- $_ := include "loom.settingsFileMap" (list $root $file) -}}
+{{- $key := .name | trimPrefix "LOOM_" | lower -}}
+{{- $set := or (hasKey $root.Values.env .name) (hasKey $root.Values.secrets.extra .name) (hasKey $file $key) -}}
+{{- range $root.Values.extraEnv }}{{ if eq .name $.name }}{{ $set = true }}{{ end }}{{ end -}}
+{{- if $set }}true{{ end -}}
+{{- end }}
+
 {{- define "loom.serviceAccountName" -}}
 {{- if .Values.serviceAccount.create }}
 {{- default (include "loom.fullname" .) .Values.serviceAccount.name }}
@@ -273,8 +325,26 @@ they need: set anywhere else, the probes would still use HTTP. */}}
 {{- range $k, $_ := $settingsFile }}
 {{- if has (printf "LOOM_%s" (upper $k)) $tlsNames }}{{ fail (printf "set %s through tls.*, not settingsFile or settingsFileWithPostgres" $k) }}{{ end }}
 {{- end }}
+{{- /* The group each workers set runs and the map of them: set anywhere else, the
+default workers would take another group and leave the unlisted namespaces without a pod. */}}
+{{- if .Values.workers.groups }}
+{{- $groupNames := list "LOOM_CODE_SHARD_GROUP" "LOOM_CODE_SHARD_GROUP_NAMESPACES" }}
+{{- range $groupNames }}
+{{- if hasKey $.Values.env . }}{{ fail (printf "set %s through workers.groups, not env" .) }}{{ end }}
+{{- if hasKey $.Values.secrets.extra . }}{{ fail (printf "set %s through workers.groups, not secrets.extra" .) }}{{ end }}
+{{- end }}
+{{- range .Values.extraEnv }}
+{{- if has .name $groupNames }}{{ fail (printf "set %s through workers.groups, not extraEnv" .name) }}{{ end }}
+{{- end }}
+{{- range $k, $_ := $settingsFile }}
+{{- if has (printf "LOOM_%s" (upper $k)) $groupNames }}{{ fail (printf "set %s through workers.groups, not settingsFile or settingsFileWithPostgres" $k) }}{{ end }}
+{{- end }}
+{{- end }}
 LOOM_DEPLOYMENT: "1"
 LOOM_OTEL_SERVICE_NAME: {{ include "loom.otelServiceName" . | quote }}
+{{- if .Values.workers.groups }}
+LOOM_CODE_SHARD_GROUP_NAMESPACES: {{ include "loom.shardGroupNamespaces" . | quote }}
+{{- end }}
 LOOM_CELL_PROBE_PORT: {{ include "loom.cellProbePort" . | quote }}
 LOOM_PUBLIC_BASE_URL: {{ required "publicBaseUrl is required" .Values.publicBaseUrl | quote }}
 {{- if not (hasKey .Values.env "LOOM_OAUTH_ISSUER") }}
@@ -328,12 +398,26 @@ LOOM_PG_DEDICATED_LONG_MAX_SESSIONS: {{ $sizes.dedicatedLongMax | quote }}
 LOOM_WORKERS_CHILD_PG_POOL_MAX_SIZE: {{ $sizes.pgPoolMaxSize | quote }}
 LOOM_WORKERS_CHILD_PG_DEDICATED_MAX_SESSIONS: {{ $sizes.pgDedicatedMax | quote }}
 LOOM_WORKERS_CHILD_PG_DEDICATED_LONG_MAX_SESSIONS: {{ $sizes.pgDedicatedLongMax | quote }}
+LOOM_SQL_SURFACE_PG_CONNECTIONS: {{ $sizes.sqlSurfaceConnections | quote }}
 {{- end }}
 {{- $ownUrl := hasKey .Values.env "LOOM_DOCUMENT_EXTRACTOR_URL" }}
 {{- range .Values.extraEnv }}{{ if eq .name "LOOM_DOCUMENT_EXTRACTOR_URL" }}{{ $ownUrl = true }}{{ end }}{{ end }}
 {{- if and .Values.extractor.enabled (not $ownUrl) }}
 # The release's extractor (extractor.yaml); its token is in the release Secret.
 LOOM_DOCUMENT_EXTRACTOR_URL: {{ printf "http://%s:8790" (include "loom.extractorName" .) | quote }}
+{{- end }}
+{{- if include "loom.transcriberEnabled" . }}
+{{- /* An operator's routes replace these whole: the chart never merges JSON. */}}
+{{- if not (include "loom.operatorSets" (dict "root" . "name" "LOOM_DOCUMENT_EXTRACTORS_JSON")) }}
+{{- $url := printf "http://%s:8790" (include "loom.transcriberName" .) }}
+# The release's transcriber (transcriber.yaml); its token is in the release Secret.
+LOOM_DOCUMENT_EXTRACTORS_JSON: {{ dict "audio" $url "video" $url | toJson | quote }}
+{{- end }}
+{{- if not (include "loom.operatorSets" (dict "root" . "name" "LOOM_KNOWLEDGE_STT_JOBS_IN_FLIGHT")) }}
+# One transcription call a transcriber pod (transcriber.replicaCount): more calls than pods
+# would wait extractor_busy, and more pods than calls would sit idle.
+LOOM_KNOWLEDGE_STT_JOBS_IN_FLIGHT: {{ .Values.transcriber.replicaCount | int | toString | quote }}
+{{- end }}
 {{- end }}
 {{- $ownAssistant := hasKey .Values.env "LOOM_ASSISTANT_ENABLED" }}
 {{- range .Values.extraEnv }}{{ if eq .name "LOOM_ASSISTANT_ENABLED" }}{{ $ownAssistant = true }}{{ end }}{{ end }}
@@ -397,7 +481,7 @@ upgraded with --reuse-values from a chart without the block has none. */}}
 {{/* The Postgres connection sizes loom.config renders beside postgres.host, as a JSON
 array of env names. */}}
 {{- define "loom.pgSizeNames" -}}
-["LOOM_PG_POOL_MAX_SIZE", "LOOM_PG_DEDICATED_MAX_SESSIONS", "LOOM_PG_DEDICATED_LONG_MAX_SESSIONS", "LOOM_WORKERS_CHILD_PG_POOL_MAX_SIZE", "LOOM_WORKERS_CHILD_PG_DEDICATED_MAX_SESSIONS", "LOOM_WORKERS_CHILD_PG_DEDICATED_LONG_MAX_SESSIONS"]
+["LOOM_PG_POOL_MAX_SIZE", "LOOM_PG_DEDICATED_MAX_SESSIONS", "LOOM_PG_DEDICATED_LONG_MAX_SESSIONS", "LOOM_WORKERS_CHILD_PG_POOL_MAX_SIZE", "LOOM_WORKERS_CHILD_PG_DEDICATED_MAX_SESSIONS", "LOOM_WORKERS_CHILD_PG_DEDICATED_LONG_MAX_SESSIONS", "LOOM_SQL_SURFACE_PG_CONNECTIONS"]
 {{- end -}}
 
 {{/* The Postgres connection sizes and the operator reserve, each at values.yaml's
@@ -410,29 +494,66 @@ poolMaxSize: {{ dig "poolMaxSize" 4 $pg }}
 dedicatedMax: {{ dig "dedicatedMax" 3 $pg }}
 dedicatedLongMax: {{ dig "dedicatedLongMax" 1 $pg }}
 operatorReserve: {{ dig "operatorReserve" 16 $pg }}
+sqlSurfaceConnections: {{ dig "sqlSurfaceConnections" 32 $pg }}
 pgPoolMaxSize: {{ dig "pgPoolMaxSize" 8 $w }}
 pgDedicatedMax: {{ dig "pgDedicatedMax" 2 $w }}
 pgDedicatedLongMax: {{ dig "pgDedicatedLongMax" 2 $w }}
 {{- end }}
 
+{{/* The workers StatefulSets as a JSON list: the workers one (`name` ""), then one per entry of
+`workers.groups`, which takes `replicaCount` (1), `resources` and `claim` of the workers when
+it names none. A group serves the shard group of its `name`; its `repos` are the code
+namespaces it runs. */}}
+{{- define "loom.workerSets" -}}
+{{- $w := .Values.workers -}}
+{{- $out := list (dict "name" "" "replicaCount" $w.replicaCount "resources" $w.resources "path" "workers.resources" "claim" ($w.claim | default dict) "env" dict) -}}
+{{- $seen := dict -}}
+{{- range $i, $g := ($w.groups | default list) -}}
+{{- if or ($w.claim | default dict).existingClaim ($g.claim | default dict).existingClaim }}{{ fail "workers.groups needs a claim per pod: unset existingClaim in workers.claim and in every group's claim" }}{{ end -}}
+{{- $name := toString $g.name -}}
+{{- if or (hasKey $seen $name) (not (regexMatch "^[a-z0-9]([a-z0-9-]{0,18}[a-z0-9])?$" $name)) }}{{ fail (printf "workers.groups[%d].name %q: each group needs its own name of 1 to 20 lower-case letters, digits and '-'" $i $name) }}{{ end -}}
+{{- $_ := set $seen $name true -}}
+{{- $out = append $out (dict "name" $name "repos" ($g.repos | default list) "replicaCount" (dig "replicaCount" 1 $g) "resources" ($g.resources | default $w.resources) "path" (printf "workers.groups[%d].resources" $i) "claim" (merge (dict) ($g.claim | default dict) ($w.claim | default dict)) "env" ($g.env | default dict)) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* `LOOM_CODE_SHARD_GROUP_NAMESPACES`: each group's `repos`, as a JSON object. */}}
+{{- define "loom.shardGroupNamespaces" -}}
+{{- $out := dict -}}
+{{- range include "loom.workerSets" . | fromJsonArray | rest }}{{ $_ := set $out .name .repos }}{{ end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* How many pods the workers groups run in all. */}}
+{{- define "loom.groupPods" -}}
+{{- $n := 0 -}}
+{{- range include "loom.workerSets" . | fromJsonArray | rest }}{{ $n = add $n .replicaCount }}{{ end -}}
+{{- $n -}}
+{{- end }}
+
 {{/* The Postgres connections the release's pods can open, from its values
 (docs/operations/postgres.md#connection-budget). One process opens at most its pool, its
-two session caps and one retirement proof session, and a web process 4 more: 2 for the
-pool's tenant reserve, 1 for the latch proof connection (server/core/pg.py
-RESERVED_CONNECTIONS, LATCH_PROOF_CONNECTIONS) and its listen session
-(server/core/pg_listen.py). A web pod runs webWorkers processes
+two session caps and one retirement proof session, and a web process 5 more: 2 for the
+pool's tenant reserve, 1 for the latch proof connection, 1 for the heartbeat connection
+(server/core/pg.py RESERVED_CONNECTIONS, LATCH_PROOF_CONNECTIONS, HEARTBEAT_CONNECTIONS)
+and its listen session (server/core/pg_listen.py). A workers pod's process beats too, so
+it opens the heartbeat connection beside the workers values; the web leader's workers child
+writes no heartbeat row and opens none. A web pod runs webWorkers processes
 (8 when the image sizes them itself: web_workers.MAX_WORKERS, which
 scripts/gates/helm_postgres.py pins), and with workers.enabled false one web pod also
 runs the workers child. `web` and `workers` are each Deployment's figure with one
 ReplicaSet running, `webPod` and `workersPod` one pod's, `jobs` the chart's Job pods (a
-hook at a time, and the analytics export), all at the web values without those 4, which
+hook at a time, and the analytics export), all at the web values without those 5, which
 only a process serving requests opens. Only the lease holder
 runs the child, so `webPod` leaves it out and `web` counts it once (`child`). `election`
 is the workers election's session, which the lease holder alone opens, so no pod's
-figure counts it and the budget counts it once. `pods` is
+figure counts it and the budget counts it once; `sqlSurface` is the SQL surface role's
+connection limit, which ClickHouse's sessions share, counted once the same way. `pods` is
 the web pods `web` counts. Beside
 postgres.host the sizes are rendered, so they are refused below the floors boot
-refuses (server/settings/catalog.py), which the figures would otherwise miscount. */}}
+refuses (server/settings/catalog.py), which the figures would otherwise miscount, and
+sqlSurfaceConnections below 3, which `loom migrate` refuses for one ClickHouse replica. */}}
 {{- define "loom.pgFigures" -}}
 {{- $s := include "loom.pgSizes" . | fromYaml -}}
 {{- $w := .Values.workers | default dict -}}
@@ -443,21 +564,25 @@ refuses (server/settings/catalog.py), which the figures would otherwise miscount
 {{- range $name, $v := dict "postgres.dedicatedMax" $s.dedicatedMax "postgres.dedicatedLongMax" $s.dedicatedLongMax "workers.pgDedicatedMax" $s.pgDedicatedMax "workers.pgDedicatedLongMax" $s.pgDedicatedLongMax }}
 {{- if lt (int $v) 1 }}{{ fail (printf "%s must be at least 1" $name) }}{{ end }}
 {{- end }}
+{{- if lt (int $s.sqlSurfaceConnections) 3 }}{{ fail "postgres.sqlSurfaceConnections must be at least 3 per ClickHouse replica: one for each of its three tables" }}{{ end }}
 {{- end -}}
 {{- $job := add (int $s.poolMaxSize) (int $s.dedicatedMax) (int $s.dedicatedLongMax) 1 -}}
-{{- $web := add $job 4 -}}
+{{- $web := add $job 5 -}}
 {{- $worker := add (int $s.pgPoolMaxSize) (int $s.pgDedicatedMax) (int $s.pgDedicatedLongMax) 1 -}}
+{{- $workersPod := add $worker 1 -}}
 {{- $processes := int (.Values.webWorkers | default 8) -}}
 {{- $pods := int (ternary .Values.autoscaling.maxReplicas .Values.replicaCount .Values.autoscaling.enabled) -}}
 {{- $child := ternary 0 $worker $w.enabled -}}
 web: {{ add (mul $pods $processes $web) $child }}
 pods: {{ $pods }}
 child: {{ $child }}
-workers: {{ ternary (mul (int $w.replicaCount) $worker) 0 $w.enabled }}
+workers: {{ ternary (mul (int $w.replicaCount) $workersPod) 0 $w.enabled }}
+workersGroups: {{ ternary (mul (include "loom.groupPods" . | int) $workersPod) 0 $w.enabled }}
 webPod: {{ mul $processes $web }}
-workersPod: {{ $worker }}
+workersPod: {{ $workersPod }}
 jobs: {{ mul (ternary 2 1 .Values.analyticsExport.enabled) $job }}
 election: {{ ternary 1 0 (not (empty (dig "host" "" (.Values.postgres | default dict)))) }}
+sqlSurface: {{ ternary (int $s.sqlSurfaceConnections) 0 (not (empty (dig "host" "" (.Values.postgres | default dict)))) }}
 {{- end }}
 
 {{/* The most web pods, old and new, a rollout of `pods` holds (dict "root" . "pods" N)
@@ -494,7 +619,8 @@ while minReadySeconds is their grace period (docs/operations/postgres.md#connect
 (`old`), plus the pods outside their current ReplicaSet or terminating (`extra`); an
 ended pod holds none. The workers StatefulSet surges no pod, so its pods are never
 extra: its peak is per ordinal, over `keep` ordinals, and `leftover` sums those past
-`keep` (docs/operations/postgres.md#connection-budget). The `web*` values are the live web
+`keep`, and what a workers group's live pods hold past `workersGroups`
+(docs/operations/postgres.md#connection-budget). The `web*` values are the live web
 Deployment's: its figure, the pods and pod figure it records ("" when none), its replicas
 and its pods' grace period. */}}
 {{- define "loom.pgLive" -}}
@@ -536,6 +662,12 @@ and its pods' grace period. */}}
 {{- if $figure }}{{ $stsPod = int $figure }}{{ else }}{{ $bare = printf "StatefulSet %s" $sts }}{{ end }}
 {{- end -}}
 {{- $keep := max $stsReplicas (ternary (int .Values.workers.replicaCount) 0 .Values.workers.enabled) -}}
+{{- $planned := dict -}}
+{{- range $g := ternary (include "loom.workerSets" . | fromJsonArray | rest) list .Values.workers.enabled }}
+{{- range $n := until (int $g.replicaCount) }}
+{{- $_ := set $planned (printf "%s-%d" (include "loom.suffixed" (dict "root" $ "suffix" (printf "workers-%s" $g.name) "max" 52)) $n) (int (include "loom.pgFigures" $ | fromYaml).workersPod) }}
+{{- end }}
+{{- end }}
 {{- range dig "items" (list) (lookup "v1" "Pod" $ns "" | default dict) }}
 {{- $labels := dig "metadata" "labels" dict . }}
 {{- $component := dig "app.kubernetes.io/component" "" $labels }}
@@ -547,6 +679,8 @@ and its pods' grace period. */}}
 {{- if and (eq $component "workers") (not $hash) (regexMatch "^[0-9]+$" $ordinal) }}
 {{- if $figure }}{{ $stsPod = max $stsPod (int $figure) }}{{ else }}{{ $bare = printf "Pod %s" .metadata.name }}{{ end }}
 {{- if ge (atoi $ordinal) (int $keep) }}{{ $leftover = add $leftover (int $figure) }}{{ end }}
+{{- else if hasKey $labels "loom.clickhouse.com/workers-group" }}
+{{- $leftover = add $leftover (max 0 (sub (int $figure) (int (get $planned .metadata.name | default 0)))) }}
 {{- else if and $hash (or (dig "metadata" "deletionTimestamp" "" .) (ne $hash (get $current $component | default "-"))) }}
 {{- if $figure }}{{ $extra = add $extra (int $figure) }}{{ else }}{{ $bare = printf "Pod %s" .metadata.name }}{{ end }}
 {{- end }}
@@ -583,10 +717,10 @@ through the next rollout and through this one
 {{- /* A rollout runs two leaders, each with its workers child. */ -}}
 {{- $rolloutPods := include "loom.pgRolloutPods" (dict "root" $ "pods" $f.pods) | int -}}
 {{- $rollout := add (mul $rolloutPods $webPod) (mul 2 $child) -}}
-{{- $workers := int $f.workers -}}
+{{- $workers := add (int $f.workers) (int $f.workersGroups) -}}
 {{- $reserve := int (include "loom.pgSizes" $ | fromYaml).operatorReserve -}}
-{{- $fixed := add (int $f.jobs) (int $f.election) $reserve -}}
-{{- $rest := printf "jobs %d + election %d + operator %d" (int $f.jobs) (int $f.election) $reserve -}}
+{{- $fixed := add (int $f.jobs) (int $f.election) (int $f.sqlSurface) $reserve -}}
+{{- $rest := printf "jobs %d + election %d + SQL surface %d + operator %d" (int $f.jobs) (int $f.election) (int $f.sqlSurface) $reserve -}}
 {{- $next := add $rollout $workers $fixed -}}
 {{- if gt $next $budget }}{{ fail (printf "postgres.connectionBudget %d is below %d: web %d through a rollout + workers %d + %s: docs/operations/postgres.md#connection-budget" $budget $next $rollout $workers $rest) }}{{ end -}}
 {{- $live := include "loom.pgLive" $ | fromYaml -}}
@@ -611,7 +745,7 @@ live count until then. */}}
 {{- end -}}
 {{- $peak := $workers -}}
 {{- if $live.stsSeen }}
-{{- $peak = mul (int $live.keep) (max (int $live.stsPod) (int $f.workersPod)) }}
+{{- $peak = add (int $f.workersGroups) (mul (int $live.keep) (max (int $live.stsPod) (int $f.workersPod))) }}
 {{- end -}}
 {{- $during := add $running $added $peak $fixed -}}
 {{- if gt $during $budget }}{{ fail (printf "postgres.connectionBudget %d is below %d during this rollout: the running pods' %d + the new web pods' %d + workers %d + %s: docs/operations/postgres.md#connection-budget" $budget $during $running $added (int $peak) $rest) }}{{ end -}}
@@ -748,7 +882,7 @@ root secret, so the pod template carries nothing to test a guess of any one
 key against; a root change itself rolls through the publish token. */}}
 {{- define "loom.secretChecksum" -}}
 {{- $s := .Values.secrets -}}
-{{- $keys := dict "ch" (ternary .Values.devClickhouse.password $s.clickhousePassword .Values.devClickhouse.enabled) "extra" $s.extra "previous" $s.jwtSecretPrevious "extractor" (ternary $s.extractorToken "" .Values.extractor.enabled) -}}
+{{- $keys := dict "ch" (ternary .Values.devClickhouse.password $s.clickhousePassword .Values.devClickhouse.enabled) "extra" $s.extra "previous" $s.jwtSecretPrevious "extractor" (ternary $s.extractorToken "" (or .Values.extractor.enabled (eq (include "loom.transcriberEnabled" .) "true"))) -}}
 {{- printf "%s\n%s" $s.jwtSecret ($keys | toJson) | sha256sum -}}
 {{- end }}
 
@@ -954,23 +1088,30 @@ its own (`workers.claim.existingClaim`). */}}
 {{- add (int $s.readyDelaySeconds) (int $s.gracefulSeconds) (int $s.drainSeconds) }}
 {{- end }}
 
+{{- /* The startup probe's budget in seconds: each try takes the longer of the period and the
+timeout, since the kubelet waits for a request to end before it sends the next. */ -}}
+{{- define "loom.startupSeconds" -}}
+{{- $s := .Values.probes.startup -}}
+{{- mul (max (int $s.periodSeconds) (int ($s.timeoutSeconds | default 3))) (int $s.failureThreshold) }}
+{{- end }}
+
 {{- define "loom.probes" -}}
 {{- $scheme := ternary ", scheme: HTTPS" "" (not (empty (include "loom.tls" . | fromYaml).secretName)) -}}
 startupProbe:
   httpGet: { path: /v1/health/ready, port: http{{ $scheme }} }
   periodSeconds: {{ .Values.probes.startup.periodSeconds }}
   failureThreshold: {{ .Values.probes.startup.failureThreshold }}
-  timeoutSeconds: 3
+  timeoutSeconds: {{ .Values.probes.startup.timeoutSeconds | default 3 }}
 livenessProbe:
   httpGet: { path: /v1/health/live, port: http{{ $scheme }} }
   periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
   failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
-  timeoutSeconds: 3
+  timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds | default 3 }}
 readinessProbe:
   httpGet: { path: /v1/health/ready, port: http{{ $scheme }} }
   periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
   failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
-  timeoutSeconds: 3
+  timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds | default 3 }}
 {{- end }}
 
 {{/* The container's resources, with an ephemeral-storage request for the
@@ -1001,6 +1142,20 @@ for the workers. */}}
 {{- define "loom.container" -}}
 {{- $serves := .serves -}}
 {{- $ := .root -}}
+{{- /* `group`: a workers set of `loom.workerSets`: the shard group it serves, its env and its
+replicas. A group's env takes the code index's settings, the shard ones excepted. */ -}}
+{{- $group := .group | default dict -}}
+{{- $over := dict -}}
+{{- if $group.name }}
+{{- $_ := set $over "LOOM_CODE_SHARD_GROUP" $group.name }}
+{{- range $k, $v := $group.env }}
+{{- if or (not (hasPrefix "LOOM_CODE_" $k)) (hasPrefix "LOOM_CODE_SHARD_" $k) (eq $k "LOOM_CODE_REPOS_JSON") }}{{ fail (printf "workers.groups[].env.%s: a group sets LOOM_CODE_* settings only, and neither the shard ones nor the repository list" $k) }}{{ end }}
+{{- $_ := set $over $k (toString $v) }}
+{{- end }}
+{{- else if and (not $serves) $.Values.workers.groups }}
+{{- /* The default workers name the default group: an envFrom may carry another one. */}}
+{{- $_ := set $over "LOOM_CODE_SHARD_GROUP" "" }}
+{{- end -}}
 - name: loom
   image: {{ include "loom.image" $ }}
   imagePullPolicy: {{ $.Values.image.pullPolicy }}
@@ -1023,7 +1178,7 @@ for the workers. */}}
     {{- $s := include "loom.pgSizes" $ | fromYaml }}
     {{- $workerSizes := dict "LOOM_PG_POOL_MAX_SIZE" $s.pgPoolMaxSize "LOOM_PG_DEDICATED_MAX_SESSIONS" $s.pgDedicatedMax "LOOM_PG_DEDICATED_LONG_MAX_SESSIONS" $s.pgDedicatedLongMax }}
     {{- range $k, $v := fromYaml (include "loom.config" $) }}
-    {{- if or $serves (ne $k "LOOM_WEB_WORKERS") }}
+    {{- if and (or $serves (ne $k "LOOM_WEB_WORKERS")) (not (hasKey $over $k)) }}
     {{- if and (not $serves) (hasKey $workerSizes $k) }}{{ $v = get $workerSizes $k }}{{ end }}
     - name: {{ $k }}
       value: {{ $v | toString | quote }}
@@ -1056,16 +1211,12 @@ for the workers. */}}
     - name: LOOM_WORKERS_PROCESS
       value: inline
     {{- $formingName := "LOOM_CODE_SHARD_FORMING_S" }}
-    {{- if and (eq (int $.Values.workers.replicaCount) 1) ($.Values.postgres | default dict).host }}
+    {{- if and (eq (int $group.replicaCount) 1) ($.Values.postgres | default dict).host }}
     {{- /* A single workers pod has no cell to form with: it clones before it runs rather
     than waiting the forming window, unless env, extraEnv, secrets.extra or settingsFile
     sets the setting. This entry wins over existingSecret and envFrom, which the chart
     cannot read. */}}
-    {{- $settingsFile := dict }}
-    {{- $_ := include "loom.settingsFileMap" (list $ $settingsFile) }}
-    {{- $own := or (hasKey $.Values.env $formingName) (hasKey $.Values.secrets.extra $formingName) (hasKey $settingsFile "code_shard_forming_s") }}
-    {{- range $.Values.extraEnv }}{{ if eq .name $formingName }}{{ $own = true }}{{ end }}{{ end }}
-    {{- if not $own }}
+    {{- if not (include "loom.operatorSets" (dict "root" $ "name" $formingName)) }}
     - name: {{ $formingName }}
       value: "0"
     {{- end }}
@@ -1094,13 +1245,19 @@ for the workers. */}}
     - name: LOOM_CODE_HISTORY_CLONE_ON_READ
       value: "false"
     {{- end }}
-    {{- if not (hasKey $.Values.env "LOOM_CODE_SCIP_CLANG_JOBS") }}
+    {{- if not (or (hasKey $.Values.env "LOOM_CODE_SCIP_CLANG_JOBS") (hasKey $over "LOOM_CODE_SCIP_CLANG_JOBS")) }}
     # A web pod that leads the workers runs one scip-clang job inside its limits.
     - name: LOOM_CODE_SCIP_CLANG_JOBS
       value: {{ ternary $.Values.workers.scipClangJobs 1 (not $serves) | quote }}
     {{- end }}
-    {{- with $.Values.extraEnv }}
-    {{- toYaml . | nindent 4 }}
+    {{- range $.Values.extraEnv }}
+    {{- if not (hasKey $over .name) }}
+    {{- toYaml (list .) | nindent 4 }}
+    {{- end }}
+    {{- end }}
+    {{- range $k := keys $over | sortAlpha }}
+    - name: {{ $k }}
+      value: {{ get $over $k | quote }}
     {{- end }}
   {{- include "loom.probes" $ | nindent 2 }}
   resources:
@@ -1194,4 +1351,155 @@ tolerations:
     except:
       {{- toYaml . | nindent 6 }}
     {{- end }}
+{{- end }}
+
+{{/* The rule that lets a pod resolve names: the cluster DNS and NodeLocal DNSCache's
+default address, on 53 over UDP and TCP. Loom's policy holds it, and the transcriber's
+in openai_compatible mode unless transcriber.remote.allowDns is false. */}}
+{{- define "loom.dnsEgress" -}}
+- to:
+    - namespaceSelector: {}
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
+    # NodeLocal DNSCache's default address.
+    - ipBlock: { cidr: 169.254.20.10/32 }
+  ports:
+    - { port: 53, protocol: UDP }
+    - { port: 53, protocol: TCP }
+{{- end }}
+
+{{/* The rule that lets a pod reach 443, the ClickHouse port and the Postgres port on
+every address but `egressExcept`. The full policy holds it while
+`networkPolicy.components` lists no component; then `<release>-egress-any` holds it
+for every release pod outside the listed components. */}}
+{{- define "loom.anyAddressEgress" -}}
+- to:
+    {{- include "loom.anywhereBut" . | nindent 4 }}
+  ports:
+    - port: 443
+    {{- if and (not .Values.devClickhouse.enabled) (ne (int .Values.clickhouse.port) 443) }}
+    - port: {{ .Values.clickhouse.port }}
+    {{- end }}
+    {{- $pg := include "loom.postgres" . | fromYaml }}
+    {{- if $pg.host }}
+    - port: {{ int $pg.port }}
+    {{- end }}
+{{- end }}
+
+{{/* The components whose `networkPolicy.components` entry lists a destination, as a
+JSON list. A misspelt key would leave its component unlisted, and a workers list while
+the web pods run the workers would select no pod: both are refused, since either keeps
+those pods on the any-address rule. */}}
+{{- define "loom.listedComponents" -}}
+{{- $components := .Values.networkPolicy.components }}
+{{- if not (or (kindIs "invalid" $components) (kindIs "map" $components)) }}
+{{- fail "networkPolicy.components must be a map of web and workers" }}
+{{- end }}
+{{- $listed := list }}
+{{- range $name, $lists := $components }}
+{{- if not (has $name (list "web" "workers")) }}
+{{- fail (printf "networkPolicy.components.%s: only web and workers take egress lists" $name) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" $lists) (kindIs "map" $lists)) }}
+{{- fail (printf "networkPolicy.components.%s must be a map of httpsCidrs and httpsPods" $name) }}
+{{- end }}
+{{- $set := false }}
+{{- range $key, $entries := $lists }}
+{{- if not (has $key (list "httpsCidrs" "httpsPods")) }}
+{{- fail (printf "networkPolicy.components.%s.%s: a component takes only httpsCidrs and httpsPods" $name $key) }}
+{{- end }}
+{{- if not (or (kindIs "invalid" $entries) (kindIs "slice" $entries)) }}
+{{- fail (printf "networkPolicy.components.%s.%s must be a list" $name $key) }}
+{{- end }}
+{{- if $entries }}{{ $set = true }}{{ end }}
+{{- end }}
+{{- if $set }}{{ $listed = append $listed $name }}{{ end }}
+{{- end }}
+{{- if and $listed (not .Values.networkPolicy.enabled) }}
+{{- fail "networkPolicy.components needs networkPolicy.enabled: true" }}
+{{- end }}
+{{- if and (has "workers" $listed) (not .Values.workers.enabled) }}
+{{- fail "networkPolicy.components.workers needs workers.enabled: true; list the workers' destinations under web" }}
+{{- end }}
+{{- toJson $listed }}
+{{- end }}
+
+{{/* A CIDR's network as its family and leading bits, such as `4:1010100111111110`
+for 169.254.0.0/16: two networks share an address exactly when the bits of one begin
+the other's. `what` names the value a malformed CIDR is refused as. */}}
+{{- define "loom.cidrBits" -}}
+{{- $cidr := toString .cidr }}
+{{- $malformed := printf "%s %s is not an IPv4 or IPv6 network" .what $cidr }}
+{{- $v4 := `^((25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])/([0-9]|[12][0-9]|3[0-2])$` }}
+{{- $group := `[0-9A-Fa-f]{1,4}` }}
+{{- $v6 := printf `^((%s:){7}%s|((%s:){0,6}%s)?::((%s:){0,6}%s)?)/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8])$` $group $group $group $group $group $group }}
+{{- $address := first (splitList "/" $cidr) }}
+{{- $family := "4" }}
+{{- $bits := "" }}
+{{- if regexMatch $v4 $cidr }}
+{{- range splitList "." $address }}{{ $bits = printf "%s%08b" $bits (int .) }}{{ end }}
+{{- else if regexMatch $v6 $cidr }}
+{{- $family = "6" }}
+{{- $head := list }}
+{{- $tail := list }}
+{{- $halves := splitList "::" $address }}
+{{- with first $halves }}{{ $head = splitList ":" . }}{{ end }}
+{{- if gt (len $halves) 1 }}
+{{- with last $halves }}{{ $tail = splitList ":" . }}{{ end }}
+{{- /* `::` stands for one zero group or more. */}}
+{{- $zeros := sub 8 (add (len $head) (len $tail)) }}
+{{- if lt $zeros 1 }}{{ fail $malformed }}{{ end }}
+{{- range until (int $zeros) }}{{ $head = append $head "0" }}{{ end }}
+{{- end }}
+{{- range concat $head $tail }}{{ $bits = printf "%s%016b" $bits (int (printf "0x%s" .)) }}{{ end }}
+{{- else }}
+{{- fail $malformed }}
+{{- end }}
+{{- printf "%s:%s" $family (substr 0 (int (last (splitList "/" $cidr))) $bits) }}
+{{- end }}
+
+{{/* A `networkPolicy.components` CIDR: one IPv4 or IPv6 network, never every address,
+and sharing none with `except` (`networkPolicy.egressExcept`), which keeps every Loom
+pod off the instance metadata service. */}}
+{{- define "loom.egressCidr" -}}
+{{- $cidr := toString .cidr }}
+{{- $bits := include "loom.cidrBits" (dict "cidr" $cidr "what" "networkPolicy.components egress CIDR") }}
+{{- if hasSuffix "/0" $cidr }}
+{{- fail (printf "networkPolicy.components egress CIDR %s lists every address" $cidr) }}
+{{- end }}
+{{- range .except }}
+{{- $kept := include "loom.cidrBits" (dict "cidr" . "what" "networkPolicy.egressExcept entry") }}
+{{- if or (hasPrefix $bits $kept) (hasPrefix $kept $bits) }}
+{{- fail (printf "networkPolicy.components egress CIDR %s overlaps networkPolicy.egressExcept %s" $cidr .) }}
+{{- end }}
+{{- end }}
+{{- $cidr }}
+{{- end }}
+
+{{/* A `networkPolicy.components` pod peer: the pods `matchLabels` selects in one
+namespace. An empty selector would admit every pod. */}}
+{{- define "loom.egressPodPeer" -}}
+{{- if not (and .namespace (kindIs "map" .matchLabels) .matchLabels) }}
+{{- fail "networkPolicy.components egress pod peer needs a namespace and nonempty matchLabels" }}
+{{- end -}}
+namespaceSelector:
+  matchLabels:
+    kubernetes.io/metadata.name: {{ .namespace | quote }}
+podSelector:
+  matchLabels:
+    {{- range $label, $value := .matchLabels }}
+    {{ $label | quote }}: {{ $value | quote }}
+    {{- end }}
+{{- end }}
+
+{{/* The TCP port a `networkPolicy.components` entry names. */}}
+{{- define "loom.egressPort" -}}
+{{- if not (kindIs "map" .) }}
+{{- fail (printf "networkPolicy.components egress entry %v must be a map with a port" .) }}
+{{- end }}
+{{- if not (and (regexMatch "^[1-9][0-9]{0,4}$" (toString .port)) (le (int .port) 65535)) }}
+{{- fail "networkPolicy.components egress entry needs a port, 1 to 65535" }}
+{{- end }}
+{{- int .port }}
 {{- end }}

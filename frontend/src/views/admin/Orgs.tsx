@@ -24,6 +24,7 @@ import {
 } from "../../api/orgs";
 import { useStore } from "../../lib/state";
 import { canAdministerOrgs } from "../../lib/role";
+import { openOrg } from "../../lib/openedOrg";
 import { useAbortableEffect, useVisiblePoll } from "../../lib/hooks";
 import { useLastPageFocus } from "../../lib/useLastPageFocus";
 import { humanizeError } from "../../lib/errorWords";
@@ -44,6 +45,7 @@ import { confirmAction } from "../../components/ConfirmDialog";
 import { toast, toastError, toastErrorLine } from "../../components/Toast";
 import { Alert, PageHeader } from "../../components/ui";
 import { PageContainer } from "../../layout/PageContainer";
+import { LimitDialog, LimitsCell, NO_COUNTED_LIMITS, useOrgLimits } from "./OrgLimits";
 
 const STATE_BADGE: Record<string, BadgeState> = {
   active: "success",
@@ -113,6 +115,7 @@ function noDirectory(e: unknown): boolean {
  */
 export function Orgs() {
   const whoami = useStore((s) => s.whoami);
+  const shownOrg = useStore((s) => s.identity?.org);
   const allowed = canAdministerOrgs(whoami);
   const [state, setState] = useState<OrgState | "">("");
   const [origin, setOrigin] = useState<OrgOrigin | "">("");
@@ -122,17 +125,27 @@ export function Orgs() {
   const [reads, setReads] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
-  const [dialog, setDialog] = useState<"create" | { displayName: Org } | { remove: Org } | null>(null);
+  const [dialog, setDialog] = useState<"create" | { displayName: Org } | { remove: Org } | { limit: Org } | null>(null);
+  // The name the create dialog opens with: an org in use that Register names.
+  const [preset, setPreset] = useState("");
   // The one-time owner claim the server just answered: shown in its dialog, kept nowhere else.
   const [claim, setClaim] = useState<{ org: OrgClaimed; reissued: boolean } | null>(null);
   // The orgs this page deleted, read again until they are deleted.
   const [watching, setWatching] = useState<string[]>([]);
+  // Each listed org's limits and usage, read a page of orgs at a time.
+  const { limits, read: readLimits } = useOrgLimits();
+  const shownLimits = limits !== null && limits !== "hidden" ? limits : null;
   const filters: OrgFilters = { ...(state && { state }), ...(origin && { origin }) };
   const reload = () => setReads((n) => n + 1);
   // Moves with every first-page read, so a Load more answer for the list it replaced is dropped.
   const generation = useRef(0);
   const rows = list?.orgs ?? null;
   const cursor = list?.next_cursor ?? "";
+  const unregistered = list?.unregistered ?? [];
+  const create = (name = "") => {
+    setPreset(name);
+    setDialog("create");
+  };
   const tableBox = useRef<HTMLDivElement | null>(null);
   // The last page removes Load more, which held the focus: the menu of the first row it
   // added takes it. A deleting or deleted row has no menu.
@@ -157,6 +170,10 @@ export function Orgs() {
           if (!live()) return;
           setList(page);
           setError(null);
+          readLimits(
+            page.orgs.map((o) => o.name),
+            signal,
+          );
         })
         .catch((e) => live() && setError(e))
         .finally(() => live() && setRefreshing(false));
@@ -231,9 +248,10 @@ export function Orgs() {
         // Added only to the read the cursor came from: a refresh or a filter replaced it.
         setList((cur) =>
           cur && generation.current === at && cur.next_cursor === cursor
-            ? { orgs: [...cur.orgs, ...page.orgs], next_cursor: page.next_cursor }
+            ? { ...cur, orgs: [...cur.orgs, ...page.orgs], next_cursor: page.next_cursor }
             : cur,
         );
+        readLimits(page.orgs.map((o) => o.name));
       })
       .catch((e) => toastError("Loading more orgs failed", e, { read: true }))
       .finally(() => setLoadingMore(false));
@@ -309,7 +327,7 @@ export function Orgs() {
         icon="building"
         title="No orgs yet"
         description="An org is listed here once someone signs up for one, the deployment's configuration names it, or a platform admin creates it."
-        action={{ label: "Create org", onClick: () => setDialog("create") }}
+        action={{ label: "Create org", onClick: () => create() }}
       />
     );
   } else {
@@ -326,16 +344,26 @@ export function Orgs() {
             { label: "State", width: "110px" },
             { label: "Origin", width: "130px" },
             ...(someCell ? [{ label: "Cell", width: "110px" }] : []),
+            ...(shownLimits ? [{ label: "Limits", width: "260px" }] : []),
             { label: "Owner claim", width: "170px" },
             { label: <span className="sr-only">Actions</span>, width: "56px" },
           ]}
           rows={(rows ?? []).map((o) => {
             const actions: RowMenuItem[] = [];
+            // The dashboard's pages read and change the org it shows: this one, after the pick.
+            if (o.state === "active" && o.name !== shownOrg)
+              actions.push({
+                label: "Open in dashboard",
+                icon: "arrow-right",
+                onSelect: () => openOrg(o.name === own ? null : o.name),
+              });
             if (o.state === "active" || o.state === "suspended") {
               actions.push(
                 { label: "Edit display name", icon: "pencil", onSelect: () => setDialog({ displayName: o }) },
                 { label: "Issue owner claim", icon: "key", onSelect: () => void reissue(o) },
               );
+              if (shownLimits?.orgs[o.name])
+                actions.push({ label: "Set limit…", icon: "disk", onSelect: () => setDialog({ limit: o }) });
             }
             if (o.state === "active") {
               actions.push({
@@ -362,6 +390,9 @@ export function Orgs() {
                 { label: <Badge text={o.state} state={STATE_BADGE[o.state] ?? "neutral"} size="sm" /> },
                 { label: ORIGINS[o.origin as OrgOrigin] ?? o.origin },
                 ...(someCell ? [{ label: o.cell ? <span className="font-mono text-xs">{o.cell}</span> : "—" }] : []),
+                ...(shownLimits
+                  ? [{ label: <LimitsCell units={shownLimits.orgs[o.name]} nearRatio={shownLimits.nearRatio} /> }]
+                  : []),
                 { label: claimWords(o) },
                 { label: actions.length > 0 ? <RowMenu name={o.name} items={actions} /> : null },
               ],
@@ -390,14 +421,14 @@ export function Orgs() {
       <div className="mb-6">
         <PageHeader
           title="Orgs"
-          description="Every org on this deployment: create one, suspend or reactivate it, give it a new owner claim, or delete a suspended one."
+          description="The orgs in this deployment's directory: create or register one, suspend or reactivate it, give it a new owner claim, or delete a suspended one."
           actions={
             <span className="inline-flex gap-2">
               <BusyButton type="secondary" htmlType="button" iconLeft="refresh" onClick={reload} busy={refreshing}>
                 Refresh
               </BusyButton>
               {!empty && (
-                <Button type="primary" htmlType="button" onClick={() => setDialog("create")}>
+                <Button type="primary" htmlType="button" onClick={() => create()}>
                   Create org
                 </Button>
               )}
@@ -434,9 +465,47 @@ export function Orgs() {
         </Select>
       </ListToolbar>
       {!!error && rows !== null && <Alert role="alert" state="danger" text={humanizeError(error, { read: true })} />}
+      {unregistered.length > 0 && (
+        <div className="mb-4">
+          <Alert
+            state="info"
+            title={`${unregistered.length.toLocaleString()} ${unregistered.length === 1 ? "org holds" : "orgs hold"} data with no directory row`}
+            text={
+              <div className="space-y-2">
+                <p>
+                  An org serves as the claim its tokens carry until it is registered. Registering one issues its owner
+                  claim: whoever redeems it becomes its org admin.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {unregistered.map((name) => (
+                    <Button key={name} type="secondary" htmlType="button" onClick={() => create(name)}>
+                      Register {name}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+            }
+          />
+        </div>
+      )}
+      {shownLimits?.authority === "clickhouse" && <p className="mb-2 text-sm text-text-muted">{NO_COUNTED_LIMITS}</p>}
       {body}
+      {dialog !== null && dialog !== "create" && "limit" in dialog && shownLimits?.orgs[dialog.limit.name] && (
+        <LimitDialog
+          org={dialog.limit.name}
+          units={shownLimits.orgs[dialog.limit.name]}
+          onClose={() => setDialog(null)}
+          onSaved={(message) => {
+            setDialog(null);
+            toast(message, "ok");
+            readLimits([dialog.limit.name]);
+          }}
+        />
+      )}
       {dialog === "create" && (
         <CreateDialog
+          preset={preset}
+          inUse={unregistered}
           onClose={() => setDialog(null)}
           onCreated={(org) => {
             setDialog(null);
@@ -480,8 +549,18 @@ export function Orgs() {
   );
 }
 
-function CreateDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (org: OrgClaimed) => void }) {
-  const [name, setName] = useState("");
+function CreateDialog({
+  preset,
+  inUse,
+  onClose,
+  onCreated,
+}: {
+  preset: string;
+  inUse: string[];
+  onClose: () => void;
+  onCreated: (org: OrgClaimed) => void;
+}) {
+  const [name, setName] = useState(preset);
   const [displayName, setDisplayName] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -524,6 +603,12 @@ function CreateDialog({ onClose, onCreated }: { onClose: () => void; onCreated: 
             onChange={setDisplayName}
             maxLength={200}
           />
+          {inUse.includes(name) && (
+            <Alert
+              state="warning"
+              text={`${name} already holds data. Creating it registers that org with its data, and whoever redeems the owner claim becomes its org admin.`}
+            />
+          )}
           {error && <Alert role="alert" state="danger" text={error} />}
         </div>
         <ModalFooter>

@@ -14,8 +14,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 
+from server.code.domain.event_coverage import CAUSES
 from server.code.domain.index.repos import RepoConfig
 from server.core.datetimes import iso_utc_ms, parse_iso_dt
+from server.settings import settings
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +25,7 @@ class PrDecisionsState:
     """The stored switches, and when they were last set."""
 
     offers: bool = True
-    read_back: bool = False  # stored off; no op sets it
+    read_back: bool = False
     read_back_since: datetime | None = None  # naive UTC; set when read_back turns on
     set_at: datetime | None = None  # naive UTC
 
@@ -36,6 +38,18 @@ READ_BACK_FORGES: Final = frozenset({"github", "forgejo"})
 
 # Where a merged PR's queued description stands (`loom.code_pr_decision_reads.state`).
 ReadState = Literal["queued", "read", "skipped"]
+# Why a queued description waits: it stays queued, and RETRY_DAYS after it was queued it
+# is skipped with that reason. The others skip it at once: `too_short`, `replaced` (a newer
+# body of the same PR was queued) and `retries_over`.
+WaitReason = Literal["daily_cap", "cost_cap", "no_model", "switch_off"]
+# Why read-back cannot take effect for a repository, in the order `read_back_causes` lists.
+ReadBackCause = Literal["forge_unsupported", "pr_history_off", "awaiting_first_index", "no_model"]
+
+# The wait after a PR's first failed read, doubling per failed attempt up to RETRY_MAX_S. A
+# PR whose read fails the same way each time spends at most about 33 reads in the 7 days it
+# is retried, and a provider outage of hours is still waited out.
+RETRY_BASE_S: Final = 300  # not a setting: the read count above follows from the pair
+RETRY_MAX_S: Final = 21_600  # not a setting: the read count above follows from the pair
 
 OFFERS_GH: Final = (
     "Coding agents with the Loom plugin are offered a decisions block for PRs opened in {repo}, "
@@ -46,6 +60,24 @@ OFFERS_PASTE: Final = (
     "loom pr decisions prints a decisions block to paste into PR descriptions in {repo}. "
     "Off: it prints none."
 )
+READ_BACK: Final = (
+    "Reads the description of each PR merged from now on with the namespace's model ({limits}) "
+    "and writes the decisions it finds as undecided decisions on {repo}, citing the PR; coding "
+    "agents are shown them before editing the PR's files, labelled undecided until a maintainer "
+    "decides them; deleting one stops it; nothing is written to the forge."
+)
+LIMITS_CAPPED: Final = "at most {n} PRs a day, within {repo}'s daily cost cap"
+LIMITS_UNCAPPED: Final = "at most {n} PRs a day; {repo} has no daily cost cap"
+LIMITS_UNREAD: Final = "at most {n} PRs a day"
+NOT_READING: Final[dict[ReadBackCause, str]] = {
+    "forge_unsupported": "Not reading: Loom reads no pull requests from {host}.",
+    "pr_history_off": (
+        "Not reading: PR history is off on this server; an operator turns it on "
+        "(LOOM_CODE_PR_HISTORY_ENABLED)."
+    ),
+    "awaiting_first_index": f"Not reading: {CAUSES['awaiting_first_index'].reason}.",
+    "no_model": "Not reading: no model is configured; an operator configures one.",
+}
 
 
 def parse(value: str | None, detail: str | None) -> PrDecisionsState:
@@ -108,3 +140,34 @@ def offers_sentence(repo: str, pr_source: str) -> str:
     """What offers do for `repo` (`owner/name`) and what off changes: the gh wording where
     its PRs are on GitHub, else the paste wording."""
     return (OFFERS_GH if pr_source == "github" else OFFERS_PASTE).format(repo=repo)
+
+
+def read_back_sentence(repo: str, *, per_day: int, capped: bool | None) -> str:
+    """What read-back does for `repo` (`owner/name`) and its limits: within the namespace's
+    daily cost cap (`capped`), with none, or, when the cap could not be read (None), the
+    daily number alone."""
+    limits = {True: LIMITS_CAPPED, False: LIMITS_UNCAPPED, None: LIMITS_UNREAD}[capped]
+    return READ_BACK.format(limits=limits.format(n=per_day, repo=repo), repo=repo)
+
+
+def read_back_causes(cfg: RepoConfig, *, has_head: bool, model_ok: bool) -> list[ReadBackCause]:
+    """Every reason read-back cannot take effect for the entry, in the order its fixes
+    apply. `has_head`: the entry's first index has finished; `model_ok`: a model the
+    extractor runs on is configured."""
+    out: list[ReadBackCause] = []
+    if cfg.pr_source not in READ_BACK_FORGES:
+        out.append("forge_unsupported")
+    if not settings.code_pr_history_enabled:
+        out.append("pr_history_off")
+    # As `event_coverage.coverage_cause`: a configured entry's first index waits for
+    # `loom code backfill`; a self-service one builds its own.
+    if cfg.source != "registry" and not has_head:
+        out.append("awaiting_first_index")
+    if not model_ok:
+        out.append("no_model")
+    return out
+
+
+def cause_line(cause: ReadBackCause, host: str) -> str:
+    """The card's line for `cause`; `host` is the forge host of the repository's remote."""
+    return NOT_READING[cause].format(host=host)

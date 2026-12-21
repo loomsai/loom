@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from server.knowledge.api.models_knowledge import KnowledgeListInput
-from server.knowledge.app import source_documents
+from server.knowledge.app import coverage_tally, source_documents
 from server.knowledge.app.source_access import Admitted
 from server.knowledge.domain.serving import Serving
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
@@ -45,6 +45,7 @@ def world(monkeypatch):
         discovery_sources=sources,
         discovery_reader=None,
         current=lambda _item: not state.expired,
+        discoverable=lambda _item: True,
     )
 
     def add(uri, stamp, *, source=SID, allowed=True, tags=("wanted",), title=None):
@@ -265,6 +266,37 @@ async def test_denied_newest_copy_has_no_effect_on_admitted_copy_or_position(wor
     add("gdrive:a", 80, source=OTHER_SID)
     [row] = await collect(world, cursor=(NOW + timedelta(seconds=90), "team", "gdrive:z"))
     assert row["chunk_count"] == 80 and row["source_uri"] == "gdrive:a"
+
+
+async def test_a_copy_listing_leaves_out_takes_no_place_on_the_page_and_no_count(world):
+    """Fails when an admitted copy `discoverable` refuses is listed, holds the place of
+    the copy after it, or is told of in a withheld count."""
+    _state, plan, add = world
+    add("gdrive:a", 100)
+    hidden = add("gdrive:b", 90)
+    add("gdrive:c", 80)
+    plan.discoverable = lambda item: (
+        (item.candidate["namespace"], item.candidate["source_uri"]) != hidden
+    )
+    with coverage_tally.collect() as tally:
+        result = await collect(world, limit=1)
+    assert [row["source_uri"] for row in result] == ["gdrive:a", "gdrive:c"]
+    assert tally.counts() == {}
+
+
+async def test_the_final_check_refuses_a_page_holding_a_copy_listing_now_leaves_out(world):
+    """Fails when a copy staged for the page is served after its source stops showing it
+    (`discover_org_wide` turned off during the request): the refresh before the page is
+    sent applies the selection's rule."""
+    from server.knowledge.app import source_listing
+
+    _state, plan, add = world
+    add("gdrive:a", 10)
+    input = KnowledgeListInput(org="acme", namespace="team")
+    selected = await source_listing.select(plan, input, None, namespaces=["team"], source_id=SID)
+    assert await source_listing.finish(plan, input, selected, source_id=SID) is not None
+    plan.discoverable = lambda _item: False
+    assert await source_listing.finish(plan, input, selected, source_id=SID) is None
 
 
 async def test_more_than_six_thousand_denied_families_cannot_consume_page_or_lookahead(world):

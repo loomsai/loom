@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import uuid
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
 sys.path.insert(0, str(ROOT))
+
+from loom.errors import ValidationError  # noqa: E402
 
 from tests.integration._eventually import eventually, wait_until  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
@@ -500,3 +503,158 @@ async def validator_agent(detector_agent, control_plane_url: str):
         base_url=control_plane_url,
     ) as a:
         yield a
+
+
+# Four decisions on retries, each tagged by kind and service; one is a draft.
+_FACETED = {
+    "retry/billing": (
+        "Billing retries a failed charge with exponential backoff.",
+        ["kind:decision", "service:billing"],
+    ),
+    "retry/search": (
+        "Search retries a failed shard read with exponential backoff.",
+        ["kind:decision", "service:search"],
+    ),
+    "retry/billing-note": (
+        "Billing notes each failed charge retry with exponential backoff.",
+        ["service:billing"],
+    ),
+    "retry/billing-draft": (
+        "Billing retries a failed refund with exponential backoff.",
+        ["kind:decision", "service:billing", "wip"],
+    ),
+}
+_RETRIES = "failed retries with exponential backoff"
+
+
+async def _faceted(agent: Any) -> None:
+    """Writes `_FACETED` and waits until an unfiltered search serves all four."""
+    for key, (text, tags) in _FACETED.items():
+        await agent.memory.set(key, text, memory_type="semantic", tags=tags)
+
+    async def all_served() -> set[str] | None:
+        keys = {h.memory_key for h in await agent.memory.search(_RETRIES, top_k=10)}
+        return keys if keys >= set(_FACETED) else None
+
+    await eventually(all_served, description="the four embedding rows to be flushed")
+
+
+async def _legs_held(agent: Any, **fields: Any) -> set[str]:
+    """The keys a raw memory.search serves, after checking the legs held the filter: the
+    post-fusion belt ran and dropped nothing, and no chunk statement failed open."""
+    out = await agent.call("memory.search", query=_RETRIES, top_k=10, **fields)
+    work = out.get("retrieval_work") or {}
+    assert work.get("tag_filter_dropped") == 0, work
+    assert not any("chunk" in str(d) for d in out.get("degraded") or []), out.get("degraded")
+    return {h["memory_key"] for h in out["results"]}
+
+
+@pytest.mark.asyncio
+async def test_tags_every_keeps_only_rows_carrying_every_tag(agent) -> None:
+    await _faceted(agent)
+    facets = ["kind:decision", "service:billing"]
+
+    async def keys(**fields: Any) -> set[str]:
+        return {h.memory_key for h in await agent.memory.search(_RETRIES, top_k=10, **fields)}
+
+    # any one of the tags: all four; every one: the two billing decisions
+    assert await keys(tags=facets) == set(_FACETED)
+    assert await keys(tags=facets, tags_every=True) == {"retry/billing", "retry/billing-draft"}
+    assert await keys(tags=facets, tags_every=True, exclude_tags=["wip"]) == {"retry/billing"}
+    assert await _legs_held(agent, tags=facets, tags_every=True) == {
+        "retry/billing",
+        "retry/billing-draft",
+    }
+    with pytest.raises(ValidationError) as refused:
+        await agent.memory.search(_RETRIES, tags=facets, tags_every=True, tags_soft=True)
+    assert "tags_every" in str(refused.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_an_excluded_tag_is_never_served_and_the_window_fills_from_the_rest(agent) -> None:
+    await _faceted(agent)
+    kept = set(_FACETED) - {"retry/billing-draft"}
+    for top_k in (3, 10):
+        hits = await agent.memory.search(_RETRIES, top_k=top_k, exclude_tags=["wip"])
+        # fewer rows than top_k are left once the draft goes, and each of them is served
+        assert {h.memory_key for h in hits} == kept, top_k
+    # hard under tags_soft too: the boosted draft is still left out
+    hits = await agent.memory.search(
+        _RETRIES, top_k=10, tags=["wip"], tags_soft=True, exclude_tags=["wip"], include_tags=True
+    )
+    assert {h.memory_key for h in hits} == kept
+    assert all("wip" not in (h.tags or []) for h in hits)
+    assert await _legs_held(agent, exclude_tags=["wip"]) == kept
+
+
+@pytest.mark.asyncio
+async def test_a_search_at_another_time_holds_every_tag_and_the_excluded_ones(agent) -> None:
+    await _faceted(agent)
+    # a record time after the writes, which the version history holds by now
+    at = datetime.now(UTC) + timedelta(seconds=1)
+
+    async def keys(**fields: Any) -> set[str]:
+        hits = await agent.memory.search(_RETRIES, top_k=10, known_as_of=at, **fields)
+        return {h.memory_key for h in hits}
+
+    async def history_holds_all() -> set[str] | None:
+        found = await keys()
+        return found if found == set(_FACETED) else None
+
+    await eventually(history_holds_all, description="the four versions in the history")
+    facets = ["kind:decision", "service:billing"]
+    assert await keys(tags=facets, tags_every=True) == {"retry/billing", "retry/billing-draft"}
+    assert await keys(exclude_tags=["wip"]) == set(_FACETED) - {"retry/billing-draft"}
+    assert await keys(tags=facets, tags_every=True, exclude_tags=["wip"]) == {"retry/billing"}
+
+
+# The same four facets on documents: a billing decision, its draft and a search decision.
+_FACETED_DOCS = {
+    "retry-billing.md": ["kind:decision", "service:billing"],
+    "retry-billing-draft.md": ["kind:decision", "service:billing", "wip"],
+    "retry-search.md": ["kind:decision", "service:search"],
+}
+
+
+@pytest.mark.asyncio
+async def test_search_query_holds_its_tag_filter_in_memory_and_documents(agent) -> None:
+    """Fails when `search.query` leaves `tags_every` or `exclude_tags` out of its memory or
+    its knowledge leg: that section would serve a row carrying one of the tags alone, or
+    the draft the request left out."""
+    await _faceted(agent)
+    for uri, tags in _FACETED_DOCS.items():
+        text = f"Decision {uri}: failed retries run with exponential backoff."
+        await agent.call("knowledge.add", source_uri=uri, title=uri, content=text, tags=tags)
+
+    async def sections(**fields: Any) -> tuple[set[str], set[str]]:
+        out = await agent.call(
+            "search.query",
+            query=_RETRIES,
+            top_k=10,
+            namespace_scope="this",
+            sections=["memory", "knowledge"],
+            **fields,
+        )
+        assert "ignored_args" not in out, out["ignored_args"]
+        memory = {h["memory_key"] for h in out["memory"].get("results", [])}
+        knowledge = {h["source_uri"] for h in out["knowledge"].get("results", [])}
+        return memory, knowledge
+
+    async def all_served() -> tuple[set[str], set[str]] | None:
+        found = await sections()
+        return found if found == (set(_FACETED), set(_FACETED_DOCS)) else None
+
+    await eventually(all_served, description="every row and document in both sections")
+    facets = ["kind:decision", "service:billing"]
+    assert await sections(tags=facets, tags_every=True) == (
+        {"retry/billing", "retry/billing-draft"},
+        {"retry-billing.md", "retry-billing-draft.md"},
+    )
+    assert await sections(exclude_tags=["wip"]) == (
+        set(_FACETED) - {"retry/billing-draft"},
+        set(_FACETED_DOCS) - {"retry-billing-draft.md"},
+    )
+    assert await sections(tags=facets, tags_every=True, exclude_tags=["wip"]) == (
+        {"retry/billing"},
+        {"retry-billing.md"},
+    )

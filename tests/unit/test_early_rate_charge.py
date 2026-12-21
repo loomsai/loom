@@ -217,6 +217,7 @@ def test_http_over_its_orgs_rate_is_refused_before_any_gate(world: dict[str, Any
     _spend_the_org(world)
     r = _http(world, "bob", {"org": ORG, "namespace": "repo@main", "bogus": 1})
     assert r.status_code == 429 and r.json()["detail"]["code"] == "RATE_LIMITED"
+    assert r.json()["detail"]["tier"] == "org"
     assert int(r.headers["Retry-After"]) >= 1
     assert r.headers["X-RateLimit-Limit"] == "2" and r.headers["X-RateLimit-Remaining"] == "0"
     # No session protection, body check, branch lookup, validation or authorization.
@@ -243,6 +244,7 @@ def test_mcp_over_its_orgs_rate_is_refused_before_routing_and_the_screen(
     result = out["result"]
     assert result["isError"] is True and result["structuredContent"]["code"] == "RATE_LIMITED"
     assert result["structuredContent"]["retry_after_s"] >= 1
+    assert result["structuredContent"]["tier"] == "org"
     assert world["seen"]["gate"] == []  # neither `loom_op` routing nor the screen ran
     assert world["seen"]["ledger"] == [("mcp", "RATE_LIMITED", {})]
     assert world["seen"]["slept"] == []  # answered at once
@@ -264,9 +266,11 @@ def test_a_namespace_tier_refusal_leaves_no_audit_row_or_registration(
     assert world["seen"]["audit"] == [NS] and world["seen"]["registered"] == [NS]
     before = _org_tokens(world)
     r = _http(world, "alice", {"org": ORG, "namespace": NS})
-    assert r.status_code == 429
-    out = _mcp(world, "alice", _tool({"org": ORG, "namespace": NS}))
+    assert r.status_code == 429 and r.json()["detail"]["tier"] == "namespace"
+    # Another caller, whose own subject bucket is full: the namespace tier refuses it.
+    out = _mcp(world, "bob", _tool({"org": ORG, "namespace": NS}))
     assert out["result"]["structuredContent"]["code"] == "RATE_LIMITED"
+    assert out["result"]["structuredContent"]["tier"] == "namespace"
     assert world["seen"]["audit"] == [NS] and world["seen"]["registered"] == [NS]
     assert _org_tokens(world) == before  # both refusals got their org token back
     assert world["seen"]["ran"] == [NS]
@@ -278,9 +282,11 @@ def test_a_token_earning_only_403s_leaves_its_org_bucket_full(world: dict[str, A
     assert _org_tokens(world) == 2
     # Its own subject bucket is spent: the next call is refused before the gate.
     world["seen"]["gate"].clear()
-    assert _http(world, "intruder", {"org": ORG, "namespace": NS}).status_code == 429
+    r = _http(world, "intruder", {"org": ORG, "namespace": NS})
+    assert r.status_code == 429 and r.json()["detail"]["tier"] == "subject"
     out = _mcp(world, "intruder", _tool({"org": ORG, "namespace": NS}))
     assert out["result"]["structuredContent"]["code"] == "RATE_LIMITED"
+    assert out["result"]["structuredContent"]["tier"] == "subject"
     assert world["seen"]["gate"] == []
     # The org's other callers keep its whole budget.
     assert _http(world, "alice", {"org": ORG, "namespace": NS}).status_code == 200

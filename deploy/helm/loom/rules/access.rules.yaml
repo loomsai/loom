@@ -1,0 +1,24 @@
+# Access lists on worker uploads (docs/architecture/access-lists.md). Both counters name no
+# org, source or address. The knowledge_source_retire pass's copy age scan counts the
+# mirrored sources holding a copy whose list is past the source's bound, a page of sources
+# a pass, every 15 to 30 minutes; each web process counts the uploads sent with a list
+# already past it, outside private work. The sum is the deployment's.
+groups:
+  - name: loom-access
+    rules:
+      # Stored lists aged past their source's bound (a stopped, blocked or failing worker,
+      # or one that reads lists too seldom), or a worker sends lists already that old:
+      # the copies are shown to no reader.
+      - alert: LoomAccessListStale
+        expr: |
+          sum(increase(loom_knowledge_access_stale_sources_total{job="__JOB__"}[1h])) > 0
+          or
+          sum(increase(loom_knowledge_access_withheld_total{job="__JOB__",reason="acl_stale"}[30m])) > 0
+        for: 15m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "Mirrored sources hold copies whose access list is past the source's bound"
+          description: "The copy age scan found mirrored sources whose copies hold an access list older than the source's bound, or a worker sent uploads with such lists, so those copies are shown to nobody. Library → Sources shows each source's stale count to its namespace admins."
+          runbook_url: __RUNBOOK_URL__#loomaccessliststale

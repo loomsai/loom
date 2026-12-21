@@ -13,7 +13,9 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from server.core.errors import BackendUnavailableError
 from server.observability import degradations
+from server.tracker.app.handlers import search_record
 
 if TYPE_CHECKING:
     from server.tracker.app.dupcheck import DuplicateCheckPlan
@@ -168,72 +170,73 @@ class TrackerSearchPlan:
 async def prepare_tracker_search(
     query: str, *, org: str, top_k: int = TRACKER_LEG_TOP_K, timeout_s: float | None = None
 ) -> TrackerSearchPlan | None:
-    """Resolve authorized targets before sibling legs inherit capture consent."""
+    """Resolve authorized targets before sibling legs inherit capture consent; None when
+    the caller reads no tracker namespace. A read scoped below the namespace prepares
+    none (`build_plan`). A discovery that fails or runs past the tracker timeout raises,
+    and the tracker section reports it."""
     from server.code.domain.scope import current_code_scope
-    from server.identity.app.request_scope import request_scope
     from server.settings import settings
     from server.tracker.app.dupcheck_fanout import readable_tracker_namespaces
 
-    if request_scope().narrowed:
-        return None
     deadline = asyncio.get_running_loop().time() + (
         settings.mcp_loom_search_tracker_timeout_s if timeout_s is None else timeout_s
     )
     cap = max(1, min(settings.tracker_dupcheck_fanout_namespaces, 8))
-    try:
-        async with asyncio.timeout_at(deadline):
-            scope = current_code_scope()
-            shape = defect_report_shape(query)
-            if scope and shape:
-                from server.tracker.api.models import TrackerDuplicateCheckInput
-                from server.tracker.app.dupcheck import prepare_duplicate_check
+    async with asyncio.timeout_at(deadline):
+        scope = current_code_scope()
+        shape = defect_report_shape(query)
+        if scope and shape:
+            from server.tracker.api.models import TrackerDuplicateCheckInput
+            from server.tracker.app.dupcheck import prepare_duplicate_check
 
-                duplicate = await prepare_duplicate_check(
-                    TrackerDuplicateCheckInput(
-                        org=scope[0],
-                        namespace=scope[1],
-                        title=shape["title"],
-                        body=shape["body"],
-                        frames=shape["frames"],
-                        top_k=max(1, min(int(top_k), 10)),
-                        related_prs=False,
-                    )
+            duplicate = await prepare_duplicate_check(
+                TrackerDuplicateCheckInput(
+                    org=scope[0],
+                    namespace=scope[1],
+                    title=shape["title"],
+                    body=shape["body"],
+                    frames=shape["frames"],
+                    top_k=max(1, min(int(top_k), 10)),
+                    related_prs=False,
                 )
-                if duplicate.targets:
-                    return TrackerSearchPlan(scope[0], duplicate.targets, deadline, cap, duplicate)
-            namespaces = await readable_tracker_namespaces(org, "", [], cap)
-            return TrackerSearchPlan(org, tuple(namespaces), deadline, cap) if namespaces else None
-    except Exception as e:  # noqa: BLE001 — fail open: the memory legs answer
-        degradations.partial("loom_search", "tracker_dropped", e)
-        logger.info("loom_search tracker discovery skipped on %s: %s", org, type(e).__name__)
-        return None
+            )
+            if duplicate.targets:
+                return TrackerSearchPlan(scope[0], duplicate.targets, deadline, cap, duplicate)
+        namespaces = await readable_tracker_namespaces(org, "", [], cap)
+        return TrackerSearchPlan(org, tuple(namespaces), deadline, cap) if namespaces else None
 
 
 async def tracker_leg(
     query: str, *, plan: TrackerSearchPlan | None, top_k: int = TRACKER_LEG_TOP_K
 ) -> dict[str, Any] | None:
-    """Search the prepared targets within the original discovery-and-read deadline."""
+    """Search the prepared targets within the original discovery-and-read deadline: the
+    section, or None when a general search found nothing. Past the deadline it raises
+    `TimeoutError`, an unavailable tracker raises `BackendUnavailableError`, and any
+    other failure raises as it is."""
     if plan is None:
         return None
-    if asyncio.get_running_loop().time() >= plan.deadline:
-        # named as the timeout inside the leg is
-        degradations.partial("loom_search", "tracker_dropped", TimeoutError())
-        return None
-    try:
-        async with asyncio.timeout_at(plan.deadline):
-            if plan.duplicate is None:
-                return await _similar_section(plan, query, top_k)
-            from server.tracker.app.dupcheck import execute_duplicate_check
+    async with asyncio.timeout_at(plan.deadline):
+        if plan.duplicate is None:
+            return _noted(plan, await _similar_section(plan, query, top_k))
+        from server.tracker.app.dupcheck import execute_duplicate_check
 
-            out = await execute_duplicate_check(plan.duplicate)
-            if out.tracker_unavailable:
-                degradations.partial("loom_search", "tracker_dropped", "tracker_unavailable")
-                return None
-            return lean_tracker_section(out, defect_report_shape(query) or {})
-    except Exception as e:  # noqa: BLE001 — fail open: the memory legs answer
-        degradations.partial("loom_search", "tracker_dropped", e)
-        logger.info("loom_search tracker leg skipped on %s: %s", plan.org, type(e).__name__)
-        return None
+        out = await execute_duplicate_check(plan.duplicate)
+    if out.tracker_unavailable:
+        raise BackendUnavailableError("the tracker record is unavailable")
+    return _noted(plan, lean_tracker_section(out, defect_report_shape(query) or {}))
+
+
+def _noted(plan: TrackerSearchPlan, section: dict[str, Any] | None) -> dict[str, Any] | None:
+    """`section`, each of its records noted where a reply budget cut parks it: under the
+    org the plan read, which a record does not name, and, for the records of a duplicate
+    check of one tracker, which name none, in that tracker (`parked.note_records`)."""
+    # Imported here: `parked` imports the plan module, which imports this one.
+    from server.memory.app.loom_search import parked
+
+    if section is not None:
+        only = plan.namespaces[0] if len(plan.namespaces) == 1 else ""
+        parked.note_records(plan.org, section, only)
+    return section
 
 
 async def _similar_section(
@@ -273,21 +276,11 @@ async def _similar_section(
             degradations.partial("loom_search", "tracker_dropped", "tracker_unavailable")
             continue
         served.append(namespace)
-        for row in output.items:
-            if float(row.get("score") or 0) <= 0:
-                continue
-            results.append(
-                {
-                    "namespace": namespace,
-                    **{
-                        field: row[field]
-                        for field in ("kind", "number", "state", "score")
-                        if field in row
-                    },
-                    "title": str(row.get("title") or "")[:300],
-                    "url": str(row.get("url") or "")[:2048],
-                }
-            )
+        results += [
+            search_record(namespace, row)
+            for row in output.items
+            if float(row.get("score") or 0) > 0
+        ]
     results.sort(
         key=lambda row: (
             -float(row["score"]),

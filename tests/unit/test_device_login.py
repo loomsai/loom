@@ -8,6 +8,7 @@ import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from server.auth import (
     authz,
+    claims,
     device,
     jit,
     login,
@@ -62,7 +64,7 @@ def _world(monkeypatch):
 
     monkeypatch.setattr(revocation, "revoke", revoke)
 
-    async def subjects_revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def subjects_revoked(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         return any(revocation.is_revoked(s, issued_at=issued_at) for s in subjects)
 
     monkeypatch.setattr(revocation, "subjects_revoked", subjects_revoked)
@@ -190,6 +192,43 @@ def test_device_authorization_is_rate_limited_per_address() -> None:
         _start(c)
     r = c.post("/oauth/device_authorization", data={"client_id": device.DEVICE_CLIENT_ID})
     assert r.status_code == 429
+
+
+def _device_starts(monkeypatch, *, postgres: bool, admitted: bool) -> list[tuple[str, int, int]]:
+    """Run device.py's branch as under the Postgres authority or ClickHouse-only, with the
+    deployment-wide bound answering `admitted`; returns the takes asked of it."""
+    takes: list[tuple[str, int, int]] = []
+
+    async def admit_new(kind: str, window_s: int, limit: int) -> bool:
+        takes.append((kind, window_s, limit))
+        return admitted
+
+    monkeypatch.setattr(device, "pg", SimpleNamespace(enabled=lambda: postgres))
+    monkeypatch.setattr(device.attempts, "admit_new", admit_new)
+    return takes
+
+
+def test_under_postgres_each_device_start_takes_one_admission(_world, monkeypatch) -> None:
+    takes = _device_starts(monkeypatch, postgres=True, admitted=True)
+    monkeypatch.setattr(device.settings, "oauth_device_starts_per_window", 7)
+    _start(_client())
+    assert takes == [(claims.DEVICE_STARTS, 900, 7)]
+    assert len(_world["store"].records("device")) == 1
+
+
+def test_under_postgres_a_device_start_past_the_bound_writes_nothing(_world, monkeypatch) -> None:
+    takes = _device_starts(monkeypatch, postgres=True, admitted=False)
+    r = _client().post("/oauth/device_authorization", data={"client_id": device.DEVICE_CLIENT_ID})
+    assert (r.status_code, _error(r), r.headers["Retry-After"]) == (429, "slow_down", "900")
+    assert len(takes) == 1
+    assert _world["store"].keeper == {}  # neither the device nor the user code key
+
+
+def test_clickhouse_only_device_starts_take_no_admission(_world, monkeypatch) -> None:
+    takes = _device_starts(monkeypatch, postgres=False, admitted=False)
+    _start(_client())
+    assert takes == []
+    assert len(_world["store"].records("device")) == 1
 
 
 # ── polling ───────────────────────────────────────────────────────────────
@@ -1010,7 +1049,7 @@ def test_a_link_page_open_across_a_deactivation_writes_nothing(
     c = _client()
     page = _sso_round_trip(c, _start(c)["user_code"])
 
-    async def deactivated(email: str) -> bool:
+    async def deactivated(email: str, *, org: str = "") -> bool:
         return email == "bob@example.com"  # SCIM deactivated bob while the page was open
 
     monkeypatch.setattr(scim, "deactivated", deactivated)
@@ -2563,7 +2602,7 @@ def test_a_first_issue_past_its_deadline_puts_its_credential_back(
         _approve(c, grant["user_code"], _sign_in(c, grant["user_code"]).text)
     monkeypatch.setattr(oauth, "_REFRESH_DEADLINE_S", 0.05)
 
-    async def slow(subjects: list[str], *, issued_at: int) -> bool:
+    async def slow(subjects: list[str], *, issued_at: int, org: str = "") -> bool:
         await asyncio.sleep(1)
         return False
 

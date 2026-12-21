@@ -14,6 +14,7 @@ from server.core.ch_params import chunks
 from server.core.datetimes import naive_utc_now
 from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
+from server.identity.domain.read_scope import ReadFilters, scope_and
 from server.memory.domain.event_refs import CUE_CLASSES, MAX_REFS
 from server.memory.domain.trust import hash_is_set
 from server.memory.store.code_links import drop_rows_of_erased
@@ -134,19 +135,21 @@ async def cued_in_namespace(
     org: str,
     ns: str,
     *,
+    scope: ReadFilters,
     cns: str = "",
     keys: Sequence[str] = (),
     limit: int = 10_000,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """Up to `limit` of the namespace's live refs that can mark: of the code namespace
-    `cns` and the memories under `keys`, when given. In key order; with `keys`, in key
-    order within each slice of them, the first slices first. A full read means there may
-    be more."""
+    """Up to `limit` of the namespace's live refs that can mark, of memories inside the
+    read scope `scope`: of the code namespace `cns` and the memories under `keys`, when
+    given. In key order; with `keys`, in key order within each slice of them, the first
+    slices first. A full read means there may be more."""
+    params: dict[str, Any] = {"org": org, "ns": ns, "cns": cns, "lim": int(limit)}
     sql = f"{_LIVE} AND namespace = {{ns:String}} AND tombstoned_at IS NULL AND {_CUED}"
+    sql += scope_and(scope, params)  # a ref carries its memory's user and session
     if cns:
         sql += " AND code_namespace = {cns:String}"
-    params: dict[str, Any] = {"org": org, "ns": ns, "cns": cns, "lim": int(limit)}
     order = " ORDER BY memory_id, code_namespace, ref LIMIT {lim:UInt32}"
     ch = ch or _default_client()
     if not keys:
@@ -176,25 +179,32 @@ async def code_namespaces_of(
 
 
 async def has_cued_refs(
-    org: str, ns: str, code_namespaces: Sequence[str], *, ch: _CHClient | None = None
+    org: str,
+    ns: str,
+    code_namespaces: Sequence[str],
+    *,
+    scope: ReadFilters,
+    ch: _CHClient | None = None,
 ) -> bool:
-    """Whether a memory of the namespace names a PR or issue of these code namespaces (a
-    trunk, or the `repo:` tag of a repository not indexed here) in wording a read
-    honours: one read on the sort key's (org, namespace) prefix that stops at the first
-    row. Read without FINAL, as `code_namespaces_of`: a ref tombstoned since may still
-    answer, which at worst shows the startup gap line one more week."""
+    """Whether a memory of the namespace inside the read scope `scope` names a PR or
+    issue of these code namespaces (a trunk, or the `repo:` tag of a repository not
+    indexed here) in wording a read honours: one read on the sort key's (org, namespace)
+    prefix that stops at the first row. Read without FINAL, as `code_namespaces_of`: a
+    ref tombstoned since may still answer, which at worst shows the startup gap line one
+    more week."""
     if not code_namespaces:
         return False
+    params: dict[str, Any] = {
+        "org": org,
+        "ns": ns,
+        "cns": sorted(set(code_namespaces)),
+        "cues": sorted(CUE_CLASSES),
+    }
     rows = await (ch or _default_client()).query_all(
         f"SELECT 1 AS found FROM {TABLE} WHERE org = {{org:String}} AND namespace = {{ns:String}} "
         "AND code_namespace IN {cns:Array(String)} AND cue IN {cues:Array(String)} "
-        "AND tombstoned_at IS NULL LIMIT 1",
-        params={
-            "org": org,
-            "ns": ns,
-            "cns": sorted(set(code_namespaces)),
-            "cues": sorted(CUE_CLASSES),
-        },
+        f"AND tombstoned_at IS NULL{scope_and(scope, params)} LIMIT 1",
+        params=params,
     )
     return bool(rows)
 

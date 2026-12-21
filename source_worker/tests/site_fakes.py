@@ -1,5 +1,9 @@
 """A scripted origin for the tests of the sitemap reader. It is the reader's transport,
-its resolver and its sleep, so no test sends a request or waits on a clock."""
+its resolver and its sleep, so no test sends a request over the network or waits out a
+`delay_ms`. A path in `hangs` holds its request until the reader's deadline on the
+running loop's clock: the deadline tests, which set `turn_ends_in_s = 31`, each wait
+that one second in real time, and the pages read before the one that hangs must be
+done within it."""
 
 from __future__ import annotations
 
@@ -76,12 +80,18 @@ def profile(**keys: Any) -> Profile:
 
 
 class Site(httpx.AsyncBaseTransport):
-    """The origin: its files by path. A path without a file answers 404."""
+    """The origin: its files by path. A path without a file answers 404. A file ending
+    in `.md` or `.markdown` is Markdown, `.xml` XML, `.txt` plain text and any other
+    HTML."""
 
     def __init__(self, files: dict[str, bytes]) -> None:
         self.files = dict(files)
         # Answers a path gives before its file, first in first out.
         self.answers: dict[str, list[httpx.Response]] = {}
+        # The paths that answer a 301 to a location, on every request.
+        self.redirects: dict[str, str] = {}
+        # The paths whose request never answers, as an origin that hangs.
+        self.hangs: set[str] = set()
         # Whether the origin answers 404 for every path, as a host that lost the site.
         self.lost = False
         # Whether a connection to the origin fails.
@@ -111,8 +121,12 @@ class Site(httpx.AsyncBaseTransport):
             if self.down:
                 raise httpx.ConnectError("connection refused")
             path = request.url.raw_path.decode()
+            if path in self.hangs:
+                await asyncio.Event().wait()
             if self.answers.get(path):
                 return self.answers[path].pop(0)
+            if path in self.redirects:
+                return httpx.Response(301, headers={"location": self.redirects[path]})
             if self.lost or path not in self.files:
                 return httpx.Response(404, text="not found")
             kind = "text/html; charset=utf-8"
@@ -120,6 +134,8 @@ class Site(httpx.AsyncBaseTransport):
                 kind = "application/xml"
             elif path.endswith(".txt"):
                 kind = "text/plain"
+            elif path.endswith((".md", ".markdown")):
+                kind = "text/markdown; charset=utf-8"
             return httpx.Response(200, content=self.files[path], headers={"content-type": kind})
         finally:
             self._inside -= 1

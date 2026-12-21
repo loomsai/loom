@@ -1,9 +1,15 @@
 """`loom.lite.start`: the Loom Lite serving a data directory, found through the file it
-keeps there or started as its own program, with fake processes and health."""
+keeps there or started as its own program, with fake processes and health. And
+`loom.lite.ephemeral`: a Loom Lite that keeps nothing, started for one block and stopped
+with it."""
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -178,6 +184,261 @@ def test_start_gives_up_past_its_timeout(monkeypatch: pytest.MonkeyPatch, tmp_pa
     _serve(monkeypatch, {})
     with pytest.raises(TimeoutError, match="within 5 s; see"):
         lite.start(tmp_path, timeout_s=5)
+
+
+def test_start_on_port_0_asks_lite_for_a_free_port_and_takes_the_one_it_names(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    answers: dict[str, tuple[int, Any]] = {}
+    started = _serve(monkeypatch, answers)
+    monkeypatch.setattr(
+        _Proc, "poll", lambda self: _lite_serves(answers, tmp_path, url="http://127.0.0.1:7802")
+    )
+    assert lite.start(tmp_path, port=0) == "http://127.0.0.1:7802"
+    assert started == [["/bin/clickhouse-loom-lite", "--path", str(tmp_path), "--port", "0"]]
+
+
+def test_start_on_port_0_blames_no_port_when_lite_exits_without_serving(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _serve(monkeypatch, {})
+    monkeypatch.setattr(lite.subprocess, "Popen", lambda argv, **kw: _Proc(1))
+    with pytest.raises(RuntimeError, match=r"\(Lite could not be installed\)"):
+        lite.start(tmp_path, port=0)
+
+
+_SERVING = {"pid": 4000, "server_pid": 4001, "port": 7802, "url": "http://127.0.0.1:7802"}
+
+
+class _Ephemeral:
+    """A fake `clickhouse-loom-lite --ephemeral --stop-on-stdin-close --ready-file FILE`:
+    it writes FILE on its `serves_at`-th poll (never, for 0) and removes it when it
+    stops, as Lite does. Its pipe closing stops it unless it is `busy` (it does not
+    look at the pipe), when a termination does, unless it `hangs`, when only a kill
+    does."""
+
+    def __init__(
+        self,
+        argv: list[str],
+        out: Any,
+        *,
+        serves_at: int = 2,
+        code: int | None = None,
+        busy: bool = False,
+        hangs: bool = False,
+    ) -> None:
+        self.argv, self.returncode, self.busy, self.hangs = argv, code, busy or hangs, hangs
+        self.ready = Path(argv[argv.index("--ready-file") + 1])
+        self.polls, self.serves_at = 0, serves_at
+        self.asked: list[str] = []
+        self.stdin = self
+        out.write(b"\xe2\x9c\x97 the reason Lite gave\n")
+
+    def poll(self) -> int | None:
+        self.polls += 1
+        if self.returncode is None and self.polls == self.serves_at:
+            self.ready.write_text(json.dumps({**_SERVING, "path": "/tmp/loom-lite-x"}))
+        return self.returncode
+
+    def stop(self, how: str, heard: bool) -> None:
+        self.asked.append(how)
+        if heard and self.returncode is None:
+            self.ready.unlink(missing_ok=True)
+            self.returncode = -9 if how == "kill" else 0
+
+    def close(self) -> None:
+        self.stop("its pipe", not self.busy)
+
+    def terminate(self) -> None:
+        self.stop("terminate", not self.hangs)
+
+    def kill(self) -> None:
+        self.stop("kill", True)
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.asked.append(f"wait {timeout:g}" if timeout else "wait")
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired(self.argv, timeout or 0)
+        return self.returncode
+
+
+@pytest.fixture(autouse=True)
+def _temporary_files_under_tmp_path(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """`lite.ephemeral` keeps Lite's output under the system's temporary directory."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+
+def _ephemeral(monkeypatch: pytest.MonkeyPatch, **how: Any) -> list[_Ephemeral]:
+    """Fake Popen and clock for `lite.ephemeral`; the Lites it started."""
+    started: list[_Ephemeral] = []
+    clock = iter(range(10**6))
+    monkeypatch.setattr(lite.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(lite.time, "sleep", lambda s: None)
+    monkeypatch.setattr(lite.time, "monotonic", lambda: float(next(clock)))
+
+    def popen(argv: list[str], **kw: Any) -> _Ephemeral:
+        assert kw["stdout"] is kw["stderr"]
+        # Lite holds a pipe from the application, in a session of its own.
+        assert kw["stdin"] is subprocess.PIPE and kw["start_new_session"] is True
+        started.append(_Ephemeral(argv, kw["stdout"], **how))
+        return started[-1]
+
+    monkeypatch.setattr(lite.subprocess, "Popen", popen)
+    return started
+
+
+def test_ephemeral_serves_for_its_block_and_stops_lite_with_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = _ephemeral(monkeypatch)
+    with lite.ephemeral() as url:
+        (proc,) = started
+        scratch = proc.ready.parent
+        # Where `tempfile.tempdir` names: the Lite smoke moves it to check what is left.
+        assert scratch.parent == Path(tempfile.gettempdir())
+        assert url == _SERVING["url"] and proc.asked == []
+        assert proc.argv == [
+            "/bin/clickhouse-loom-lite",
+            "--ephemeral",
+            "--stop-on-stdin-close",
+            "--port",
+            "0",
+            "--ready-file",
+            str(scratch / "ready.json"),
+        ]
+        assert (scratch / "lite.log").read_bytes().startswith(b"\xe2\x9c\x97")
+        assert proc.stdin in lite._PIPES
+    # Its pipe closes, which reaches the supervisor whatever launcher stands before it.
+    assert proc.asked == ["its pipe", "wait 60"] and not scratch.exists()
+
+
+def test_a_process_forked_from_the_application_closes_its_copy_of_each_pipe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It would hold the pipe open, and Lite running, after the application ended."""
+    started = _ephemeral(monkeypatch)
+    with lite.ephemeral(), lite.ephemeral():
+        first, second = started
+        lite._close_pipes()  # what the fork hook runs in the forked process
+        assert (first.asked, second.asked) == (["its pipe"], ["its pipe"])
+
+
+def test_a_process_forked_from_the_block_that_leaves_it_stops_and_removes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that ends by an exception or `sys.exit` unwinds through the block."""
+    started = _ephemeral(monkeypatch)
+    worker = os.getpid() + 1
+    with monkeypatch.context() as forked, lite.ephemeral():
+        (proc,) = started
+        forked.setattr(lite.os, "getpid", lambda: worker)
+    assert proc.asked == [] and (proc.ready.parent / lite.LOG_FILE).exists()
+
+
+def test_ephemeral_on_a_named_port_asks_lite_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = _ephemeral(monkeypatch)
+    with lite.ephemeral(port=7790):
+        assert started[0].argv[3:5] == ["--port", "7790"]
+
+
+def test_ephemeral_stops_lite_when_its_block_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = _ephemeral(monkeypatch)
+    with pytest.raises(ZeroDivisionError), lite.ephemeral():
+        1 / 0  # noqa: B018 — the block fails
+    assert started[0].asked == ["its pipe", "wait 60"]
+    assert not started[0].ready.parent.exists()
+
+
+def test_ephemeral_warns_with_lites_output_when_it_fails_during_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = _ephemeral(monkeypatch)
+    said = "exited with 3 during the block:\n✗ the reason Lite gave"
+    with pytest.warns(RuntimeWarning, match=said), lite.ephemeral():
+        started[0].returncode = 3
+
+
+def test_ephemeral_leaves_a_directory_it_cannot_remove_and_raises_what_the_block_raised(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A killed Lite's child can still hold its output file open, and Windows removes
+    no open file."""
+    started = _ephemeral(monkeypatch)
+    real = os.unlink
+
+    def unlink(path: Any, **how: Any) -> None:
+        if str(path).endswith(lite.LOG_FILE):
+            raise PermissionError(13, "in use", str(path))
+        real(path, **how)
+
+    monkeypatch.setattr(os, "unlink", unlink)
+    with pytest.raises(RuntimeError, match="the block's own"), lite.ephemeral():
+        raise RuntimeError("the block's own")
+    assert (started[0].ready.parent / lite.LOG_FILE).exists()
+
+
+def test_ephemeral_raises_with_lites_output_when_it_exits_without_serving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = _ephemeral(monkeypatch, code=1)
+    with (
+        pytest.raises(RuntimeError, match="exited with 1 without serving:\n✗ the reason Lite gave"),
+        lite.ephemeral(),
+    ):
+        pytest.fail("no Lite served")
+    assert started[0].asked == ["its pipe", "wait 60"] and not started[0].ready.parent.exists()
+
+
+def test_ephemeral_gives_up_past_its_timeout_and_stops_the_lite_it_started(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started = _ephemeral(monkeypatch, serves_at=0)
+    with (
+        pytest.raises(TimeoutError, match="did not serve within 5 s:\n✗ the reason Lite gave"),
+        lite.ephemeral(timeout_s=5),
+    ):
+        pytest.fail("no Lite served")
+    # It named no server yet: the pipe reaches a start at any point.
+    assert started[0].asked == ["its pipe", "wait 60"] and started[0].returncode == 0
+
+
+def test_ephemeral_terminates_a_lite_that_did_not_see_its_pipe_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One that downloads the model, or whose pipe a forked process still holds."""
+    started = _ephemeral(monkeypatch, busy=True)
+    with lite.ephemeral():
+        pass
+    assert started[0].asked == ["its pipe", "wait 60", "terminate", "wait 60"]
+    assert started[0].returncode == 0
+
+
+def test_ephemeral_kills_a_lite_that_does_not_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    started = _ephemeral(monkeypatch, hangs=True)
+    with lite.ephemeral():
+        pass
+    assert started[0].asked == ["its pipe", "wait 60", "terminate", "wait 60", "kill", "wait"]
+
+
+def test_the_end_of_lites_output_is_read_as_utf_8_whatever_the_locale(tmp_path: Path) -> None:
+    """Lite writes UTF-8; a Windows locale, or the C locale here, would garble its `✗`."""
+    log = tmp_path / "lite.log"
+    log.write_bytes("first\n✗ the reason Lite gave\n".encode())
+    script = (
+        "import sys; from pathlib import Path; from loom import lite; "
+        "sys.stdout.buffer.write(lite._tail(Path(sys.argv[1])).encode())"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(lite.__file__).parents[1]),
+        "LC_ALL": "C",
+        "PYTHONCOERCECLOCALE": "0",
+        "PYTHONUTF8": "0",
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", script, str(log)], env=env, capture_output=True, check=True
+    )
+    assert done.stdout.decode() == "first\n✗ the reason Lite gave"
 
 
 def test_lite_names_the_files_the_server_keeps() -> None:

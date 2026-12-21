@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "09d27dd216236cd4997b1e930d3d209fbcda3f7581da98e44dcadeeb1373c67d",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "log_rotation",
+      "value": "Logs rotate daily and keep fourteen files.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "hyp:disk-pressure",
+      "value": "Disk pressure causes the nightly job failures.",
+      "kind": "hypothesis",
+      "status": "open"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

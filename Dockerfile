@@ -24,7 +24,8 @@ COPY sdk ./sdk
 # so a plain "." install boots green and then crashes on first ingest.
 # [local-embedder] (fastembed plus onnxruntime) ships in the image: the
 # released stack embeds with it, and the runtime stage carries its default
-# model's pinned files, so a stack started with no network still embeds.
+# model's and the default local reranker's pinned files, so a stack started with
+# no network still embeds and reranks with builtin:local.
 # Dependencies come from uv.lock exactly (--locked: the build fails when the
 # lock no longer matches pyproject.toml; hashes checked) into a venv the
 # runtime stage copies at the same path.
@@ -32,11 +33,13 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON_DOWNLOADS=never UV_COMPILE_BYTECO
 RUN uv sync --locked --no-editable --no-cache \
     --extra aws --extra code --extra lemma --extra local-embedder
 
-# The default local embedding model, at its pinned revision and checked by sha256
-# (server/embedding/local_models.py), in a stage keyed on the venv and server/ alone,
-# so a frontend or docs change does not fetch it again.
+# The default local embedding model and the default local reranker (builtin:local), at
+# their pinned revisions and checked by sha256 (server/embedding/local_models.py), in a
+# stage keyed on the venv and server/ alone, so a frontend or docs change does not fetch
+# them again.
 FROM py-builder AS local-models
-RUN LOOM_LOCAL_EMBEDDING_MODEL_DIR=/models /opt/venv/bin/python -m server.embedding.local_models fetch bge-small
+RUN LOOM_LOCAL_EMBEDDING_MODEL_DIR=/models /opt/venv/bin/python -m server.embedding.local_models fetch bge-small \
+    && LOOM_LOCAL_EMBEDDING_MODEL_DIR=/models /opt/venv/bin/python -m server.embedding.local_models fetch-reranker jina-v1-tiny
 
 FROM node:22-alpine@sha256:0a7108bf6c7bf5de370ffb1a3ed6be93d405b43ff159f681a8d18c0e2bc2e402 AS frontend-builder
 WORKDIR /frontend
@@ -147,7 +150,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
          && chmod 0755 /out/bin/scip-clang; \
        fi
 
-# JDK 21, Maven and scip-java for the JVM compiler tier's harness
+# JDK 21, Maven, scip-java and sbt for the JVM compiler tier's harness
 # (scripts/scip_harness/run_jvm_delta.sh), pinned and checked by
 # scripts/install-jvm-toolchain.sh against the checksums in
 # scripts/code-toolchains/jvm-toolchain.env; TARGETARCH picks the JDK.
@@ -158,6 +161,25 @@ COPY scripts/code-toolchains/jvm-toolchain.env /tmp/jvm/code-toolchains/jvm-tool
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && bash /tmp/jvm/install-jvm-toolchain.sh --prefix /opt/loom-jvm --arch "${TARGETARCH:-amd64}"
+
+# pg_repack's client: under the Postgres authority an erasure rewrites a content key
+# partition with it (docs/architecture/storage-authority.md, "Content keys"), and it must
+# be the version of the extension on the database. Its package needs a Postgres server's,
+# so the binary alone is taken out of it; the runtime installs libpq. The build comes from
+# the PGDG archive, which keeps every build, unlike the live repository, which keeps the
+# last few. PG_REPACK_VERSION is also what CI installs (tests/unit/test_content_key_writes.py).
+FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1 AS pg-repack-builder
+ARG PG_REPACK_VERSION=1.5.3-3
+# The PGDG signing key, fingerprint B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8, pinned by hash.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && keys=/usr/share/postgresql-common/pgdg && install -d "$keys" \
+    && curl -fsSL --connect-timeout 20 --retry 5 --retry-all-errors --retry-delay 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc -o "$keys/apt.postgresql.org.asc" \
+    && echo "0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76  $keys/apt.postgresql.org.asc" | sha256sum -c - \
+    && echo "deb [signed-by=$keys/apt.postgresql.org.asc] https://apt-archive.postgresql.org/pub/repos/apt trixie-pgdg-archive main" >/etc/apt/sources.list.d/pgdg.list \
+    && apt-get update && cd /tmp && apt-get download "postgresql-17-repack=${PG_REPACK_VERSION}.pgdg13+1" \
+    && dpkg-deb -x postgresql-*-repack_*.deb /tmp/repack \
+    && install -D -m 0755 /tmp/repack/usr/lib/postgresql/*/bin/pg_repack /out/bin/pg_repack \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM python:3.12-slim@sha256:a6e34c598f2467ed0e9a8d349809fcd8b5c603269512df273a0bb1784edc11b1
 # git: the code_ingest worker and async code.refresh maintain the bare
@@ -179,6 +201,7 @@ RUN echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/trixi
     clang-22 \
     cmake \
     git \
+    libpq5 \
     lld-22 \
     llvm-22 \
     ninja-build \
@@ -186,6 +209,8 @@ RUN echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/trixi
     && rm -rf /var/lib/apt/lists/* \
     && git config --system safe.directory '*'
 COPY --from=cpp-builder /out/bin/ /usr/local/bin/
+COPY --from=pg-repack-builder /out/bin/pg_repack /usr/local/bin/pg_repack
+RUN pg_repack --version
 WORKDIR /app
 # Deployed commit, stamped in at build time and surfaced in /v1/health. Placed
 # after the dependency layers so re-stamping a new commit doesn't bust the
@@ -202,7 +227,7 @@ COPY --from=go-builder /usr/local/bin/scip-go /usr/local/bin/scip-go
 # so code_scip_ts_delta can run in the workers container (a repository's
 # TypeScript compiler tier refreshes per merge instead of by a host-side run)
 COPY --from=node-builder /usr/local/node /usr/local/node
-# java, javac, jar, mvn and scip-java on PATH for the JVM harness
+# java, javac, jar, mvn, scip-java and sbt on PATH for the JVM harness
 COPY --from=jvm-builder /opt/loom-jvm /opt/loom-jvm
 ENV PATH=/opt/venv/bin:/usr/local/node/bin:/usr/local/go/bin:/opt/loom-jvm/bin:$PATH GOFLAGS=-mod=mod GOMODCACHE=/app/var/gomodcache GOCACHE=/app/var/gocache
 COPY server ./server

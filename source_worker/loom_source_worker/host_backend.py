@@ -13,10 +13,12 @@ import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from .conformance.fake_upstream import Faults, Recorded
+from .conformance.harness import Subject
 from .mapping import Mapping
-from .readers.mcp_mapped import MappedReader
+from .readers.mcp_mapped import MappedOperation, MappedReader
 from .sync_binding import SyncBinding
-from .sync_types import ReaderError, SourceReader, ToolDefinition, ToolResult
+from .sync_types import ReaderError, SourceReader, ToolCaller, ToolDefinition, ToolResult
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +27,7 @@ READER = "mcp_mapped"
 # A connection id at the worker: the stricter of the server's bound and this one.
 _REF = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 # The codes the engine counts on one document before it goes on with the turn.
-_ONE_DOCUMENT = frozenset({"protocol", "too_large", "denied"})
+_ONE_DOCUMENT = frozenset({"protocol", "too_large", "denied", "profile_refused"})
 
 # The host's two functions: `call_tool(ref, tool, arguments)` and `list_tools(ref)`.
 # Each raises `ReaderError` with one of the reader's codes, and nothing else.
@@ -75,8 +77,9 @@ class _Connection:
 
 class HostBackend:
     """`SyncBackend` beside an account host. `mappings` are the read mappings the host
-    holds, by digest; `allowed_refs` the connections it allowed for indexing;
-    `home_namespace` the one namespace whose sources this worker syncs."""
+    holds, by digest, each one this build runs (`host.load_mappings` leaves out the
+    rest, and the mapped reader refuses them); `allowed_refs` the connections it allowed
+    for indexing; `home_namespace` the one namespace whose sources this worker syncs."""
 
     def __init__(
         self,
@@ -95,9 +98,15 @@ class HostBackend:
     def _allowed(self, ref: str) -> bool:
         return ref in self._allowed_refs and _REF.fullmatch(ref) is not None
 
-    async def bind(self, binding: SyncBinding) -> SourceReader:
+    def _connection(self, binding: SyncBinding) -> _Connection:
+        """The host's connection the binding names; `tool_not_allowed` for one the host
+        did not allow, or a source outside the home namespace."""
         if not self._allowed(binding.ref) or binding.namespace != self._home_namespace:
             raise ReaderError("tool_not_allowed")
+        return _Connection(binding.ref, self._call_tool, self._list_tools)
+
+    async def bind(self, binding: SyncBinding) -> SourceReader:
+        connection = self._connection(binding)
         mapping = self._mappings.get(binding.profile_digest)
         listed = {"listed": True, "selected": False}.get(binding.selection)
         if mapping is None or listed is None:
@@ -113,10 +122,44 @@ class HostBackend:
             raise ReaderError("protocol")
         return MappedReader(
             mapping,
-            _Connection(binding.ref, self._call_tool, self._list_tools),
+            connection,
             items=[] if listed else list(binding.items),
             scope=binding.items[0] if listed else "",
         )
 
     async def still_bound(self, binding: SyncBinding) -> bool:
         return self._allowed(binding.ref)
+
+    def qualification_plan(self, binding: SyncBinding) -> Subject | None:
+        """The bound mapping as the conformance harness qualifies it: over a recorded
+        epoch, a reader of the mapping and its live operations, which call the
+        recording's tools, the reader bound to the container item the recording lists;
+        live, the reader `bind` answers and operations that call the bound connection.
+        A host's turn runs on a person's connection, so its credential mode is
+        `connected`. None for a mapping with no `conformance` block."""
+        mapping = self._mappings.get(binding.profile_digest)
+        if mapping is None or mapping.conformance is None:
+            return None
+        listed = mapping.listing is not None
+
+        async def make_reader(upstream: Recorded | None, faults: Faults) -> SourceReader:
+            if upstream is None:
+                return await self.bind(binding)
+            items = (upstream.scope,) if upstream.scope else binding.items
+            return MappedReader(
+                mapping,
+                upstream.caller(faults),
+                items=[] if listed else list(items),
+                scope=items[0] if listed and items else "",
+            )
+
+        def caller_of(upstream: Recorded | None) -> ToolCaller:
+            return self._connection(binding) if upstream is None else upstream.caller()
+
+        return Subject(
+            spec_digest=binding.profile_digest,
+            conformance=mapping.conformance,
+            make_reader=make_reader,
+            credential_mode="connected",
+            live_ops=tuple(MappedOperation(op, mapping, caller_of) for op in mapping.live_ops),
+        )

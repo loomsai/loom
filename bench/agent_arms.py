@@ -13,6 +13,9 @@ the treatment proofs and the decomposition count them.
 A shipped arm is Claude Code's own Loom surface instead: the plugin's MCP listing behind
 Claude Code's tool search, served by `McpDispatcher`, and the context the plugin's hooks
 add, which the hook runner gets by running the hooks themselves.
+
+A replayed arm calls a cohort's own per-system tools, and `RecordedDispatcher` answers
+them from recordings taken at one snapshot: a request the recordings lack fails.
 """
 
 from __future__ import annotations
@@ -27,18 +30,19 @@ import re
 import shutil
 import signal
 import time
+import unicodedata
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import httpx
 
 from bench._gate import measurement_fields
 from bench._http import apost
-from bench.agent_loop import TOOL_SEARCH, ToolOutcome
+from bench.agent_loop import TOOL_SEARCH, Dispatcher, ToolOutcome
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.transport.lean_results import keep_coverage, mcp_op_result
 from server.transport.mcp_op import _purpose, op_of
@@ -95,6 +99,10 @@ TIME_FIELDS = ("as_of", "known_as_of")
 # Characters of a failed call's body kept in its trace and shown to the model.
 ERROR_EXCERPT_CHARS = 400
 
+# The input schema of a tool that lists none. Shared, never mutated: the listing hashes
+# read it in place of a missing schema.
+EMPTY_INPUT_SCHEMA: dict[str, Any] = {"type": "object", "properties": {}}
+
 
 def listed_descriptor(op_name: str) -> dict[str, Any]:
     """The op's descriptor as the MCP listing builds it for a coding client with the
@@ -143,6 +151,23 @@ def tools_sha256(tools: Sequence[dict[str, Any]]) -> str:
     return hashlib.sha256(canonical_json(list(tools)).encode()).hexdigest()
 
 
+def definition_sha256(descriptors: Sequence[Mapping[str, Any]]) -> str:
+    """sha256 of a tool listing as its client fetched it: `{name, description,
+    input_schema}` per tool in listing order, as canonical JSON, from MCP descriptors
+    (`inputSchema`) or model tools (`input_schema`). A client's name prefix is not part
+    of it: hash the descriptors the server listed, not the prefixed model tools."""
+    return tools_sha256(
+        [
+            {
+                "name": str(d["name"]),
+                "description": str(d.get("description") or ""),
+                "input_schema": d.get("inputSchema") or d.get("input_schema") or EMPTY_INPUT_SCHEMA,
+            }
+            for d in descriptors
+        ]
+    )
+
+
 def forced_args(op: str, observation_date: str, *, credit: bool = False) -> dict[str, Any]:
     """The arguments the harness sends on every call of `op`, over the model's own (a
     memory.search at another time goes without `legs`: `HttpDispatcher.call`)."""
@@ -188,7 +213,7 @@ class HttpDispatcher:
         self.credit = credit
         self.ingest_inflight = ingest_inflight
 
-    async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
+    async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
         op = self.allowed.get(name)
         if op is None:
             return ToolOutcome(f"Unknown tool: {name}", is_error=True)
@@ -371,7 +396,7 @@ def anthropic_tools(descriptors: Sequence[Mapping[str, Any]], prefix: str) -> li
         tool: dict[str, Any] = {
             "name": prefix + str(d["name"]),
             "description": str(d.get("description") or ""),
-            "input_schema": d.get("inputSchema") or {"type": "object", "properties": {}},
+            "input_schema": d.get("inputSchema") or EMPTY_INPUT_SCHEMA,
         }
         if not (d.get("_meta") or {}).get("anthropic/alwaysLoad"):
             tool["defer_loading"] = True
@@ -409,8 +434,12 @@ class Listing:
         upfront = [t for t in self.tools if not t.get("defer_loading")]
         return [request["tool_search_tool"], *upfront, request["placeholder_tool"]]
 
+    def deferred(self) -> list[dict[str, Any]]:
+        """The tools a tool search can load: those the server does not load upfront."""
+        return [t for t in self.tools if t.get("defer_loading")]
+
     def deferred_names(self) -> list[str]:
-        return [t["name"] for t in self.tools if t.get("defer_loading")]
+        return [t["name"] for t in self.deferred()]
 
 
 def listing_diff(planned: Mapping[str, str], live: Mapping[str, str]) -> str:
@@ -475,7 +504,7 @@ def tool_search_result(args: Mapping[str, Any], tools: Sequence[Mapping[str, Any
         found = sorted((t for t in tools if any(score(t))), key=score, reverse=True)
         found = found[: _max_results(args.get("max_results"))]
         kind = "keyword"
-    trace = {"tool_search": kind, "found": len(found)}
+    trace = {"tool_search": kind, "found": len(found), "loaded": [str(t["name"]) for t in found]}
     if not found:
         return ToolOutcome(recorded["tool_search"]["no_match_text"], is_error=False, trace=trace)
     references = [{"type": "tool_reference", "tool_name": t["name"]} for t in found]
@@ -518,16 +547,30 @@ class McpError(Exception):
 
 
 class McpSession:
-    """One MCP connection to the plugin endpoint, opened as Claude Code opens it."""
+    """One MCP connection to the plugin endpoint, opened as Claude Code opens it.
+    `endpoint_query` and `headers` mount another client's profile in place of the
+    recorded plugin's endpoint query and `x-loom-*` headers."""
 
-    def __init__(self, client: httpx.AsyncClient, base_url: str, token: str, *, name: str) -> None:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        base_url: str,
+        token: str,
+        *,
+        name: str,
+        endpoint_query: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         self.client = client
         recorded = claude_code()["mcp"]
-        self.url = f"{base_url.rstrip('/')}/mcp?{recorded['endpoint_query']}"
+        query = recorded["endpoint_query"] if endpoint_query is None else endpoint_query
+        self.url = f"{base_url.rstrip('/')}/mcp" + (f"?{query}" if query else "")
         # The plugin's own headers (its loading header and the tool-call headers).
-        self.plugin_headers = {
-            k: v for k, v in recorded["headers"].items() if k.lower().startswith("x-loom-")
-        }
+        self.plugin_headers = (
+            {k: v for k, v in recorded["headers"].items() if k.lower().startswith("x-loom-")}
+            if headers is None
+            else dict(headers)
+        )
         self.token = token
         self.name = name  # clientInfo.name: the server reads it as the caller's agent
         self.session_id = ""
@@ -613,14 +656,22 @@ class McpDispatcher:
     namespace is the item's (`raw_sessions.ItemToken`): `loom_search` drops a `namespace`
     argument and searches the token's default. Every op that reads `namespace` or
     `namespace_scope` also gets the item's namespace and `this`, so a model that names
-    another namespace still reads the item's."""
+    another namespace still reads the item's.
 
-    def __init__(self, session: McpSession, *, namespace: str) -> None:
+    `meta` holds ids a run declares on every call (`prompt_id` and the benchmark ids);
+    with it each call also declares its tool_use id as `tool_call_id`, in
+    `params._meta.loom`, where the server's ledger reads them. Without it a call goes as
+    Claude Code sends it. A reply's `ignored_args` are kept in the call's trace."""
+
+    def __init__(
+        self, session: McpSession, *, namespace: str, meta: Mapping[str, str] | None = None
+    ) -> None:
         self.session = session
         self.namespace = namespace
+        self.meta = dict(meta or {})
         self.writes_refused = 0
 
-    async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
+    async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
         tool = name.removeprefix(claude_code()["tool_prefix"])
         op, target = op_of({"params": {"name": tool, "arguments": args}})
         op_name = op.name if op else ""
@@ -641,8 +692,11 @@ class McpDispatcher:
                 sent["arguments"] = forced
             else:
                 sent = forced
+        params: dict[str, Any] = {"name": tool, "arguments": sent}
+        if self.meta:
+            params["_meta"] = {"loom": {**self.meta, "tool_call_id": call_id}}
         try:
-            result = await self.session.rpc("tools/call", {"name": tool, "arguments": sent})
+            result = await self.session.rpc("tools/call", params)
         except McpError as e:
             return self._error(op_name, "jsonrpc", str(e), trace)
         except httpx.HTTPStatusError as e:
@@ -650,6 +704,9 @@ class McpDispatcher:
         except (httpx.HTTPError, ValueError) as e:
             return self._error(op_name, "transport", f"{type(e).__name__}: {e}", trace)
         structured = result.get("structuredContent")
+        ignored = structured.get("ignored_args") if isinstance(structured, dict) else None
+        if isinstance(ignored, list) and ignored:
+            trace["ignored_args"] = [str(a) for a in ignored]
         if result.get("isError") or structured is None:
             text = "\n".join(
                 str(c.get("text") or "")
@@ -685,20 +742,165 @@ class McpDispatcher:
         return ToolOutcome(excerpt or f"{op or 'call'} failed", is_error=True, op=op, trace=trace)
 
 
-class ShippedDispatcher:
-    """Claude Code's client side: `ToolSearch` is answered here, every other call goes to
-    Loom over MCP."""
+class SearchedDispatcher:
+    """A client's tool search: `ToolSearch` is answered here over the `deferred` tools,
+    every other call goes to `inner` (Loom over MCP for a shipped arm)."""
 
-    def __init__(self, mcp: McpDispatcher, listing: Listing) -> None:
-        self.mcp = mcp
-        self.listing = listing
+    def __init__(self, inner: Dispatcher, deferred: Sequence[Mapping[str, Any]]) -> None:
+        self.inner = inner
+        self.deferred = list(deferred)
 
-    async def call(self, name: str, args: dict[str, Any]) -> ToolOutcome:
+    async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
         if name == TOOL_SEARCH:
-            return tool_search_result(
-                args, [t for t in self.listing.tools if t.get("defer_loading")]
+            return tool_search_result(args, self.deferred)
+        return await self.inner.call(name, args, call_id=call_id)
+
+
+# ---------------------------------------------------------------- replayed arms
+
+# What a call the recordings lack answers: the call fails, and its trial is a broken run.
+RECORDING_MISS: Final = (
+    "Recording miss: this request was not recorded at the snapshot; the call fails."
+)
+RECORDED_ERROR_KINDS: Final = ("", "quota", "upstream")
+
+
+@dataclass(frozen=True, slots=True)
+class SystemTool:
+    """One of a cohort's per-system tools, as its model sees it."""
+
+    system: str
+    kind: str  # read, write, or lookup (a read before a write)
+    tool: dict[str, Any]  # {name, description, input_schema}
+
+    @property
+    def name(self) -> str:
+        return str(self.tool["name"])
+
+
+class RecordingError(ValueError):
+    """A recordings file that cannot serve a replay; names the file, the line and the tool."""
+
+
+@dataclass(frozen=True, slots=True)
+class Recording:
+    tool: str
+    args: dict[str, Any]
+    text: str
+    is_error: bool = False
+    error_kind: str = ""  # RECORDED_ERROR_KINDS: an upstream error replayed as recorded
+    latency_ms: int = 0  # replayed: the call takes as long as it did at the snapshot
+
+
+def normalized_args(args: Any) -> Any:
+    """Arguments as recordings key them: None values and empty strings dropped at every
+    level, strings NFC-normalised and stripped; key order is canonical JSON's."""
+    if isinstance(args, Mapping):
+        pairs = ((str(k), normalized_args(v)) for k, v in args.items())
+        return {k: v for k, v in pairs if v is not None and v != ""}
+    if isinstance(args, list | tuple):
+        values = (normalized_args(v) for v in args)
+        return [v for v in values if v is not None and v != ""]
+    if isinstance(args, str):
+        return unicodedata.normalize("NFC", args).strip()
+    return args
+
+
+def recording_key(tool: str, args: Mapping[str, Any]) -> str:
+    return hashlib.sha256(f"{tool}\n{canonical_json(normalized_args(args))}".encode()).hexdigest()
+
+
+def load_recordings(path: Path, *, tools: Collection[str]) -> dict[str, Recording]:
+    """Recording key -> Recording, from JSONL rows `{tool, args, text, is_error?,
+    error_kind?, latency_ms?}`. A tool outside `tools`, a bad row, or two rows of one
+    request with different results raise RecordingError: one snapshot answers each
+    request once. Rows of one request with one result collapse into the first."""
+    where = f"recordings: {path.name}"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError as e:
+        raise RecordingError(f"{where}: {e.strerror or e}") from e
+    recordings: dict[str, Recording] = {}
+    first_line: dict[str, int] = {}
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        rec = _recording(line, f"{where}: line {n}", tools)
+        key = recording_key(rec.tool, rec.args)
+        held = recordings.get(key)
+        if held is None:
+            recordings[key], first_line[key] = rec, n
+        elif (held.text, held.is_error, held.error_kind) != (
+            rec.text,
+            rec.is_error,
+            rec.error_kind,
+        ):
+            raise RecordingError(
+                f"{where}: lines {first_line[key]} and {n}: tool {rec.tool} answers one "
+                "request with two results; one snapshot answers each request once"
             )
-        return await self.mcp.call(name, args)
+    return recordings
+
+
+def _recording(line: str, where: str, tools: Collection[str]) -> Recording:
+    try:
+        row = json.loads(line)
+    except ValueError as e:
+        raise RecordingError(f"{where}: not JSON") from e
+    if not isinstance(row, dict):
+        raise RecordingError(f"{where}: not a JSON object")
+    tool, args, text = row.get("tool"), row.get("args", {}), row.get("text")
+    if not isinstance(tool, str) or tool not in tools:
+        raise RecordingError(f"{where}: tool {tool} is not one of the cohort's per-system tools")
+    if not isinstance(args, dict) or not isinstance(text, str):
+        raise RecordingError(f"{where}: tool {tool}: args is not an object or text not a string")
+    is_error, error_kind = row.get("is_error", False), row.get("error_kind", "")
+    latency_ms = row.get("latency_ms", 0)
+    if (
+        not isinstance(is_error, bool)
+        or error_kind not in RECORDED_ERROR_KINDS
+        or isinstance(latency_ms, bool)
+        or not isinstance(latency_ms, int)
+        or latency_ms < 0
+    ):
+        kinds = ", ".join(map(repr, RECORDED_ERROR_KINDS))
+        raise RecordingError(
+            f"{where}: tool {tool}: is_error (true or false), error_kind ({kinds}) or "
+            "latency_ms (whole ms) is malformed"
+        )
+    return Recording(tool, args, text, is_error or bool(error_kind), error_kind, latency_ms)
+
+
+class RecordedDispatcher:
+    """Serves per-system tools from recordings keyed by the normalised request. Never
+    raises: a request with no recording answers RECORDING_MISS as an error, marked
+    `recording_miss` in its trace, which makes the trial a broken run. Holds nothing per
+    trial, so one serves a cohort's every trial."""
+
+    def __init__(
+        self,
+        recordings: Mapping[str, Recording],
+        *,
+        tools: Mapping[str, SystemTool],
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.recordings = recordings
+        self.tools = tools
+        self.sleep = sleep
+
+    async def call(self, name: str, args: dict[str, Any], *, call_id: str = "") -> ToolOutcome:
+        spec = self.tools.get(name)
+        if spec is None:
+            return ToolOutcome(f"Unknown tool: {name}", is_error=True)
+        trace: dict[str, Any] = {"system": spec.system, "kind": spec.kind}
+        rec = self.recordings.get(recording_key(name, args))
+        if rec is None:
+            return ToolOutcome(
+                RECORDING_MISS, is_error=True, trace={**trace, "recording_miss": True}
+            )
+        await self.sleep(rec.latency_ms / 1000)
+        trace.update(recorded_latency_ms=rec.latency_ms, error_kind=rec.error_kind)
+        return ToolOutcome(rec.text, is_error=rec.is_error, trace=trace)
 
 
 def context_message(*, primer: str, listing: Listing, recall: str) -> dict[str, Any]:

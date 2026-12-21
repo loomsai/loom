@@ -32,8 +32,10 @@ log = logging.getLogger(__name__)
 
 # A pass keeps this many noted failures verbatim; the count is unbounded.
 MAX_KEPT = 8
-# A resume cursor is a key or a timestamp, not a payload.
-MAX_CURSOR = 512
+# A resume cursor is keys and timestamps, not a payload. The widest is a retention
+# worker's place in each of its sweeps, about 75 characters a sweep (`pg_sweep.encode`),
+# and the memory worker gains a sweep for each publish kind.
+MAX_CURSOR = 4096
 # A namespace label (LowCardinality(String) on the row).
 MAX_NAMESPACE = 256
 
@@ -235,6 +237,24 @@ def resume_pair() -> tuple[str, str] | None:
     return str(cursor[0]), str(cursor[1])
 
 
+def resume_key(key: str) -> Any:
+    """The value under `key` of the JSON object the last pass left as its cursor; None when
+    it left no such key, or a cursor that is not such an object."""
+    try:
+        cursor = json.loads(resume_cursor() or "{}")
+    except ValueError:
+        return None
+    return cursor.get(key) if isinstance(cursor, dict) else None
+
+
+def current_cursor() -> str:
+    """The cursor this pass has left so far (`set_cursor`), else the one it resumed from."""
+    ctx = _current.get()
+    if ctx is None:
+        return ""
+    return ctx.cursor or ctx.resume_cursor
+
+
 def set_cursor(value: str) -> None:
     """Leave `value` for the next pass to read via `resume_cursor()`. The
     supervisor writes it on this pass's `loom.worker_status` row. Never
@@ -247,6 +267,20 @@ def set_cursor(value: str) -> None:
         ctx.cursor = str(value or "")[:MAX_CURSOR]
     except Exception:  # noqa: BLE001 — a pass hook never raises into the pass
         pass
+
+
+def set_cursor_key(key: str, value: Any) -> None:
+    """Leave `value` under `key` of this pass's cursor, a JSON object, keeping its other
+    keys: the places of the worker's other steps. A cursor that is not such an object is
+    replaced."""
+    try:
+        cursor = json.loads(current_cursor() or "{}")
+    except ValueError:
+        cursor = {}
+    if not isinstance(cursor, dict):
+        cursor = {}
+    cursor[key] = value
+    set_cursor(json.dumps(cursor, separators=(",", ":")))
 
 
 def mark_idle() -> None:

@@ -25,6 +25,8 @@ from tests.unit._tracker_config import tracker_credentials_json, tracker_sources
 from tests.unit.clickhouse_local import CLICKHOUSE, run
 
 ORG, NS = "clickhouse", "tracker-clickhouse"
+# The worker's own reading of the configuration, before a fixture replaces it
+_CONFIGURED_NAMESPACES = w._namespaces
 REPO = "ClickHouse/ClickHouse"
 D = date(2026, 9, 15)
 NOW = datetime(2026, 9, 16, 9, 40)
@@ -463,11 +465,10 @@ def _cfg(monkeypatch):
     monkeypatch.setattr(settings, "tracker_checks_repo", "ClickHouse/ClickHouse")
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', restricted=""),
+        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', restricted="", org=ORG),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -789,12 +790,17 @@ async def test_worker_stops_at_the_quota_and_records_it_without_failing(worker) 
 
 @pytest.mark.asyncio
 async def test_worker_is_a_no_op_without_the_credential(worker, monkeypatch) -> None:
+    """Only a namespace whose source has a credential has a checks history to read."""
     repo, source = worker
+    monkeypatch.setattr(w, "_namespaces", _CONFIGURED_NAMESPACES)
+    assert w._namespaces() == [(ORG, NS)]
     monkeypatch.setattr(
-        "server.tracker.domain.sources.credential_configured", lambda credential="qa": False
+        "server.tracker.domain.sources.credential_configured", lambda key="qa": False
     )
+    assert w._namespaces() == []
     result = await w.run_pass()
-    assert result.namespaces == 0 and "not configured" in result.stopped and source.calls == []
+    assert result.namespaces == 0 and "no tracker credential" in result.stopped
+    assert source.calls == []
 
 
 def test_worker_is_registered_and_described() -> None:

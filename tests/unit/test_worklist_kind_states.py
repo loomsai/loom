@@ -2,7 +2,8 @@
 items' rows (`reads.kind_heads`, bound to the request's scope), none for a page without
 them, and a failed read leaves the field unset and the answer partial. The read takes every
 row that holds its value, as the ranking lists a proposal or an expired row too; the
-default read takes the served rows alone, under both authorities."""
+default read takes the served rows alone, under both authorities, at most a hundred a key,
+the row of an identity named first among them."""
 
 from __future__ import annotations
 
@@ -23,6 +24,8 @@ from tests.unit.kinds_rows import head, row
 HYP = row("hypothesis")  # its id and key
 REFUTED = ["kind-status:refuted", "kind-status-by:exp:ledger-run"]
 USER = ReadFilters(scope="own_user", user_id="u1", session_id=None)
+# The identity of the row past the bound of a key holding one row more than it.
+LAST = ("a100", "-", "-")
 
 
 def _item(memory_type: str, memory_id: str = HYP["memory_id"], key: str = HYP["memory_key"]):
@@ -191,3 +194,25 @@ async def test_the_postgres_heads_keep_the_served_rows_at_most_a_hundred_a_key(
     by_key = [h.memory_key for h in capped]
     assert by_key.count("exp:many") == reads.KIND_HEADS_PER_KEY
     assert by_key.count(HYP["memory_key"]) == 3
+    # The row of the identity named first leads its key, past the cut.
+    led = await reads.kind_heads("o", "n", ["exp:many"], scope=WHOLE_NAMESPACE, first=LAST)
+    assert [h.agent for h in led] == ["a100", *(f"a{i:03d}" for i in range(99))]
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_the_row_of_the_identity_named_first_is_read_past_a_keys_bound(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ch = LocalCH(
+        ddl("memory"),
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+        "memory_type, value, status, version, memory_id) "
+        "SELECT 'o', 'n', concat('a', leftPad(toString(number), 3, '0')), '-', '-', "
+        "'exp:many', 'experiment', 'v', 'active', 1, generateUUIDv4() "
+        f"FROM numbers({reads.KIND_HEADS_PER_KEY + 1})",
+    )
+    monkeypatch.setattr(reads, "_default_client", lambda: ch)
+    capped = await reads.kind_heads("o", "n", ["exp:many"], scope=WHOLE_NAMESPACE)
+    assert [h.agent for h in capped] == [f"a{i:03d}" for i in range(100)]
+    led = await reads.kind_heads("o", "n", ["exp:many"], scope=WHOLE_NAMESPACE, first=LAST)
+    assert [h.agent for h in led] == ["a100", *(f"a{i:03d}" for i in range(99))]

@@ -107,7 +107,7 @@ class _Places(NamedTuple):
 
 
 class _Repository(NamedTuple):
-    ref_text: str  # the reference as sent, else the request's repository
+    ref_text: str  # the reference as read, else the request's repository
     ref: RepoRef
     readable: ReadableRepository | None  # None: served as a repository Loom does not index
     offers_off: bool  # its maintainers turned decision offers off

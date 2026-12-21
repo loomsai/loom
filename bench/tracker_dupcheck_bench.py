@@ -56,12 +56,13 @@ LIMIT {{limit:UInt32}}
 """
 
 
-async def negatives(repo: str, limit: int, since: str, *, namespace: str) -> list[dict[str, Any]]:
+async def negatives(
+    repo: str, limit: int, since: str, *, org: str, namespace: str
+) -> list[dict[str, Any]]:
     import server.tracker.store.source.qa_intel as qi
-    from server.settings import settings
     from server.tracker.domain.namespaces import tracker_namespace
 
-    cfg = tracker_namespace(settings.tracker_org, namespace)
+    cfg = tracker_namespace(org, namespace)
     if cfg is None:
         raise SystemExit(f"{namespace} is not a configured tracker namespace")
     rows = await qi.query_rows(
@@ -101,13 +102,14 @@ WHERE is_private = 0 AND splitByChar('#', source_id)[1] = {{repo:String}}
 """
 
 
-async def drafts(repo: str, numbers: list[int], *, namespace: str) -> dict[int, dict[str, Any]]:
+async def drafts(
+    repo: str, numbers: list[int], *, org: str, namespace: str
+) -> dict[int, dict[str, Any]]:
     """number -> {title, body}: the text the reporter filed, from the tracker store."""
     import server.tracker.store.source.qa_intel as qi
-    from server.settings import settings
     from server.tracker.domain.namespaces import tracker_namespace
 
-    cfg = tracker_namespace(settings.tracker_org, namespace)
+    cfg = tracker_namespace(org, namespace)
     if cfg is None:
         raise SystemExit(f"{namespace} is not a configured tracker namespace")
     out: dict[int, dict[str, Any]] = {}
@@ -169,14 +171,16 @@ def summarise(rows: list[dict[str, Any]]) -> dict[str, Any]:
 
 async def run(args: argparse.Namespace) -> int:
     token = Path(args.token_file).read_text(encoding="utf-8").strip()
-    pos = await gold(args.repo, args.limit, namespace=args.namespace)
+    pos = await gold(args.repo, args.limit, org=args.org, namespace=args.namespace)
     since = min((q["created_at"] for q in pos), default="2000-01-01 00:00:00")
-    neg = await negatives(args.repo, args.negatives, since, namespace=args.namespace)
+    neg = await negatives(args.repo, args.negatives, since, org=args.org, namespace=args.namespace)
     print(f"gold: {len(pos)} duplicates, {len(neg)} negatives", file=sys.stderr)
     queries = pos + neg
     rows: list[dict[str, Any]] = []
     async with httpx.AsyncClient() as client:
-        texts = await drafts(args.repo, [q["number"] for q in queries], namespace=args.namespace)
+        texts = await drafts(
+            args.repo, [q["number"] for q in queries], org=args.org, namespace=args.namespace
+        )
         for q in queries:
             d = texts.get(q["number"])
             if not d or not (d["title"] or d["body"]):

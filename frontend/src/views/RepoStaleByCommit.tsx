@@ -6,15 +6,20 @@
  * for the sections whose code came back; each confirms the sections with that commit as the
  * one read, in the documents the caller may write. A code mark served with no commit (as one
  * whose change the caller cannot read is) is listed under no commit, with the server's note
- * of who can check it, and built-from marks under their own group; neither offers a group
- * action.
+ * of who can check it. Decision marks follow the commits in their own group, each document
+ * with its note, its parts as the callout lists them and its own Still accurate, since a
+ * confirm names the decision versions one person read; built-from marks come last. Neither
+ * group offers a group action. A confirm or a Retry reads the list again and hands the focus
+ * to the section's heading.
  */
-import { useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { type KnowledgeEntry, listKnowledge, type MarkOut } from "../api";
+import { DecisionPartList, DecisionStillAccurate } from "../components/docs/DecisionPartList";
 import { type GroupItem, GroupConfirmDialog, writableItems } from "../components/docs/GroupConfirmDialog";
 import { sectionName } from "../components/docs/MarkCallout";
+import { StillAccurateDialog } from "../components/docs/StillAccurateDialog";
 import { Loading, Unavailable } from "../components/ui";
 import { BusyButton } from "../components/ui/BusyButton";
 import { ListTime } from "../components/ui/ListTime";
@@ -29,36 +34,34 @@ const PAGE = 50;
 /** The fields the stale list sends this release adds: a server that ignores one lists more. */
 const SENT = ["stale", "repo"];
 
-/** The code marks of one commit (`commit` "" for those served with none), or the built-from
- *  marks (`source`). */
+/** The code marks of one commit (`commit` "" for those served with none), the decision
+ *  marks, or the built-from marks. */
 export interface CommitGroup {
+  kind: "commit" | "decision" | "source";
   commit: string;
-  source: boolean;
   author: string;
   changedAt: string;
   items: GroupItem[];
 }
 
-/** A group's key; the built-from group's never equals a commit's. */
-const SOURCES = "sources";
-const groupKey = (g: Pick<CommitGroup, "commit" | "source">) => (g.source ? SOURCES : `commit:${g.commit}`);
+/** A group's key; the decision and built-from groups' never equal a commit's. */
+const groupKey = (g: Pick<CommitGroup, "kind" | "commit">) => (g.kind === "commit" ? `commit:${g.commit}` : g.kind);
 
 /** The rows' code marks of repository `repoId` by the commit that last changed them, in the
- *  order listed, and the built-from marks last. A row's marks are its document's, whatever
+ *  order listed, then the decision marks, whatever repositories a mark names (a decision part
+ *  names none), and the built-from marks last. A row's marks are its document's, whatever
  *  repository they name. */
 export function groupByCommit(org: string, repoId: string, rows: readonly KnowledgeEntry[]): CommitGroup[] {
   const groups = new Map<string, CommitGroup>();
   for (const row of rows)
     for (const mark of row.marks ?? []) {
-      // A decision mark names no commit; this view groups none yet.
-      if (mark.cause === "decision") continue;
-      const source = mark.cause === "source";
-      if (!source && !mark.repos?.includes(repoId)) continue;
-      const commit = source ? "" : (mark.latest_commit ?? "");
-      const key = groupKey({ commit, source });
+      const kind = mark.cause === "code" ? "commit" : mark.cause;
+      if (kind === "commit" && !mark.repos?.includes(repoId)) continue;
+      const commit = kind === "commit" ? (mark.latest_commit ?? "") : "";
+      const key = groupKey({ kind, commit });
       const group = groups.get(key) ?? {
+        kind,
         commit,
-        source,
         author: mark.latest_commit_author ?? "",
         changedAt: mark.changed_at,
         items: [],
@@ -72,9 +75,8 @@ export function groupByCommit(org: string, repoId: string, rows: readonly Knowle
       });
       groups.set(key, group);
     }
-  const sources = groups.get(SOURCES);
-  groups.delete(SOURCES);
-  return [...groups.values(), ...(sources ? [sources] : [])];
+  const all = [...groups.values()];
+  return (["commit", "decision", "source"] as const).flatMap((kind) => all.filter((g) => g.kind === kind));
 }
 
 /** A group action: the items it confirms and its words. */
@@ -97,20 +99,63 @@ function groupActions(group: CommitGroup, writerReason: (namespace: string) => s
   ];
 }
 
+/** One document of the decision group: its note, its parts as the callout lists them (`id`
+ *  names the parts list, unique on the page) and its own Still accurate. */
+function DecisionItem({
+  it,
+  id,
+  writerReason,
+  onStill,
+  onRetry,
+}: {
+  it: GroupItem;
+  id: string;
+  writerReason: (namespace: string) => string | null;
+  onStill: (it: GroupItem) => void;
+  onRetry: () => void;
+}) {
+  return (
+    <li className="space-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge text={trustLabel(it.mark)} state={markTone(it.mark)} size="sm" />
+        <span className="text-text-muted">{it.title}</span>
+        <span>{sectionName(it.mark)}</span>
+      </div>
+      {it.mark.note && <p className="m-0">{it.mark.note}</p>}
+      <DecisionPartList mark={it.mark} id={id} onRetry={onRetry} />
+      <DecisionStillAccurate
+        mark={it.mark}
+        org={it.org}
+        writeReason={writerReason(it.namespace)}
+        onConfirm={() => onStill(it)}
+        onRetry={onRetry}
+      />
+    </li>
+  );
+}
+
+const GROUP_TITLE = { decision: "ui.repo.decision_group", source: "ui.repo.source_group" } as const;
+
 function Group({
   group,
+  idPrefix,
   writerReason,
   onAction,
+  onStill,
+  onRetry,
 }: {
   group: CommitGroup;
+  idPrefix: string;
   writerReason: (namespace: string) => string | null;
   onAction: (action: Action) => void;
+  onStill: (it: GroupItem) => void;
+  onRetry: () => void;
 }) {
   return (
     <li className="space-y-1 border-b border-border py-2 last:border-b-0">
       <p className="m-0 flex flex-wrap items-center gap-x-2 text-xs">
-        {group.source ? (
-          <span className="font-semibold">{docsText("ui.repo.source_group")}</span>
+        {group.kind !== "commit" ? (
+          <span className="font-semibold">{docsText(GROUP_TITLE[group.kind])}</span>
         ) : (
           <>
             <span className={group.commit ? "font-mono font-semibold" : "font-semibold"}>
@@ -124,19 +169,30 @@ function Group({
         )}
       </p>
       <ul className="m-0 list-none space-y-1 p-0 text-xs">
-        {group.items.map((it) => (
-          <li
-            key={`${it.namespace}\n${it.sourceUri}\n${it.mark.mark_id}`}
-            className="flex flex-wrap items-center gap-2"
-          >
-            <Badge text={trustLabel(it.mark)} state={markTone(it.mark)} size="sm" />
-            <span className="text-text-muted">{it.title}</span>
-            <span>{sectionName(it.mark)}</span>
-            {!it.mark.change_readable && it.mark.cannot_check_note && (
-              <span className="text-text-muted">{it.mark.cannot_check_note}</span>
-            )}
-          </li>
-        ))}
+        {group.items.map((it, n) =>
+          group.kind === "decision" ? (
+            <DecisionItem
+              key={`${it.namespace}\n${it.sourceUri}\n${it.mark.mark_id}`}
+              it={it}
+              id={`${idPrefix}-decisions-${n}`}
+              writerReason={writerReason}
+              onStill={onStill}
+              onRetry={onRetry}
+            />
+          ) : (
+            <li
+              key={`${it.namespace}\n${it.sourceUri}\n${it.mark.mark_id}`}
+              className="flex flex-wrap items-center gap-2"
+            >
+              <Badge text={trustLabel(it.mark)} state={markTone(it.mark)} size="sm" />
+              <span className="text-text-muted">{it.title}</span>
+              <span>{sectionName(it.mark)}</span>
+              {!it.mark.change_readable && it.mark.cannot_check_note && (
+                <span className="text-text-muted">{it.mark.cannot_check_note}</span>
+              )}
+            </li>
+          ),
+        )}
       </ul>
       {groupActions(group, writerReason).map((action) => {
         // With no document the caller may write, the action stays in view with why.
@@ -177,6 +233,26 @@ export function RepoStaleByCommit({
   const [more, setMore] = useState(false);
   const [nonce, setNonce] = useState(0);
   const [action, setAction] = useState<Action | null>(null);
+  // The decision item whose Still accurate dialog is open.
+  const [still, setStill] = useState<GroupItem | null>(null);
+  const headingId = useId();
+  // Set when a dialog closes into a read of the list again, which unmounts its opener: the
+  // dialog's close then hands the focus to the heading.
+  const toHeading = useRef(false);
+  const focusHeading = () => document.getElementById(headingId)?.focus();
+  // A read again shows Loading, which unmounts every item: the focus moves to the heading
+  // before Retry goes, whatever the read answers.
+  const reread = () => {
+    focusHeading();
+    setNonce((n) => n + 1);
+  };
+  // After a confirm, and after any close of the dialog on a decision that changed again: the
+  // list is read again, so no dialog sends a mark older than the list shows.
+  const afterDialog = () => {
+    toHeading.current = true;
+    setStill(null);
+    setNonce((n) => n + 1);
+  };
   const page = (cursor: string | undefined, signal?: AbortSignal) =>
     listKnowledge({ org, namespace }, { stale: true, repo: repoId, order: "stale_since", limit: PAGE, cursor, signal });
 
@@ -222,8 +298,8 @@ export function RepoStaleByCommit({
 
   const groups = read.kind === "ready" ? groupByCommit(org, repoId, read.rows) : [];
   return (
-    <section aria-label={docsText("ui.repo.stale_title")} className="space-y-1">
-      <SectionHeading level={3} label={docsText("ui.repo.stale_title")} />
+    <section aria-labelledby={headingId} className="space-y-1">
+      <SectionHeading id={headingId} level={3} focusable label={docsText("ui.repo.stale_title")} />
       {read.kind === "loading" && <Loading label={docsText("ui.repo.stale_title")} className="h-8" />}
       {read.kind === "not_supported" && <p className="m-0 text-xs text-text-muted">{notSupportedLine(read.field)}</p>}
       {read.kind === "error" && (
@@ -237,7 +313,15 @@ export function RepoStaleByCommit({
       {groups.length > 0 && (
         <ul className="m-0 list-none p-0">
           {groups.map((g) => (
-            <Group key={groupKey(g)} group={g} writerReason={writerReason} onAction={setAction} />
+            <Group
+              key={groupKey(g)}
+              group={g}
+              idPrefix={headingId}
+              writerReason={writerReason}
+              onAction={setAction}
+              onStill={setStill}
+              onRetry={reread}
+            />
           ))}
         </ul>
       )}
@@ -254,6 +338,24 @@ export function RepoStaleByCommit({
           items={action.items}
           writerReason={writerReason}
           onDone={() => setNonce((n) => n + 1)}
+        />
+      )}
+      {still && (
+        <StillAccurateDialog
+          open
+          onOpenChange={(open) => !open && setStill(null)}
+          // The list read no revision: the confirm goes unguarded, as a group confirm's do.
+          target={{ org: still.org, namespace: still.namespace, sourceUri: still.sourceUri }}
+          mark={still.mark}
+          mode="confirm"
+          onConfirmed={afterDialog}
+          onReload={afterDialog}
+          onCloseAutoFocus={(e) => {
+            if (!toHeading.current) return;
+            toHeading.current = false;
+            e.preventDefault();
+            focusHeading();
+          }}
         />
       )}
     </section>

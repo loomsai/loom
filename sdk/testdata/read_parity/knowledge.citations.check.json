@@ -1,0 +1,35 @@
+{
+  "op": "knowledge.citations.check",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "citations": [
+      {
+        "ref": {
+          "key": "parity/runbook.md",
+          "version": 1
+        },
+        "quote": "Roll back with the previous image tag."
+      }
+    ]
+  },
+  "answer": {
+    "citations": [
+      {
+        "verdict": "found",
+        "reason": "",
+        "recheck": "81:38:5d8fb2a8a89619030813a7a1539dc061c4d7c974162701f203715870f04b27a3",
+        "text_sha256": "c07809726178cbde162295c61bc79db2f4e4da15b0169543425d25ac1cfd3e01",
+        "discussion": null
+      }
+    ],
+    "verdict_counts": {
+      "found": 1,
+      "not_in_cited_revision": 0,
+      "unchecked": 0
+    },
+    "reason_counts": {},
+    "note": "The match is exact, on whole words at the quote's edges, against the live document only. Before it, each run of whitespace becomes one space and Unicode compatibility forms are folded (ligatures, full-width forms, no-break spaces), superscripts and subscripts excepted. `found` means the words are in the cited text, not that they support the claim. A retyped or paraphrased quote reads `not_in_cited_revision`. `unchecked` means no comparison was made."
+  },
+  "volatile": []
+}

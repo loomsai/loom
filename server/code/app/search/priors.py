@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from collections import deque
 from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
@@ -23,6 +24,7 @@ from server.code.domain.search_scope import glob_to_re2, split_globs
 from server.code.domain.units import CodeUnit
 from server.code.store.index import is_generated_path
 from server.core.datetimes import naive_utc_now
+from server.core.diagnostics import public_diagnostics
 from server.core.errors import ValidationError
 from server.settings import settings
 
@@ -165,17 +167,35 @@ def _generated_penalty(*, eligible: bool) -> float:
 
 
 @lru_cache(maxsize=4)
-def _generated_globs(csv: str) -> tuple[re.Pattern[str], ...]:
-    """`code_search_generated_globs` compiled; a glob `glob_to_re2` refuses is logged
-    and left out, so a typo in the setting does not fail every search. An unclosed `{`
-    leaves out the globs after it too."""
+def _compiled_globs(csv: str) -> tuple[tuple[re.Pattern[str], ...], tuple[str, ...]]:
+    """`code_search_generated_globs` compiled, and the reason for each glob `glob_to_re2`
+    refuses, which is left out so a typo in the setting does not fail every search. An
+    unclosed `{` leaves out the globs after it too."""
     out: list[re.Pattern[str]] = []
+    refused: list[str] = []
     for glob in split_globs(csv):
         try:
             out.append(re.compile(glob_to_re2(glob)))
         except (ValidationError, re.error) as e:
-            logger.warning("code_search_generated_globs: %r left out: %s", glob, e)
-    return tuple(out)
+            refused.append(f"{glob!r} left out: {e}")
+    return tuple(out), tuple(refused)
+
+
+# The last four values whose refused globs were logged, as many as `_compiled_globs`
+# keeps. A search where diagnostics are not public logs none and adds none, so the next
+# public search logs them.
+_GLOBS_SAID: deque[str] = deque(maxlen=4)
+
+
+def _generated_globs(csv: str) -> tuple[re.Pattern[str], ...]:
+    """`_compiled_globs`, its refused globs logged once per value while it is one of the
+    last four logged."""
+    patterns, refused = _compiled_globs(csv)
+    if refused and csv not in _GLOBS_SAID and public_diagnostics():
+        _GLOBS_SAID.append(csv)
+        for line in refused:
+            logger.warning("code_search_generated_globs: %s", line)
+    return patterns
 
 
 def is_generated_file(path: str) -> bool:

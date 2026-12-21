@@ -33,9 +33,11 @@ import { fileURLToPath } from "node:url";
 // than that, and a shorter grace would kill a fire-and-forget post before it
 // left a slow link.
 import { DEFAULT_BOUND_MS, boundMs, rttCachePath } from "./hook-bounds.mjs";
-import { withoutUserInfo } from "./code-shunt.mjs";
+import { identityParts, INVISIBLE_CLASS } from "./code-shunt.mjs";
+import { withoutTrailingSlashes } from "./end-strip.mjs";
 import { hookClient } from "./hook-client.mjs";
 import { readStdinText } from "./hook-stdin.mjs";
+import { escaped, hostAnswer } from "./host-text.mjs";
 import { claudeEndpoint, claudeEndpointOrNull, EndpointError, parseEndpoint } from "./mcp-endpoint.mjs";
 import { clientOf, entrypointHeaders, hookNameHeaders, promptHeaders } from "./prompt-context.mjs";
 import { normalizeToolName } from "./shell-command.mjs";
@@ -68,10 +70,11 @@ export function requestTimeoutMs() {
 }
 
 /** The hard exit grace for this process (ms): the request bound, unless
- *  LOOM_HOOK_EXIT_MS says otherwise. */
+ *  LOOM_HOOK_EXIT_MS is a positive number. An unusable value is no override,
+ *  so it never hides LOOM_HOOK_TIMEOUT_MS. */
 export function exitGraceMs() {
-  const env = process.env.LOOM_HOOK_EXIT_MS || process.env.LOOM_HOOK_TIMEOUT_MS;
-  return boundMs({ envValue: env, cache: readRttCache() }).ms;
+  const exit = boundMs({ envValue: process.env.LOOM_HOOK_EXIT_MS });
+  return exit.source === "env" ? exit.ms : requestTimeoutMs();
 }
 
 /** Record one measured round trip for `serverUrl` (SessionStart). */
@@ -328,12 +331,12 @@ function tokenFileToken() {
   }
 }
 
-/** The Loom bearer token and the lookup that supplied it (`kind`: "env",
- *  "agent", "option", "config", "file", or "" for none), in this order: env,
- *  an agent's exchanged token, the install option, the file
+/** The first token the sources hold and the lookup that supplied it (`kind`:
+ *  "env", "agent", "option", "config", "file", or "" for none), in this order:
+ *  env, an agent's exchanged token, the install option, the file
  *  LOOM_API_KEY_FILE names, ~/.loom/config.json, and with that variable
  *  unset ~/.loom/token. */
-export function tokenLookup() {
+function foundToken() {
   const fromEnv = (process.env.LOOM_API_KEY || "").trim();
   if (fromEnv) return { token: fromEnv, kind: "env" };
   // An agent signs in as itself or not at all: never as a credential a person left here.
@@ -354,6 +357,31 @@ export function tokenLookup() {
   return { token: fromFile, kind: fromFile ? "file" : "" };
 }
 
+// Whether this process has written a refusal line to standard error.
+let _refusalWritten = false;
+
+/** The Loom bearer token and the lookup that supplied it: `{ token, kind }`
+ *  for the first source that holds one (`foundToken`), `kind` "" for none.
+ *  That source decides: a token a header cannot carry (`tokenRefusal`) is
+ *  answered as `{ token: "", kind, refusal }`, and no later source stands in.
+ *  The refusal line goes to standard error once a process. A host's process
+ *  (markHostProcess) writes nothing: its standard error is the host's own
+ *  screen and its lookup runs at every tool call. */
+export function tokenLookup() {
+  const found = foundToken();
+  const refusal = tokenRefusal(found.token, found.kind);
+  if (!refusal) return found;
+  if (!_hostProcess && !_refusalWritten) {
+    _refusalWritten = true;
+    try {
+      process.stderr.write(`${refusal}\n`);
+    } catch {
+      // nowhere to say it: the caller still gets the refusal
+    }
+  }
+  return { token: "", kind: found.kind, refusal };
+}
+
 export function resolveToken() {
   return tokenLookup().token;
 }
@@ -363,6 +391,22 @@ export function tokenSourceName(kind) {
   if (kind === "config") return loomConfigPath();
   if (kind === "file") return loomTokenPath();
   return { env: "LOOM_API_KEY", agent: "the workload-token exchange", option: "the plugin's install option" }[kind];
+}
+
+// What a line shows escaped in the path of a source: the control characters,
+// the two line separators and the characters that render as nothing.
+const NOT_SHOWN = new RegExp(`[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029${INVISIBLE_CLASS}]`, "gu");
+
+/** The line that refuses `token`, which the lookup `kind` found, as a header
+ *  value: it names the source and holds no part of the token. "" for a token
+ *  whose every character is U+0020 to U+007E, and for no token. Nothing is
+ *  stripped here: a lookup answers a token without the white space at its
+ *  ends. A character in the path of a source that is a control or renders as
+ *  nothing is written escaped. */
+export function tokenRefusal(token, kind) {
+  if (/^[\x20-\x7e]*$/.test(String(token || ""))) return "";
+  const source = String(tokenSourceName(kind)).replace(NOT_SHOWN, escaped);
+  return `Loom: the token from ${source} must be printable ASCII: it holds a line break or another character outside printable ASCII`;
 }
 
 // --- an agent with no Loom token of its own ------------------------------------
@@ -540,9 +584,7 @@ export function resolveCodeRepo(env = process.env) {
 
 /** A base URL as the hooks compare and send it: trimmed, no trailing slash. */
 export function normalizeUrl(url) {
-  return String(url || "")
-    .trim()
-    .replace(/\/+$/, "");
+  return withoutTrailingSlashes(String(url || "").trim());
 }
 
 /** Whether this process belongs to Claude Code's configured plugin entry. */
@@ -644,24 +686,19 @@ export function resolveProject(cwd, { top } = {}) {
 // and the readers can scope on it. The normalisation folds every URL shape of
 // one repository onto one string: scheme, user, `.git`, trailing slash and
 // case are dropped; ssh `host:owner/name` and https `host/owner/name` agree.
-// The remote is read without the user info of a URL (`withoutUserInfo`): the
-// string the id is a digest of, the slug and `host/owner/name` hold none.
+// The remote is reduced by the server's rule for a reference (`identityParts`
+// in lib/code-shunt.mjs): read without the user info of a URL, and with no
+// identity when it is a path on the machine or a part of its reduction holds
+// an `@`, a `?` or a `#`, written or percent-encoded, or a `\`. The string the
+// id is a digest of, the slug and `host/owner/name` hold none of them, so the
+// id is the one the server derives from the same remote.
 
-/** {id, slug, canonical} for a git remote URL read without its user info, or
- *  null when it has no host/owner/name. */
+/** {id, slug, canonical} for a git remote URL read as a repository reference:
+ *  `host/owner/name`, the first three of its `identityParts`, and the id, 10
+ *  hex of sha256 over that text. null when the remote has no repository
+ *  identity, names no host/owner/name or is longer than a reference may be. */
 export function repoIdentity(remoteUrl) {
-  let u = withoutUserInfo(remoteUrl);
-  if (!u) return null;
-  u = u.replace(/^[a-z+]+:\/\//i, ""); // https://, ssh://, git+ssh://
-  u = u.replace(/^[^@/]+@/, ""); // git@ / user@
-  u = u.replace(/:(\d+)?\//, "/"); // host:port/ → host/ ; host:owner → host/owner
-  u = u.replace(/:/, "/");
-  u = u
-    .replace(/\/+$/, "")
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "")
-    .toLowerCase();
-  const parts = u.split("/").filter(Boolean);
+  const parts = identityParts(remoteUrl);
   if (parts.length < 3) return null;
   const canonical = parts.slice(0, 3).join("/");
   const id = createHash("sha256").update(canonical).digest("hex").slice(0, 10);
@@ -864,7 +901,9 @@ export function resolveRelDir(cwd, { top } = {}) {
  *
  * LOOM_PROJECT_SCOPE:
  *   "tag"       (default) — one shared namespace, project carried as a tag.
- *   "namespace" — project basename becomes the namespace itself.
+ *   "namespace" — LOOM_PROJECT_NAME as given, else the project folder's
+ *                 name as a namespace name takes it (`projectNamespace`), is
+ *                 the namespace itself.
  *
  * `repo` ({id, slug} from the remote, or null) and `relDir` ride along in
  * both modes; the `repo:<id>` tag joins the project tag in tag mode. `top`:
@@ -898,21 +937,44 @@ function scopeFor(cwd, top = gitToplevel(cwd)) {
   const mode = (process.env.LOOM_PROJECT_SCOPE || "tag").trim();
   // Identity defaults derive from the token's own claims, so a user only
   // needs a token — no LOOM_ORG / LOOM_NAMESPACE to export. Explicit env
-  // still wins. A wildcard ('*') namespace claim is skipped (not a real
-  // workspace) so we fall back to the 'coding' default.
+  // still wins. The namespace is where the server saves the token's calls
+  // that name none: its `saves_to` claim, else its first namespace that is
+  // not the wildcard ('*'), else the 'coding' default.
   const claims = decodeTokenClaims(resolveToken());
-  const claimNs = Array.isArray(claims.namespaces) ? claims.namespaces.find((n) => n && n !== "*") : "";
+  const claimNs = typeof claims.saves_to === "string" ? claims.saves_to : "";
+  const firstNs = Array.isArray(claims.namespaces) ? claims.namespaces.find((n) => n && n !== "*") : "";
   // An agent's identity is its own token's: never the scope a person saved here.
   const cfg = agentMode() ? {} : loomConfig();
-  const org = (process.env.LOOM_ORG || String(cfg.org || "") || claims.org || "default").trim();
-  const agent = (process.env.LOOM_AGENT || String(cfg.agent || "") || hookClient()).trim();
-  const baseNs = (process.env.LOOM_NAMESPACE || String(cfg.namespace || "") || claimNs || "coding").trim();
+  // The first source with a value: a blank one is unset (the doctor's intended_namespace).
+  const first = (...values) => values.map((v) => String(v || "").trim()).find(Boolean) || "";
+  const env = process.env;
+  const org = first(env.LOOM_ORG, cfg.org, claims.org, "default");
+  const agent = first(env.LOOM_AGENT, cfg.agent, hookClient());
+  const baseNs = first(env.LOOM_NAMESPACE, cfg.namespace, claimNs, firstNs, "coding");
   if (mode === "namespace") {
-    return { org, namespace: project, agent, project, repo, relDir, tags: repo ? [`repo:${repo.id}`] : [] };
+    // A name the user gives is theirs: the server keeps writing to one already in use.
+    const namespace = first(env.LOOM_PROJECT_NAME) || projectNamespace(project);
+    return { org, namespace, agent, project, repo, relDir, tags: repo ? [`repo:${repo.id}`] : [] };
   }
   const tags = [`project:${project}`];
   if (repo) tags.push(`repo:${repo.id}`);
   return { org, namespace: baseNs, agent, project, repo, relDir, tags };
+}
+
+/** The namespace LOOM_PROJECT_SCOPE=namespace writes to from a project folder's name:
+ *  its lowercase ASCII letters and digits, every other run one hyphen, trimmed of hyphens
+ *  and cut to 128 (`slugify` in server/core/naming.py), so "My_App" writes to `my-app`;
+ *  with nothing left, `p-` and 10 hex digits of its sha256, so two such names do not
+ *  share one namespace (`project_namespace` in server/cli/_ingest_off_record.py). The
+ *  server starts a namespace only under such a name. */
+export function projectNamespace(folder) {
+  const name = String(folder || "");
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 128);
+  return slug || `p-${createHash("sha256").update(name).digest("hex").slice(0, 10)}`;
 }
 
 const _RUN_PREFIX = { "claude-code": "cc", codex: "cx" };
@@ -1317,14 +1379,37 @@ export async function postBoundedResult(opName, body, { token, serverUrl, timeou
 // Best effort, not a guarantee: common credential shapes only. A secret in
 // another shape still reaches the server, whose blacklist and sensitivity
 // sweep are the next line. Every open-ended run is bounded ({0,64} and the
-// like): an unbounded one retried from each start is quadratic on a long
-// tool output.
+// like), or ends its pattern: an unbounded run with more to match after it,
+// retried from each start, is quadratic on a long tool output, while a last
+// one, once entered, reads to its end and the next search starts past it.
 const PRIVATE_KEY_RE = /-----BEGIN [A-Z ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g;
 const TOKEN_SHAPES_RE =
-  /\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_\w{20,}|xox[abeprs]-[A-Za-z0-9-]{10,}|sk-(?:ant|proj)-[\w-]{20,}|glpat-[\w-]{20,})\b/g;
+  /\b(?:(?:AKIA|ASIA)[0-9A-Z]{16}|(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{20,}|github_pat_\w{20,}|(?:xox[abeoprs]-|xapp-|xoxe\.xox[bp]-)[A-Za-z0-9-]{10,}|sk-(?:ant|proj)-[\w-]{20,}|glpat-[\w-]{20,})\b/g;
 // `password=…`, `"api_key": "…"`, `AWS_SECRET_ACCESS_KEY=…`: the name stays, the value goes.
 const SECRET_ASSIGNMENT_RE =
   /\b([\w.-]{0,64}?(?:password|passwd|secret|secret[_-]?key|token|api[_-]?key|access[_-]?key|private[_-]?key)\b["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s"'\\,;}]+)/gi;
+// A database client's password on its command line (`mysql -p…`, `mongosh -p …`,
+// `redis-cli -a …`) or in its environment (`PGPASSWORD=…`): the flag or name and a quote
+// stay, the value goes, to its end.
+const PASSWORD_ARGUMENT_RE =
+  /((?:\b(?:mysql|mysqldump|mysqladmin|mariadb)\b[^\n]{0,256}?[ \t](?:-p|--pass(?:word)?=)|\b(?:clickhouse-client|mongosh)\b[^\n]{0,256}?[ \t]--password(?:=|[ \t]{1,8})|\bmongosh\b[^\n]{0,256}?[ \t]-p[ \t]{0,8}|\bredis-cli\b[^\n]{0,256}?[ \t](?:-a|--pass)[ \t]{1,8}|\b[A-Z][A-Z0-9_]{0,63}(?:PASSWORD|PASSWD|_PWD)=)["']?)(?![$<{%\[-])[^\s"']{6,}/g;
+// A link's signature (`&sig=…`, `?X-…-Signature=…`) or the token that grants access by
+// itself (`?token=…`, `&key=…`), a value with a digit and a letter, to its end: the
+// parameter stays, the value goes.
+const SIGNED_LINK_RE =
+  /([?&](?:(?:[a-z0-9]{1,16}-){0,3}signature|sig)=)(?=[A-Za-z0-9%/+=_.-]{0,511}?\d)(?=[A-Za-z0-9%/+=_.-]{0,511}?[A-Za-z])[A-Za-z0-9%/+=_.-]{16,}/gi;
+const CAPABILITY_URL_RE =
+  /([?&](?:access_token|private_token|token|api_key|apikey|key|auth)=)(?=[A-Za-z0-9%_.~-]{0,255}?\d)(?=[A-Za-z0-9%_.~-]{0,255}?[A-Za-z])[A-Za-z0-9%_.~-]{20,}/gi;
+// A webhook URL (a `hooks.` or `webhook(s).` host, or a `/hooks/` or `/webhook(s)/` path) up
+// to a segment that is a token of 16 or more characters with a digit and a letter, to its
+// end: the scheme and host stay, the path goes. A name that a `.`, `~` or `@` goes on from
+// (`check-v2.sh`, a file in a `hooks/` directory) is not a token.
+const WEBHOOK_TOKEN = String.raw`(?![\w-]{0,128}[.~@])(?=[\w-]{0,127}\d)(?=[\w-]{0,127}[A-Za-z])[\w-]{16,}`;
+const WEBHOOK_URL_RE = new RegExp(
+  String.raw`(https://(?:[A-Za-z0-9-]{1,63}\.){0,3}(?:hooks|webhooks?)\.[A-Za-z0-9.-]{1,200}/)(?:[\w.~@-]{1,64}/){0,4}${WEBHOOK_TOKEN}` +
+    String.raw`|(https://[A-Za-z0-9.-]{1,253}/)(?:[\w.~-]{1,64}/){0,4}(?:webhooks?|hooks)/(?:[\w.~@-]{1,64}/){0,4}${WEBHOOK_TOKEN}`,
+  "gi",
+);
 // A JWT's header and payload limits, shared by the pattern and redactJwts.
 const JWT_HEADER_MAX = 512;
 const JWT_PAYLOAD_MAX = 8192;
@@ -1372,8 +1457,9 @@ export function redactJwts(s) {
 }
 const BEARER_RE = /\b(Bearer)\s+[^\s"'\\]+/gi;
 const BASIC_AUTH_RE = /(\bAuthorization["']?\s*[:=]\s*["']?Basic)\s+[^\s"'\\]+/gi;
-// `https://user:pass@host`: the scheme and host stay, the credentials go.
-const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]{0,31}:\/\/)[^\s/@"']{1,256}:[^\s/@"']{0,256}@/gi;
+// `https://user:pass@host` or `redis://:pass@host`, its slashes escaped or not
+// (`https:\/\/` in JSON text): the scheme and host stay, the credentials go.
+const URL_CREDENTIALS_RE = /\b([a-z][a-z0-9+.-]{0,31}:(?:\\?\/){2})[^\s/@"':]{0,256}:[^\s/@"']{0,256}@/gi;
 
 /** `replacement` in the quotes `value` had, so redacted JSON still parses. */
 function quoted(value, replacement) {
@@ -1381,17 +1467,24 @@ function quoted(value, replacement) {
   return q + replacement + q;
 }
 
-/** `text` with private keys, cloud/GitHub/GitLab/Slack/OpenAI/Anthropic
- *  tokens, secret assignments, bearer and basic credentials, URL passwords,
- *  JWTs and the resolved token itself replaced. */
-export function redactSecrets(text, token = resolveToken()) {
+/** `text` with private keys, cloud, code-host, chat and model-provider tokens,
+ *  secret assignments, database client passwords, signed, capability and webhook
+ *  links, bearer and basic credentials, URL passwords, JWTs and the token itself
+ *  replaced: by default the one the sources hold (`foundToken`), whether or not a
+ *  header can carry it. sdk/testdata/secret_vectors.json holds the cases. */
+export function redactSecrets(text, token = foundToken().token) {
   let s = String(text ?? "");
   if (token && token.length >= 8) s = s.split(token).join("[redacted]");
   s = s
     .replace(PRIVATE_KEY_RE, "[redacted private key]")
     .replace(TOKEN_SHAPES_RE, "[redacted]")
     .replace(SECRET_ASSIGNMENT_RE, (_, name, value) => name + quoted(value, "[redacted]"));
+  // JWTs go before the link rules, so a JWT in a link's query goes whole.
   return redactJwts(s)
+    .replace(PASSWORD_ARGUMENT_RE, "$1[redacted]")
+    .replace(SIGNED_LINK_RE, "$1[redacted]")
+    .replace(CAPABILITY_URL_RE, "$1[redacted]")
+    .replace(WEBHOOK_URL_RE, (_, host, other) => (host ?? other) + "[redacted]")
     .replace(BEARER_RE, "$1 [redacted]")
     .replace(BASIC_AUTH_RE, "$1 [redacted]")
     .replace(URL_CREDENTIALS_RE, "$1[redacted]@");
@@ -1403,7 +1496,7 @@ export const REDACT_MARGIN = 16 * 1024;
 
 /** `redactSecrets` over the head of `text` its caller keeps (`max` chars, plus
  *  a margin): a multi-megabyte tool output is not scanned only to be cut. */
-export function redactHead(text, max, token = resolveToken()) {
+export function redactHead(text, max, token = foundToken().token) {
   const s = String(text ?? "");
   let cut = max + REDACT_MARGIN;
   // A secret split by the cut is not matched and stays, unredacted, at the
@@ -1422,7 +1515,7 @@ export function redactHead(text, max, token = resolveToken()) {
 /** `redactSecrets` over the end of `text` its caller keeps (`max` chars, plus
  *  a margin), as `redactHead` does for the start. A secret split by the cut
  *  is not matched and stays at the very start, so the margin is dropped. */
-export function redactTail(text, max, token = resolveToken()) {
+export function redactTail(text, max, token = foundToken().token) {
   const s = String(text ?? "");
   const cut = max + REDACT_MARGIN;
   return s.length <= cut ? redactSecrets(s, token) : redactSecrets(s.slice(-cut), token).slice(REDACT_MARGIN);
@@ -1606,9 +1699,11 @@ export async function runHooksTogether(raw, urls, payload, waits, { alongside = 
   return answers;
 }
 
-/** Print a hook's answer for the host: one line of JSON. */
+/** Print a hook's answer for the host: one line of JSON, every text in it
+ *  with what is not drawn as its escape and a replaced tool input as given
+ *  (lib/host-text.mjs). */
 export function printHookAnswer(answer, done) {
-  process.stdout.write(JSON.stringify(answer) + "\n", done);
+  process.stdout.write(JSON.stringify(hostAnswer(answer)) + "\n", done);
 }
 
 /** With LOOM_HOOK_DEBUG=on, the first line of an error `script` swallowed,

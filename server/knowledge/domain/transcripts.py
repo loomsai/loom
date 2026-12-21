@@ -32,6 +32,9 @@ from server.knowledge.domain.discussion import Participant, Turn, TurnMap, norma
 SECTION_SECONDS = 300  # not a setting: a property of the conversion, the same for every source
 # Words of a section's first line its heading repeats.
 HEADING_WORDS = 8  # not a setting: a property of the conversion
+# The speaker label of a person on a namespace's attribution opt-out list: never tied to a
+# participant (`speaker_ref`), so a real participant of that name is not taken for them.
+OPTED_OUT_LABEL = "Participant"
 
 # A cue's timing line: `[hh:]mm:ss.ttt --> [hh:]mm:ss.ttt`, then cue settings.
 _TIME = r"(?:\d+:)?\d{1,2}:\d{2}[.,]\d{1,3}"
@@ -254,10 +257,15 @@ def transcript_markdown(entries: list[Entry]) -> str:
     return layout_transcript(entries).text
 
 
+_OPTED_OUT_KEY = normalize_name(OPTED_OUT_LABEL)
+
+
 def speaker_ref(speaker: str, participants: Sequence[Participant]) -> int:
     """The index of the one participant whose name is the speaker's, -1 for none or
-    several: a name never decides between two people."""
+    several: a name never decides between two people. The opt-out label ties no one."""
     key = normalize_name(speaker)
+    if key == _OPTED_OUT_KEY:
+        return -1
     found = [i for i, p in enumerate(participants) if key and normalize_name(p.name) == key]
     return found[0] if len(found) == 1 else -1
 
@@ -486,6 +494,7 @@ def drive_export_turn_map(text: str, *, item_time: datetime | None = None) -> Tu
 __all__ = [
     "Entry",
     "HEADING_WORDS",
+    "OPTED_OUT_LABEL",
     "SECTION_SECONDS",
     "MergedTranscript",
     "TranscriptLayout",

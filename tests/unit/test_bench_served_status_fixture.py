@@ -159,7 +159,9 @@ async def test_pairs_clear_the_conflict_threshold_and_the_rest_stay_below() -> N
             rows.append((s["to_key"] if s["op"] == "move" else s["key"], s["value"]))
     with customer.system():
         vecs = [
-            await document_vector(embedder, embedding_texts("semantic", v, json.dumps(v), k)[1])
+            await document_vector(
+                embedder, embedding_texts("semantic", v, json.dumps(v), k)[1], path="memory"
+            )
             for k, v in rows
         ]
     pairs = set()

@@ -1,7 +1,7 @@
 import { act, cleanup, render, screen, waitFor } from "../test/rtl";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getSavedNamespace, listMine } from "../api";
+import { type CollectionEntry, getSavedNamespace, listCollections, listMine } from "../api";
 import { acceptInvite } from "../api/invites";
 import { dropInviteLink, INVITE_LINK, keptInviteLink, takeInviteLink } from "../lib/inviteLink";
 import { ApiError } from "../lib/errors";
@@ -21,6 +21,7 @@ vi.mock("../components/Toast", async (importOriginal) => ({
 vi.mock("../api", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api")>()),
   listMine: vi.fn(async () => []),
+  listCollections: vi.fn(async () => ({ collections: [], next_cursor: null })),
 }));
 
 beforeEach(() => {
@@ -176,7 +177,31 @@ describe("InvitationCard", () => {
     await user.click(screen.getByRole("button", { name: "Accept invitation" }));
     expect(navigate).toHaveBeenCalledWith("knowledge", { query: { collection: "col-runbooks" } });
     expect(useStore.getState().identity?.namespace).toBe("home");
+    // The notice follows the read of the collection's title.
+    await waitFor(() => expect(toast).toHaveBeenCalledWith("Joined col-runbooks as viewer", "ok"));
     useStore.setState({ navigate: real });
+  });
+
+  // Fails when a joined collection is named by its address once the joiner can read its title.
+  it.each([
+    [[{ namespace: "col-runbooks", title: "Runbooks" }], "Joined Runbooks as viewer"],
+    // A list that does not hold it yet, or a read that fails, names the address.
+    [[], "Joined col-runbooks as viewer"],
+    [null, "Joined col-runbooks as viewer"],
+  ])("names an accepted collection by its title once it reads it: %j", async (rows, said) => {
+    vi.mocked(toast).mockClear();
+    vi.mocked(acceptInvite).mockResolvedValue({ namespace: "col-runbooks", role: "viewer", kind: "collection" });
+    if (rows === null) vi.mocked(listCollections).mockRejectedValueOnce(new Error("down"));
+    else
+      vi.mocked(listCollections).mockResolvedValueOnce({
+        collections: rows.map((r) => ({ ...r, parent: "", personal: false, role: "viewer" }) as CollectionEntry),
+        next_cursor: null,
+      });
+    const user = userEvent.setup();
+    opened();
+    await user.click(screen.getByRole("button", { name: "Accept invitation" }));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith(said, "ok"));
+    expect(toast).toHaveBeenCalledTimes(1);
   });
 
   it("opens an accepted repository among repositories, keeping the namespace in use", async () => {

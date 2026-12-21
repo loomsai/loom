@@ -23,6 +23,7 @@ from server.knowledge.api.models_sources import (
     KnowledgeSourceUpdateOutput,
 )
 from server.knowledge.app import connected_accounts as accounts
+from server.knowledge.app import source_draw, source_gates
 from server.knowledge.app import sources as source_ops
 from server.knowledge.domain import sources as domain
 from server.knowledge.domain.connected_accounts import KINDS
@@ -80,11 +81,15 @@ async def add(
     config: dict[str, Any],
     items: list[dict[str, Any]],
     sent: list[str],
+    budget: dict[str, Any],
 ) -> KnowledgeSourceAddOutput:
+    """A connected source's add; `budget` is its checked declared rate, {} for none."""
     if not request_work.mark_mirrored():
         raise accounts.unavailable()
     with private_work():
-        return await _add(input, name=name, kind=kind, config=config, items=items, sent=sent)
+        return await _add(
+            input, name=name, kind=kind, config=config, items=items, sent=sent, budget=budget
+        )
 
 
 async def _add(
@@ -95,6 +100,7 @@ async def _add(
     config: dict[str, Any],
     items: list[dict[str, Any]],
     sent: list[str],
+    budget: dict[str, Any],
 ) -> KnowledgeSourceAddOutput:
     set_query_tag("knowledge.connected_sources.add")
     accounts.client(kind)  # An unconfigured provider refuses before credential access.
@@ -108,6 +114,8 @@ async def _add(
             "not every process enforces connected-source ownership yet; retry after the rollout",
             retry_after_s=30,
         )
+    if not input.dry_run:
+        await source_gates.require_fleet(source_gates.gate_of(kind, items, {}, config))
     org, owner = await accounts.own_subject(current_auth())
     if org != input.org:
         raise accounts.unavailable()
@@ -130,13 +138,17 @@ async def _add(
             credential_mode="connected",
             owner_subject=owner,
             connection_id=account.connection_id,
+            rate_budget=budget,
+            discover_org_wide=bool(input.discover_org_wide),
             created_by=owner,
         )
     deadline = time.monotonic() + settings.knowledge_source_probe_timeout_s
     access = await accounts.checked_for(source, deadline=deadline, pending=True)
-    items = domain.unique_items(await source_ops._resolved(kind, items, access))
-    source_ops._require_count(kind, items, sent)
-    probe, items = await source_ops._probe_items(kind, items, config, access)
+    # The probes draw from the connection's budget, which the source's turns share.
+    with source_draw.live_scope(source):
+        items = domain.unique_items(await source_ops._resolved(kind, items, access))
+        source_ops._require_count(kind, items, sent)
+        probe, items = await source_ops._probe_items(kind, items, config, access)
     source = dataclasses.replace(source, items=items)
     await access.check()
     out = KnowledgeSourceAddOutput(

@@ -434,14 +434,14 @@ On each surface:
 
 | Operation                                                                                        | MCP           | SDK                                   | CLI                           | Dashboard                       |
 | ------------------------------------------------------------------------------------------------ | ------------- | ------------------------------------- | ----------------------------- | ------------------------------- |
-| `collection.create` with `namespace`, `description`                                              | `loom_op`     | `agent.client.collection.create(...)` | `loom call collection.create` | Library (`/library`)            |
-| `collection.list` with `cursor`                                                                  | `loom_op`     | `agent.client.collection.list(...)`   | `loom call collection.list`   | Library (`/library`)            |
-| `collection.delete`                                                                              | `loom_op`     | `agent.client.collection.delete(...)` | `loom call collection.delete` | Library (`/library`)            |
-| `grants.create` with `subject`, `role`                                                           | `loom_op`     | `agent.client.grants.create(...)`     | `loom call grants.create`     | Library (`/library`)            |
-| `grants.revoke` with `subject`                                                                   | `loom_op`     | `agent.client.grants.revoke(...)`     | `loom call grants.revoke`     | Library (`/library`)            |
-| `knowledge.upsert` with `source_uri`, `title`, `content`                                         | `loom_op`     | `agent.client.knowledge.upsert(...)`  | `loom call knowledge.upsert`  | Library (`/library`)            |
-| `knowledge.get` with `source_uri`                                                                | `loom_op`     | `agent.client.knowledge.get(...)`     | `loom call knowledge.get`     | Library (`/library`)            |
-| `knowledge.search` with `namespace`, `namespaces`, `namespace_scope`, `query`, `top_k`, `rerank` | `loom_op`     | `agent.client.knowledge.search(...)`  | `loom call knowledge.search`  | Library (`/library`)            |
+| `collection.create` with `namespace`, `description`                                              | `loom_op`     | `agent.client.collection.create(...)` | `loom call collection.create` | Documents (`/documents`)        |
+| `collection.list` with `cursor`                                                                  | `loom_op`     | `agent.client.collection.list(...)`   | `loom call collection.list`   | Documents (`/documents`)        |
+| `collection.delete`                                                                              | `loom_op`     | `agent.client.collection.delete(...)` | `loom call collection.delete` | Documents (`/documents`)        |
+| `grants.create` with `subject`, `role`                                                           | `loom_op`     | `agent.client.grants.create(...)`     | `loom call grants.create`     | Documents (`/documents`)        |
+| `grants.revoke` with `subject`                                                                   | `loom_op`     | `agent.client.grants.revoke(...)`     | `loom call grants.revoke`     | Documents (`/documents`)        |
+| `knowledge.upsert` with `source_uri`, `title`, `content`                                         | `loom_op`     | `agent.client.knowledge.upsert(...)`  | `loom call knowledge.upsert`  | Documents (`/documents`)        |
+| `knowledge.get` with `source_uri`                                                                | `loom_op`     | `agent.client.knowledge.get(...)`     | `loom call knowledge.get`     | Documents (`/documents`)        |
+| `knowledge.search` with `namespace`, `namespaces`, `namespace_scope`, `query`, `top_k`, `rerank` | `loom_op`     | `agent.client.knowledge.search(...)`  | `loom call knowledge.search`  | Documents (`/documents`)        |
 | `run.begin` with `goal`, `session_id`                                                            | `loom_op`     | `agent.client.run.begin(...)`         | `loom call run.begin`         | none: an agent's own step       |
 | `run.complete` with `run_id`, `status`, `outcome`, `final_response`                              | `loom_op`     | `agent.client.run.complete(...)`      | `loom call run.complete`      | none: an agent's own step       |
 | `run.get` with `run_id`                                                                          | `loom_op`     | `agent.client.run.get(...)`           | `loom call run.get`           | Runs (`/runs`)                  |
@@ -452,7 +452,7 @@ The example makes these calls over HTTP with the Python SDK: `call_with_meta`, a
 the labelled search the transport's `post_with_meta` with the `X-Loom-Run-Id` header.
 Over MCP each is reached by name through `loom_op`, except `search.query`, which is
 the `loom_search` tool. In the
-dashboard the Library shows the collections and their documents and searches them, a
+dashboard the Documents page shows the collections and their documents and searches them, a
 collection's **Share** dialog shows the reader's grant and removes it, and a run's
 detail on the Runs page lists what it was served, with the namespace of an item that is
 not the run's.

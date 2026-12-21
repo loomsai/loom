@@ -34,6 +34,15 @@ class TokenClaims:
     #: Per-namespace role for scoped tokens, authoritative where present.
     ns_roles: tuple[tuple[str, str], ...] = field(default_factory=tuple)
     exp: int | None = None
+    #: The subject a delegated token was minted for (`loom token create`, Settings →
+    #: Tokens); such a token reaches only where that subject holds a grant.
+    creator: str | None = None
+    #: The tokens this one was made from.
+    parents: tuple[str, ...] = ()
+    #: The sign-in session that minted it, and whether that session is one of Loom's own
+    #: (the dashboard, `loom login`).
+    session_id: str | None = None
+    first_party: bool = False
 
 
 def decode_token_claims(token: str | None) -> TokenClaims | None:
@@ -75,6 +84,10 @@ def decode_token_claims(token: str | None) -> TokenClaims | None:
         roles=tuple(r.lower() for r in strs(payload.get("roles"))),
         ns_roles=tuple(ns_roles),
         exp=exp if isinstance(exp, int) else None,
+        creator=payload.get("creator") if isinstance(payload.get("creator"), str) else None,
+        parents=strs(payload.get("parents")),
+        session_id=payload.get("sid") if isinstance(payload.get("sid"), str) else None,
+        first_party=payload.get("fps") is True,
     )
 
 

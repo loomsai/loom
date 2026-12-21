@@ -9,12 +9,16 @@ import hmac
 import re
 
 import pytest
+from pydantic import ValidationError as PydanticValidationError
 
 from server.core.sql_literal import sql_string
 from server.erasure.store import census
 from server.insights.domain import analysis as boundary
+from server.insights.domain import sql_surface as surface
 from server.insights.store import analysis as store
 from server.observability.store.event_reads import MASKED_EVENT_COLUMNS
+from server.settings import Settings
+from server.settings.catalog import LOOM_PROFILES
 from tests.unit import clickhouse_local
 
 CAPS = boundary.Caps(
@@ -57,12 +61,82 @@ def test_grants_are_the_allowlist_and_the_canary() -> None:
     assert _grants() == expected
 
 
-def test_the_digest_is_pinned_at_version_8() -> None:
+def test_the_digest_is_pinned_at_version_11() -> None:
     # A change to a grant, policy, or view needs a new version and digest.
     assert (
         boundary.ENTITY_VERSION,
         boundary.structure_digest(MASKED_EVENT_COLUMNS),
-    ) == (8, "e040a2fb4c2be8c7c5d5eeac71b058dc")
+    ) == (11, "6eed8b6a7f69feeae7988130b07ede55")
+
+
+def _main_profile(sql: list[str]) -> list[str]:
+    """The SETTINGS list of each statement that writes the main profile: its CREATE, the
+    pins' ALTER and the stamp's ALTER."""
+    profile = rf"(?:CREATE|ALTER) SETTINGS PROFILE (?:IF NOT EXISTS )?`{boundary.ANALYST_USER}` "
+    return [m[1] for s in sql if (m := re.match(rf"{profile}SETTINGS (.*)", s))]
+
+
+def test_the_main_profile_inherits_the_operators_profile_first() -> None:
+    # Every later element wins, so Loom's pins and caps override the operator's profile;
+    # each ALTER replaces the whole list, so each one carries it.
+    inheriting = boundary.entity_sql(
+        "`loom`", NAMES, "pw", KEY, CAPS, event_columns=MASKED_EVENT_COLUMNS, inherit="work"
+    )
+    written = _main_profile(inheriting)
+    assert len(written) == 3
+    assert all(s.startswith("INHERIT 'work', readonly = 2 CONST") for s in written)
+    assert not any("INHERIT" in s for s in _main_profile(SQL))
+    # The caps profile still inherits Loom's main profile alone.
+    assert boundary.caps_sql(NAMES, CAPS) == [
+        s for s in inheriting if f"`{boundary.CAPS_PROFILE}`" in s
+    ]
+
+
+def test_a_changed_operator_profile_rewrites_the_entities_at_the_same_version() -> None:
+    digest = boundary.entity_digest(NAMES, SQL)
+    inheriting = boundary.entity_digest(
+        NAMES,
+        boundary.entity_sql(
+            "`loom`", NAMES, "pw", KEY, CAPS, event_columns=MASKED_EVENT_COLUMNS, inherit="work"
+        ),
+    )
+    v = boundary.ENTITY_VERSION
+    assert inheriting != digest
+    assert boundary.needs_rewrite(boundary.Stored(v, digest), inheriting)
+    # A newer build's entities stay, whatever they inherit.
+    assert not boundary.needs_rewrite(boundary.Stored(v + 1, "other"), inheriting)
+
+
+def test_a_missing_operator_profile_is_named_by_its_setting() -> None:
+    text = "There is no settings profile `work` in `user directories`."
+    cause, fix = boundary.error_cause(180, "THERE_IS_NO_PROFILE", text, profile="work")
+    assert cause == (
+        "Code 180 (THERE_IS_NO_PROFILE): the settings profile named by "
+        "LOOM_CH_PROFILE_ANALYST does not exist in ClickHouse"
+    )
+    assert fix == ""
+    # Another profile missing (Loom's own caps profile) is not the operator's, nor is a
+    # profile named like a word of the message.
+    caps = "There is no settings profile `work_caps` in `user directories`."
+    for missing, profile in ((caps, "work"), (caps, "user"), (caps, "profile"), (text, "")):
+        assert boundary.error_cause(180, "THERE_IS_NO_PROFILE", missing, profile=profile) == (
+            "Code 180 (THERE_IS_NO_PROFILE)",
+            "",
+        )
+
+
+def test_the_settings_refuse_every_profile_loom_writes() -> None:
+    # Settings may not import the insights domain, so they list the names themselves.
+    assert LOOM_PROFILES == {boundary.ANALYST_USER, boundary.CAPS_PROFILE, *surface.PROFILES}
+    for field in ("ch_profile_analyst", "ch_profile_live"):
+        assert getattr(Settings(_env_file=None, **{field: "analyst_work"}), field) == "analyst_work"  # type: ignore[call-arg]
+        for name in sorted(LOOM_PROFILES):
+            with pytest.raises(PydanticValidationError, match=f"{field} names a settings profile"):
+                Settings(_env_file=None, **{field: name})  # type: ignore[call-arg]
+        # The name goes into SQL as a string literal: a plain identifier only.
+        for name in ("a b", "x'y", "a" * 65):
+            with pytest.raises(PydanticValidationError, match="should match pattern"):
+                Settings(_env_file=None, **{field: name})  # type: ignore[call-arg]
 
 
 def test_documents_grants_name_no_text_column() -> None:
@@ -393,13 +467,14 @@ def test_an_error_that_quotes_the_policy_quotes_no_key() -> None:
         assert spelling.lower() not in error.lower(), spelling
 
 
-def test_policy_spellings_reads_the_key_out_of_a_filter_escaped_or_not() -> None:
+def test_a_key_literal_is_cut_out_of_a_policy_escaped_or_not() -> None:
+    # Health and the refusal check cut the key out of ClickHouse's error text, which can
+    # quote a policy with its quotes escaped.
     plain = boundary.policy_filter(NAMES, KEY)
-    escaped = plain.replace("'", "\\'")
-    for text in (plain, escaped):
-        assert boundary.policy_spellings(text) == boundary.key_spellings(KEY)
-    with pytest.raises(ValueError):
-        boundary.policy_spellings("org = 'acme'")
+    for text in (plain, plain.replace("'", "\\'")):
+        cut = boundary.KEY_LITERAL.sub("unhex(…)", text).lower()
+        for spelling in boundary.key_spellings(KEY):
+            assert spelling.lower() not in cut, spelling
 
 
 def test_policy_reads_every_setting_as_a_string() -> None:

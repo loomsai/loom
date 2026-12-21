@@ -1,0 +1,39 @@
+{
+  "about": "A new decision restates a stored decision without replacing it.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "b22c5b1f004571a595bfa8fee0210fdd5fdfcdf28a58f73b80011216649fa67a",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "decision:5d2b8e0c4a6f1937",
+      "value": "Decided to keep exporting from the nightly ledger dump, as before.",
+      "tags": [
+        "source_role:user"
+      ],
+      "kind": "decision",
+      "status": "decided",
+      "stage": "decided"
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "decision:3f9a1c7e5b2d8046",
+      "value": "Decided to export from a nightly dump of the ledger, taken at 02:00.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

@@ -20,6 +20,7 @@ from server.identity.api.models_findings import FindingEvidence
 from server.identity.api.models_namespace_catalog import NamespaceAuditFinding
 from server.identity.api.models_namespace_tune import NamespaceTuneInput
 from server.identity.app import namespace_tune as tune
+from server.memory.domain.delete_marks import set_aside_trace
 from server.operations.registry import OPERATIONS_BY_NAME
 from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
 
@@ -763,6 +764,8 @@ async def test_only_set_from_messages_rows_count_as_extractions() -> None:
         "a/2": "conversation:t1",
         "a/3": "learning:c1",
         "a/4": "",
+        # A set-aside changes the row's state, not who wrote its text.
+        "a/5": set_aside_trace("pipeline:set_from_messages|prompt=v3"),
     }
     rows = [
         "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
@@ -772,10 +775,10 @@ async def test_only_set_from_messages_rows_count_as_extractions() -> None:
     ]
     ch = LocalCH("SET enable_quantized_codec = 1", ddl("memory"), *rows)
     writers = await tune.store.extraction_writers("o", "ns", scope=WHOLE_NAMESPACE, limit=20, ch=ch)
-    assert [(r["agent"], int(r["rows"])) for r in writers] == [("bot", 1)]
+    assert [(r["agent"], int(r["rows"])) for r in writers] == [("bot", 2)]
     ids = [("bot", "-", "-", k) for k in traces]
     cited = await tune.store.written_by_extraction("o", "ns", ids, scope=WHOLE_NAMESPACE, ch=ch)
-    assert [r["memory_key"] for r in cited] == ["a/1"]
+    assert sorted(r["memory_key"] for r in cited) == ["a/1", "a/5"]
 
 
 @pytest.mark.asyncio

@@ -34,7 +34,6 @@ async def test_chunk_vector_leg_ends_with_the_settings_fragment(
     from server.settings import settings
 
     monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
-    monkeypatch.setattr(search_sql, "quantized_codes_supported", lambda: True)
     ch = _StubCH()
     await CodeRepo(ch).vector_search_chunks("o", "n", "m", [0.1, 0.2], pool=200)  # type: ignore[arg-type]
     sql = _norm(ch.calls[0][0])
@@ -45,12 +44,12 @@ async def test_chunk_vector_leg_ends_with_the_settings_fragment(
 
 
 @pytest.mark.asyncio
-async def test_fragment_is_codec_free_when_the_server_does_not_know_the_setting(
+async def test_fragment_is_codec_free_while_the_codes_switch_is_off(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from server.core.vectors import search_settings as search_sql
+    from server.settings import settings
 
-    monkeypatch.setattr(search_sql, "quantized_codes_supported", lambda: False)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
     ch = _StubCH()
     await CodeRepo(ch).vector_search_chunks("o", "n", "m", [0.1], pool=5)  # type: ignore[arg-type]
     sql = _norm(ch.calls[0][0])
@@ -61,11 +60,9 @@ async def test_fragment_is_codec_free_when_the_server_does_not_know_the_setting(
 @pytest.mark.asyncio
 async def test_answer_cache_lookup_carries_the_fragment(monkeypatch: pytest.MonkeyPatch) -> None:
     from server.code.app import answers_cache
-    from server.core.vectors import search_settings as search_sql
     from server.settings import settings
 
     monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
-    monkeypatch.setattr(search_sql, "quantized_codes_supported", lambda: True)
     ch = _StubCH()
     repo = CodeRepo(ch)  # type: ignore[arg-type]
     assert await answers_cache._cache_lookup(repo, "o", "n", "m", [0.1]) == []

@@ -123,10 +123,20 @@ def test_a_served_call_is_filed_in_the_org_it_was_admitted_in(
 _SENT = {"agent": "a", "user_id": "u", "session_id": "s"}
 
 
+async def _agent_default(*_a: Any, **_k: Any) -> dict[str, Any]:
+    """The defaults of an MCP connection whose client name gives the agent `client`."""
+    return {"org": contract.ORG, "namespace": contract.NAMESPACE, "agent": "client"}
+
+
 @pytest.mark.parametrize("names_an_org", [True, False])
 @pytest.mark.parametrize(
     ("caller", "transport"),
-    [("a-token-of-every-org", "http"), ("a-token-of-every-org", "mcp"), ("no-token", "http")],
+    [
+        ("a-token-of-every-org", "http"),
+        ("a-token-of-every-org", "mcp"),
+        ("a-token-of-every-org", "mcp with an agent default"),
+        ("no-token", "http"),
+    ],
 )
 def test_a_row_under_no_org_holds_no_label_and_no_argument_of_the_call(
     env: tuple[contract._Env, list[Any]],
@@ -140,11 +150,15 @@ def test_a_row_under_no_org_holds_no_label_and_no_argument_of_the_call(
     selects a row by its org, so a row no org holds names nothing of the call. The gate
     admits in no org a call to an op whose input has no `org` field by a token of every
     org (`*`), over HTTP and over MCP, and one with no token on a server that is not a
-    single-user one."""
+    single-user one. Fails also when such a row over MCP, for a call that names no agent
+    on a connection that has an agent default, holds the connection's agent."""
     app_env, rows = env
     op = OPERATIONS_BY_NAME["memory.copy_to"]
     assert "org" not in op.input_model.model_fields
     body = {**contract._body(op), **_SENT}
+    if transport == "mcp with an agent default":
+        monkeypatch.setattr(mcp_call, "_caller_defaults", _agent_default)
+        del body["agent"]
     if names_an_org:
         body.update(org=contract.ORG, namespace=contract.NAMESPACE)
     if caller == "no-token":
@@ -439,11 +453,24 @@ def test_the_trace_row_of_a_refused_code_call_names_what_its_ledger_row_names(
     assert _names(trace) == (contract.ORG, contract.NAMESPACE, "-", "-")
     assert (trace["consumer"], trace["query"], trace["args"]) == ("", "", {})
 
-    # A namespace past its bound.
-    row, trace = refuse({**plain, "namespace": "n" * 150})
-    assert _names(trace) == (row.org, row.namespace, row.agent, row.user_id)
-    assert _names(trace) == (contract.ORG, "-", "a", "u")
-    assert trace["query"] == ""
+    # A namespace past its bound. Both transports refuse it before validation
+    # (`arg_check.unservable_name`): over HTTP the ledger row takes no argument and no
+    # trace row is written. `contract._mcp` calls the tool below the MCP check, so only
+    # the MCP case reaches the validation trace.
+    past_bound = {**plain, "namespace": "n" * 150}
+    if transport == "http":
+        rows.clear()
+        traced.clear()
+        assert _post(app_env, op, past_bound, "tok-viewer").status_code == 422
+        (row,) = rows
+        assert (row.success, row.error_code) == (False, "VALIDATION_FAILED")
+        assert (row.org, row.namespace, row.agent, row.user_id) == (contract.ORG, "-", "-", "-")
+        assert traced == []
+    else:
+        row, trace = refuse(past_bound)
+        assert _names(trace) == (row.org, row.namespace, row.agent, row.user_id)
+        assert _names(trace) == (contract.ORG, "-", "a", "u")
+        assert trace["query"] == ""
 
     # Every field within its bound.
     row, trace = refuse({**plain, "consumer": "c"})

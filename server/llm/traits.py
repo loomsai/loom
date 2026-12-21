@@ -32,6 +32,9 @@ Learned traits live for the process; known restrictions survive a restart.
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +68,11 @@ _EFFORT_REFUSED_RE = re.compile(r"reasoning[._]effort.{0,40}does not support '([
 _VALUE_REFUSED_RE = re.compile(r"Unsupported value: '([a-z]+)' is not supported")
 _EFFORT_PARAMS = ("reasoning_effort", "reasoning.effort")
 _SUPPORTED_RE = re.compile(r"Supported values are:([^.]*)")
+_REASONING_MANDATORY_RE = re.compile(
+    r"\breasoning\s+(?:is\s+(?:mandatory|required)|(?:cannot|can't|can\s+not)\s+be\s+(?:disabled|turned\s+off)"
+    r"|must\s+be\s+enabled)\b",
+    re.IGNORECASE,
+)
 # "max_tokens: 20000 > 8192, which is the maximum allowed ..." (Anthropic) and
 # "... supports at most 16384 completion tokens" (OpenAI).
 _OUTPUT_LIMIT_RE = re.compile(
@@ -91,6 +99,17 @@ class Traits:
 
 
 _TRAITS: dict[str, Traits] = {}
+_LOCAL: ContextVar[dict[str, Traits] | None] = ContextVar("local_model_traits", default=None)
+
+
+@contextmanager
+def local_traits(learned: dict[str, Traits]) -> Iterator[None]:
+    """A model name on a local server has that server's limits, even during a probe."""
+    token = _LOCAL.set(learned)
+    try:
+        yield
+    finally:
+        _LOCAL.reset(token)
 
 
 def is_complete_stop(stop_reason: str) -> bool:
@@ -99,14 +118,17 @@ def is_complete_stop(stop_reason: str) -> bool:
 
 
 def traits(model: str) -> Traits:
-    if model not in _TRAITS:
+    learned = _LOCAL.get()
+    if learned is None:
+        learned = _TRAITS
+    if model not in learned:
         t = Traits()
         # Bedrock accepts regional IDs and profile ARNs as well as model IDs.
         name = model.rsplit("/", 1)[-1].removeprefix("bedrock:")
         if name in _DEFAULT_SAMPLING_MODELS or _DEFAULT_SAMPLING_RE.fullmatch(name):
             t.refused.add("temperature")
-        _TRAITS[model] = t
-    return _TRAITS[model]
+        learned[model] = t
+    return learned[model]
 
 
 def reset_for_tests() -> None:
@@ -236,6 +258,12 @@ def lower_effort(body: Any, sent: str) -> str | None:
     if not refused and param in _EFFORT_PARAMS:
         refused = _VALUE_REFUSED_RE.search(message)
     if not refused:
+        if (
+            sent == "none"
+            and (not param or param in _EFFORT_PARAMS)
+            and _REASONING_MANDATORY_RE.search(message)
+        ):
+            return EFFORT_ORDER[1]
         return None
     value = refused.group(1)
     supported = _SUPPORTED_RE.search(message)

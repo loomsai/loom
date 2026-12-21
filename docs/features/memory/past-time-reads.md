@@ -110,7 +110,9 @@ erasure that reaches the key removes its corrections with it.
 ## Coverage
 
 `coverage` says what the answer rests on. `memory.bulk_get` returns one block for the whole
-call and a `verdict` for each key; `missing` lists the keys with `found: false`.
+call and a `verdict` for each key; `missing` lists the keys with `found: false`. The block is
+the shared coverage model of the [read envelope](../../reference/read-envelope.md#coverage)
+with its past-time fields set.
 
 | Field            | Meaning                                                                                |
 | ---------------- | -------------------------------------------------------------------------------------- |
@@ -512,24 +514,26 @@ no hit and takes none of the `top_k` places: the next ranked copy is served.
 longer serves. A copy that is not served does not reduce the number of private rows the
 search judges.
 While an erasure that may reach the namespace is unfinished no shared copy is served,
-whoever it was promoted from, and the answer states the shared copies as for a
-namespace that shares nothing: no gap of theirs and none of them in
-`candidates_total`. The private hits keep the `rank_score` of the ranking the copies
-took part in. A request that filters by tag, run, user or session returns no shared
-copy: a copy lies under no user and carries no tag. A read by key (`memory.get`,
-`memory.get_by_id`, `memory.bulk_get`, `memory.list`) returns no shared copy with a time
-field, as without one, and names `shared` at level `none` with the reason
-`this op reads no shared copy`. `loom history search --shared` searches the copies
-alone and marks each `(shared)` after its key; the dashboard's Recall page labels a
-shared hit **Shared copy**.
+whoever it was promoted from, and the answer states the shared copies as for a namespace
+that shares nothing: no gap of theirs and none of them in `candidates_total`. The private
+hits keep the `rank_score` of the ranking the copies took part in. A request that requires
+a tag, or filters by run, user or session, returns no shared copy: a copy lies under no
+user and carries no tag, so `exclude_tags` leaves every copy in. A read by key
+(`memory.get`, `memory.get_by_id`, `memory.bulk_get`, `memory.list`) returns no shared
+copy with a time field, as without one, and names `shared` at level `none` with the reason
+`this op reads no shared copy`. `loom history search --shared` searches the copies alone
+and marks each `(shared)` after its key; the dashboard's Recall page labels a shared hit
+**Shared copy**.
 
 **One ranking.** The options that shape today's ranking (recipes, rerankers, boosts,
 the graph and summary legs, paging) are not read. An option the search cannot honour
 exactly is refused with `PAST_TIME_UNSUPPORTED`: `namespace_scope: "all_mine"`,
 `page`, `legs` with `sessions`, `bodies` `unit` or `source`,
 `entity_filter`, a hard `category`, `quality_filter`, `min_similarity`,
-`min_body_chars` and `source_span_chars`. `memory.search_trace` refuses a time field:
-it scores today's vectors.
+`min_body_chars` and `source_span_chars`, and on `search.query` a `sections` list
+without `memory` and the literal filters (`contains`, `match: "all"`, `uri_prefix`).
+`memory.search_trace` refuses a time field: it scores today's
+vectors.
 
 **`memory.ask`** writes its answer from the hits of that search alone: no knowledge
 document, typed record, precedent or cached answer is read, and none is written. With
@@ -959,10 +963,12 @@ kind.
 
 ## A client checks the coverage
 
-Every SDK raises when a request with a time field gets an answer without `coverage`:
+Every SDK raises when a request with a time field gets an answer whose `coverage` has
+no `clock`, the field a read of another time always sets:
 `PastTimeNotAnswered` in Python and TypeScript, `Loom::PastTimeNotAnswered` in Ruby,
 `Error::PastTimeNotAnswered` in Rust, and an error with code `PAST_TIME_NOT_ANSWERED` in
-Go, Java and .NET. A server that does not read the time fields, such as an older build
+Go, Java and .NET. A block without `clock` covers today: `search.query` answers one on
+every request. A server that does not read the time fields, such as an older build
 during a rolling upgrade, serves today's row and names the field in `ignored_args`; the
 check keeps that row from being read as the answer for the time asked. The error is
 retryable. `namespace.rollback` and `memory.search_trace`, whose answers have no

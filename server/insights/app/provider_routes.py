@@ -20,6 +20,7 @@ from server.insights.api.models_provider_setup import (
     ProviderSetupInput,
     ProviderSetupStatus,
     ProviderValidation,
+    local_llm_api_root,
 )
 from server.insights.app.admin_routes import refuse_browser_reach, require_admin
 from server.insights.app.provider_activation import embedding_change_refusal, save_configuration
@@ -33,6 +34,7 @@ from server.insights.domain.provider_rebuild import REBUILD_TABLES
 from server.insights.domain.provider_setup import committed_configuration, pending_configuration
 from server.insights.store.provider_configuration import configurations
 from server.operations.base import Role
+from server.settings import settings
 
 
 async def require_model_operator(request: Request) -> None:
@@ -84,12 +86,23 @@ def _status_values(saved: ProviderSetupInput | None) -> dict[str, Any]:
     keys = {name: bool(environment_provider_key(name)) for name in KEY_NAMES}
     if saved:
         keys.update({name: bool(value.get_secret_value()) for name, value in saved.keys.items()})
-    llm_provider = saved.llm.provider if saved else environment["llm_provider"]
+    llm = saved.llm if saved else None
+    llm_provider = llm.provider if llm else environment["llm_provider"]
+    llm_base_url = ""
+    if llm_provider == "local":
+        try:
+            llm_base_url = llm.base_url if llm else local_llm_api_root(settings.local_llm_base_url)
+        except ValueError:
+            # An environment URL can contain credentials. Never display it.
+            pass
     embedding_provider = saved.embedding.provider if saved else environment_embedding()[0]
     return {
         "source": "dashboard" if saved else "environment",
+        "llm_source": "dashboard" if llm else "environment",
         "llm_provider": llm_provider,
-        "llm_model": saved.llm.model if saved else environment["llm_model"],
+        "llm_model": llm.model if llm else environment["llm_model"],
+        "llm_base_url": llm_base_url,
+        "environment_llm_provider": environment["llm_provider"],
         "embedding_provider": embedding_provider,
         "embedding_model": saved.embedding.model if saved else environment["embedding_model"],
         "embedding_dimensions": saved.embedding.dimensions
@@ -102,16 +115,13 @@ def _status_values(saved: ProviderSetupInput | None) -> dict[str, Any]:
         if saved
         else environment["embedding_send_dimensions"],
         "configured_keys": keys,
-        "llm_overrides": {str(key): value for key, value in saved.llm.overrides.items()}
-        if saved
-        else {},
-        "verification_models": saved.llm.verification_models if saved else None,
-        # Local models, Bedrock and Vertex do not use provider keys.
+        "llm_overrides": dict(llm.overrides) if llm else {},
+        "verification_models": llm.verification_models if llm else None,
         "requires_setup": (
-            llm_provider not in ("openai", "anthropic", "local", "bedrock", "vertex")
+            llm_provider not in ("openai", "anthropic", "local", "bedrock", "vertex", "none")
             or embedding_provider not in ("openai", "gemini", "compatible", "local", "bedrock")
             or (
-                llm_provider not in ("local", "bedrock", "vertex")
+                llm_provider not in ("local", "bedrock", "vertex", "none")
                 and not keys.get(llm_provider, False)
             )
             or (

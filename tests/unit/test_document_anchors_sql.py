@@ -550,11 +550,14 @@ async def test_re_verify_keeps_what_was_written_since_a_users_census(
     """A user erased by a build that missed these tables: each key holding a version of
     theirs from before the census loses every version from before it, another writer's
     older one included, and keeps what anyone wrote since; a key only someone else wrote
-    stays. The documents touched are handed to the reconcile to parse again."""
+    stays. The pages resting on what goes (none here) are queued to settle first, then
+    the documents touched are queued to settle and parse again."""
     focused: list[Any] = []
 
-    async def focus(org: str, *, documents: Any, live_only: bool = False) -> None:
-        focused.append((org, list(documents), live_only))
+    async def focus(
+        org: str, *, documents: Any, live_only: bool = False, settle: bool = False
+    ) -> None:
+        focused.append((org, list(documents), live_only, settle))
 
     monkeypatch.setattr(anchor_reconcile, "focus", focus)
     cut = datetime(2026, 1, 5, 12, 0)
@@ -592,7 +595,8 @@ async def test_re_verify_keeps_what_was_written_since_a_users_census(
     ]
     parses = await ch.query_all("SELECT source_uri FROM loom.document_parses")
     assert parses == [{"source_uri": "doc://since.md"}]
-    assert focused == [("acme", [("docs", "doc://erased.md"), ("docs", "doc://guide.md")], True)]
+    touched = [("docs", "doc://erased.md"), ("docs", "doc://guide.md")]
+    assert focused == [("acme", [], True, True), ("acme", touched, True, True)]
 
 
 async def test_a_users_erasure_blanks_each_of_their_names_in_the_anchor_rules(
@@ -790,6 +794,131 @@ async def test_the_open_marks_of_a_page_come_with_their_stored_flags(ch: KeptCH)
     assert (read.worst_state, read.demotes, read.sorts_last) == ("changed", True, False)
 
 
+async def test_a_decision_scrub_rewrites_open_closed_and_episode_rows(ch: KeptCH) -> None:
+    """The erasure's decision scrub on real SQL: the mark tables' page read finds a page
+    whose decision parts name an erased address, and the rewrite keys that part
+    `erased:<i>` in the open row (a tombstoned one keeps its tombstone) and the episode,
+    leaving the part naming another namespace's decision as it was."""
+    erased, kept = "docs/decision:00112233445566ff", "team-arch/decision:8899aabbccddeeff"
+
+    def change(key: str) -> marks.PartChange:
+        return marks.PartChange(
+            key=key,
+            kind="decision",
+            channel="frontmatter",
+            declared="",
+            state="revised",
+            change_kind="",
+            commit="",
+            author="",
+            place=None,
+            was=None,
+        )
+
+    def raised(uri: str) -> marks.Mark:
+        out = marks.raise_parts(
+            None,
+            [change(kept), change(erased)],
+            namespace="notes",
+            source_uri=uri,
+            cause="decision",
+            section_key="",
+            section_path=(),
+            section_sha256="",
+            at=AT,
+            mark_id=marks.episode_id("acme", "notes", uri, "", "decision", erased),
+        )
+        assert out is not None
+        return out
+
+    w = DocRow("acme", DocIdentity("writer", "ada", "s1"), "user:ada", {}, 1)
+    live, gone = raised("doc://live.md"), raised("doc://gone.md")
+    shut = marks.close_parts(
+        gone, {erased, kept}, marks.Close("decision_gone", "worker", "worker", "worker", AT)
+    )
+    assert shut is not None
+    await document_marks.insert(  # type: ignore[arg-type]
+        document_marks.OPEN,
+        [document_marks.open_row(live, w), document_marks.open_row(shut, w)],
+        ch=ch,
+    )
+    await document_marks.insert(  # type: ignore[arg-type]
+        document_marks.EPISODES, [document_marks.mark_row(live, w)], ch=ch
+    )
+    pages = await living_steps._marked_pages(ch, "acme", ["docs"])  # type: ignore[arg-type]
+    assert pages == {("notes", "doc://live.md"), ("notes", "doc://gone.md")}
+    assert await living_steps._marked_pages(ch, "acme", ["team"]) == set()  # type: ignore[arg-type]
+    n = await living_steps.scrub_decision_addresses("acme", pages, [erased], ch=ch)  # type: ignore[arg-type]
+    assert n == 3
+    for table in (document_marks.OPEN, document_marks.EPISODES):
+        rows = await ch.query_all(
+            f"SELECT source_uri, parts, tombstoned_at IS NOT NULL AS shut FROM {table} FINAL"
+            if table == document_marks.OPEN
+            else f"SELECT source_uri, parts, 0 AS shut FROM {table} FINAL"
+        )
+        for row in rows:
+            keys = [p["key"] for p in marks.decode_parts(row["parts"])]
+            assert keys == [kept, "erased:1"], (table, row)
+            assert bool(row["shut"]) == (row["source_uri"] == "doc://gone.md")
+
+
+async def test_the_settles_episode_read_takes_every_episode_of_a_page(ch: KeptCH) -> None:
+    """The settle's `decision` episode read on real SQL: every episode of a page, however
+    many, and with needles only those whose newest version names one. A defect it fails
+    on: a per-page cap that leaves a page's older episodes naming a decision that holds
+    no row after a settle."""
+    erased, kept, uri = "docs/decision:00112233445566ff", "docs/decision:8899aabbccddeeff", "p.md"
+
+    def episode(key: str, at: datetime, version: int = 1) -> dict[str, Any]:
+        change = marks.PartChange(
+            key=key,
+            kind="decision",
+            channel="frontmatter",
+            declared="",
+            state="revised",
+            change_kind="",
+            commit="",
+            author="",
+            place=None,
+            was=None,
+        )
+        mark = marks.raise_parts(
+            None,
+            [change],
+            namespace="notes",
+            source_uri=uri,
+            cause="decision",
+            section_key="",
+            section_path=(),
+            section_sha256="",
+            at=at,
+            mark_id=marks.episode_id("acme", "notes", uri, "", "decision", f"{key}@{at}"),
+        )
+        assert mark is not None
+        w = DocRow("acme", DocIdentity("writer", "ada", "s1"), "user:ada", {}, version)
+        return dict(document_marks.mark_row(mark, w))
+
+    oldest = episode(erased, AT - timedelta(days=30))
+    later = episode(erased, AT - timedelta(days=20))
+    scrubbed = later | {"parts": later["parts"].replace(erased, "erased:0"), "version": 2}
+    newer = episode(kept, AT)
+    await document_marks.insert(document_marks.EPISODES, [oldest, later, scrubbed, newer], ch=ch)  # type: ignore[arg-type]
+    copies = 250  # newer episodes than any per-page cap would keep before `oldest`
+    await ch.execute(
+        f"INSERT INTO {document_marks.EPISODES} SELECT e.* REPLACE (generateUUIDv4(c.number)"
+        f" AS mark_id) FROM {document_marks.EPISODES} AS e, numbers({copies}) AS c"
+        " WHERE e.mark_id = {id:UUID}",
+        {"id": newer["mark_id"]},
+    )
+    page = ("notes", uri)
+    found = await document_marks.decision_episodes("acme", [page], ch=ch)  # type: ignore[arg-type]
+    assert len(found[page]) == copies + 3
+    named = await document_marks.decision_episodes(  # type: ignore[arg-type]
+        "acme", [page], needles=[json.dumps(erased)], ch=ch
+    )
+    assert [r["mark_id"] for r in named[page]] == [oldest["mark_id"]]
+
+
 async def test_the_section_index_of_a_page_reads_live_records(ch: KeptCH) -> None:
     """Q-P3: a page's live records with what decides their currency, their scope and
     their sections; a tombstoned record and a document with none are absent."""
@@ -820,3 +949,42 @@ async def test_the_section_index_of_a_get_reads_its_frontmatter_links(ch: KeptCH
     row = (await document_parses.section_index("acme", [key], links=True, ch=ch))[key]  # type: ignore[arg-type]
     assert (row["fm_links"], row["link_warnings"]) == (links, warned)
     assert row["sections"] == record["sections"]
+
+
+async def test_a_user_erasure_finds_the_pages_whose_rests_on_edges_it_deletes(
+    ch: KeptCH,
+) -> None:
+    """The user step's resting-page read on real SQL: a rests_on edge the user wrote and
+    one naming a decision of the user, under any case of their id, before the cut; not
+    another writer's edge, a derived_from edge or a version written since."""
+    from server.knowledge.store import document_links
+
+    cut = datetime(2026, 1, 5, 12, 0)
+
+    def edge(uri: str, *, kind: str = "rests_on", at: datetime = AT, **kw: Any) -> Any:
+        row = document_links.link_row(
+            org="acme",
+            namespace="notes",
+            source_uri=uri,
+            kind=kind,
+            edge_id=f"00000000-0000-4000-8000-{len(uri):012d}",
+            declared_by="frontmatter",
+            target_namespace="team-arch",
+            target_uri="decision:8899aabbccddeeff",
+            target_key=1,
+            **kw,
+        )
+        return {**row, "version": version_ns(at - timedelta(days=1))}
+
+    await document_links.insert(  # type: ignore[arg-type]
+        [
+            edge("doc://by.md", user_id="Ada"),
+            edge("doc://naming-it.md", target_user_id="ada"),
+            edge("doc://others.md", user_id="bo", target_user_id="bo"),
+            edge("doc://derived-x.md", kind="derived_from", user_id="ada"),
+            edge("doc://written-since.md", user_id="ada", at=cut + timedelta(days=2)),
+        ],
+        ch=ch,
+    )
+    found = await living_steps.resting_pages_by_user("acme", ["ada"], before=cut, ch=ch)  # type: ignore[arg-type]
+    assert found == {("notes", "doc://by.md"), ("notes", "doc://naming-it.md")}

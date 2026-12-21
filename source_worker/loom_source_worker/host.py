@@ -9,6 +9,7 @@ notice from it is the job's work.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -17,8 +18,12 @@ from typing import Any
 from .host_backend import READER, CallTool, HostBackend, ListTools, guarded
 from .loom_client import ToolCallerLoom
 from .mapping import Mapping, digest, load
+from .mapping_budget import MappingRefused
+from .mapping_read import unsupported
 from .sync import SyncLimits, TurnReport, run_turn
 from .sync_types import ToolResult
+
+log = logging.getLogger(__name__)
 
 # The connection and the tool the host's `call_tool` is given for a Loom op: the
 # server's generic op tool, called as the host identity. It is never a source.
@@ -55,10 +60,24 @@ class RunSummary:
 
 def load_mappings(directory: Path) -> dict[str, Mapping]:
     """The read mappings of `directory`, one a `*.json` file, by digest. A file that
-    is no mapping raises `ValueError`, and so do more mappings than a claim names."""
+    is no mapping raises `ValueError` naming the file (`MappingRefused`, with the file
+    before its key path, for one over the complexity budget), and so do more mappings
+    than a claim names. A mapping that holds a feature this worker does not run is left
+    out with a warning: no claim names its digest, so its source waits for a worker
+    that runs it, as one with no worker does."""
     mappings: dict[str, Mapping] = {}
     for path in sorted(directory.glob("*.json")):
-        mapping = load(path.read_bytes())
+        try:
+            mapping = load(path.read_bytes())
+        except MappingRefused as e:
+            raise MappingRefused(e.rule, f"{path.name}:{e.where}") from None
+        except ValueError as e:
+            raise ValueError(f"mapping {path.name} is refused: {e}") from None
+        if missing := unsupported(mapping):
+            log.warning(
+                "mapping %s is left out: this worker does not run %s", path.name, ", ".join(missing)
+            )
+            continue
         mappings[digest(mapping)] = mapping
     if len(mappings) > MAX_MAPPINGS:
         raise ValueError(f"a worker holds at most {MAX_MAPPINGS} mappings")

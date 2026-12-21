@@ -22,7 +22,7 @@ from server.erasure.domain.held_scope import DocFilter
 from server.erasure.domain.scopes import Unfinished
 from server.erasure.store import mutations, org_scope, steps_memory, steps_pg
 from server.knowledge.app import uploads_boot
-from server.knowledge.store import blobs, ingestions, pg_uploads
+from server.knowledge.store import blobs, ingestions, pg_blobs, pg_uploads
 from server.knowledge.workers import blob_gc
 from server.settings import settings
 from tests.unit.ch_fake import RecordingCH
@@ -37,11 +37,8 @@ def _sha(i: int) -> str:
 
 def test_the_clickhouse_authority_keeps_its_upload_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pg, "enabled", lambda: False)
-    assert ingestions.held_sql() == ingestions.HELD_SQL
-    assert "loom.knowledge_uploads" in ingestions.HELD_SQL
     assert "loom.knowledge_uploads" in steps_memory._users_own_originals()[0]
     monkeypatch.setattr(pg, "enabled", lambda: True)
-    assert "loom.knowledge_uploads" not in ingestions.held_sql()
     assert "loom.knowledge_uploads" not in steps_memory._users_own_originals()[0]
 
 
@@ -71,20 +68,20 @@ def test_a_user_s_own_originals_run_on_clickhouse_in_either_mode(
 def test_under_postgres_the_sweep_keeps_what_an_upload_holds_and_binds_no_upload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The sweep reads its candidates from ClickHouse with no upload in the statement, asks
-    Postgres which of each page an upload holds, and drops those; a page the uploads hold
-    whole does not end the walk."""
+    """The sweep reads its candidates from the catalog, less those ClickHouse names with no
+    upload in the statement, asks Postgres which of each page an upload holds, and drops
+    those; a page the uploads hold whole does not end the walk."""
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(blob_gc, "_BATCH", 2)
     uploads = {_sha(1), _sha(2)}
     candidates = [_sha(1), _sha(2), _sha(9000), _sha(9001)]  # the first page is held whole
-    ch = RecordingCH()
+    ch = RecordingCH().on("FROM loom.documents FINAL", [])
+    ch.install(monkeypatch)
 
-    def page(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-        after = params["after"]
-        return [{"sha": s} for s in candidates if s > after][: params["lim"]]
+    async def page(org: str, ns: str, after: str, min_age_s: int, limit: int) -> list[str]:
+        return [s for s in candidates if s > after][:limit]
 
-    ch.on("FROM loom.document_blobs", page).install(monkeypatch)
+    monkeypatch.setattr(pg_blobs, "candidates", page)
     bound: list[list[str]] = []
 
     async def held_among(org: str, ns: str, shas: list[str]) -> set[str]:
@@ -100,13 +97,20 @@ def test_under_postgres_the_sweep_keeps_what_an_upload_holds_and_binds_no_upload
         deleted.extend(shas)
         return blobs.Deleted(len(shas))
 
+    positions: list[str] = []
+
+    async def put(org: str, consumer: str, ns: str, scope: str, row: Any) -> None:
+        positions.append(row.value)
+
     monkeypatch.setattr(pg_uploads, "held_among", held_among)
     monkeypatch.setattr(blobs, "owed_originals", owed)
     monkeypatch.setattr(blobs, "delete", delete)
+    monkeypatch.setattr(blob_gc.pg_cursors, "put", put)
     gone = asyncio.run(blob_gc.sweep_namespace("o", "ns", settings.document_blob_min_age_seconds))
     assert gone == 2 and deleted == [_sha(9000), _sha(9001)]
+    assert positions == [_sha(2), _sha(9001), ""], "the namespace's position after each page"
     assert bound == [[_sha(1), _sha(2)], [_sha(9000), _sha(9001)]]
-    assert len(ch.calls) == 3  # the second page was read, then the short third
+    assert len(ch.calls) == 2  # each full page's names; the empty third asks nothing
     assert all("knowledge_uploads" not in call.sql for call in ch.calls)
 
 

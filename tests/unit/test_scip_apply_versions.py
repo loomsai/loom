@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from server.code.app.index import scip_delta as sd
+from server.code.domain.index.blame_range import sha_text
 from server.code.workers import scip_apply as w
 from tests.unit.scip_apply_fakes import FakeApplyRepo, pending_batch
 
@@ -58,7 +59,7 @@ async def test_each_delta_version_applies_and_advances_only_its_producer_s_water
     and keys the watermark and the tier by producer."""
     batch = pending_batch("code-x", "b1")
     batch["producer"] = producer
-    commit = w._fixed_str(batch["commit_sha"])
+    commit = sha_text(batch["commit_sha"])
     repo = FakeApplyRepo([batch], {"b1": _delta(version, commit, indexed_at=indexed_at)})
     monkeypatch.setattr("server.code.store.index.CodeRepo", lambda: repo)
     applied: list = []

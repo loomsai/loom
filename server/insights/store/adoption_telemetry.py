@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -9,10 +10,12 @@ from uuid import UUID
 from clickhouse_connect.driver.exceptions import DatabaseError
 
 from server import __version__
+from server.core import pg, pg_registry
 from server.core.ch import CHClient, sequential_reads
 from server.core.ch_errors import error_code
 from server.core.errors import BackendTimeoutError
 from server.core.naming import not_reserved_sql
+from server.insights.store import pg_revocations
 
 _REQUEST_SCOPE = f"""
 ts >= {{start:DateTime('UTC')}} AND ts < {{end:DateTime('UTC')}}
@@ -165,8 +168,7 @@ WHERE {_REQUEST_SCOPE} AND status_class = 'ok'
 
 # Signed-up people: password and SSO accounts name a contact address on their account row.
 # Agent and service identities, and personal or default namespaces, carry none. A SCIM
-# deactivation leaves the account row and revokes its owner outright under the SCIM key,
-# bound as hex because the key prefix starts with a NUL.
+# deactivation leaves the account row and revokes its owner outright under the SCIM key.
 _REGISTERED_USERS_SQL = f"""
 WITH unhex({{scim_hex:String}}) AS scim_prefix
 SELECT uniqExact(org, owner_email) AS registered_users
@@ -178,6 +180,21 @@ WHERE active = 1 AND contact_email != '' AND owner_email != '' AND {not_reserved
   )
 SETTINGS optimize_move_to_prewhere_if_final = 0
 """
+# Under the Postgres authority SCIM's revocations are in Postgres: the registered pairs are
+# counted once here, then those whose owner is among a page of the revoked subjects are
+# taken off, and those among a page of the (org, owner) pairs an org's own SCIM token
+# revoked.
+_REGISTERED_PAIRS = (
+    "SELECT uniqExact(org, owner_email) AS registered_users FROM loom.namespaces FINAL "
+    f"WHERE active = 1 AND contact_email != '' AND owner_email != '' AND {not_reserved_sql()}"
+)
+_REGISTERED_PAIRS_OF = _REGISTERED_PAIRS + " AND owner_email IN {owners:Array(String)}"
+_REGISTERED_PAIRS_IN = (
+    _REGISTERED_PAIRS + " AND (org, owner_email) IN {pairs:Array(Tuple(String, String))}"
+)
+_PAIRS_SETTINGS = " SETTINGS optimize_move_to_prewhere_if_final = 0"
+# not a setting: SCIM revocations a Postgres page reads
+_REVOKED_PAGE = 10_000
 _REGISTERED_USERS_LIMITS = {
     "max_execution_time": 20,
     "max_memory_usage": 256 * 1024**2,
@@ -191,12 +208,25 @@ _REGISTERED_USERS_LIMIT_CODES = (
 )  # TIMEOUT_EXCEEDED, MEMORY_LIMIT_EXCEEDED
 
 
-async def _registered_users(scim_prefix: str, ch: CHClient) -> dict[str, Any]:
+# The registry columns these reads take, an org owing a mirror delivery's from Postgres.
+_REGISTRY_COLUMNS = ("org", "namespace", "active", "owner_email", "contact_email", "classification")
+
+
+def _reading(sql: str, source: str) -> str:
+    """`sql` reading the registry from `source` (`pg_registry.Patching.source`)."""
+    return sql.replace("loom.namespaces FINAL", source)
+
+
+async def _registered_users(
+    scim_prefix: str, ch: CHClient, source: str, patch: dict[str, Any]
+) -> dict[str, Any]:
     """The signed-up user count, or none when the read exceeds its limits."""
     try:
+        if pg.enabled():
+            return {"registered_users": await _registered_users_pg(ch, source, patch)}
         rows = await ch.query_all(
-            _REGISTERED_USERS_SQL,
-            {"scim_hex": scim_prefix.encode().hex()},
+            _reading(_REGISTERED_USERS_SQL, source),
+            {"scim_hex": scim_prefix.encode().hex(), **patch},
             settings=_REGISTERED_USERS_LIMITS,
         )
     except BackendTimeoutError:
@@ -208,6 +238,48 @@ async def _registered_users(scim_prefix: str, ch: CHClient) -> dict[str, Any]:
     return rows[0] if rows else {}
 
 
+async def _registered_users_pg(ch: CHClient, source: str, patch: dict[str, Any]) -> int:
+    """The registered pairs less those whose owner SCIM revoked outright, and less those an
+    org's own SCIM token revoked outright in that org. The revocations are read from
+    Postgres a page at a time and bound in lists one form field carries
+    (`ch_params.chunks`). An org SCIM page leaves out the owners the cell's SCIM revoked,
+    whose pairs the first pass took off. The passes read Postgres at different times, so a
+    cell SCIM revocation or reactivation between them can leave a pair taken off nowhere or
+    twice: the count can be off by a few in that report."""
+    from server.core.ch_params import chunks
+
+    async def count(sql: str, bound: dict[str, Any]) -> int:
+        """The registered pairs `sql` counts."""
+        rows = await ch.query_all(
+            _reading(sql, source) + _PAIRS_SETTINGS,
+            {**patch, **bound},
+            settings=_REGISTERED_USERS_LIMITS,
+        )
+        return int(rows[0]["registered_users"]) if rows else 0
+
+    async def taken_off[T](
+        read: Callable[[T | None, int], Awaitable[list[T]]], sql: str, name: str
+    ) -> int:
+        """The registered pairs `sql` counts with `name` bound to the revocations `read`
+        gives, `_REVOKED_PAGE` at a time, each page past the last of the one before."""
+        n = 0
+        after: T | None = None
+        while True:
+            page = await read(after, _REVOKED_PAGE)
+            # Skip a revocation holding a NUL or a lone surrogate: no owner email holds one
+            # (Postgres stores neither), and the client refuses a lone surrogate (422).
+            for part in chunks([v for v in page if not pg.unstorable(v)]):
+                n += await count(sql, {name: part})
+            if len(page) < _REVOKED_PAGE:
+                return n
+            after = page[-1]
+
+    total = await count(_REGISTERED_PAIRS, {})
+    total -= await taken_off(pg_revocations.scim_revoked_page, _REGISTERED_PAIRS_OF, "owners")
+    total -= await taken_off(pg_revocations.org_scim_revoked_page, _REGISTERED_PAIRS_IN, "pairs")
+    return total
+
+
 async def domain_snapshot(
     end: datetime,
     installation_id: UUID,
@@ -217,11 +289,13 @@ async def domain_snapshot(
 ) -> dict[str, Any] | None:
     start = end.replace(hour=0, minute=0, second=0, microsecond=0)
     params = {"start": start, "end": end}
-    with sequential_reads():
+    patch: dict[str, Any] = {}
+    with sequential_reads(), pg_registry.patching(_REGISTRY_COLUMNS, "active") as registry:
+        source = await registry.source(patch)
         try:
             rows = await ch.query_all(
-                _LIVE_DOMAINS_SQL,
-                {**params, "restricted": sorted(restricted)},
+                _reading(_LIVE_DOMAINS_SQL, source),
+                {**params, "restricted": sorted(restricted), **patch},
                 settings=_SNAPSHOT_READ_LIMITS,
             )
             totals = await ch.query_all(
@@ -263,11 +337,15 @@ async def window_report(
         "installation_id": str(installation_id),
         "loom_version": __version__,
     }
-    domain_params = {**activity_params, "restricted": sorted(restricted)}
+    patch: dict[str, Any] = {}
     domain_activity: list[dict[str, Any]] = []
-    with sequential_reads():
+    with sequential_reads(), pg_registry.patching(_REGISTRY_COLUMNS, "active") as registry:
+        source = await registry.source(patch)
+        domain_params = {**activity_params, "restricted": sorted(restricted), **patch}
         if complete_day:
-            activity = await ch.query_all(DAILY_DOMAIN_ACTIVITY_SQL, domain_params)
+            activity = await ch.query_all(
+                _reading(DAILY_DOMAIN_ACTIVITY_SQL, source), domain_params
+            )
             domains = [
                 {name: row[name] for name in ("domain", "user_count", "successful_requests")}
                 for row in activity
@@ -276,11 +354,11 @@ async def window_report(
                 {name: row[name] for name in _DOMAIN_ACTIVITY_FIELDS} for row in activity
             ]
         else:
-            domains = await ch.query_all(DOMAINS_SQL, domain_params)
+            domains = await ch.query_all(_reading(DOMAINS_SQL, source), domain_params)
         # Read totals last so late ledger rows can only increase the total.
-        report = await ch.query_one(ADOPTION_SQL, params)
+        report = await ch.query_one(_reading(ADOPTION_SQL, source), {**params, **patch})
         if complete_day and report is not None:
-            report.update(await _registered_users(scim_prefix, ch))
+            report.update(await _registered_users(scim_prefix, ch, source, patch))
     if report is None:
         raise RuntimeError("adoption aggregation returned no row")
     if complete_day:

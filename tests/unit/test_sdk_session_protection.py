@@ -756,6 +756,71 @@ async def test_empty_bound_json_requires_a_bodyless_status(
         await transport.close()
 
 
+_READERS = ["post", "post_with_meta", "request", "request_json", "stream"]
+_REDIRECT_SAID = (
+    "[INTERNAL_ERROR] the server answered a redirect (HTTP 302), which the client does not "
+    "follow: set base_url to the address it redirects to"
+)
+
+
+async def _read(transport: Transport, method: str) -> object:
+    """One read through `method` of the transport; a stream is opened and left."""
+    if method in ("post", "post_with_meta"):
+        return await getattr(transport, method)("/v1/knowledge.get", {})
+    if method == "stream":
+        async with transport.stream("/assistant/chat", json={}) as response:
+            return response
+    return await getattr(transport, method)("GET", "/v1/example")
+
+
+def _redirect(**body: object) -> httpx.MockTransport:
+    headers = {"Location": "https://elsewhere.example/v1/made-up"}
+    return httpx.MockTransport(lambda request: httpx.Response(302, headers=headers, **body))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READERS)
+async def test_a_redirect_with_a_json_object_is_observed_then_raised(
+    family: SessionProtection, method: str
+) -> None:
+    """Fails when a redirect whose body is a JSON object is answered as data, handed
+    back as a response, or ends as a withheld answer with the store marked: it is
+    observed as an error answer is, and then raised."""
+    transport = Transport("http://inert.invalid", session_protection=family)
+    transport._client._transport = _redirect(json={"answer": "example"})
+    try:
+        with pytest.raises(LoomError) as info:
+            await _read(transport, method)
+        assert str(info.value) == _REDIRECT_SAID
+        assert (info.value.status, info.value.category, info.value.retryable) == (
+            302,
+            "input",
+            False,
+        )
+        assert not family.protected
+    finally:
+        await transport.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body", [{"html": "<a>moved</a>"}, {}], ids=["a page", "an empty body"])
+@pytest.mark.parametrize("method", _READERS)
+async def test_a_redirect_with_no_json_object_is_withheld_and_marks_the_store(
+    family: SessionProtection, method: str, body: dict[str, object]
+) -> None:
+    """Fails when a redirect whose body is no JSON object is handed back or raised as
+    any other error with the store unmarked: a body that cannot be observed cannot
+    establish that it holds no private metadata."""
+    transport = Transport("http://inert.invalid", session_protection=family)
+    transport._client._transport = _redirect(**body)
+    try:
+        with pytest.raises(SessionProtectionUnavailable):
+            await _read(transport, method)
+        assert family.protected
+    finally:
+        await transport.close()
+
+
 HEADER = "X-Loom-Session-Protection"
 SSE = {"content-type": "text/event-stream"}
 

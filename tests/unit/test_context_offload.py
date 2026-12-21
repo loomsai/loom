@@ -144,7 +144,7 @@ def test_grep_content_runs_a_catastrophic_pattern_in_linear_time() -> None:
     assert time.monotonic() - started < 2.0
 
 
-def test_fetch_refuses_a_backreference_naming_re2(monkeypatch) -> None:
+def test_fetch_refuses_a_backreference_naming_re2_and_where(monkeypatch) -> None:
     import pytest
 
     from server.core.errors import ValidationError
@@ -157,7 +157,8 @@ def test_fetch_refuses_a_backreference_naming_re2(monkeypatch) -> None:
         asyncio.run(
             h.handle_context_fetch(ContextFetchInput(**IDENT, blob_key="blob/k", pattern=r"(a)\1"))
         )
-    assert err.value.extra["code"] == "BAD_PATTERN"
+    detail = err.value.to_detail()
+    assert (detail["code"], detail["refused"], detail["position"]) == ("BAD_PATTERN", r"\1", 3)
 
 
 def test_grep_content_scans_at_most_the_offload_cap(monkeypatch) -> None:

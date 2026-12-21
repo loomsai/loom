@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 import server.auth.bearer as bearer_mod
 from server.auth.jwt import AuthInfo, TokenError
-from server.core import idempotency
+from server.core import idempotency, request_work
 from server.operations.base import Role
 from server.transport import gates
 
@@ -42,6 +42,8 @@ def client(monkeypatch: pytest.MonkeyPatch) -> tuple[TestClient, dict[str, Any],
 
     async def _handler(inp: Any) -> Any:
         ran.append(inp.memory_key)
+        if inp.memory_key == "committed":  # answered from what an earlier send committed
+            request_work.mark_replayed()
         return base.output_model.model_construct(unlocked=True)
 
     tokens = {"alice": _principal("alice"), "bob": _principal("bob"), "eve": _principal("eve", "p")}
@@ -128,6 +130,48 @@ def test_another_principal_or_tenant_with_the_same_key_gets_no_replay(client) ->
     assert ran == ["k", "k", "k"] and len(rows) == 3
 
 
+def test_a_store_that_cannot_answer_refuses_the_keyed_call_and_files_its_row(
+    client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.transport import http as http_mod
+
+    c, _, ran = client
+    filed: list[tuple[str, bool]] = []
+
+    async def _down(key: str, body_hash: str) -> idempotency.CacheResult:
+        raise idempotency.unanswered()
+
+    def _emit(*_a: Any, success: bool, error_code: str, **_k: Any) -> None:
+        filed.append((error_code, success))
+
+    monkeypatch.setattr(idempotency, "check", _down)
+    monkeypatch.setattr(http_mod, "_emit_event", _emit)
+    r = _post(c, "alice")
+    assert r.status_code == 503 and r.headers["Retry-After"] == "1"
+    assert r.json()["detail"]["code"] == "BACKEND_UNAVAILABLE"
+    assert r.json()["detail"]["retryable"] is True
+    assert ran == [] and filed == [("BACKEND_UNAVAILABLE", False)]
+
+
+def test_a_handler_that_answered_a_committed_replay_is_marked_one(client) -> None:
+    """A keyed memory update's resend answered from the revision its key recorded carries
+    the replay headers a stored answer does; a call that ran carries none. The rebuilt
+    answer is not stored, so the next resend is rebuilt and marked the same way."""
+    c, rows, ran = client
+    ran_fresh = _post(c, "alice")
+    assert "X-Idempotent-Replay" not in ran_fresh.headers
+    for _ in range(2):
+        replayed = c.post(
+            "/v1/memory.unlock",
+            json={**BODY, "memory_key": "committed"},
+            headers={"Authorization": "Bearer alice", "Idempotency-Key": "idem-2"},
+        )
+        assert replayed.status_code == 200, replayed.text
+        assert replayed.headers["X-Idempotent-Replay"] == "true"
+        assert replayed.headers["X-Loom-Idempotent-Replay"] == "committed"
+    assert ran == ["k", "committed", "committed"] and len(rows) == 1
+
+
 def test_scoped_keys_differ_by_every_part() -> None:
     k = idempotency.scoped_key("c", org="o", subject="s", operation="op")
     assert len(k) == 64
@@ -135,6 +179,44 @@ def test_scoped_keys_differ_by_every_part() -> None:
     assert k != idempotency.scoped_key("c", org="o", subject="t", operation="op")
     assert k != idempotency.scoped_key("c", org="o", subject="s", operation="op2")
     assert k != idempotency.scoped_key("d", org="o", subject="s", operation="op")
+    pinned = idempotency.scoped_key("c", org="o", subject="s", operation="op", pinned_user="u1")
+    assert len(pinned) == 64 and pinned != k
+    assert pinned != idempotency.scoped_key(
+        "c", org="o", subject="s", operation="op", pinned_user="u2"
+    )
+    assert k == idempotency.scoped_key("c", org="o", subject="s", operation="op", pinned_user="")
+
+
+def test_a_key_without_a_pin_hashes_its_other_parts_alone() -> None:
+    """A token with no pin, and a call with no token, have the key the org, the subject,
+    the op and the client key alone hash to: the two keys below are fixed values, not
+    computed here."""
+    assert idempotency.scoped_key("k", org="acme", subject="alice", operation="memory.set") == (
+        "99899cc97b87bb00cb65b7cf7f393dd7871834542968139128640ed1e2a7fdaa"
+    )
+    assert idempotency.scoped_key("k", org="acme", subject="", operation="memory.set") == (
+        "b11533145ccf052d7b6419119a37649706690de08cafdbbd0558500cb0eddf00"
+    )
+
+
+def test_a_pinned_key_hashes_the_pin_as_its_last_part() -> None:
+    """A pinned token's key hashes the pin after the parts a key with no pin hashes, as a
+    part of its own: the key below is a fixed value, not computed here. A pin hashed at
+    another place, or joined to another part, fails it."""
+    pinned = idempotency.scoped_key(
+        "k", org="acme", subject="alice", operation="memory.set", pinned_user="u1"
+    )
+    assert pinned == "ff7690a9d4690fa38e83196f83a380af143a278d6841898bdc92f34a8a3a1e68"
+
+
+def test_no_client_key_stands_in_for_a_pin() -> None:
+    """The pin is a part of its own in what is hashed: no client key a token with no pin
+    sends makes the key of a pinned token, whether it ends in the pin's text or in the
+    bytes the pin is encoded with."""
+    scope = {"org": "o", "subject": "s", "operation": "op"}
+    pinned = idempotency.scoped_key("k", **scope, pinned_user="u1")
+    for forged in ("ku1", 'k","u1', 'k", "u1'):
+        assert pinned != idempotency.scoped_key(forged, **scope)
 
 
 @pytest.mark.parametrize(

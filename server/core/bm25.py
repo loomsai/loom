@@ -105,6 +105,22 @@ def tf_array_sql(tf: str, tokens: str) -> str:
     return f"arrayMap(tok -> {tf}, {tokens})"
 
 
+def bm25_term_sql(
+    tf: str,
+    idf: str,
+    *,
+    dl: str,
+    avgdl: str,
+    k1: str | float = K1,
+    b: str | float = B,
+) -> str:
+    """One term's weight, as `term` computes it: `tf` and `idf` are SQL for the term's
+    count in the row and its idf, `dl` and `avgdl` SQL in the unit of the count."""
+    return (
+        f"{idf} * {tf} * ({k1} + 1) / greatest({tf} + {k1} * (1 - {b} + {b} * {dl} / {avgdl}), 1.0)"
+    )
+
+
 def bm25_sum_sql(
     tfs: str,
     idfs: str,
@@ -114,13 +130,12 @@ def bm25_sum_sql(
     k1: str | float = K1,
     b: str | float = B,
 ) -> str:
-    """The BM25 sum over aligned `tfs` / `idfs` arrays. `dl` and `avgdl` are
-    SQL in the same unit; `k1` / `b` are literals or bound parameters. The
-    lambda names `tf` and `idf` must not be columns of the scanned table."""
-    return (
-        f"arraySum(arrayMap((tf, idf) -> idf * tf * ({k1} + 1) / greatest("
-        f"tf + {k1} * (1 - {b} + {b} * {dl} / {avgdl}), 1.0), {tfs}, {idfs}))"
-    )
+    """The BM25 sum over aligned `tfs` / `idfs` arrays, each element's weight
+    `bm25_term_sql`'s. `dl` and `avgdl` are SQL in the same unit; `k1` / `b` are
+    literals or bound parameters. The lambda names `tf` and `idf` must not be
+    columns of the scanned table."""
+    weight = bm25_term_sql("tf", "idf", dl=dl, avgdl=avgdl, k1=k1, b=b)
+    return f"arraySum(arrayMap((tf, idf) -> {weight}, {tfs}, {idfs}))"
 
 
 _STATS_FAILURES: Any = None
@@ -153,6 +168,7 @@ __all__ = [
     "K1",
     "MIN_TERM_LEN",
     "bm25_sum_sql",
+    "bm25_term_sql",
     "floor_tokens",
     "idf",
     "query_tokens",

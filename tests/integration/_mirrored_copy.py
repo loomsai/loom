@@ -45,9 +45,15 @@ async def document(
     embed: str = "",
     access_json: str = "",
     tags: tuple[str, ...] = (),
+    actor: str = "",
+    metadata: dict[str, Any] | None = None,
+    source_class: str = "",
+    user_id: str = "-",
 ) -> dict[str, Any]:
-    """Write a document's row and its one chunk, published, and answer the row. The
-    chunk is embedded as `embed`, or as its own text, so a search for that text finds it."""
+    """Write a document's row and its one chunk, the whole text with its place in it,
+    published, as `actor`, with `metadata` and `source_class`, for `user_id` alone when
+    it names one, and answer the row. The chunk is embedded as `embed`, or as its own
+    text, so a search for that text finds it."""
     from server.core import pg
     from server.core.ch import get_client
     from server.embedding import get_embedder
@@ -62,7 +68,7 @@ async def document(
         "doc_id": str(uuid4()),
         "content": content,
         "title": title,
-        "metadata": "{}",
+        "metadata": json.dumps(metadata or {}),
         "content_sha256": hashlib.sha256(content.encode()).hexdigest(),
         "tags": list(tags),
         "version": _VERSION,
@@ -70,6 +76,9 @@ async def document(
         "superseded_at": None,
         "ingested_at": datetime.now(UTC).replace(microsecond=0),
         "access_json": access_json,
+        "actor": actor,
+        "source_class": source_class,
+        "user_id": user_id,
     }
     ch = get_client()
     vector = await embedder.embed(embed or content)
@@ -84,11 +93,13 @@ async def document(
                 "chunk_idx": 0,
                 "content": content,
                 "doc_version": _VERSION,
-                "chunk_metadata": json.dumps({"revision": 0}),
+                # The one chunk is the whole text: it starts at its first character.
+                "chunk_metadata": json.dumps({"revision": 0, "char_start": 0, "line_start": 1}),
                 "embedding_model": embedder.model_name,
                 "embedding_dim": len(vector),
                 "embedding": vector,
                 "tags": list(tags),
+                "source_class": source_class,
             }
         ],
     )
@@ -98,32 +109,50 @@ async def document(
 
 
 async def install(
-    org: str, namespace: str, content: str, access: Any, *, embed: str = ""
+    org: str,
+    namespace: str,
+    content: str,
+    access: Any,
+    *,
+    embed: str = "",
+    tags: tuple[str, ...] = (),
+    name: str = "mirrored",
+    actor: str = "",
+    metadata: dict[str, Any] | None = None,
+    source_class: str = "",
+    kind: str = "gdrive",
+    item: dict[str, Any] | None = None,
+    public_uri: str = "",
 ) -> MirroredCopy:
-    """Register the source and its mirror and write the copy under `access`, embedded
-    as `embed`, or as its own text."""
+    """Register the source `name` of `kind`, with its one `item`, and its mirror and write
+    the copy at `public_uri` under `access`, embedded as `embed`, or as its own text, with
+    `tags` beside its `source-id:` tag, as `actor` (the sync worker's own copy, which a
+    removal of the source reaches, needs its) with `metadata` and `source_class` (the
+    sync's copy says where it came from with both)."""
     from server.core.naming import new_mirror_name
     from server.knowledge.domain.access_list import to_json
     from server.knowledge.domain.sources import KnowledgeSource
     from server.knowledge.store import mirrors, sources
 
     copy = MirroredCopy(org, namespace, new_mirror_name(), str(uuid4()), content)
+    if public_uri:
+        copy.public_uri = public_uri
     now = datetime.now(UTC).replace(microsecond=0)
     await sources.insert_source(
         KnowledgeSource(
             org=org,
             namespace=namespace,
-            name="mirrored",
-            kind="gdrive",
+            name=name,
+            kind=kind,
             source_id=copy.source,
             created_at=now,
-            items=[{"type": "file", "id": "synthetic-file"}],
+            items=[item or {"type": "file", "id": "synthetic-file"}],
             access="mirrored",
             active=True,
         )
     )
     await mirrors.add_mirror(org, namespace, copy.mirror)
-    await mirrors.record_listing(org, copy.mirror, copy.source, "mirrored", now)
+    await mirrors.record_listing(org, copy.mirror, copy.source, name, now)
     copy.row = await document(
         org,
         copy.mirror,
@@ -132,7 +161,10 @@ async def install(
         title="Mirrored copy",
         embed=embed,
         access_json=to_json(access),
-        tags=("source-id:" + copy.source,),
+        tags=("source-id:" + copy.source, *tags),
+        actor=actor,
+        metadata=metadata,
+        source_class=source_class,
     )
     return copy
 

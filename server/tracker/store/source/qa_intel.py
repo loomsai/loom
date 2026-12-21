@@ -3,12 +3,15 @@
 The tracker record lives on another ClickHouse service and refreshes
 itself every five to ten minutes; loom reads it LIVE, inside the request,
 through `server/tracker/store/source/`, and never copies it. One credential
-per source (`LOOM_TRACKER_CREDENTIALS_JSON`) serves every namespace of that
-source; a standard namespace never sees a private row because loom's own
-statements carry `is_private = 0`, and the restricted class is refused there
-before any read. Unset = every tracker read answers unavailable.
+per source (`LOOM_TRACKER_CREDENTIALS_JSON`, or the registry row's) serves every
+namespace of that source; a namespace never sees a row outside its repositories and
+audience because loom's own statements carry the scope predicate (`scope.py`), and the
+restricted class is refused on a standard namespace before any read. Unset =
+every tracker read answers unavailable.
 
-Each credential has one async clickhouse_connect client (`readonly = 2`,
+A credential is named by its source's key (`sources.key_for`), unique in the
+deployment, so two orgs' sources of one name never share a client. Each credential has
+one async clickhouse_connect client (`readonly = 2`,
 `max_execution_time` = `LOOM_TRACKER_LIVE_TIMEOUT_S`, two connections) and its own
 breaker (CLOSED / OPEN / HALF_OPEN, the Langfuse score breaker's shape), so a slow
 or absent service costs a request one bounded read and then nothing for the
@@ -165,7 +168,8 @@ async def _build_client(credential: str) -> Any:
         database=ep.database,
         user=user,
         password=password,
-        client_name=f"loom-tracker-live-{credential}",
+        # A registry row's key holds its org: `org/name` reads as `org.name` in a query log
+        client_name=f"loom-tracker-live-{credential.replace('/', '.')}",
         send_receive_timeout=socket_timeout_s(timeout_s),
         query_settings={"max_execution_time": timeout_s},
     )

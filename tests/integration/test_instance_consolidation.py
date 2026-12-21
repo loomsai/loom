@@ -26,14 +26,16 @@ import httpx
 import pytest
 import yaml
 
+from server.auth import pg_sso_links, revocation
 from server.auth.jit import JIT_TAG
 from server.auth.login import resolve_identity_for_email
 from server.cli.instance_bundle import ORIGINALS, Bundle
-from server.core import pg
+from server.core import pg, pg_namespace_types
 from server.core.ch import get_client
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
 from server.memory.store.entity_identity import decision_rows, insert_decision_rows
-from tests.integration._resources import unique_org
+from tests.integration._resources import grant_rows, register_rows, stored_grants, unique_org
+from tests.integration._sources import put_source
 
 ROOT = Path(__file__).resolve().parents[2]
 pytestmark = [pytest.mark.asyncio, pytest.mark.usefixtures("ch_target_required")]
@@ -98,8 +100,8 @@ async def _account(
 ) -> None:
     """A password account, or one single sign-on made (no password, JIT's tag)."""
     now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
-    await ch.insert(
-        "loom.namespaces",
+    await register_rows(
+        ch,
         [
             {
                 "org": org,
@@ -118,7 +120,24 @@ async def _account(
     )
 
 
+async def _carried(ch: Any, table: str, org: str) -> list[dict[str, Any]]:
+    """The org's rows of a `CARRIED` table, read where the server keeps them: under the
+    Postgres authority `namespace_types` is a Postgres table, and no statement reads its
+    ClickHouse copy once the boot copied it."""
+    if table == "namespace_types" and pg.enabled():
+        return await pg_namespace_types.in_orgs([org])
+    return await ch.query_all(
+        f"SELECT * FROM loom.{table} WHERE org = {{org:String}}" + SEQ, params={"org": org}
+    )
+
+
 async def _link(ch: Any, org: str, name: str, email: str) -> None:
+    """A link of the account `name` to `email`, where the server keeps links."""
+    if pg.enabled():
+        await pg_sso_links.write(
+            email, [(org, name)], "test-suite", linked=True, issuer="https://idp.test"
+        )
+        return
     row = {
         "email": email,
         "org": org,
@@ -169,15 +188,11 @@ def _cli(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-async def _seed_source(ch: Any, src: _Api) -> None:
+async def _seed_source(ch: Any, ch_client: Any, src: _Api) -> None:
     for name in ("alice", "bob", CAROL):
         await _account(ch, src.org, name, f"{name}@src.test")
     # SCIM deprovisioned carol: the account stays, its key is SCIM's and spelled as it was.
-    expires = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=30)
-    await ch.insert(
-        "loom.revoked_tokens",
-        [{"jti": "\x00scim:" + CAROL.upper(), "expires_at": expires, "reason": "scim"}],
-    )
+    await revocation.scim_revoke(CAROL.upper(), reason="scim", revoked_by="scim", reread=False)
     src.op(
         "namespace.register",
         namespace="team",
@@ -253,11 +268,17 @@ async def _seed_source(ch: Any, src: _Api) -> None:
         ("old-drive", False, False),
         ("gone", False, True),
     ):
-        await ch.execute(
-            "INSERT INTO loom.knowledge_sources (org, namespace, name, kind, active, "
-            "pending_delete) VALUES ({org:String}, 'team', {name:String}, 'gdrive', "
-            "{active:Bool}, {retiring:Bool})",
-            {"org": src.org, "name": name, "active": active, "retiring": retiring},
+        put_source(
+            ch_client,
+            {
+                "org": src.org,
+                "namespace": "team",
+                "name": name,
+                "source_id": str(uuid.uuid4()),
+                "kind": "gdrive",
+                "active": active,
+                "pending_delete": retiring,
+            },
         )
     for uri, kind, source in (
         ("synced.md", "gdrive", "drive"),
@@ -389,28 +410,26 @@ async def _state(ch: Any, dst: _Api) -> dict[str, Any]:
             "SELECT namespace, owner_email, updated_at FROM loom.namespaces FINAL "
             "WHERE org = {org:String}"
         ),
-        "grants": await rows(
-            "SELECT namespace, subject, role, version FROM loom.namespace_grants FINAL "
-            "WHERE org = {org:String}"
+        "grants": sorted(
+            (g["namespace"], g["subject"], g["role"], g["version"])
+            for g in await stored_grants(ch, dst.org)
         ),
         "blacklist": await rows(
             "SELECT namespace, pattern, scope, toString(pattern_id) FROM loom.blacklist FINAL "
             "WHERE org = {org:String}"
         ),
-        "carried": [
-            await rows(f"SELECT count() FROM loom.{t} WHERE org = {{org:String}}") for t in CARRIED
-        ],
+        "carried": [len(await _carried(ch, t, dst.org)) for t in CARRIED],
         "deletion_refusals": await refusals(),  # a duplicate row would show
     }
 
 
 async def test_an_org_moves_into_a_live_one_under_the_map(
-    ch: Any, control_plane_url: str, mint_test_token: Any, tmp_path: Path
+    ch: Any, ch_client: Any, control_plane_url: str, mint_test_token: Any, tmp_path: Path
 ) -> None:
     src_org, dst_org = unique_org("isrc"), unique_org("idst")
     src = _Api(control_plane_url, mint_test_token(org=src_org, roles=["org_admin"]), src_org)
     dst = _Api(control_plane_url, mint_test_token(org=dst_org, roles=["admin"]), dst_org)
-    await _seed_source(ch, src)
+    await _seed_source(ch, ch_client, src)
     # The target's alice and team are someone else's, and its bob holds a grant.
     await _account(ch, dst_org, "alice", "alice@dst.test")
     dst.op(
@@ -440,8 +459,8 @@ async def test_an_org_moves_into_a_live_one_under_the_map(
     now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
     row = {"org": dst_org, "namespace": "team", "role": "viewer", "granted_at": now}
     row |= {"granted_by": "test-suite", "version": 1}
-    await ch.insert(
-        "loom.namespace_grants",
+    await grant_rows(
+        ch,
         [
             {**row, "subject": "erin@src.test", "status": "pending", "revoked_at": None}
             | {"pending_since": now},
@@ -582,11 +601,13 @@ async def test_an_org_moves_into_a_live_one_under_the_map(
         # Public on the source: in an org that serves others a self-join waits for approval.
         ("team-legacy", "alice-legacy", "", "", "approval"),
     ]
-    grants = await ch.query_all(
-        "SELECT namespace, subject, role FROM loom.namespace_grants FINAL "
-        "WHERE org = {org:String} AND revoked_at IS NULL AND status = 'active' "
-        "ORDER BY namespace, subject" + SEQ,
-        params={"org": dst_org},
+    grants = sorted(
+        (
+            {"namespace": g["namespace"], "subject": g["subject"], "role": g["role"]}
+            for g in await stored_grants(ch, dst_org)
+            if g["revoked_at"] is None and g["status"] == "active"
+        ),
+        key=lambda g: (g["namespace"], g["subject"]),
     )
     assert [tuple(r.values()) for r in grants if r["namespace"] == "team-legacy"] == [
         ("team-legacy", "alice-legacy", "writer"),
@@ -603,11 +624,11 @@ async def test_an_org_moves_into_a_live_one_under_the_map(
     }
     for table in CARRIED:
         both = [
-            await ch.query_all(
-                f"SELECT * EXCEPT (org, namespace) FROM loom.{table} "
-                "WHERE org = {org:String} AND namespace = {ns:String}" + SEQ,
-                params={"org": org, "ns": ns},
-            )
+            [
+                {k: v for k, v in r.items() if k not in ("org", "namespace")}
+                for r in await _carried(ch, table, org)
+                if r["namespace"] == ns
+            ]
             for org, ns in ((src_org, "team"), (dst_org, "team-legacy"))
         ]
         if table == "entity_decisions":  # its maker under the account the map claims
@@ -799,12 +820,12 @@ async def test_a_namespace_bundle_leaves_its_accounts_content_to_a_later_one(
     # that plan reads the target.
     later = tmp_path / "revoked-bundle"
     expires = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=30)
-    await ch.insert("loom.revoked_tokens", [{"jti": gus, "expires_at": expires, "reason": "t"}])
+    await revocation.revoke(gus, expires_at=expires, reason="t")
     done = _cli("export", "--org", src_org, "--out", str(later))
     assert done.returncode == 0, done.stderr
     assert {r["subject"] for r in Bundle.open(later).records("revoked")} == {gus}
     lapsed = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=1)
-    await ch.insert("loom.revoked_tokens", [{"jti": gus, "expires_at": lapsed, "reason": "t"}])
+    await revocation.revoke(gus, expires_at=lapsed, reason="t")
     refused = _cli("import", "--bundle", str(later), "--map", str(mapping))
     assert refused.returncode == 1, refused.stdout + refused.stderr
     assert f"{dst_org}/{gus} still signs in" in refused.stdout, refused.stdout
@@ -836,11 +857,20 @@ async def test_a_namespace_bundle_leaves_its_accounts_content_to_a_later_one(
         params=p,
     )
     assert row is not None and tuple(row.values()) == ("", email, [])
-    link = await ch.query_one(
-        "SELECT email, linked, linked_by, hosted_domain, issuer FROM loom.sso_links FINAL "
-        "WHERE org = {org:String} AND namespace = {ns:String}" + SEQ,
-        params=p,
-    )
+    if pg.enabled():
+        links = await pg.fetch_rows(
+            "SELECT email, linked, linked_by, hosted_domain, issuer FROM loom.sso_links "
+            "WHERE org = $1 AND namespace = $2",
+            dst_org,
+            fay,
+        )
+        link = links[0] if links else None
+    else:
+        link = await ch.query_one(
+            "SELECT email, linked, linked_by, hosted_domain, issuer FROM loom.sso_links FINAL "
+            "WHERE org = {org:String} AND namespace = {ns:String}" + SEQ,
+            params=p,
+        )
     assert link is not None
     assert tuple(link.values()) == (email, 1, "process:cli:instance", "", "https://idp.test")
     who = await resolve_identity_for_email(email)

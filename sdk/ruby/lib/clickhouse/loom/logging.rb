@@ -18,11 +18,12 @@ module ClickHouse
     # logger.
     #
     # Credentials never reach the logger: header values go through redact_headers, where a
-    # header is a credential by the end of its name (CREDENTIAL_SUFFIXES), and every line
-    # goes through redact_text, so a bearer token that ends up in a message by mistake
-    # still shows only its last four characters, and a URL loses its user information
-    # (user:password@). A text that names the server names it through server_shown:
-    # without user information, query or fragment.
+    # header is a credential by the end of its name (CREDENTIAL_SUFFIXES) or when its name
+    # is not an HTTP token (HEADER_NAME), and every line goes through redact_text, so a
+    # bearer token that ends up in a message by mistake still shows only its last four
+    # characters, and a URL loses its user information (user:password@). A text that
+    # names the server names it through server_shown: without user information, query or
+    # fragment.
     module Logging
       LEVELS = %i[debug info warn error off].freeze
       DEFAULT_LEVEL = :warn
@@ -33,12 +34,17 @@ module ClickHouse
       # level names.
       STDLIB_ALIASES = { "warning" => :warn, "critical" => :error, "fatal" => :error, "notset" => :debug }.freeze
 
-      # A credential header is one whose name, stripped and in lower case, ends in one of
-      # these words ("X-Api-Key", "Proxy-Authorization", "X-Auth-Token", "apikey"): at most
-      # the last four characters of the last word of its value survive, and for a name
-      # that ends in "authorization" a scheme word of SCHEMES ("Bearer"). A cookie or an
-      # API key has no scheme, so its first word is part of the secret.
+      # A credential header is one whose name, in lower case, ends in one of these words
+      # ("X-Api-Key", "Proxy-Authorization", "X-Auth-Token", "apikey"), or whose name is
+      # not an HTTP token (HEADER_NAME): at most the last four characters of the last word
+      # of its value survive, and for a name that ends in "authorization" a scheme word of
+      # SCHEMES ("Bearer"). A cookie or an API key has no scheme, so its first word is part
+      # of the secret. A name is read as given: its ends are not stripped, so a name with a
+      # space at an end is not a token.
       CREDENTIAL_SUFFIXES = %w[authorization cookie key secret token].freeze
+
+      # A header name: one or more HTTP token characters.
+      HEADER_NAME = /\A[!\#\$%&'*+\-.^_`|~0-9A-Za-z]+\z/
 
       # The one name that ends in such a word and is shown: a replay label, read to tell
       # which send a retry repeats.
@@ -85,18 +91,24 @@ module ClickHouse
       private_class_method :after_scheme
 
       # The value of header +name+ as it may appear in a log line. A name that is neither
-      # a String nor a Symbol is a credential header, and a credential that is not a
+      # a String nor a Symbol is a credential header, as is one that is not an HTTP token:
+      # what cannot be read as a header name is not shown. A credential that is not a
       # String is never converted: no character of it is shown.
       def redact_header_value(name, value)
         return "…" unless name.is_a?(String) || name.is_a?(Symbol)
 
-        name = name.to_s.strip.downcase
-        return value if name == NOT_A_CREDENTIAL || !name.end_with?(*CREDENTIAL_SUFFIXES)
+        name = name.to_s
+        lower = name.downcase
+        shown = lower == NOT_A_CREDENTIAL || !lower.end_with?(*CREDENTIAL_SUFFIXES)
+        return value if shown && name.match?(HEADER_NAME)
         return "…" unless value.is_a?(String)
 
         # The eight characters are counted on the last word, so a short one shows no character.
         words = value.split
-        scheme = words.first if words.size > 1 && name.end_with?("authorization")
+        scheme = words.first if words.size > 1 && lower.end_with?("authorization")
+        # A Basic credential decodes to a user name and a password: it shows no character
+        # under any credential header, and its scheme word only where a name keeps one.
+        return "…" if words.size > 1 && words.first.downcase == "basic" && !scheme
         return redact_secret(words.last) unless scheme && SCHEMES.include?(scheme.downcase)
 
         after_scheme(scheme, words.last)
@@ -116,24 +128,33 @@ module ClickHouse
       end
 
       # A server address as a text names it: without user:password@, query or fragment,
-      # its host, port and path as given. An address that holds none of "@", "?" and "#"
-      # is repeated as given. SERVER_PLACEHOLDER for an address that still holds "@" once
-      # its user information is cut, where what stands before the "@" cannot be told from
-      # a path, and for a value that is no http(s) URL with a host and holds one of the
-      # three.
+      # its host, port and path as given. An address that holds none of "@", "?" and "#",
+      # and no "%40" in its host part, is repeated as given. SERVER_PLACEHOLDER for an
+      # address that still holds "@" once its user information is cut, where what stands
+      # before the "@" cannot be told from a path, for a value that is no http(s) URL
+      # with a host and holds one of the three, and for an address whose host part holds
+      # "%40" once its user information, query and fragment are cut, where it would read
+      # as an "@".
       def server_shown(text)
         text = text.to_s
-        return text unless text.match?(/[@?#]/)
+        return without_at_in_host_part(text) unless text.match?(/[@?#]/)
 
         uri = URI(text)
         return SERVER_PLACEHOLDER unless uri.is_a?(URI::HTTP) && !uri.host.to_s.empty?
 
         # The user information is the authority up to its last "@", whatever the case of the scheme.
         shown = text.sub(%r{\A([a-z][a-z0-9+.-]*://)[^/?#]*@}i, '\1')
-        shown.include?("@") ? SERVER_PLACEHOLDER : shown[/\A[^?#]*/]
+        shown.include?("@") ? SERVER_PLACEHOLDER : without_at_in_host_part(shown[/\A[^?#]*/])
       rescue URI::InvalidURIError
         SERVER_PLACEHOLDER
       end
+
+      # +shown+, or SERVER_PLACEHOLDER when its host part holds "%40": the text between
+      # its first "//" and the first "/", "?" or "#" after it.
+      def without_at_in_host_part(shown)
+        shown.partition("//").last[%r{\A[^/?#]*}].include?("%40") ? SERVER_PLACEHOLDER : shown
+      end
+      private_class_method :without_at_in_host_part
 
       # The logger a client writes to: +sink+ filtered to +level+ and above, every line
       # redacted. A nil +sink+ (no logger configured) or level :off logs nothing.

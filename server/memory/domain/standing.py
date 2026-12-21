@@ -34,8 +34,10 @@ CLASS_STANDING: Final[Mapping[str, float]] = {
 LOWEST: Final = -2.0
 # What an attestation adds, as the rank term's `toFloat32(e.verified)`.
 ATTESTED: Final = 1.0
-# The successor standing of a writer's own decision: its keep in review of the rows it
-# was shown it replaces (`conflicts.apply_refines(by_decision=True)`). No row outranks it.
+# The successor standing of a person's own decision: a writer's keep in review of the
+# rows it was shown it replaces (`conflicts.apply_refines(by_decision=True)`), or an
+# accepted suggestion that one decision replaces another
+# (`decision_supersede.supersede_keys(chosen=...)`). No row outranks it.
 DECIDED: Final = math.inf
 
 DERIVED: Final = "derived"

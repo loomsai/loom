@@ -98,6 +98,10 @@ _ROWS = rows_by_substring(
         "SELECT * FROM loom.learnings_queue FINAL": [
             {"candidate_id": _ID, "status": "pending", "proposed_value": "r", "version": 1}
         ],
+        # One embedding key the user saved from unowned, so its delete renders.
+        "SELECT DISTINCT namespace, thread_id, msg_id FROM loom.conversation_embeddings": [
+            {"namespace": "n", "thread_id": "t", "msg_id": "m"}
+        ],
         # The conversation export's size pass finds one turn, so its text read renders.
         "AS bytes_before_previous": [
             {
@@ -162,10 +166,19 @@ async def _by_session(module: str, ch: RecordingCH, c: dict[str, Any]) -> None:
     await _run_steps(ch, c, module, "_by_session", "n", "s")
 
 
+async def _conversations_by_user(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """The conversations user step under the Postgres authority, which first deletes the
+    embedding keys the user saved from unowned."""
+    from server.erasure.store import steps_ledgers
+
+    await steps_ledgers.delete_conversations_by_user(ORG, "alice", ch=ch)
+
+
 async def _lineage_steps(ch: RecordingCH, c: dict[str, Any]) -> None:
     """The lineage edge steps: a scrub round's key read, stamp and delete (the stub
-    answers a key every round, so the scrub stops at its round bound), and the namespace
-    delete; with `repair`, re-verify's count and the forms bounded to a census."""
+    answers a key every round, so the scrub stops at its round bound), the namespace
+    delete and the delete of the scope's proposals; with `repair`, re-verify's count and
+    the forms bounded to a census."""
     from server.erasure.store import mutations as erasure_mutations
     from server.erasure.store import steps_lineage
 
@@ -181,8 +194,11 @@ async def _lineage_steps(ch: RecordingCH, c: dict[str, Any]) -> None:
                 await steps_lineage.scrub_user_edges(ORG, "alice", before=before, ch=ch)
             else:
                 await steps_lineage.scrub_cross_edges(ORG, value, before=before, ch=ch)
-        if c["scope"] != "user_id":
+        if c["scope"] == "user_id":
+            await steps_lineage.delete_proposals_by_user(ORG, "alice", ch=ch)
+        else:
             await steps_lineage.delete_edges_by_namespace(ORG, value, before=before, ch=ch)
+            await steps_lineage.delete_proposals_by_namespace(ORG, value, ch=ch)
 
 
 _LINEAGE_KEY = {
@@ -288,6 +304,15 @@ async def _census_and_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     await erasure_mutations.find_pending_mutation("loom.memory", "tag", ch=ch)
 
 
+async def _writes_left(ch: RecordingCH, c: dict[str, Any]) -> None:
+    from server.erasure.store import writes_left
+    from server.erasure.store.exports import Shown
+
+    await writes_left.memories_written_left(
+        ORG, "alice", ["alice"], shown=Shown(hidden=("h",), collections=("c",)), ch=ch
+    )
+
+
 async def _exports(ch: RecordingCH, c: dict[str, Any]) -> None:
     from server.erasure.store import exports as erasure_exports
 
@@ -312,7 +337,7 @@ async def _exports(ch: RecordingCH, c: dict[str, Any]) -> None:
     await erasure_exports.export_agent_events(ORG, scope_type, value, limit=100, ch=ch)
     await erasure_exports.export_knowledge(ORG, "namespace", "n", limit=100, ch=ch)
     await erasure_exports.export_knowledge(ORG, "user_id", "u", limit=100, ch=ch)
-    await erasure_exports.export_audit_namespace(ORG, "n", limit=100, ch=ch)
+    await erasure_exports.export_audit_namespaces(ORG, ["n"], limit=100, ch=ch)
     await erasure_exports.export_audit_by_subject_substring(ORG, "alice", limit=100, ch=ch)
 
 
@@ -406,7 +431,9 @@ async def _document_steps(ch: RecordingCH, user: bool, scope: Any) -> None:
             functools.partial(memory.erase_blobs_by_user, ORG, "alice"),
             functools.partial(memory.delete_ingestions_by_user, ORG, "alice"),
             functools.partial(memory.delete_documents_by_user, ORG, "alice"),
+            functools.partial(living.documents_naming, ORG, ["alice"]),
             functools.partial(living.scrub_document_people, ORG, ["alice"]),
+            functools.partial(living.resting_pages_by_user, ORG, ["alice"]),
             functools.partial(living.delete_by_user, ORG, ["alice"]),
             functools.partial(living.delete_drafts_by_user, ORG, ["alice"]),
             functools.partial(turns.delete_by_user, ORG, ["alice"]),
@@ -420,6 +447,7 @@ async def _document_steps(ch: RecordingCH, user: bool, scope: Any) -> None:
             functools.partial(memory.delete_blob_uploads_by_namespace, ORG, scope),
             functools.partial(memory.delete_ingestions_by_namespace, ORG, scope),
             functools.partial(memory.delete_documents_by_namespace, ORG, scope),
+            functools.partial(living.resting_pages_by_namespace, ORG, scope),
             functools.partial(living.delete_by_namespace, ORG, scope),
             functools.partial(living.delete_drafts_by_namespace, ORG, scope),
             functools.partial(turns.delete_by_namespace, ORG, scope),
@@ -427,6 +455,65 @@ async def _document_steps(ch: RecordingCH, user: bool, scope: Any) -> None:
     for step in steps:
         with contextlib.suppress(Exception):
             await step(ch=ch)
+
+
+_ERASED_ADDRESS = "n/decision:0123456789abcdef"
+
+
+def _decision_scrub_rows():
+    """A resting page whose decision row names an erased address, so the scrub's
+    rewrite renders; each rewrite's count finds the row, then none left."""
+    from server.knowledge.domain import marks
+
+    change = marks.PartChange(
+        key=_ERASED_ADDRESS,
+        kind="decision",
+        channel="frontmatter",
+        declared="",
+        state="revised",
+        change_kind="",
+        commit="",
+        author="",
+        place=None,
+        was=None,
+    )
+    row = {
+        "namespace": "n3",
+        "source_uri": "doc://r",
+        "mark_id": _ID,
+        "parts": marks.encode_parts([marks._new_part(change, datetime(2026, 1, 1))]),
+    }
+    counts: dict[str, int] = {}
+
+    def rows(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+        if "AS mark_id, parts FROM loom.document_" in sql:
+            return [row]
+        if "SELECT DISTINCT namespace, source_uri FROM" in sql:
+            return [{"namespace": "n3", "source_uri": "doc://r"}]
+        if "count()" in sql:
+            counts[sql] = counts.get(sql, 0) + 1
+            return [{"n": counts[sql] % 2}]
+        return []
+
+    return rows
+
+
+async def _decision_scrub(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """A namespace erasure's decision scrub (the pages resting on its decisions, the
+    pages its decisions' addresses name, the decision rows of those pages and their
+    rewrites) and its unfiltered deletes and link target scrub, a repair's resting pages
+    and its scrub of named addresses, and a user erasure's resting pages before its
+    census."""
+    from server.erasure.store import steps_living_documents as living
+
+    pages = await living.resting_pages_by_namespace(ORG, ["n", "n2"], ch=ch)
+    with contextlib.suppress(Exception):
+        await living.scrub_namespace_addresses(ORG, pages, ["n", "n2"], ch=ch)
+        await living.delete_by_namespace(ORG, ["n", "n2"], ch=ch)
+    cut = datetime(2026, 1, 1)
+    await living.resting_pages_by_namespace(ORG, ["n", "n2"], before=cut, ch=ch)
+    await living.scrub_decision_addresses(ORG, [("n3", "doc://r")], [_ERASED_ADDRESS], ch=ch)
+    await living.resting_pages_by_user(ORG, ["alice"], before=cut, ch=ch)
 
 
 async def _legal_hold_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
@@ -446,12 +533,12 @@ async def _legal_hold_reads(ch: RecordingCH, c: dict[str, Any]) -> None:
     scope: Any = "alice" if user else (["n", "n2"] if c["scope"] == "namespace_list" else "n")
     spellings = ["alice"] if user else []
     uid = "alice" if user else ""
-    held_ns = await steps_held.held_namespaces(ORG, scope_type, scope, ch=ch)
+    holders = await steps_held.scope_holders(ORG, scope_type, scope, ch=ch)
     await steps_held.scope_has_held_documents(
         ORG, scope_type, scope, user_id=uid, spellings=spellings, ch=ch
     )
     held = await steps_held.held_scope(
-        ORG, scope_type, scope, user_id=uid, spellings=spellings, held_ns=held_ns, ch=ch
+        ORG, scope_type, scope, user_id=uid, spellings=spellings, holders=holders, ch=ch
     )
     await steps_held.held_addresses(ORG, scope_type, scope, spellings=spellings, ch=ch)
     pages = [
@@ -503,6 +590,40 @@ async def _hold_waits(ch: RecordingCH, c: dict[str, Any]) -> None:
     )
 
 
+async def _speaker_suppressions(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """The Words kept out list: a page of a namespace's active entries, with Find by
+    email and after a cursor, what each entry kept out (its `speaker.suppressed` audit
+    rows), and the requesters of the page's erasures; and the bounded reads every write
+    of the namespace applies."""
+    from server.erasure.store import ledger
+    from server.erasure.store import speaker_suppressions as store
+
+    after = (datetime(2026, 12, 3, 10, 12), "sx_41a2c9e0b7d1")
+    for email_hash in ("", "f" * 64):
+        for cursor in (None, after):
+            await store.page(ORG, "n", limit=51, after=cursor, email_hash=email_hash, ch=ch)
+    await store.dropped_counts(ORG, "n", ["sx_41a2c9e0b7d1", "sx_0b7d141a2c9e"], ch=ch)
+    await ledger.speaker_requesters(ORG, [_ID], ch=ch)
+    await store.active_entries(ORG, "n", limit=10_001, ch=ch)
+    await store.entries_erased_whole_at(ORG, "n", "0" * 64, limit=10_001, ch=ch)
+    await store.entry_ids(ORG, "n", limit=10_001, ch=ch)
+
+
+async def _speaker_items(ch: RecordingCH, c: dict[str, Any]) -> None:
+    """A speaker saga's write-ahead lists, a page at a time from the first and after an
+    item, in one namespace and in every one, the values of a page's addresses, and the
+    preview record a confirmation reads (its marker, then its documents by address)."""
+    from server.erasure.store import speaker_items as store
+
+    at = datetime(2026, 12, 3, 10, 12)
+    for ns in (None, "n"):
+        for after in (None, ("n", "doc://a")):
+            await store.page(ORG, _ID, "document", ns, after, 1000, requested_at=at, ch=ch)
+    await store.values(ORG, _ID, "held", "n", ["doc://a", "doc://b"], ch=ch)
+    await store.read_preview(ORG, _ID, "n", ch=ch)
+    await store.preview_page(ORG, _ID, store.PREVIEW_DOC, "n", "doc://a", 1000, ch=ch)
+
+
 def _wait_rows(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
     if "SELECT erasure_id, source_uri, version FROM loom.erasure_hold_waits" in sql:
         return [{"erasure_id": _ID, "source_uri": "doc://a", "version": 1}]
@@ -543,6 +664,13 @@ def cases() -> list[Case]:
     return [
         *steps,
         Case(
+            "erasure.conversations_by_user",
+            "server.erasure.store.steps_ledgers",
+            _conversations_by_user,
+            {"storage_authority": ("postgres",)},
+            rows=_ROWS,
+        ),
+        Case(
             "erasure.steps_lineage",
             "server.erasure.store.steps_lineage",
             _lineage_steps,
@@ -571,6 +699,13 @@ def cases() -> list[Case]:
             rows=_ROWS,
         ),
         Case(
+            "erasure.writes_left",
+            "server.erasure.store.writes_left",
+            _writes_left,
+            {},
+            rows=_ROWS,
+        ),
+        Case(
             "erasure.exports",
             EXPORTS_MODULE,
             _exports,
@@ -588,10 +723,24 @@ def cases() -> list[Case]:
             rows=_held_rows,
         ),
         Case(
+            "erasure.decision_scrub",
+            "server.erasure.store.steps_living_documents",
+            _decision_scrub,
+            {},
+            rows=_decision_scrub_rows(),
+        ),
+        Case(
             "erasure.hold_waits",
             "server.erasure.store.hold_waits",
             _hold_waits,
             {},
             rows=_wait_rows,
         ),
+        Case(
+            "erasure.speaker_suppressions",
+            "server.erasure.store.speaker_suppressions",
+            _speaker_suppressions,
+            {},
+        ),
+        Case("erasure.speaker_items", "server.erasure.store.speaker_items", _speaker_items, {}),
     ]

@@ -7,9 +7,9 @@ import { useState } from "react";
 import { updateKnowledgeMetadata } from "../api";
 import { docsText } from "../lib/docsText";
 import { useMounted } from "../lib/hooks";
-import { notApplied } from "../lib/notApplied";
-import { toast, toastError } from "./Toast";
-import { Unavailable } from "./ui";
+import { NotAppliedError, requireApplied } from "../lib/notApplied";
+import { toastError } from "./Toast";
+import { Alert, Unavailable } from "./ui";
 import { BusyButton } from "./ui/BusyButton";
 
 export function LeaveOutOfChecks({
@@ -30,6 +30,8 @@ export function LeaveOutOfChecks({
   onLeft: (sourceUri: string) => void;
 }) {
   const [busy, setBusy] = useState(false);
+  // A server a release behind stored the call without `check`: the document stays in.
+  const [unapplied, setUnapplied] = useState("");
   const mounted = useMounted();
   if (left) {
     return (
@@ -40,25 +42,28 @@ export function LeaveOutOfChecks({
   }
   const leaveOut = async () => {
     setBusy(true);
+    setUnapplied("");
     try {
       const answer = await updateKnowledgeMetadata({ org, namespace }, sourceUri, { check: false });
-      // a server a release behind stores the call without `check` and names it ignored
-      if (notApplied(answer, ["check"]).length > 0) {
-        toast(docsText("ui.checks.leave_out_not_applied", { uri: sourceUri }), "error");
-        return;
-      }
+      requireApplied("knowledge.update_metadata", answer, ["check"], {
+        labels: { check: docsText("ui.checks.leave_out") },
+      });
       onLeft(sourceUri);
     } catch (e) {
-      toastError(docsText("ui.checks.leave_out_failed", { uri: sourceUri }), e);
+      if (!(e instanceof NotAppliedError)) toastError(docsText("ui.checks.leave_out_failed", { uri: sourceUri }), e);
+      else if (mounted.current) setUnapplied(e.message);
     } finally {
       if (mounted.current) setBusy(false);
     }
   };
   return (
-    <Unavailable reason={reason}>
-      <BusyButton busy={busy} type="empty" htmlType="button" onClick={() => void leaveOut()}>
-        {docsText("ui.checks.leave_out")}
-      </BusyButton>
-    </Unavailable>
+    <>
+      <Unavailable reason={reason}>
+        <BusyButton busy={busy} type="empty" htmlType="button" onClick={() => void leaveOut()}>
+          {docsText("ui.checks.leave_out")}
+        </BusyButton>
+      </Unavailable>
+      {unapplied && <Alert role="status" state="warning" size="small" text={unapplied} />}
+    </>
   );
 }

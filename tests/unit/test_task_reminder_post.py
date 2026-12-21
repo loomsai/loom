@@ -18,7 +18,7 @@ from server.core import lease_writes
 from server.memory.domain import reminders as rules
 from server.observability.budget_notifications import writer_lease_name
 from server.tasks.api import models_task as wire
-from server.tasks.app import budget_notifications, reminders, transitions
+from server.tasks.app import inbox_notices, reminders, transitions
 from server.tasks.domain.reminders import REMINDER_AGENT, REMINDER_KIND, REMINDER_SUBJECT
 from tests.unit.test_task_inbox import (  # noqa: F401 — fixture
     ORG,
@@ -74,7 +74,7 @@ class Desk:
 @pytest.fixture
 async def desk(fake: FakeRepo, monkeypatch: pytest.MonkeyPatch) -> Desk:  # noqa: F811
     held = Desk(fake)
-    for module in (reminders, budget_notifications):
+    for module in (reminders, inbox_notices):
         monkeypatch.setattr(module, "repo", fake)
     monkeypatch.setattr(reminders.lease_writes, "fenced", held.fence)
     monkeypatch.setattr(reminders.gaps, "erasure_since", held.erasure_since)

@@ -16,6 +16,8 @@ digits included, of at least `bm25.MIN_TERM_LEN` bytes.
 The same read says which namespaces the lexical leg ranks from postings
 (`postings_namespaces`): beside each namespace's corpus size it counts the live chunks
 that carry a vector and the chunk rows of `loom.chunk_terms`, and keeps both as long.
+Its corpus size also says which of them are large enough to rank by pruned scoring
+(`pruned_namespaces`), which reads each term's frequency per namespace (`dfs`).
 
 Session search reads its own statistics, `loom.session_term_freq` (`session_stats`): per
 namespace, corpus (recorded conversations, kept evidence) and month, a term's document
@@ -210,14 +212,33 @@ async def postings_namespaces(
     )
 
 
+async def pruned_namespaces(
+    ch: _Reads, *, org: str, namespaces: list[str], embedding_model: str
+) -> frozenset[str]:
+    """The namespaces of `namespaces` whose live chunks with text, as the corpus read
+    counted them, are at least `knowledge_bm25_prune_min_chunks`: a postings ranking
+    over them reads only the postings that can reach its window (`domain.bm25_prune`).
+    A read that fails names none, and the ranking scores every posting, which returns
+    the same rows."""
+    least = settings.knowledge_bm25_prune_min_chunks
+    try:
+        stats = await _corpus(ch, org=org, namespaces=namespaces, embedding_model=embedding_model)
+    except Exception as e:  # noqa: BLE001 — unread sizes score every posting, which returns the same rows
+        log.warning(
+            "chunks of org %s not counted; its lexical leg scores every posting: %s",
+            log_value(org),
+            error_summary(e),
+        )
+        return frozenset()
+    return frozenset(ns for ns, found in stats.items() if found.n >= least)
+
+
 async def idfs_for(
     ch: _StatsClient, *, org: str, namespaces: list[str], tokens: list[str], n_docs: int
 ) -> list[float]:
     """Per-token IDF aligned with `tokens`, its document frequency summed over
     `namespaces`; a token absent from the view has df 0 and gets the maximum
-    IDF (rare term, if it matches at all). Each (namespace, term) frequency is cached
-    for `knowledge_bm25_corpus_ttl_s`, 0 included, and the ones missing are read in one
-    statement. A term over `_CACHED_TERM_CHARS` is read on each search. A search with
+    IDF (rare term, if it matches at all). The frequencies are `dfs`'s. A search with
     more (namespace, term) pairs than the cache keeps would evict its own entries: its
     frequencies are summed in ClickHouse, one row a term, and none is stored."""
     terms = list(dict.fromkeys(tokens))
@@ -238,15 +259,28 @@ async def idfs_for(
         )
         summed = {str(r["term"]): int(r["df"] or 0) for r in rows}
         return [bm25.idf(summed.get(t, 0), n_docs) for t in tokens]
+    found = await dfs(ch, org=org, namespaces=namespaces, tokens=terms)
+    return [bm25.idf(sum(found[ns, t] for ns in namespaces), n_docs) for t in tokens]
+
+
+async def dfs(
+    ch: _Reads, *, org: str, namespaces: list[str], tokens: list[str]
+) -> dict[tuple[str, str], int]:
+    """Each token's document frequency in each of `namespaces`, by (namespace, term).
+    Each is cached for `knowledge_bm25_corpus_ttl_s`, 0 included, and the ones missing
+    are read in one statement. A term over `_CACHED_TERM_CHARS`, and every pair of a
+    read with more pairs than the cache keeps, is read each time and not stored."""
+    terms = list(dict.fromkeys(tokens))
+    keep = len(namespaces) * len(terms) <= _DF_CACHE.maxsize
     now = time.time()
-    dfs: dict[tuple[str, str], int] = {}
-    for ns in namespaces:
+    found: dict[tuple[str, str], int] = {}
+    for ns in namespaces if keep else ():
         for term in terms:
             cached = _DF_CACHE.get((org, ns, term))
             if cached and now - cached[0] < settings.knowledge_bm25_corpus_ttl_s:
-                dfs[ns, term] = cached[1]
-    missing_nss = [ns for ns in namespaces if any((ns, t) not in dfs for t in terms)]
-    missing_terms = [t for t in terms if any((ns, t) not in dfs for ns in namespaces)]
+                found[ns, term] = cached[1]
+    missing_nss = [ns for ns in namespaces if any((ns, t) not in found for t in terms)]
+    missing_terms = [t for t in terms if any((ns, t) not in found for ns in namespaces)]
     if missing_nss:
         rows = await ch.query_all(
             """
@@ -261,10 +295,10 @@ async def idfs_for(
         read = {(str(r["namespace"]), str(r["term"])): int(r["df"] or 0) for r in rows}
         for ns in missing_nss:
             for term in missing_terms:
-                dfs[ns, term] = read.get((ns, term), 0)
-                if len(term) <= _CACHED_TERM_CHARS:
-                    _DF_CACHE.put((org, ns, term), (now, dfs[ns, term]))
-    return [bm25.idf(sum(dfs[ns, t] for ns in namespaces), n_docs) for t in tokens]
+                found[ns, term] = read.get((ns, term), 0)
+                if keep and len(term) <= _CACHED_TERM_CHARS:
+                    _DF_CACHE.put((org, ns, term), (now, found[ns, term]))
+    return found
 
 
 async def lexical_stats(
@@ -442,9 +476,11 @@ __all__: list[str] = [
     "MIN_TOKEN_LEN",
     "SessionStats",
     "corpus_stats",
+    "dfs",
     "idfs_for",
     "lexical_stats",
     "postings_namespaces",
+    "pruned_namespaces",
     "rarest",
     "reset_cache",
     "session_stats",

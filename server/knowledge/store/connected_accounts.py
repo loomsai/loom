@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Any
 
+from server.core import pg, pg_mirrors
 from server.core.ch import own_write_reads
 from server.core.grant_sql import LIVE_GRANT
+from server.core.pg_registry import equals_any, folded
 from server.core.repo_base import _CHClient, _default_client
 from server.core.versions import next_version
 from server.knowledge.domain.connected_accounts import ConnectedAccount
@@ -126,7 +128,40 @@ async def erase(
 
 async def account_active(org: str, subjects: list[str], *, ch: _CHClient | None = None) -> bool:
     """The existing delegation standing rule, read uncached for credential checkout."""
-    with own_write_reads():
+    if pg.enabled():
+        # A spelling Postgres cannot store matches no row there; the others still may.
+        spellings = [s.lower() for s in subjects if not pg.unstorable(s)]
+        found = await pg.fetch_rows(_PG_STANDING, org, spellings)
+        row = found[0] if found else None
+    else:
+        row = await _clickhouse_standing(org, subjects, ch)
+    if row is None:
+        return False
+    # An operator with neither registration nor grant is not a disabled account.
+    return bool(row["owned_live"] or row["granted_live"]) or not bool(
+        row["owned"] or row["granted"]
+    )
+
+
+_PG_STANDING = f"""
+    SELECT o.owned, o.owned_live, g.granted, g.granted_live
+    FROM (
+        SELECT count(*) AS owned, count(*) FILTER (WHERE active) AS owned_live
+        FROM loom.namespaces
+        WHERE org = $1 AND {equals_any(folded("owner_email"), "$2::text[]")}
+    ) AS o CROSS JOIN (
+        SELECT count(*) FILTER (WHERE status = 'active') AS granted,
+               count(*) FILTER (WHERE {LIVE_GRANT}) AS granted_live
+        FROM loom.namespace_grants
+        WHERE org = $1 AND lower(subject) = ANY($2::text[])
+    ) AS g
+"""
+
+
+async def _clickhouse_standing(
+    org: str, subjects: list[str], ch: _CHClient | None
+) -> dict[str, Any] | None:
+    with own_write_reads(), pg_mirrors.reading(pg_mirrors.orgs([org])):
         row = await (ch or _default_client()).query_one(
             f"""
             SELECT o.owned AS owned, o.live AS owned_live, g.granted AS granted,
@@ -143,12 +178,7 @@ async def account_active(org: str, subjects: list[str], *, ch: _CHClient | None 
             """,
             params={"org": org, "subjects": [s.lower() for s in subjects]},
         )
-    if row is None:
-        return False
-    # An operator with neither registration nor grant is not a disabled account.
-    return bool(row["owned_live"] or row["granted_live"]) or not bool(
-        row["owned"] or row["granted"]
-    )
+    return row
 
 
 async def page(

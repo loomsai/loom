@@ -49,8 +49,9 @@ _kept: TtlCache[tuple[str, str, str], tuple[float, str]] = TtlCache(
 # What a header value carries as it is: printable ASCII but the space and '%'.
 _AS_IS = "".join(c for c in string.punctuation if c != "%")
 
-# The identity tuple's "none", and an org-wide token's wildcard: not a value to name.
-_NONE = ("-", "*")
+# A value that names no one: the identity tuple's "none", a cell's blanked value and an
+# org-wide token's wildcard.
+NAMES_NONE = ("", "-", "*")
 # The placeholders that read the call's subject.
 _BY_SUBJECT = frozenset({"agent", "tenant", "subject", "email", "user_id"})
 # The placeholders that name the agent: their headers are sent together or not at all.
@@ -82,15 +83,17 @@ def _used() -> frozenset[str]:
     )
 
 
-def split_by(a: Attribution) -> Attribution:
+def split_by(a: Attribution, *, apart: bool) -> Attribution:
     """`a` cut to what the identity headers read (the org always): a job batching
-    rows into one call groups them by it, since one call names one identity."""
+    rows into one call groups them by it, since one call names one identity. With
+    `apart` (`endpoint_posture.keeps_namespaces_apart`) the namespace stays, so each call
+    is judged by its own."""
     used = _used()
     by_subject = bool(used & _BY_SUBJECT)
     return Attribution(
         org=a.org,
         # A call with no subject takes its namespace's agent.
-        namespace=a.namespace if by_subject or "namespace" in used else "",
+        namespace=a.namespace if apart or by_subject or "namespace" in used else "",
         subject=a.subject if by_subject else "",
         user_id=a.user_id if "user_id" in used else "",
     )
@@ -167,7 +170,7 @@ async def _values(a: Attribution, used: frozenset[str]) -> dict[str, str]:
 
 def _named(value: str) -> str:
     value = (value or "").strip()
-    return "" if value in _NONE else value
+    return "" if value in NAMES_NONE else value
 
 
 def _quote(value: str) -> str:

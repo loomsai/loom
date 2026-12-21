@@ -23,6 +23,7 @@ from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
 from server.code.app import index_status
 from server.code.app import repos as repos_mod
+from server.core.errors import AuthInsufficientError
 from server.operations.base import Role
 from tests.unit.code_fixtures import repo_config
 
@@ -320,6 +321,8 @@ async def test_directory_state_reads_admin_grants_for_all_keys_once(monkeypatch)
     class _CH:
         async def query_all(self, sql, params=None):
             statements.append(" ".join(sql.split()))
+            if "SELECT person, address FROM loom.person_aliases" in sql:  # no email alias
+                return []
             if "contact_email" in sql:  # the alias pair
                 return [{"owner_email": ME, "contact_email": "me@example.com"}]
             if "FROM loom.namespaces FINAL" in sql:
@@ -491,7 +494,7 @@ def _wire_inheriting_account(
     if account_fails:
         monkeypatch.setattr(service_accounts, "_creator_row", _unreadable)
     else:
-        monkeypatch.setattr(service_accounts, "inheriting_creator", _inherits)
+        monkeypatch.setattr(service_accounts, "read_inheriting_creator", _inherits)
     monkeypatch.setattr(grant_cache, "grant_map", _map)
     return asked
 
@@ -727,7 +730,7 @@ async def test_an_org_wide_token_reads_its_account_rows_a_few_at_a_time(monkeypa
     async def _map(org: str, subject: str) -> grant_cache.GrantMap:
         return await _held(grant_cache.GrantMap(ranks={"code-x": 1}))
 
-    monkeypatch.setattr(service_accounts, "inheriting_creator", _inherits)
+    monkeypatch.setattr(service_accounts, "read_inheriting_creator", _inherits)
     monkeypatch.setattr(grant_cache, "grant_map", _map)
     keys = [(f"org-{i:02d}", "code-x") for i in range(20)]
     roles = await repos_mod._inherited_roles("*", "sa:bot", keys, {}, set())
@@ -738,10 +741,14 @@ async def test_an_org_wide_token_reads_its_account_rows_a_few_at_a_time(monkeypa
 @pytest.mark.asyncio
 async def test_a_failed_account_row_read_reads_as_no_inheritance(monkeypatch) -> None:
     """A failed read of the account row reads as no inheritance
-    (`service_accounts.inheriting_creator`), as the gate's own read does: the listing keeps the
-    grants it read (`maintained` set), and the account's own grants and request stand
-    alone."""
+    (`service_accounts.read_inheriting_creator`), as the gate's own read does: the listing
+    keeps the grants it read (`maintained` set), the account's own grants and request stand
+    alone, and the answer notes the lost read, naming no org. A listing whose read works
+    notes nothing."""
+    from server.observability import degradations
+
     asked = _wire_inheriting_account(monkeypatch, account_fails=True)
+    degradations.begin()
     state = await repos_mod._repo_directory_state(_sa_token())
     assert asked == [ORG]  # the failing read ran
     assert state.maintained is not None
@@ -751,6 +758,76 @@ async def test_a_failed_account_row_read_reads_as_no_inheritance(monkeypatch) ->
         (ORG, MASTER): "pending",
         (ORG, LOWER): "member",
     }
+    assert degradations.current() == ["identity: account_row_unread (RegistryUnreadable)"]
+
+    _wire_inheriting_account(monkeypatch)
+    degradations.begin()
+    state = await repos_mod._repo_directory_state(_sa_token())
+    assert state.roles[(ORG, MASTER)] == "viewer"  # read through the creator
+    assert degradations.current() == []
+
+
+@pytest.mark.asyncio
+async def test_an_org_wide_token_notes_its_unread_account_rows_once(monkeypatch) -> None:
+    """An org-wide token reads its account row in every configured org. Where the read
+    fails in several, the entries of those orgs inherit nothing, the other orgs' entries
+    keep the creator's role, and the listing notes the lost read once."""
+    import server.core.grant_cache as grant_cache
+    from server.auth import service_accounts
+    from server.observability import degradations
+
+    async def _inherits(org: str, sub: str, **_k: Any) -> str | None:
+        if org in ("org-01", "org-03"):
+            raise service_accounts.RegistryUnreadable("the registry could not be read")
+        return "ann"
+
+    async def _map(org: str, subject: str) -> grant_cache.GrantMap:
+        return grant_cache.GrantMap(ranks={"code-x": 1})
+
+    monkeypatch.setattr(service_accounts, "read_inheriting_creator", _inherits)
+    monkeypatch.setattr(grant_cache, "grant_map", _map)
+    keys = [(f"org-{i:02d}", "code-x") for i in range(5)]
+    degradations.begin()
+    roles = await repos_mod._inherited_roles("*", "sa:bot", keys, {}, set())
+    assert roles == dict.fromkeys([keys[0], keys[2], keys[4]], "viewer")
+    assert degradations.current() == ["identity: account_row_unread (RegistryUnreadable)"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refusal", "unverified"),
+    [(PermissionError, False), (PermissionError, True), (AuthInsufficientError, True)],
+    ids=["refused", "refused-without-a-read", "coded-refusal-without-a-read"],
+)
+async def test_a_refusal_made_without_a_read_is_noted(
+    monkeypatch, refusal: type[PermissionError], unverified: bool
+) -> None:
+    """A refusal the gate marks `unverified` was made without a read the check needed: the
+    listing lists or hides the entry as for any refusal and notes that the gate could not
+    check, as it does for a check that raised. The note carries no text of the refusal,
+    which names the entry: the entry with no directory row is hidden. A plain refusal is
+    the answer and notes nothing."""
+    from server.observability import degradations
+
+    async def _refused(
+        _auth: Any, _role: Any, org: str = "", namespace: str = "", **_k: Any
+    ) -> None:
+        exc = refusal(f"viewer is required on namespace '{org}/{namespace}'")
+        if unverified:
+            exc.unverified = True  # type: ignore[attr-defined]
+        raise exc
+
+    monkeypatch.setattr(authz, "check_authorized", _refused)
+    monkeypatch.setattr(nc, "is_restricted_cached", lambda _org, _ns: False)
+    token = replace(_login_token(), roles=(Role.VIEWER,))
+    state = repos_mod._DirectoryState(
+        {(ORG, BRANCH): "open"}, {(ORG, BRANCH): "code"}, {}, {}, set()
+    )
+    degradations.begin()
+    assert await repos_mod._listing_gate(token, _cfg(BRANCH), state) is False  # request-only
+    assert await repos_mod._listing_gate(token, _cfg(MASTER), state) is None  # no row: hidden
+    # The whole note: no reason, so no org and no entry name rides in it.
+    assert degradations.current() == (["identity: listing_gate_unchecked"] if unverified else [])
 
 
 @pytest.mark.asyncio

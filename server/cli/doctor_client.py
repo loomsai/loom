@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+import math
 import os
 import plistlib
 import re
@@ -39,11 +40,12 @@ from typing import Any
 
 from server.cli._client import (
     AGENT_SOURCE,
-    CONFIG_SOURCE,
     DEFAULT_BASE_URL,
     REASON_NOT_SHOWN,
+    REDIRECT_NOT_FOLLOWED,
     TOKEN_PLACEHOLDER,
     agent_mode,
+    config_source,
     found_token,
     jwt_claims,
     loom_config,
@@ -69,7 +71,7 @@ from server.cli.install_hooks import (
     written_entries,
 )
 from server.code.domain.clients import HOOK_CLIENTS, HOOK_INSTALL_CLIENTS
-from server.code.domain.index.remote import without_user_info
+from server.code.domain.index.remote import identity_parts
 from server.code.domain.units import LARGE_REPLY_TOOLS
 from server.identity.app.token_clients import CODEX_OUTPUT_TOKEN_LIMIT
 
@@ -127,13 +129,16 @@ def _init_agent(server: Sequence[str]) -> str:
 
 def intended_namespace(home: Path, env: dict[str, str], claims: dict[str, Any]) -> str:
     """The namespace the hooks will write to: LOOM_NAMESPACE, the config
-    file (never for an agent), the token's first non-wildcard claim, else
-    `coding` (resolveScope)."""
+    file (never for an agent), the token's `saves_to` claim, its first
+    non-wildcard namespace, else `coding` (resolveScope)."""
     if env.get("LOOM_NAMESPACE", "").strip():
         return env["LOOM_NAMESPACE"].strip()
     cfg = "" if agent_mode(env) else str(loom_config(home, env).get("namespace") or "").strip()
     if cfg:
         return cfg
+    saves_to = claims.get("saves_to")
+    if isinstance(saves_to, str) and saves_to.strip():
+        return saves_to.strip()
     ns = claims.get("namespaces") or []
     if isinstance(ns, list):
         for n in ns:
@@ -176,6 +181,18 @@ def server_check(base_url: str, source: str, get_json: GetJson) -> tuple[Check, 
                 FAIL,
                 f"cannot reach {shown} (from {source}): {detail}. Fix: start it (`loom up`) or "
                 "point the client at it (LOOM_BASE_URL, or `url` in ~/.loom/config.json).",
+            ),
+            {},
+        )
+    if 300 <= status < 400:
+        # The doctor's own requests that carry a token are skipped: the auth check and
+        # each probe.
+        return (
+            (
+                name,
+                FAIL,
+                f"{shown} (from {source}) answers HTTP {status}. Fix: {REDIRECT_NOT_FOLLOWED} "
+                "(LOOM_BASE_URL, or `url` in ~/.loom/config.json).",
             ),
             {},
         )
@@ -410,8 +427,8 @@ def token_shadow_check(token: str, source: str, home: Path, env: dict[str, str])
         return []  # an agent uses none of the tokens saved here
     others: list[tuple[str, str]] = []
     cfg = str(loom_config(home, env).get("token") or "").strip()
-    if cfg and source != CONFIG_SOURCE:
-        others.append(("~/.loom/config.json `token`", cfg))
+    if cfg and source != config_source(env):
+        others.append((f"{config_source(env)} `token`", cfg))
     env_tok = env.get("LOOM_API_KEY", "").strip()
     if env_tok and source != "LOOM_API_KEY":
         others.append(("LOOM_API_KEY", env_tok))
@@ -811,9 +828,21 @@ def duplicate_registration_check(name: str, entry: dict[str, Any]) -> Check:
     )
 
 
-def _checkout_slug(cwd: Path) -> str:
-    """owner/name of the checkout's origin remote, read without the user info of its
-    URL; "" outside a git repo."""
+# What `client:code-access` says of a checkout whose origin names no repository: no
+# part of the origin.
+_ORIGIN_NOT_NAMED = (
+    "the origin of this checkout names no repository, so the code index was not checked for it"
+)
+
+
+def _checkout_slug(cwd: Path) -> str | None:
+    """owner/name of the checkout's origin remote: the last two parts of the reduction
+    every repository reference is read by (`identity_parts`), so no login, query or
+    fragment is a part of it, and an origin whose path has one part is named by its
+    host and name. "" outside a git repo and without an origin; None for an origin with
+    no repository identity (a path on the machine, written with `/` or with `\\`,
+    included), or whose reduction is one part (a host alone), which names no
+    repository."""
     try:
         url = subprocess.run(
             ["git", "-C", str(cwd), "config", "--get", "remote.origin.url"],
@@ -824,12 +853,14 @@ def _checkout_slug(cwd: Path) -> str:
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
-    m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", without_user_info(url))
-    return f"{m.group(1)}/{m.group(2)}" if m else ""
+    if not url:
+        return ""
+    parts = identity_parts(url)
+    return "/".join(parts[-2:]) if len(parts) >= 2 else None
 
 
 def code_access_check(
-    slug: str,
+    slug: str | None,
     base_url: str,
     credentials: list[tuple[str, str]],
     post_json: PostJson | None,
@@ -838,8 +869,11 @@ def code_access_check(
     read the checkout's code index? code.repos (named repo)
     omits an entry the caller cannot read, so "no row" for every credential
     is the state in which every loom_code_* call refuses and the model retries
-    them on each connection."""
+    them on each connection. For a checkout whose origin names no repository (`slug`
+    None) nothing is asked, and the one line holds no part of the origin."""
 
+    if slug is None:
+        return [("client:code-access", WARN, _ORIGIN_NOT_NAMED)]
     if not slug or post_json is None or not credentials:
         return []
     seen: dict[str, list[str]] = {}
@@ -1188,7 +1222,200 @@ def _bearer_from_headers(headers: Any) -> str:
 # The hook bounds derive from a measured round trip; these env values
 # override them.
 _HOOK_BOUND_DEFAULT_MS = 3000
-_HOOK_OVERRIDES = ("LOOM_HOOK_TIMEOUT_MS", "LOOM_HOOK_EXIT_MS", "LOOM_SHUNT_READ_CAP")
+# not a setting: mirrors MAX_BOUND_MS in the plugin's lib/hook-bounds.mjs
+_HOOK_BOUND_MAX_MS = 8000
+_HOOK_TIMERS = ("LOOM_HOOK_TIMEOUT_MS", "LOOM_HOOK_EXIT_MS")
+_HOOK_OVERRIDES = (*_HOOK_TIMERS, "LOOM_SHUNT_READ_CAP")
+
+
+_JS_RADIX_NUMBER = re.compile(r"0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+")
+_JS_DECIMAL_NUMBER = re.compile(
+    r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|[+-]?Infinity"
+)
+# JavaScript's whitespace differs from Python's both ways: it has U+FEFF, and lacks the
+# U+001C..U+001F and U+0085 that `str.strip` removes.
+_JS_SPACE = " \t\n\v\f\r\u00a0\u1680\u2028\u2029\u202f\u205f\u3000\ufeff" + "".join(
+    map(chr, range(0x2000, 0x200B))
+)
+
+
+def _js_number(raw: str) -> float:
+    """The number JavaScript's `Number()` reads from `raw`, NaN when it reads none; the
+    hooks parse these bounds that way."""
+    text = raw.strip(_JS_SPACE)
+    if not text:
+        return 0.0
+    if _JS_RADIX_NUMBER.fullmatch(text):
+        try:
+            return float(int(text, 0))
+        except OverflowError:
+            return math.inf
+    if not _JS_DECIMAL_NUMBER.fullmatch(text):
+        return math.nan
+    return float(text.replace("Infinity", "inf"))
+
+
+def _ms(value: float) -> str:
+    return f"{value:.15g} ms"
+
+
+def _shown(raw: str) -> str:
+    """`raw` as the doctor prints it: trimmed, and quoted when it would print blank or
+    carry a character that hides or rewrites text."""
+    trimmed = raw.strip(_JS_SPACE)
+    return trimmed if trimmed.isprintable() and trimmed else repr(raw)
+
+
+def _hook_winners(
+    found: list[tuple[str, str, str]],
+    labels: list[str],
+    skip: tuple[str, str] | None = None,
+) -> dict[str, tuple[str, str]]:
+    """The (raw, source) each hook override name holds in effect, the hooks seeing one
+    value per variable. Claude Code writes each settings `env` entry into the process
+    environment, replacing the value inherited from the shell, so the environment ranks
+    last (`labels[0]`) and, among settings files, a later one wins. `skip` leaves one
+    (name, source) entry out, to see what removing it exposes."""
+    rank = {label: i for i, label in enumerate(reversed(labels))}
+    best: dict[str, tuple[str, str]] = {}
+    for name, raw, source in found:
+        if (name, source) != skip and (name not in best or rank[source] < rank[best[name][1]]):
+            best[name] = (raw, source)
+    return best
+
+
+def _positive_ms(entry: tuple[str, str] | None) -> float | None:
+    """The bound the hooks read from `entry`, None when it is unset or ignored."""
+    value = _js_number(entry[0]) if entry else math.nan
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _hook_bounds(winners: dict[str, tuple[str, str]]) -> tuple[float | None, float | None]:
+    """(request bound, exit grace) the hooks use, None for the measured bound, which
+    the doctor cannot know. The grace is the request bound unless LOOM_HOOK_EXIT_MS is
+    a positive number; an ignored value never falls back to a lower source."""
+    timeout = _positive_ms(winners.get("LOOM_HOOK_TIMEOUT_MS"))
+    exit_ms = _positive_ms(winners.get("LOOM_HOOK_EXIT_MS"))
+    return timeout, timeout if exit_ms is None else exit_ms
+
+
+def _removal(lower: str | None, default: str) -> str:
+    """`. Removing it applies <lower>.` when a lower entry exists, else `default`."""
+    return default if lower is None else f". Removing it applies {lower}."
+
+
+def _exit_grace_message(
+    setting: str,
+    grace: float,
+    timeout: float | None,
+    lower: str | None,
+    lower_read: bool,
+    redundant: bool,
+) -> str:
+    """What a valid LOOM_HOOK_EXIT_MS does, judged against the grace the hooks use
+    without it: the request bound `timeout` when it is known, else the measured one.
+    The grace bounds how long a hook stays up after its last send; it leaves the
+    request bound alone. A lower entry the hooks ignore (not `lower_read`) leaves the
+    grace at the request bound, so the entry does not repeat it."""
+    bound = "the measured 3–8 s bound" if timeout is None else f"the {_ms(timeout)} bound"
+    if redundant and lower_read:
+        return f"{setting} repeats {lower}; it is redundant — remove it."
+    if timeout is not None and grace == timeout:
+        if redundant:
+            return (
+                f"{setting} equals the {_ms(timeout)} grace LOOM_HOOK_TIMEOUT_MS gives without "
+                "it; it is redundant — remove it."
+            )
+        return f"{setting} equals the {_ms(timeout)} request bound{_removal(lower, '.')}"
+    if grace < (_HOOK_BOUND_DEFAULT_MS if timeout is None else timeout):
+        return (
+            f"{setting}: a hook exits {_ms(grace)} after its last send, before a request "
+            f"it sent can run out {bound}, so captures over a slow link are dropped"
+            f"{_removal(lower, ' — remove it.')}"
+        )
+    if timeout is None and grace <= _HOOK_BOUND_MAX_MS:
+        if lower is not None:
+            return f"{setting} sets the grace to {_ms(grace)}. Removing it applies {lower}."
+        return (
+            f"{setting} replaces the grace the measured round trip sets (3–8 s) — "
+            "remove it and let the round trip set it."
+        )
+    return (
+        f"{setting}: a hook process can stay up to {_ms(grace)} after its last send "
+        f"while its requests still abort at {bound}{_removal(lower, ' — remove it.')}"
+    )
+
+
+def _timeout_message(setting: str, value: float, lower: str | None, redundant: bool) -> str:
+    """What a valid LOOM_HOOK_TIMEOUT_MS does, against the measured 3–8 s bound."""
+    if redundant:
+        return f"{setting} repeats {lower}; it is redundant — remove it."
+    if value == _HOOK_BOUND_DEFAULT_MS:
+        # Not redundant without a lower entry: the measured bound it replaces can be up to 8 s.
+        return (
+            f"{setting} fixes the request bound at 3000 ms"
+            f"{_removal(lower, '. Remove it to use the measured 3–8 s bound.')}"
+        )
+    if value > _HOOK_BOUND_DEFAULT_MS:
+        held = (
+            f"{setting}: every blocking hook (session primer, code shunt, file "
+            f"context, blast radius) may hold a tool call for {value / 1000:g} s"
+        )
+        if lower is not None:
+            return f"{held}. Removing it applies {lower}."
+        return (
+            f"{held}. The bound derives from the round trip measured at session start "
+            "(5× rtt, 3–8 s) — remove the override."
+        )
+    return (
+        f"{setting} is below the built-in floor; captures over a slow link "
+        "will be dropped"
+        f"{_removal(lower, ' — remove it and let the measured round trip set the bound.')}"
+    )
+
+
+def _timer_message(
+    entry: tuple[str, str, str],
+    found: list[tuple[str, str, str]],
+    labels: list[str],
+    winners: dict[str, tuple[str, str]],
+    in_session: bool,
+) -> str:
+    """The line for a LOOM_HOOK_TIMEOUT_MS or LOOM_HOOK_EXIT_MS `entry` (name, raw,
+    source), judged by what the hooks read: a shadowed entry is not read at all, and
+    removing the winner exposes the next lower entry for its name, so its effect is the
+    change in both timers with and without it. In a session the shell's own value is
+    hidden behind a settings entry, so removing a name's lowest settings entry may expose
+    it: that entry is never named redundant."""
+    name, raw, source = entry
+    setting = f"{name}={_shown(raw)} in {source}"
+    win_raw, win_source = winners[name]
+    if win_source != source:
+        return (
+            f"{setting} is overridden by {name}={_shown(win_raw)} in {win_source}; "
+            "the hooks do not read it — remove it."
+        )
+    rest = _hook_winners(found, labels, skip=(name, source))
+    lower = None
+    if name in rest:
+        low_raw, low_source = rest[name]
+        lower = f"{name}={_shown(low_raw)} in {low_source}"
+        if _positive_ms(rest[name]) is None:
+            lower += ", which the hooks ignore"
+    before, after = _hook_bounds(winners), _hook_bounds(rest)
+    # A shell value hidden behind it may reappear when a settings entry is the last one.
+    hides_shell = in_session and name not in rest and source != "the environment"
+    redundant = before == after and not hides_shell
+    value = _js_number(raw)
+    if not (math.isfinite(value) and value > 0):
+        return (
+            f"{setting} is not a finite positive number; the hooks ignore it"
+            f"{_removal(lower, ' — remove it.')}"
+        )
+    if name == "LOOM_HOOK_EXIT_MS":
+        lower_read = name in rest and _positive_ms(rest[name]) is not None
+        return _exit_grace_message(setting, value, before[0], lower, lower_read, redundant)
+    return _timeout_message(setting, value, lower, redundant)
 
 
 def hook_override_check(home: Path, env: dict[str, str], project: Path | None) -> list[Check]:
@@ -1203,37 +1430,32 @@ def hook_override_check(home: Path, env: dict[str, str], project: Path | None) -
     found: list[tuple[str, str, str]] = []
     for name in _HOOK_OVERRIDES:
         for where, source in sources:
-            raw = str((where or {}).get(name) or "").strip()
-            if raw:
+            value = (where or {}).get(name)
+            raw = str(value or "")
+            # An empty string in a settings file overrides the shell's value and the hooks
+            # ignore it; an empty variable in the environment is the same as an unset one.
+            if raw or (
+                isinstance(value, str) and source != "the environment" and name in _HOOK_TIMERS
+            ):
                 found.append((name, raw, source))
+    in_session = bool(env.get("CLAUDECODE") or env.get("CLAUDE_CODE_SESSION_ID"))
+    if in_session:
+        # In a session the environment holds Claude Code's copy of each settings value, not
+        # the shell's own value, which the settings entry replaces; the copy is no file.
+        in_settings = {name for name, _, source in found if source != "the environment"}
+        found = [e for e in found if e[2] != "the environment" or e[0] not in in_settings]
+    labels = [source for _, source in sources]
+    winners = _hook_winners(found, labels)
     out: list[Check] = []
     for name, raw, source in found:
-        try:
-            value = float(raw)
-        except ValueError:
-            value = -1.0
         if name == "LOOM_SHUNT_READ_CAP":
             why = (
-                f"{name}={raw} in {source}: the ranged-read cap is a bench arm "
+                f"{name}={_shown(raw)} in {source}: the ranged-read cap is a bench arm "
                 "(it measured no effect), not a product default — remove it unless you are "
                 "measuring it."
             )
-        elif value == _HOOK_BOUND_DEFAULT_MS:
-            why = (
-                f"{name}={raw} in {source} equals the built-in floor; it is redundant — remove it."
-            )
-        elif value > _HOOK_BOUND_DEFAULT_MS:
-            why = (
-                f"{name}={raw} in {source}: every blocking hook (session primer, code shunt, file "
-                f"context, blast radius) may hold a tool call for {value / 1000:.0f} s. The "
-                "bound derives from the round trip measured at session start "
-                "(5× rtt, 3–8 s) — remove the override."
-            )
         else:
-            why = (
-                f"{name}={raw} in {source} is below the built-in floor; captures over a slow link "
-                "will be dropped — remove it and let the measured round trip set the bound."
-            )
+            why = _timer_message((name, raw, source), found, labels, winners, in_session)
         if source in managed:
             why += " It is in the managed settings: ask whoever sets them."
         out.append(("client:hook-override", WARN, why))
@@ -2032,7 +2254,7 @@ def client_checks(
         auth_check(base_url, token, claims, post_json, agent=agent, server=named)
         if server[1] != FAIL
         else (
-            ("client:auth", WARN, "skipped: the server was not reachable"),
+            ("client:auth", WARN, "skipped: the `client:server` check failed"),
             [],
         )
     )

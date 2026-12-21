@@ -200,9 +200,11 @@ async def _trailing(org: str, namespace: str, unread: Sequence[HeadKey]) -> list
 
 @dataclass(frozen=True)
 class _Standing:
-    """Whether each named steward can still act: its direct grant on the namespace, the
-    revocation list, and the org's groups that have a member."""
+    """Whether each named steward of `org` can still act: its direct grant on the
+    namespace, the revocation list (the org's own SCIM's too), and the org's groups that
+    have a member."""
 
+    org: str
     roles: dict[str, Role | None]
     live_groups: frozenset[str]
 
@@ -210,7 +212,7 @@ class _Standing:
         role = self.roles.get(steward)
         return rules.steward_problem(
             steward,
-            revoked=revocation.revoked_outright_any_case(steward),
+            revoked=revocation.revoked_outright_any_case(steward, self.org),
             granted=role is not None and role >= Role.WRITER,
             live_groups=self.live_groups,
         )
@@ -222,7 +224,7 @@ async def _standing(org: str, namespace: str, stewards: Iterable[str]) -> _Stand
     people = sorted(s for s in named if not rules.is_group(s))
     roles = await direct_roles(org, namespace, people)
     groups = await sharing.groups_with_members(org) if len(people) < len(named) else frozenset()
-    return _Standing(roles, groups)
+    return _Standing(org, roles, groups)
 
 
 def _assignment(row: dict[str, Any]) -> rules.Assignment:
@@ -663,7 +665,7 @@ async def _checked_steward(input: StewardshipAssignInput, stored: str) -> str:
     subject = (await aliases.canonical_subject(input.org, named)).lower()
     if subject == stored:
         return subject
-    if revocation.revoked_outright_any_case(subject):
+    if revocation.revoked_outright_any_case(subject, input.org):
         raise ValidationError(f"{subject} cannot sign in; name another steward")
     role = (await direct_roles(input.org, input.namespace, [subject])).get(subject)
     if role is None or role < Role.WRITER:

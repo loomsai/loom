@@ -30,6 +30,8 @@ async def test_promoting_privacy_changes_no_receipt_or_restore_fence(ch: Any) ->
         actor="human:admin",
         requested_at=now,
         attempts=3,
+        reference="",
+        detail="",
     )
     await checkpoint(
         row=row,

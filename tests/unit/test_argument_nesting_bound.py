@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
+from server.core.listed_names import quoted_name
 from server.core.nesting import MAX_NESTING
 from server.operations.base import Operation
 from server.operations.registry import ALL_OPERATIONS
@@ -160,12 +161,47 @@ def test_the_first_deep_argument_in_sorted_order_is_named(env: dict[str, Any]) -
     assert over_mcp["structuredContent"] == {**_refusal(op, "another"), "op": op.name}
 
 
-@pytest.mark.parametrize("name", ["\ud800", "n" * 200_000], ids=["lone-surrogate", "long"])
+@pytest.mark.parametrize(
+    ("name", "written"),
+    [
+        ("valu\u3164e", "'valu\\u3164e'"),
+        ("va'lue", "'va\\x27lue'"),
+        ("value\u115f", "'value\\u115f'"),
+    ],
+    ids=["a-character-that-renders-as-nothing", "a-quote-mark", "a-filler-at-the-end"],
+)
+def test_a_nested_argument_is_named_as_a_quoted_name(
+    env: dict[str, Any], name: str, written: str
+) -> None:
+    """Fails when the refusal writes a name that holds a quote mark or a character that
+    renders as nothing as it is, or when `field` stops holding the name as sent."""
+    op = env["ops"]["read"]
+    body = {**IDENT, "memory_key": "k", name: arrays(MAX_NESTING + 1)}
+    detail = {
+        "code": "VALIDATION_FAILED",
+        "message": f"{op.name}: argument {written} nests arrays and objects more than 100 deep",
+        "field": name,
+    }
+    assert written == quoted_name(name)
+    over_http, over_mcp = _both(env["wired"], op, body, "quoted")
+    assert over_http.status_code == 422
+    assert over_http.json() == {"detail": detail}
+    assert over_mcp["isError"] is True
+    assert over_mcp["structuredContent"] == {**detail, "op": op.name}
+    assert env["ran"] == []
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["\ud800", "n" * 200_000, "n" + "'" * 600],
+    ids=["lone-surrogate", "long", "too-long-to-quote"],
+)
 def test_a_deep_argument_whose_name_cannot_be_echoed_is_not_named(
     env: dict[str, Any], name: str
 ) -> None:
-    """Fails when the refusal echoes a name UTF-8 cannot encode, or one past the echo
-    budget: the answer says `an argument` and carries no `field`."""
+    """Fails when the refusal echoes a name UTF-8 cannot encode, one past the echo
+    budget, or one whose quoted form is past it: the answer says `an argument` and
+    carries no `field`."""
     op = env["ops"]["read"]
     body = {**IDENT, "memory_key": "k", name: arrays(MAX_NESTING + 1)}
     detail = {

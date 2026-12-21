@@ -235,11 +235,13 @@ async def test_list_projection_and_count_stay_in_one_live_copy(content: str) -> 
             )
         } | {
             "content_preview": content.encode("utf-8")[:220].decode("utf-8", "replace"),
-            # The row's metadata holds no source link, date, name or repository path.
+            # The row's metadata holds no source link, date, name, repository path or
+            # ingested format.
             "source_link": "",
             "source_modified_at": "",
             "source_name": "",
             "repo_path": "",
+            "ingested_format": "",
             # Its extraction found no hidden passage, and nobody has reviewed one.
             "hidden_json": "",
             "hidden_checked": 0,
@@ -301,7 +303,10 @@ async def test_list_discovery_pages_all_families_and_shadows_ordinary_rows(monke
     set_query_tag("test.checked_list_discovery")
     at = datetime.now(UTC).replace(microsecond=0, tzinfo=None)
 
-    def document(namespace, uri, tags):
+    listed = to_json(AccessList(anyone=True))
+
+    def document(namespace, uri, tags, access=listed):
+        """A mirror's copy with its list, or with `access=""` an ordinary document."""
         return documents.build_document_row(
             prior=None,
             org=org,
@@ -317,7 +322,7 @@ async def test_list_discovery_pages_all_families_and_shadows_ordinary_rows(monke
             agent="fixture",
             actor="process:fixture",
             source_class="external",
-            access_json=to_json(AccessList(anyone=True)),
+            access_json=access,
         )
 
     rows = [document(first, f"gdrive:{i:04d}#" + sid, ["source-id:" + sid]) for i in range(130)]
@@ -361,13 +366,13 @@ async def test_list_discovery_pages_all_families_and_shadows_ordinary_rows(monke
         async with source_documents.list_candidates(org + "-other", sources, ["anyone"]) as stream:
             assert [row async for row in stream] == []
 
-        published = document("team", "gdrive:0000", [])
-        retired = {**document("team", "gdrive:retired", []), "superseded_at": at}
+        published = document("team", "gdrive:0000", [], access="")
+        retired = {**document("team", "gdrive:retired", [], access=""), "superseded_at": at}
         await ch.insert("loom.documents", [published, retired])
         pairs = [("team", uri) for uri in ("gdrive:0000", "gdrive:retired", "gdrive:head-only")]
         expected_shadows = {("team", "gdrive:0000")}
         if pg.enabled():
-            head_only = document("team", "gdrive:head-only", [])
+            head_only = document("team", "gdrive:head-only", [], access="")
             await pg_documents.commit([head_only], over={}, targets={head_only["source_uri"]: 1})
             expected_shadows.add(("team", "gdrive:head-only"))
         assert await source_documents.ordinary_families(org, pairs) == expected_shadows

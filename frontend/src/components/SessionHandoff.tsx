@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getBrief, type BriefGetResponse } from "../api/briefs";
-import { readSessionHandoff, sessionHandoffUrl, type SessionHandoffRef } from "../lib/sessionHandoff";
+import { readSessionHandoff, type SessionHandoffRef } from "../lib/sessionHandoff";
 import { useStore, viewHref } from "../lib/state";
 import { CopyButton } from "./CopyButton";
 import { Alert } from "./ui/Alert";
@@ -8,6 +8,14 @@ import { Loading } from "./ui/Loading";
 import { SectionHeading } from "./ui/SectionHeading";
 
 type BriefScope = { org: string; namespace: string };
+
+// Here, apart from lib/sessionHandoff.ts, which the boot chunk holds to read a link's handoff.
+function sessionHandoffUrl(path: string, handoff: SessionHandoffRef): string {
+  const { revision, ...params } = handoff;
+  const url = new URL(path, window.location.origin);
+  url.search = new URLSearchParams({ ...params, revision: String(revision) }).toString();
+  return url.toString();
+}
 
 export function briefHandoffUrl(scope: BriefScope, brief: BriefGetResponse): string | null {
   const ref = {

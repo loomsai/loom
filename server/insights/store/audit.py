@@ -133,7 +133,7 @@ async def removed_on_day(
           AND JSONExtractString(subject, 'source') = {{source:String}}
           AND {_ITEM_TIME} >= {_ts_sql(start)}
           AND {_ITEM_TIME} < {_ts_sql(start + timedelta(days=1))}
-          AND h != ''
+          AND JSONExtractString(subject, 'address_sha256') != ''
         ORDER BY h
         LIMIT {{lim:UInt32}}
         """,

@@ -172,8 +172,9 @@ below with repeatable `--namespace-role` options. [Tokens and grants](../guides/
 | Rules maintainer        | Access refused | Access refused | Writer       |
 
 For plugin capture, set `LOOM_PROJECT_SCOPE=namespace` and match the project name to
-its repository namespace. Set `LOOM_PROJECT_NAME` when the checkout directory has a
-different name. In the default `tag` mode, project tags label rows in the configured
+its repository namespace. The plugin lowercases the folder's name and turns each run of
+other characters into one hyphen. Set `LOOM_PROJECT_NAME`, which the plugin takes as given,
+when the checkout directory has a different name. In the default `tag` mode, project tags label rows in the configured
 namespace. Namespace roles enforce access. [Plugin configuration](../features/integrations/claude-code.md#configuration)
 
 Pass `namespace` and `memory_key` explicitly in each tool call. The org comes from the token.

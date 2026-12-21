@@ -14,8 +14,10 @@ locks.
 
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -28,6 +30,7 @@ from server.memory.store import vector_index as repo
 from server.memory.store.shared import insert_shared_embedding
 from server.settings import settings
 
+ROOT = Path(__file__).resolve().parents[2]
 MODEL, WIDTH = "fake-ngram-4", 4
 S = index_state.sql(MEMORY_INDEX)
 CREATED = datetime(2026, 1, 2, 3, 4, 5)
@@ -104,10 +107,10 @@ def _row(key: str = "k", **over: Any) -> dict[str, Any]:
 
 @pytest.fixture
 def install(monkeypatch: pytest.MonkeyPatch):
-    def _install(ch: _CH, *, cap: int = 1) -> _CH:
+    def _install(ch: _CH, *, off: bool = False) -> _CH:
         index_state.reset_cache()
         monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
-        monkeypatch.setattr(settings, "memory_vector_index_max_namespaces_per_org", cap)
+        monkeypatch.setattr(settings, "vector_index_memory_budget_bytes", 0 if off else None)
 
         @asynccontextmanager
         async def publication(_ch: Any, rows: Any, **_: Any):
@@ -245,7 +248,7 @@ async def test_an_unreadable_state_or_no_build_row_writes_no_index_row(install: 
 
 
 async def test_the_index_turned_off_sends_no_state_statement(install: Any) -> None:
-    ch = install(_CH(_state()), cap=0)
+    ch = install(_CH(_state()), off=True)
     await inserts.insert_embedding_rows([_row()], ch=ch)
     assert ch.inserts() == ["loom.memory_embeddings"]
     assert not any(S.state == sql for _, sql, _ in ch.calls)
@@ -261,3 +264,10 @@ async def test_a_promoted_copy_gets_its_index_row_first(
     assert ch.inserts() == ["loom.memory_vectors", "loom.memory_embeddings"]
     (copy,) = ch.rows("loom.memory_vectors")
     assert (copy["agent"], copy["scope"], copy["created_at"]) == ("_shared", "shared", CREATED)
+
+
+def test_the_memory_index_migration_is_the_file_that_creates_its_table() -> None:
+    (path,) = (ROOT / "schemas/migrations").glob(f"{MEMORY_INDEX.migration:03d}_*.sql")
+    text = path.read_text()
+    assert re.search(r"CREATE TABLE IF NOT EXISTS loom\.memory_vectors\b", text)
+    assert re.search(r"CREATE TABLE IF NOT EXISTS loom\.memory_vector_state\b", text)

@@ -1,4 +1,4 @@
-"""MCP `tools/call` idempotency: replay, conflict and fail-open, end to end.
+"""MCP `tools/call` idempotency: replay, conflict and fail-closed, end to end.
 
 MCP has no Idempotency-Key header, so a caller passes `_idempotency_key` in
 the tool arguments. These tests drive `_call_tool` with the idempotency store
@@ -9,7 +9,8 @@ contract, and pin the three outcomes a caller relies on:
       handler does NOT run again;
   (b) the same key + different arguments answers IDEMPOTENT_CONFLICT and the
       handler does not run;
-  (c) a failed cache read fails OPEN — the call runs uncached;
+  (c) a failed cache read fails closed: the call answers a retryable 503 and the
+      handler does not run;
   (d) the stored answer belongs to its caller: another
       principal with the same key and arguments runs the handler, and a
       caller the role gate refuses gets AUTH_INSUFFICIENT, never the replay.
@@ -29,6 +30,7 @@ from pydantic import BaseModel
 import server.core.idempotency as idempotency
 import server.transport.mcp_call as mcp_call
 from server.auth.jwt import AuthInfo
+from server.core import request_work
 from server.operations.base import Operation, Role
 
 TOOL = "loom_test_idempotency_probe"
@@ -74,6 +76,8 @@ class _Store:
         *,
         org: str,
         subject: str,
+        row_namespace: str,
+        handler_checks: dict[str, str],
     ) -> None:
         self.rows[idempotency_key] = (body_hash, response_body)
 
@@ -84,6 +88,8 @@ def probe(monkeypatch: pytest.MonkeyPatch) -> tuple[_Store, list[str]]:
 
     async def _handler(inp: Any) -> _Out:
         ran.append(inp.text)
+        if inp.text == "committed":  # answered from what an earlier send committed
+            request_work.mark_replayed()
         return _Out(echoed=inp.text, calls=len(ran))
 
     op = Operation(
@@ -169,7 +175,7 @@ def test_same_key_different_arguments_is_a_conflict(probe: tuple[_Store, list[st
     _, ran = probe
     _call({"text": "hello", "_idempotency_key": "k-2"})
     clash = _call({"text": "goodbye", "_idempotency_key": "k-2"})
-    msg = "Idempotency key reused with different tool arguments."
+    msg = "Idempotency key reused with different arguments"
     assert clash["result"] == {
         "content": [{"type": "text", "text": msg}],
         "isError": True,
@@ -178,7 +184,37 @@ def test_same_key_different_arguments_is_a_conflict(probe: tuple[_Store, list[st
     assert ran == ["hello"], "a conflict never runs the handler"
 
 
-def test_a_failed_cache_read_fails_open_and_runs_the_handler(
+def test_a_keyed_write_that_is_not_idempotent_replays_too(
+    probe: tuple[_Store, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    _store, ran = probe
+    op = mcp_call.TOOLS_BY_NAME[TOOL]
+    monkeypatch.setitem(mcp_call.TOOLS_BY_NAME, TOOL, replace(op, idempotent=False))
+    _call({"text": "once", "_idempotency_key": "k-5"})
+    again = _call({"text": "once", "_idempotency_key": "k-5"})
+    assert ran == ["once"], "a resend of a keyed write never applies it twice"
+    assert again["result"]["_meta"] == {"idempotentReplay": True}
+    other = _call({"text": "twice", "_idempotency_key": "k-5"})
+    assert ran == ["once"] and other["result"]["isError"] is True
+
+
+def test_a_handler_that_answered_a_committed_replay_is_marked_one(
+    probe: tuple[_Store, list[str]],
+) -> None:
+    """A keyed memory update's resend answered from the revision its key recorded is
+    marked a replay as a stored answer is; a call that ran is not."""
+    _store, ran = probe
+    fresh = _call({"text": "ran", "_idempotency_key": "k-6"})
+    assert "_meta" not in fresh["result"]
+    replayed = _call({"text": "committed", "_idempotency_key": "k-7"})
+    assert replayed["result"]["isError"] is False
+    assert replayed["result"]["_meta"] == {"idempotentReplay": True}
+    assert ran == ["ran", "committed"]
+
+
+def test_a_failed_cache_read_refuses_the_call_without_running_it(
     probe: tuple[_Store, list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _store, ran = probe
@@ -190,10 +226,12 @@ def test_a_failed_cache_read_fails_open_and_runs_the_handler(
     monkeypatch.setattr(idempotency, "check", _REAL_CHECK)
     monkeypatch.setattr(idempotency, "get_client", lambda: _Down())
     out = _call({"text": "uncached", "_idempotency_key": "k-3"})
-    assert ran == ["uncached"], "the idempotency cache failing never blocks the call"
-    assert out["result"]["isError"] is False
-    assert "_meta" not in out["result"]
-    assert out["result"]["structuredContent"]["echoed"] == "uncached"
+    assert ran == [], "a keyed call whose stored answer was not read never runs"
+    data = out["error"]["data"]
+    assert data["code"] == "BACKEND_UNAVAILABLE" and data["status"] == 503
+    assert data["retryable"] is True and data["retry_after_s"] == 1
+    assert data["outcome_unknown"] is False, "nothing ran: the same call may be resent"
+    assert data["reason"] == "idempotency_unavailable"
 
 
 def test_another_principal_with_the_same_key_gets_no_replay(gated) -> None:

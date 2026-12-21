@@ -1,7 +1,7 @@
 """The statements of a namespace's memory vector index: the rows a write copies into
 `loom.memory_vectors`, what the index build (`server/core/vectors/index/build.py`) sends
-on `loom.memory_embeddings` and the index table, and the selection's count. The module
-is the build's `IndexStore`. The statements on `loom.memory_vector_state` are core's
+on `loom.memory_embeddings` and the index table. The module is the build's
+`IndexStore`. The statements on `loom.memory_vector_state` are core's
 (`server/core/vectors/index/state.py`).
 
 Every insert into `loom.memory_vectors` carries `materialize_skip_indexes_on_insert =
@@ -26,10 +26,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from server.core.ch import statement_timeout
+from server.core.ch_class_settings import traffic_class_settings
 from server.core.ch_writes import partition_blocks
 from server.core.repo_base import _CHClient, _default_client
 from server.core.retention_stamps import STAMP_COLUMNS
 from server.core.vectors.index import state as index_state
+from server.core.vectors.index.budget import switched_off
 from server.core.vectors.index.domain import (
     COUNT_NAMES,
     FILL_TIME_LIMIT_SECONDS,
@@ -42,7 +44,6 @@ from server.memory.domain.vector_index import (
     INDEX_COLUMNS,
     MEMORY_INDEX,
     Key,
-    Size,
     index_rows,
     partition,
 )
@@ -143,7 +144,7 @@ PARTITION_IDS = (
 PARTS = (
     "SELECT partition_id, count() AS parts, sum(rows) AS n, "
     "sum(if(secondary_indices_uncompressed_bytes > 0, least(rows, {graph_rows:UInt32}), rows)) "
-    "AS estimate, sum(secondary_indices_uncompressed_bytes) AS graph_bytes, "
+    "AS estimate, groupArray(rows) AS part_rows, "
     "sum(bytes_on_disk) AS disk_bytes FROM system.parts "
     "WHERE database = currentDatabase() AND table = {table:String} AND active "
     "AND partition_id IN {ids:Array(String)} GROUP BY partition_id"
@@ -193,6 +194,14 @@ EXACT_NEIGHBOURS = (
     f"FROM {_SOURCE} AND scope = {{of_scope:String}} AND {_INDEXABLE} "
     f"AND {_CURSOR} != {_OF_IDENTITY} ORDER BY distance ASC, {_NAMED_KEY} LIMIT {{k:UInt32}}"
 )
+# The candidate read of a stored vector through the graphs of every partition of the
+# namespace, counted on the replica that runs it: it loads them there, which the build
+# measures the cache's growth by.
+LOAD_PROBE = (
+    f"SELECT hostName() AS replica, count() AS n FROM (WITH {_STORED_VECTOR} AS q "
+    "SELECT cosineDistance(embedding, q) AS distance FROM loom.memory_vectors "
+    f"WHERE {_OF_INDEX} ORDER BY distance ASC LIMIT {{c:UInt32}})"
+)
 # The namespaces that hold a row of the index table and no `method` row.
 ORPHANS = (
     "SELECT org, namespace FROM "
@@ -200,20 +209,6 @@ ORPHANS = (
     "WHERE (org, namespace) NOT IN (SELECT org, namespace FROM loom.memory_vector_state FINAL "
     f"WHERE slot = '{METHOD}') ORDER BY org, namespace"
 )
-# The selection's count: every row of each namespace, the read set of a private
-# namespace-wide search's exact scan (`embeddings.namespace_vector_rows` counts the
-# same, with no width filter), its shared rows, and its rows with no tombstone, which
-# the choice ranks by. An erasure and a namespace clear set `tombstoned_at` on every
-# version, so an erased namespace counts no live row; a deleted key's older versions
-# count until a merge collapses them. Namespaces under half the floor of live rows can
-# neither be chosen nor keep an index, so they are left out of the answer.
-SIZES = (
-    "SELECT org, namespace, count() AS rows, countIf(scope = 'shared') AS shared_rows, "
-    "countIf(tombstoned_at IS NULL) AS live_rows "
-    "FROM loom.memory_embeddings GROUP BY org, namespace "
-    "HAVING live_rows >= intDiv({min_rows:UInt64}, 2) ORDER BY org, namespace"
-)
-SIZES_SETTINGS: dict[str, Any] = {"max_execution_time": 60}
 _HEX = re.compile(r"[0-9a-f]+")
 
 
@@ -239,7 +234,7 @@ async def read_targets(rows: Sequence[Mapping[str, Any]]) -> Targets:
     With the index turned off for the deployment no statement is sent. A caller that
     holds locks to write the batch reads these once before it takes them, to warm the
     cache, and again inside them right before the index insert."""
-    if index_state.disabled(MEMORY_INDEX):
+    if switched_off():
         return {}
     orgs = sorted({str(r["org"]) for r in rows})
     found = await asyncio.gather(*(index_state.index_targets(MEMORY_INDEX, org) for org in orgs))
@@ -257,26 +252,6 @@ async def write_index_rows(
         out += index_rows((r for r in rows if r["org"] == org), targets=of_org)
     if out:
         await insert_index_rows(out, ch=ch)
-
-
-# --- The selection ---
-
-
-async def sizes(*, min_rows: int, ch: _CHClient | None = None) -> list[Size]:
-    """Every namespace of the deployment with at least half of `min_rows` live rows."""
-    rows = await (ch or _default_client()).query_all(
-        SIZES, params={"min_rows": min_rows}, settings=SIZES_SETTINGS
-    )
-    return [
-        Size(
-            str(r["org"]),
-            str(r["namespace"]),
-            int(r["rows"]),
-            int(r["shared_rows"]),
-            int(r["live_rows"]),
-        )
-        for r in rows
-    ]
 
 
 # --- The index build ---
@@ -345,12 +320,14 @@ async def fill(
     ch: _CHClient | None = None,
 ) -> None:
     """Copy the index rows of at most `rows` of those heads, inside ClickHouse: no
-    vector passes through the process, and the part is written without its graph."""
+    vector passes through the process, and the part is written without its graph. The
+    statement runs at the `background` traffic class's priority, below every read a
+    request makes."""
     with statement_timeout(FILL_SECONDS):
         await (ch or _default_client()).execute(
             FILL,
             params={**_range_params(org, namespace, model, dim, after, upto), "rows": rows},
-            settings=FILL_SETTINGS,
+            settings={**traffic_class_settings("background"), **FILL_SETTINGS},
         )
 
 
@@ -380,8 +357,8 @@ async def parts(
     org: str, namespace: str, *, model: str, ch: _CHClient | None = None
 ) -> dict[str, Any]:
     """The index's active parts on the replica that answers: how many (`parts`), their
-    rows (`n`), the rescoring estimate (`estimate`), the bytes of their graphs
-    (`graph_bytes`) and on disk (`disk_bytes`), and the rows of each scope's partition
+    rows (`n`), the rescoring estimate (`estimate`), their bytes on disk (`disk_bytes`),
+    each part's rows (`part_rows`), and the rows of each scope's partition
     (`partition_rows`), which a search compares its candidates with. The partition ids
     are read under the namespace's own predicate and checked to be hexadecimal before
     they name a partition."""
@@ -390,8 +367,9 @@ async def parts(
     scopes = {str(r["partition_id"]): str(r["scope"]) for r in rows}
     if not all(_HEX.fullmatch(i) for i in scopes):
         raise ValueError("loom.memory_vectors returned a partition id that is not hexadecimal")
-    names = ("parts", "n", "estimate", "graph_bytes", "disk_bytes")
+    names = ("parts", "n", "estimate", "disk_bytes")
     out: dict[str, Any] = dict.fromkeys(names, 0)
+    out["part_rows"] = []
     out["partition_rows"] = {}
     if not scopes:
         return out
@@ -406,6 +384,7 @@ async def parts(
     for r in found:
         for name in names:
             out[name] += int(r[name] or 0)
+        out["part_rows"] += [int(n) for n in r["part_rows"] or ()]
         out["partition_rows"][scopes[str(r["partition_id"])]] = int(r["n"] or 0)
     return out
 
@@ -491,6 +470,28 @@ async def candidates_of_stored(
             params={**_stored_params(org, namespace, model, of), "c": count},
             settings=_search_settings(candidate_list, seconds),
         )
+
+
+async def load_probe(
+    org: str,
+    namespace: str,
+    *,
+    model: str,
+    of: Key,
+    count: int,
+    candidate_list: int,
+    seconds: int,
+    ch: _CHClient | None = None,
+) -> str:
+    """Load the graphs of every partition of the namespace with a candidate read of the
+    stored vector of the key `of`; the replica that ran it. The read has `seconds`."""
+    with statement_timeout(seconds):
+        rows = await (ch or _default_client()).query_all(
+            LOAD_PROBE,
+            params={**_stored_params(org, namespace, model, of), "c": count},
+            settings=_search_settings(candidate_list, seconds),
+        )
+    return str(rows[0]["replica"]) if rows else ""
 
 
 async def nearest_keys(

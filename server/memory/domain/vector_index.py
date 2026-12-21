@@ -1,7 +1,6 @@
 """A namespace's memory vector index: its `IndexSpec`, the row predicate a write and the
-build's fill share, the memory bounds of its build, and the selection of the namespaces
-that get an index. The slots, the build's values and the bounds every index shares are
-in `server/core/vectors/index/domain.py`.
+build's fill share, and the memory bounds of its build. The slots, the build's values
+and the bounds every index shares are in `server/core/vectors/index/domain.py`.
 
 `loom.memory_vectors` is a side copy of `loom.memory_embeddings`: it proposes keys,
 versions and distances, and `loom.memory_embeddings` decides what a search serves. It
@@ -15,25 +14,32 @@ Pure: no I/O.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any, Final, NamedTuple
+from typing import Any, Final
 
+from server.core.vectors.index.classes import VectorClass
 from server.core.vectors.index.domain import IndexSpec, IndexState
 from server.knowledge.domain.vector_index import DOCUMENT_INDEX
 from server.memory.domain.memory_types import excluded_from_unfiltered_search
 from server.memory.domain.temporal_sql import served_statuses
-from server.settings import settings
 
 MEMORY_INDEX: Final = IndexSpec(
     index_table="loom.memory_vectors",
     state_table="loom.memory_vector_state",
-    migration=174,  # tests/unit/test_memory_vector_selection.py ties it to the file
+    migration=174,  # tests/unit/test_memory_vector_writes.py ties it to the file
     worker="memory_vector_index",
-    cap=lambda: settings.memory_vector_index_max_namespaces_per_org,
 )
 
 # Every index of the deployment. Their graphs share ClickHouse's vector index cache, so
-# a build's cache check and `knowledge.vector_search_set` sum the graphs of all of them.
+# the memory budget counts the graphs of all of them, for a build and for
+# `knowledge.vector_search_set` alike.
 INDEX_SPECS: Final = (DOCUMENT_INDEX, MEMORY_INDEX)
+
+
+def state_spec(cls: VectorClass) -> IndexSpec:
+    """The spec whose state table holds the class's method slots (`classes.CLASS_TABLES`):
+    memory's own, and the document index's for every other class."""
+    return MEMORY_INDEX if cls == "memory" else DOCUMENT_INDEX
+
 
 # Provisional, until a measurement on a corpus of production size pins them.
 # The rows one fill statement copies, about.
@@ -121,36 +127,3 @@ def index_rows(
 def partition(row: Mapping[str, Any]) -> tuple[Any, ...]:
     """The index table partition an index row goes to."""
     return tuple(row[column] for column in PARTITION_COLUMNS)
-
-
-class Size(NamedTuple):
-    """What the selection counted of one namespace: every `loom.memory_embeddings` row,
-    the read set of a private namespace-wide search's exact scan (the count the scope
-    ceiling judges by), the shared rows, a shared search's, and the rows with no
-    tombstone, which the choice ranks by: an erased namespace's rows stay in the
-    table as tombstones."""
-
-    org: str
-    namespace: str
-    rows: int
-    shared_rows: int
-    live_rows: int
-
-
-def select(
-    sizes: Iterable[Size], *, indexed: set[tuple[str, str]], cap: int, min_rows: int
-) -> set[tuple[str, str]]:
-    """The namespaces whose method is to be `hnsw`: in each org, the largest by live
-    rows with at least `min_rows` of them, up to `cap`. A namespace that has an index
-    keeps it while it holds at least half of `min_rows`, ahead of a larger one that has
-    none, so the choice does not flap; past a lowered cap the smallest lose it."""
-    by_org: dict[str, list[tuple[bool, int, str]]] = {}
-    for s in sizes:
-        held = (s.org, s.namespace) in indexed
-        if s.live_rows >= min_rows or (held and 2 * s.live_rows >= min_rows):
-            by_org.setdefault(s.org, []).append((held, s.live_rows, s.namespace))
-    chosen: set[tuple[str, str]] = set()
-    for org, candidates in by_org.items():
-        candidates.sort(key=lambda c: (not c[0], -c[1], c[2]))
-        chosen |= {(org, namespace) for _, _, namespace in candidates[:cap]}
-    return chosen

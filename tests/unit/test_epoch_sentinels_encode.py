@@ -15,7 +15,7 @@ from clickhouse_connect.datatypes.registry import get_from_name
 from clickhouse_connect.driver.insert import InsertContext
 
 from server.identity.app.namespace_autoregister import AUTO_ROW_VERSION, OWNERLESS_ROW_VERSION
-from server.memory.store.conflict_resolver import JUDGED_MARK, OWED_MARK
+from server.memory.store.conflict_resolver import JUDGED_MARK, OWED_MARK, RELEASED_MARK
 
 
 @pytest.fixture
@@ -46,6 +46,7 @@ def _encoded(type_name: str, value: datetime) -> int:
     [
         ("Nullable(DateTime)", OWED_MARK, 1),  # memory_embeddings.conflict_checked_at
         ("Nullable(DateTime)", JUDGED_MARK, 2),
+        ("Nullable(DateTime)", RELEASED_MARK, 3),
         ("DateTime", AUTO_ROW_VERSION, 1),  # namespaces.updated_at
         ("DateTime", OWNERLESS_ROW_VERSION, 0),
     ],

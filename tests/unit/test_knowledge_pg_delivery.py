@@ -14,6 +14,7 @@ import pytest
 from server.core import ch_errors, pg
 from server.core.ch import DEADLINE_MESSAGE, late_send
 from server.core.errors import BackendUnavailableError
+from server.core.naming import is_mirror_name
 from server.knowledge.app import pg_delivery
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import documents as documents_repo
@@ -195,6 +196,62 @@ def test_a_send_the_leases_end_cut_off_counts_an_attempt(
     assert [u for u, _ in store["published"]] == ["b"] and store["released"] == []
 
 
+@pytest.mark.parametrize(("attempts", "parked"), [(0, False), (9, True)])
+def test_a_head_the_store_refuses_counts_an_attempt_with_its_code_and_parks_at_the_limit(
+    monkeypatch: pytest.MonkeyPatch, attempts: int, parked: bool
+) -> None:
+    """A head committed with an access list outside a mirror before the store refused one
+    fails its delivery on the table's constraint (code 469), on every attempt: a refused
+    row, counted and parked at the limit with its code, never a stopped pass whose claims
+    are released to be tried again; the deliveries after it are published."""
+    monkeypatch.setattr(settings, "pg_delivery_max_attempts", 10)
+    listed = {
+        "org": "o",
+        "namespace": "team",
+        "source_uri": "listed",
+        "version": 7,
+        "access_json": '{"anyone":true}',
+    }
+    due = [
+        pg_documents.Delivery(
+            "o", "team", "listed", 7, listed, pg_documents.DOCUMENT_ROW, 2, attempts
+        ),
+        _delivery("a", targets=pg_documents.DOCUMENT_ROW),
+    ]
+    seen: dict[str, list[Any]] = {"inserted": [], "failed": [], "released": []}
+
+    class _CH:
+        async def insert(self, table: str, rows: list[dict[str, Any]], **kw: Any) -> None:
+            if any(r.get("access_json") and not is_mirror_name(r["namespace"]) for r in rows):
+                raise server_error(
+                    "Constraint `access_list_in_mirror_only` for table loom.documents is"
+                    " violated at row 1.",
+                    469,
+                )
+            seen["inserted"] += [r["source_uri"] for r in rows]
+
+    async def claim(limit: int, **_: object) -> tuple[list[pg_documents.Delivery], float]:
+        return due, time.monotonic() + 60
+
+    async def failed(d: pg_documents.Delivery, error: str, *, park: bool) -> None:
+        seen["failed"].append((d.source_uri, error, park))
+
+    async def release(claims: Any) -> None:
+        seen["released"] += [d.source_uri for d in claims]
+
+    async def noop(*a: Any, **kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(pg_documents, "claim_due", claim)
+    monkeypatch.setattr(pg_documents, "complete", noop)
+    monkeypatch.setattr(pg_documents, "failed", failed)
+    monkeypatch.setattr(pg_documents, "release", release)
+    monkeypatch.setattr(documents_repo, "_default_client", lambda: _CH())
+    assert asyncio.run(pg_delivery.publish_due(10)) == (2, 1, 1)
+    assert seen["failed"] == [("listed", "DatabaseError code 469", parked)]
+    assert seen["inserted"] == ["a"] and seen["released"] == []
+
+
 def test_the_worker_runs_on_the_postgres_delivery_cadence() -> None:
 
     row = next(w for w in _WORKERS if w.name == "knowledge_pg_delivery")
@@ -214,7 +271,7 @@ def test_a_claim_is_leased_for_the_delivery_workers_lease(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(pg, "fetch", fetch)
     monkeypatch.setattr(settings, "pg_delivery_lease_seconds", 30)
-    monkeypatch.setattr(settings, "pg_request_lease_seconds", 5)
+    monkeypatch.setattr(settings, "pg_publish_lease_seconds", 5)
     claims, deadline = asyncio.run(pg_documents.claim_due(10, refused=[]))
     assert claims == [] and leases == [30.0] and deadline > time.monotonic() + 20
 

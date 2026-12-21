@@ -1,11 +1,12 @@
-import { useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Badge, type BadgeState } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { ButtonGroup } from "@clickhouse/click-ui/ButtonGroup";
 import { Link } from "@clickhouse/click-ui/Link";
 import { Table } from "@clickhouse/click-ui/Table";
 import { Tabs } from "@clickhouse/click-ui/Tabs";
-import { useStore, useIdentity } from "../../lib/state";
+import { setViewParam, urlParam, useStore, useIdentity } from "../../lib/state";
+import { oneOf } from "../../lib/oneOf";
 import { hasOrgAdminClaim, hasPlatformAdminClaim } from "../../lib/role";
 import {
   CONSOLIDATION_RUNS_LIMIT,
@@ -40,6 +41,7 @@ import {
   MetaList,
   MetaRow,
   PageHeader,
+  SectionHeading,
   Stat,
   TabTrigger,
   TextClamp,
@@ -47,6 +49,7 @@ import {
 import { NO_NAMESPACE_PICKED, useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { callReason } from "../../lib/callReason";
 import { isCollectionName } from "../../lib/namespace";
+import { administered } from "./administered";
 import { NamespaceHealthPanel } from "./NamespaceHealth";
 import { ProjectionFailuresPanel } from "./ProjectionFailures";
 import { RepairsPanel } from "./Repairs";
@@ -79,6 +82,9 @@ interface WorkerRow {
   consecutive_failures?: number;
   total_runs?: number;
   last_error?: string;
+  // The class of the last failure. The server sends it to every caller, and the text only
+  // to one every org admits.
+  last_error_kind?: string;
   // The store's contribution. Under blue/green this process (the web tier) runs no
   // worker; the backend merges the freshest loom.worker_status row per worker in, and
   // says where it came from.
@@ -146,6 +152,7 @@ function parseWorkerRow(name: string | undefined, b: unknown): WorkerRow | null 
     consecutive_failures: num(b.consecutive_failures),
     total_runs: num(b.total_runs),
     last_error: str(b.last_error),
+    last_error_kind: text(b.last_error_kind),
     last_pass_status: isPassStatus(b.last_pass_status) ? b.last_pass_status : undefined,
     reporting_from: str(b.reporting_from),
     rows_written: num(b.rows_written),
@@ -217,66 +224,75 @@ function parseWorkersStatus(d: unknown): { rows: WorkerRow[]; store: WorkersStor
   return { rows: parsed.filter((r): r is WorkerRow => r !== null), store };
 }
 
-type HealthTab = "workers" | "extraction" | "opmix" | "consolidations" | "namespace" | "repairs" | "projections";
-// One name per tab, for its trigger and the document title.
-const HEALTH_TABS: Record<HealthTab, string> = {
-  workers: "Workers",
-  extraction: "Extraction quality",
-  opmix: "Operation mix",
-  consolidations: "Consolidations",
-  namespace: "Namespace",
-  repairs: "Repairs",
-  projections: "Projection failures",
-};
+// Loaded with its tab: the boot chunk carries no part of it.
+const HealthSources = lazy(() => import("./HealthSources").then((m) => ({ default: m.HealthSources })));
+
+// Health answers two questions, one tab each: is Loom working right now, and is what it
+// stores any good; a third lists the state of every source an admin runs. One name per tab,
+// for its trigger and the document title.
+const HEALTH_TABS = { working: "Is it working", good: "Is it good", sources: "Sources" } as const;
+type HealthTab = keyof typeof HEALTH_TABS;
+const TAB_IDS = Object.keys(HEALTH_TABS) as HealthTab[];
+
+// The tab each section is on: the problems an admin acts on, then the quality of what is
+// stored. `?tab=<section>` opens that tab scrolled to the section.
+const SECTION_TAB = {
+  workers: "working",
+  projections: "working",
+  repairs: "working",
+  extraction: "good",
+  opmix: "good",
+  namespace: "good",
+  consolidations: "good",
+} as const satisfies Record<string, HealthTab>;
+type SectionId = keyof typeof SECTION_TAB;
+const SECTION_IDS = Object.keys(SECTION_TAB) as SectionId[];
+
+/** What the address's `tab` asks for: a tab, or a section and the tab it is on; neither for
+ *  any other value (another page's tab rides a navigation here). */
+function asked(value: string | null): { tab: HealthTab | null; section: SectionId | null } {
+  const section = oneOf(SECTION_IDS, value);
+  return section ? { tab: SECTION_TAB[section], section } : { tab: oneOf(TAB_IDS, value), section: null };
+}
 
 export function Health() {
   const identity = useIdentity();
-  const [hasConsolidations, setHasConsolidations] = useState(false);
-  // Each operator tab follows the gate of the endpoint it reads: Workers is
-  // /v1/admin/workers.status (PLATFORM_ADMIN), Operation mix is ops.health (ORG_ADMIN).
+  // Each operator section follows the gate of the endpoint it reads: the workers are
+  // /v1/admin/workers.status (PLATFORM_ADMIN); the operation mix (ops.health) and the
+  // projection failures are ORG_ADMIN. A section for the org or the platform is hidden from
+  // a role that cannot read it.
   const whoami = useStore((s) => s.whoami);
   const seesWorkers = hasPlatformAdminClaim(whoami);
-  const seesOpMix = hasOrgAdminClaim(whoami);
-  // Namespace reads memory.health (VIEWER); every repair is ADMIN, as memory.sweep_expired
-  // is, and none reads on open; Projection failures is ORG_ADMIN, like Operation mix.
-  // Both are this namespace's, so they stay for every role: a role that cannot read or
-  // repair sees the tab with what it needs, and nothing is read for it.
+  const seesOrg = hasOrgAdminClaim(whoami);
+  // Sources lists every source of the org for an org or platform admin, and those of the
+  // namespaces they administer for a namespace admin; it is hidden from anyone else.
+  const mine = useStore((s) => s.myNamespaces);
+  const seesSources = seesOrg || seesWorkers || administered(whoami, mine).length > 0;
+  // The namespace's section reads memory.health (VIEWER); every repair is ADMIN, as
+  // memory.sweep_expired is, and none reads on open. Both are this namespace's, so they stay
+  // for every role: a role that cannot read or repair sees the section with what it needs,
+  // and nothing is read for it.
   const roleRead = useNamespaceRoleRead(identity.namespace);
   // With no namespace picked neither has a namespace to read or repair.
   const noNamespace = identity.namespace ? null : NO_NAMESPACE_PICKED;
   const namespaceReason = noNamespace ?? callReason("memory.health", roleRead, whoami, identity.namespace);
   const repairsReason = noNamespace ?? callReason("memory.sweep_expired", roleRead, whoami, identity.namespace);
-  const [tab, setTab] = useState<HealthTab>(seesWorkers ? "workers" : "extraction");
-
-  // Drop the consolidations sub-tab entirely until a run has landed, and with no namespace.
-  useAbortableEffect(
-    (signal, live) => {
-      if (!identity.namespace) {
-        setHasConsolidations(false);
-        return;
-      }
-      listConsolidations({ org: identity.org, namespace: identity.namespace }, { limit: 1, signal })
-        .then((r) => {
-          if (live()) setHasConsolidations((r.rows || []).length > 0);
-        })
-        .catch(() => {
-          if (live()) setHasConsolidations(false);
-        });
-    },
-    [identity.org, identity.namespace],
-  );
-
-  // A tab gated by the token's claim or by its data can vanish on a switch; Extraction quality is always there.
-  const shown: Record<HealthTab, boolean> = {
-    workers: seesWorkers,
-    extraction: true,
-    opmix: seesOpMix,
-    consolidations: hasConsolidations,
-    namespace: true,
-    repairs: true,
-    projections: seesOpMix,
+  // A reader who sees neither the workers nor the projection failures opens on what the
+  // namespace stores: their "Is it working" holds the repairs alone.
+  const home: HealthTab = seesWorkers || seesOrg ? "working" : "good";
+  // The address is read once, as the page opens; a tab picked after it drops the section.
+  const [at, setAt] = useState(() => asked(urlParam("tab")));
+  // Another page's tab leaves the address once, as the page opens.
+  useEffect(() => {
+    if (urlParam("tab") !== null && asked(urlParam("tab")).tab === null) setViewParam("tab", null);
+  }, []);
+  // A tab the role does not see opens the home tab.
+  const open = at.tab === "sources" && !seesSources ? home : (at.tab ?? home);
+  const selectTab = (tab: HealthTab) => {
+    setAt({ tab, section: null });
+    setViewParam("tab", tab === home ? null : tab);
   };
-  const open = shown[tab] ? tab : "extraction";
+  const arrived = (id: SectionId) => at.section === id;
 
   return (
     <PageContainer>
@@ -284,77 +300,182 @@ export function Health() {
         <PageHeader
           title="Health"
           tab={HEALTH_TABS[open]}
-          description="Check workers, extraction, and namespace health, and run repairs your role allows."
+          description="Whether Loom is working right now, and whether what it stores is any good."
         />
       </div>
       <AssistantHealthRow />
-      <Tabs value={open} onValueChange={(v) => setTab(v as HealthTab)}>
+      <Tabs value={open} onValueChange={(v) => selectTab(oneOf(TAB_IDS, v) ?? home)}>
         <Tabs.TriggersList className="mb-5" aria-label="Health">
-          {seesWorkers && (
-            <TabTrigger value="workers" icon="settings">
-              {HEALTH_TABS.workers}
-            </TabTrigger>
-          )}
-          <TabTrigger value="extraction" icon="sparkle">
-            {HEALTH_TABS.extraction}
+          <TabTrigger value="working" icon="activity">
+            {HEALTH_TABS.working}
           </TabTrigger>
-          {seesOpMix && (
-            <TabTrigger value="opmix" icon="pie-chart">
-              {HEALTH_TABS.opmix}
-            </TabTrigger>
-          )}
-          {hasConsolidations && (
-            <TabTrigger value="consolidations" icon="cards">
-              {HEALTH_TABS.consolidations}
-            </TabTrigger>
-          )}
-          <TabTrigger value="namespace" icon="database">
-            {HEALTH_TABS.namespace}
+          <TabTrigger value="good" icon="check-in-circle">
+            {HEALTH_TABS.good}
           </TabTrigger>
-          <TabTrigger value="repairs" icon="refresh">
-            {HEALTH_TABS.repairs}
-          </TabTrigger>
-          {seesOpMix && (
-            <TabTrigger value="projections" icon="warning">
-              {HEALTH_TABS.projections}
+          {seesSources && (
+            <TabTrigger value="sources" icon="database">
+              {HEALTH_TABS.sources}
             </TabTrigger>
           )}
         </Tabs.TriggersList>
-        {seesWorkers && (
-          <Tabs.Content value="workers">
-            <WorkersPanel />
-          </Tabs.Content>
-        )}
-        <Tabs.Content value="extraction">
-          <ExtractionQualityPanel />
+        <Tabs.Content value="working">
+          <div className="space-y-8">
+            {seesWorkers && (
+              <Section
+                id="workers"
+                title="Background workers"
+                about="The jobs Loom runs in the background for every org on this deployment. A worker with failures, or stalled, needs the cause in its error fixed; Details shows its last pass."
+                arrived={arrived("workers")}
+              >
+                <WorkersPanel />
+              </Section>
+            )}
+            {seesOrg && (
+              <Section
+                id="projections"
+                title="Writes not fully indexed"
+                about="Projection failures: writes whose embedding, graph link or summary could not be built, so search can miss what they saved. Retry them once the cause in the error is fixed, or dismiss one that no longer matters."
+                arrived={arrived("projections")}
+              >
+                <ProjectionFailuresPanel />
+              </Section>
+            )}
+            <RepairsSection unavailable={repairsReason} arrived={arrived("repairs")} />
+          </div>
         </Tabs.Content>
-        {seesOpMix && (
-          <Tabs.Content value="opmix">
-            <OpMixPanel />
-          </Tabs.Content>
-        )}
-        {hasConsolidations && (
-          <Tabs.Content value="consolidations">
-            <ConsolidationsPanel />
-          </Tabs.Content>
-        )}
-        <Tabs.Content value="namespace">
-          {namespaceReason ? (
-            <p className="m-0 text-sm text-text-muted">{namespaceReason}</p>
-          ) : (
-            <NamespaceHealthPanel />
-          )}
+        <Tabs.Content value="good">
+          <div className="space-y-8">
+            <Section
+              id="extraction"
+              title="Extraction quality"
+              about="How many memories proposed from conversations reviewers approved or rejected, by namespace. A low approve ratio means extraction saves noise and its rules need tuning."
+              arrived={arrived("extraction")}
+            >
+              <ExtractionQualityPanel />
+            </Section>
+            {seesOrg && (
+              <Section
+                id="opmix"
+                title="How agents use memory"
+                about="What agents' recent calls did: read, create, revise or delete. Memory that only grows and is never revised goes stale; many reads per write can mean an agent is polling. The calls this dashboard and Ask AI make for you are not counted."
+                arrived={arrived("opmix")}
+              >
+                <OpMixPanel />
+              </Section>
+            )}
+            <Section
+              id="namespace"
+              title="This namespace's memory"
+              about="How much of what this namespace stores is recalled, how often people correct their agents, the gates its searches use and its recent extractions. Many silent memories or a rising correction rate mean what it stores needs review."
+              arrived={arrived("namespace")}
+            >
+              {namespaceReason ? (
+                <p className="m-0 text-sm text-text-muted">{namespaceReason}</p>
+              ) : (
+                <NamespaceHealthPanel />
+              )}
+            </Section>
+            <ConsolidationsSection arrived={arrived("consolidations")} />
+          </div>
         </Tabs.Content>
-        <Tabs.Content value="repairs">
-          <RepairsPanel key={`${identity.org}/${identity.namespace}`} unavailable={repairsReason} />
-        </Tabs.Content>
-        {seesOpMix && (
-          <Tabs.Content value="projections">
-            <ProjectionFailuresPanel />
+        {seesSources && (
+          <Tabs.Content value="sources">
+            <Suspense fallback={<TableSkeleton label="Loading the sources" />}>
+              <HealthSources />
+            </Suspense>
           </Tabs.Content>
         )}
       </Tabs>
     </PageContainer>
+  );
+}
+
+/**
+ * One part of a Health tab: a plain heading, a sentence or two on what it shows and what to
+ * do about it, then the part itself. `arrived`: the address named this section, so it scrolls
+ * into view as it mounts. `fold` makes the heading fold the part (Repairs).
+ */
+function Section({
+  id,
+  title,
+  about,
+  arrived,
+  fold,
+  children,
+}: {
+  id: SectionId;
+  title: string;
+  about: string;
+  arrived: boolean;
+  fold?: { open: boolean; onToggle: () => void; controls: string };
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (arrived) ref.current?.scrollIntoView({ block: "start" });
+  }, [arrived]);
+  return (
+    <section ref={ref} aria-labelledby={`health-${id}`}>
+      <SectionHeading id={`health-${id}`} level={2} label={title} fold={fold} />
+      <p className="m-0 mb-3 text-sm text-text-muted">{about}</p>
+      {children}
+    </section>
+  );
+}
+
+/** The repairs, folded until a person opens them or the address names them: they are tools,
+ *  not a state, and a healthy page stays short. The fold stays as it is across a namespace
+ *  switch; the panel is mounted per org and namespace (its key), so the switch starts its
+ *  inputs over. It reads nothing until a repair is pressed. */
+function RepairsSection({ unavailable, arrived }: { unavailable: string | null; arrived: boolean }) {
+  const identity = useIdentity();
+  const [open, setOpen] = useState(arrived);
+  return (
+    <Section
+      id="repairs"
+      title="Repairs"
+      about="Fixes run by hand by an admin of this namespace: apply expiries, re-embed, remove an extractor's facts, roll back, and snapshot or restore. Each asks before it changes anything."
+      arrived={arrived}
+      fold={{ open, onToggle: () => setOpen((v) => !v), controls: "health-repairs-body" }}
+    >
+      <div id="health-repairs-body" hidden={!open}>
+        <RepairsPanel key={`${identity.org}/${identity.namespace}`} unavailable={unavailable} />
+      </div>
+    </Section>
+  );
+}
+
+/** Merged memories, once the namespace has a consolidation run: a read of one run decides
+ *  whether the section shows, and with no namespace there is none. */
+function ConsolidationsSection({ arrived }: { arrived: boolean }) {
+  const identity = useIdentity();
+  const [has, setHas] = useState(false);
+  useAbortableEffect(
+    (signal, live) => {
+      if (!identity.namespace) {
+        setHas(false);
+        return;
+      }
+      listConsolidations({ org: identity.org, namespace: identity.namespace }, { limit: 1, signal })
+        .then((r) => {
+          if (live()) setHas((r.rows || []).length > 0);
+        })
+        .catch(() => {
+          if (live()) setHas(false);
+        });
+    },
+    [identity.org, identity.namespace],
+  );
+  if (!has) return null;
+  return (
+    <Section
+      id="consolidations"
+      title="Merged memories"
+      about="Consolidation runs that merged similar memories into one summary. A failed or skipped run says why, and Details lists what it merged."
+      arrived={arrived}
+    >
+      <ConsolidationsPanel />
+    </Section>
   );
 }
 
@@ -408,8 +529,8 @@ const WORKER_HEADERS = [
  *  `asSent` is a stored detail that is no JSON object. */
 function passOutcome(w: WorkerRow): { outcome?: Record<string, unknown>; asSent?: string } {
   // After a failed pass the registry's outcome is an older pass's, or on a private source the
-  // code the row's error line says.
-  if (w.source === "registry") return w.last_error ? {} : { outcome: w.last_outcome };
+  // code the row's error line says. A failed pass sent without its text still names its kind.
+  if (w.source === "registry") return w.last_error || w.last_error_kind ? {} : { outcome: w.last_outcome };
   if (w.source !== "store" || !w.detail) return {};
   try {
     const parsed: unknown = JSON.parse(w.detail);
@@ -540,6 +661,9 @@ export function WorkersPanel() {
   const [store, setStore] = useState<WorkersStore | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [showAll, setShowAll] = useState(false);
+  // With every worker healthy the toolbar's "All systems running" is the section's answer,
+  // and the table opens on request.
+  const [listed, setListed] = useState(false);
   const [error, setError] = useState<unknown>(null);
   // workers.status is on `admin_router`, which admits a platform admin alone
   // (`server/insights/app/admin_routes.py::require_admin`). Without that claim the panel
@@ -583,6 +707,7 @@ export function WorkersPanel() {
   // store — not merely a configured worker list.
   const reporting = effective.filter((w) => !!w.last_run_at);
   const allHealthy = rows !== null && issues.length === 0 && unknown.length === 0 && reporting.length > 0;
+  const folded = allHealthy && !listed;
   const colours = Array.from(new Set((store?.reporters ?? []).filter(Boolean).map(colourOf)));
 
   // Hide the rows off by a setting or by the mode unless "Show all" is on.
@@ -593,6 +718,11 @@ export function WorkersPanel() {
 
   return (
     <div>
+      {/* Above the bar, as the projection failures' org badge is: beside the verdict and
+          Refresh it leaves a 375 px bar no room. */}
+      <div className="mb-3">
+        <ScopeBadge kind="loom-wide" />
+      </div>
       <ListToolbar
         label="Workers status"
         search={false}
@@ -602,7 +732,6 @@ export function WorkersPanel() {
             : undefined
         }
       >
-        <ScopeBadge kind="loom-wide" />
         {/* With no rows at all the empty state below says it. */}
         {!error &&
           rows !== null &&
@@ -632,7 +761,19 @@ export function WorkersPanel() {
           Refresh
         </BusyButton>
       </ListToolbar>
-      {!error && rows !== null && colours.length > 0 && (
+      {!error && allHealthy && (
+        <Button
+          type="empty"
+          htmlType="button"
+          iconLeft={listed ? "chevron-down" : "chevron-right"}
+          onClick={() => setListed((v) => !v)}
+          aria-expanded={listed}
+          className="mb-3"
+        >
+          {`Workers (${visible.length})`}
+        </Button>
+      )}
+      {!error && rows !== null && colours.length > 0 && !folded && (
         <p className="mb-3 text-xs text-text-muted" data-testid="reporting-colours">
           Reporting from {colours.join(", ")}
           {store?.rows ? (
@@ -679,7 +820,7 @@ export function WorkersPanel() {
           }
         />
       )}
-      {!error && rows !== null && visible.length > 0 && (
+      {!error && rows !== null && visible.length > 0 && !folded && (
         <div className="space-y-1.5" data-testid="workers-list" aria-busy={refreshing || undefined}>
           <Table
             aria-label="Workers"
@@ -773,8 +914,15 @@ export function WorkersPanel() {
                           ) : (
                             <>No pass reported yet</>
                           )}
-                          {w.last_error && w.state !== "healthy" && (
-                            <span className="block text-danger mt-0.5">Error: {w.last_error.slice(0, 200)}</span>
+                          {/* The kind stands in for a text the server did not send, and a
+                              note in words says where that text is. */}
+                          {(w.last_error || w.last_error_kind) && w.state !== "healthy" && (
+                            <span className="block text-danger mt-0.5">
+                              Error: {(w.last_error || w.last_error_kind || "").slice(0, 200)}
+                              {!w.last_error && (
+                                <span className="text-text-muted"> · {workerWords.ERROR_TEXT_IN_LOG}</span>
+                              )}
+                            </span>
                           )}
                           {w.name === RETIRE_WORKER && <RetirementCounts w={w} />}
                           <WorkerDetails w={w} />
@@ -863,15 +1011,34 @@ export function parseOpMix(d: unknown): OpMixData | null {
   };
 }
 
+/** What an op_mix check says of a whole-org count it left out, from `data.read`. */
+function readOf(check: OpsHealthCheck): unknown {
+  return isRecord(check.data) ? check.data.read : undefined;
+}
+
 /** ops.health's op_mix answer, with the scope it was read for: a report ({check, data}), a
  *  check the server ran but could not compute (data: null — status "fail", detail says
  *  why), or null when the request was refused (an answer always carries the op_mix
- *  check). Any other failed read is said as one. */
+ *  check). Any other failed read is said as one. The whole org is counted only for a
+ *  caller that reads all of it: anyone else gets `data.read` instead of counts,
+ *  `not_permitted` (the org is counted per namespace for them, so its choice gives way
+ *  to a note and a picked namespace keeps its report) or `unread` (their reach could not
+ *  be read: a failed read, with Retry). */
 export function OpMixPanel() {
   const identity = useIdentity();
   const [pickedScope, setPickedScope] = useState<"namespace" | "org">("namespace");
+  // The org whose whole-org count answered `not_permitted`.
+  const [perNamespaceIn, setPerNamespaceIn] = useState<string | null>(null);
+  const perNamespace = perNamespaceIn === identity.org;
   // With no namespace picked the org is the only scope there is.
-  const scope = identity.namespace ? pickedScope : "org";
+  const scope = identity.namespace ? (perNamespace ? "namespace" : pickedScope) : "org";
+  // The scope toggle unmounts with the focus its Whole org button held: the note in its
+  // place takes it, which also has it read out.
+  const perNamespaceNote = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    if (perNamespace && document.activeElement === document.body)
+      perNamespaceNote.current?.focus({ preventScroll: true });
+  }, [perNamespace]);
   const [op, setOp] = useState<
     { check: OpsHealthCheck; data: OpMixData | null; scope: typeof scope } | null | undefined
   >(undefined);
@@ -903,8 +1070,16 @@ export function OpMixPanel() {
           if (!live()) return;
           const check = r.checks.find((c) => c.name === "op_mix");
           // Every answer carries the op_mix check: one without it is a failed read.
-          if (check) setOp({ check, data: parseOpMix(check.data), scope: asked });
-          else setError(new Error("The health check answered without the operation mix"));
+          if (!check) setError(new Error("The health check answered without the operation mix"));
+          else if (readOf(check) === "unread")
+            setError(new Error("The server could not read which of the org's namespaces you read"));
+          else if (readOf(check) === "not_permitted") {
+            setPerNamespaceIn(identity.org);
+            // A picked namespace keeps its report: only its Whole org choice goes. The scope
+            // falls back to the namespace, whose read the effect sends next; that read fills
+            // the panel where no report was kept.
+            if (!identity.namespace) setOp({ check, data: parseOpMix(check.data), scope: asked });
+          } else setOp({ check, data: parseOpMix(check.data), scope: asked });
         })
         .catch((e) => {
           if (!live()) return;
@@ -919,15 +1094,11 @@ export function OpMixPanel() {
     [identity.org, identity.namespace, scope, reads],
   );
 
-  if (op === undefined && !error)
-    return (
-      <LoadingSkeleton label="Loading the operation mix">
-        <Skeleton className="h-40 w-full" />
-      </LoadingSkeleton>
-    );
-  // The scope row stays above every state: a scope whose read failed is left with it. Its
+  // The scope row stays above every state, a read in flight included: a control pressed in
+  // it keeps the focus while its read runs, and a scope whose read failed is left with it. Its
   // badge names the scope of what is shown: the read's scope over a report or a failed
-  // check (a toggle's read has not yet replaced it), the asked one over a failed read.
+  // check (a toggle's read has not yet replaced it), the asked one over a read in flight
+  // or a failed one.
   const scopeRow = (shown: typeof scope, summary?: ReactNode) => (
     <div className="flex flex-wrap items-center gap-3">
       {shown === "namespace" ? (
@@ -935,7 +1106,7 @@ export function OpMixPanel() {
       ) : (
         <Badge size="sm" state="neutral" text={`org · ${identity.org}`} />
       )}
-      {identity.namespace && (
+      {identity.namespace && !perNamespace && (
         <ButtonGroup
           aria-label="Operation mix scope"
           options={[
@@ -947,14 +1118,28 @@ export function OpMixPanel() {
         />
       )}
       {summary}
+      {identity.namespace && perNamespace && (
+        <span ref={perNamespaceNote} tabIndex={-1} className="text-xs text-text-muted">
+          The whole org is counted per namespace for you.
+        </span>
+      )}
     </div>
   );
+  // Busy only over content a read refreshes: a screen reader holds back a busy region's
+  // announcements, the loading skeleton's among them.
   const withScope = (shown: typeof scope, body: ReactNode) => (
-    <div className="space-y-4" aria-busy={refreshing || undefined}>
+    <div className="space-y-4" aria-busy={(refreshing && op !== undefined) || undefined}>
       {scopeRow(shown)}
       {body}
     </div>
   );
+  if (op === undefined && !error)
+    return withScope(
+      scope,
+      <LoadingSkeleton label="Loading the operation mix">
+        <Skeleton className="h-40 w-full" />
+      </LoadingSkeleton>,
+    );
   if (error)
     return withScope(
       scope,
@@ -971,6 +1156,16 @@ export function OpMixPanel() {
     );
   }
   const { check, data } = op;
+  if (data === null && readOf(check) === "not_permitted") {
+    return withScope(
+      op.scope,
+      <EmptyState
+        icon="pie-chart"
+        title="Operation mix counted per namespace"
+        description="Counted per namespace for you: pick a namespace."
+      />,
+    );
+  }
   if (data === null) {
     // The check's detail is the read for op.scope, which the badge names.
     return withScope(

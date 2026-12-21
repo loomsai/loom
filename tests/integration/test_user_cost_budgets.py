@@ -196,7 +196,7 @@ async def test_warning_insert_start_deadline_is_enforced_by_clickhouse(ch_client
     from server.core import rmt_carry
     from server.core.ch import get_client, set_query_tag
     from server.core.errors import BackendUnavailableError
-    from server.tasks.store import budget_notifications
+    from server.tasks.store import inbox_notices
 
     ch = get_client()
     await ch.connect()
@@ -228,7 +228,7 @@ async def test_warning_insert_start_deadline_is_enforced_by_clickhouse(ch_client
     try:
         with rmt_carry.under_lease(time.monotonic() - 100):
             with pytest.raises(BackendUnavailableError):
-                await budget_notifications.insert_event(row)
+                await inbox_notices.insert_event(row)
         rows = ch_client.query(
             "SELECT count() FROM loom.task_events WHERE org = {org:String} AND task_id = {id:UUID}",
             parameters={"org": org, "id": event_id},

@@ -68,7 +68,8 @@ async def test_only_a_sent_rejected_optional_parameter_survives_error_sanitizati
                 {"modelId": "example", "inferenceConfig": config},
                 customer.Customer(),
                 request_timeout_s=1,
-                attempts=1,
+                total_s=60,
+                upstream="bedrock",
             )
     expected = {"code": code}
     if parameter:
@@ -104,7 +105,6 @@ async def test_rejected_temperature_is_negotiated_and_remembered(monkeypatch):
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(bedrock, "get_model_client", lambda: client)
     monkeypatch.setattr(bedrock, "_signed", _signed)
-    monkeypatch.setattr(settings, "llm_retry_attempts", 1)
     try:
         async with client:
             with customer.system():
@@ -143,7 +143,6 @@ async def test_unrelated_or_authorization_errors_are_never_negotiated(
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(bedrock, "get_model_client", lambda: client)
     monkeypatch.setattr(bedrock, "_signed", _signed)
-    monkeypatch.setattr(settings, "llm_retry_attempts", 1)
     try:
         async with client:
             with customer.system(), pytest.raises(httpx.HTTPStatusError):

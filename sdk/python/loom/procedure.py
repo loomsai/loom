@@ -244,10 +244,11 @@ class ProcedureClient:
         prefix: str = "",
         tags: list[str] | None = None,
         limit: int = 50,
+        agent_id: str | None = None,
     ) -> dict[str, Any]:
-        """Enumerate registered procedures in the namespace. Inventory
-        surface — for "which procedure do I run now," call `.match()`
-        instead.
+        """Enumerate registered procedures in the namespace, every agent's unless
+        `agent_id` names one. Inventory surface — for "which procedure do I run now,"
+        call `.match()` instead.
 
         Returns `{"procedures": [{name, situation, tags, memory_key,
         created_at}]}`.
@@ -257,7 +258,7 @@ class ProcedureClient:
             {
                 "org": self._agent.org,
                 "namespace": self._agent.namespace,
-                "agent": self._agent.agent,
+                "agent": agent_id or "*",
                 "prefix": prefix,
                 "tags": list(tags or []),
                 "limit": limit,

@@ -678,7 +678,7 @@ async def test_set_and_clear_write_every_column_of_profile_schemas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A rewrite under FINAL serves the newest row whole: each writer carries every column."""
-    from server.memory.api.models_profile import ProfileSchemaInput, ProfileSchemaSetInput
+    from server.memory.api.models_profile import ProfileSchemaClearInput, ProfileSchemaSetInput
     from server.memory.app import profile_schema as app
     from server.memory.store import profile_schemas
     from tests.unit.schema_ddl import column_names
@@ -696,7 +696,7 @@ async def test_set_and_clear_write_every_column_of_profile_schemas(
     await app.handle_profile_schema_set(
         ProfileSchemaSetInput(org="o", namespace="n", json_schema=_schema(tz=_TZ))
     )
-    cleared = await app.handle_profile_schema_clear(ProfileSchemaInput(org="o", namespace="n"))
+    cleared = await app.handle_profile_schema_clear(ProfileSchemaClearInput(org="o", namespace="n"))
     assert cleared.found and cleared.json_schema == _schema(tz=_TZ)
     assert written[1]["tombstoned_at"] == written[1]["updated_at"]
     for row in written:
@@ -1034,7 +1034,7 @@ async def test_the_listing_leaves_out_waiting_namespaces_before_its_limit() -> N
 async def test_a_narrowed_token_reads_the_schema_but_not_who_set_it(
     monkeypatch: pytest.MonkeyPatch, narrowed: bool
 ) -> None:
-    from server.memory.api.models_profile import ProfileSchemaInput
+    from server.memory.api.models_profile import ProfileSchemaGetInput
     from server.memory.app import profile_schema as schema_app
 
     stored = {
@@ -1049,6 +1049,6 @@ async def test_a_narrowed_token_reads_the_schema_but_not_who_set_it(
 
     monkeypatch.setattr(schema_app.repo, "get", get)
     monkeypatch.setattr(schema_app, "request_narrowed", lambda: narrowed)
-    out = await schema_app.handle_profile_schema_get(ProfileSchemaInput(org="o", namespace="n"))
+    out = await schema_app.handle_profile_schema_get(ProfileSchemaGetInput(org="o", namespace="n"))
     assert out.found and out.schema_sha256 == _SHA
     assert out.updated_by == ("" if narrowed else "human:admin")

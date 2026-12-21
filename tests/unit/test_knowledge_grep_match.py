@@ -38,14 +38,15 @@ def _rescan(m: GrepMatcher, text: str) -> list[int]:
     return [n for n, line in enumerate(split_lines(text), 1) if m.rx.search(line) is not None]
 
 
-def test_a_bad_regex_is_refused_naming_the_re2_error() -> None:
+def test_a_bad_regex_is_refused_naming_the_re2_error_and_where() -> None:
     with pytest.raises(ValidationError) as refused:
         grep_match.build("token(", "regex", False)
-    assert refused.value.extra["reason"] == "bad_pattern"
+    assert refused.value.extra == {"reason": "bad_pattern", "refused": "token(", "position": 0}
     assert "missing )" in refused.value.message
     # Lookaround is not RE2.
-    with pytest.raises(ValidationError):
-        grep_match.build("(?=a)b", "regex", True)
+    with pytest.raises(ValidationError) as refused:
+        grep_match.build("x(?<=a)b", "regex", True)
+    assert (refused.value.extra["refused"], refused.value.extra["position"]) == ("(?<=", 1)
 
 
 @pytest.mark.parametrize("pattern", ["a\nb", "a\rb", "\n"])

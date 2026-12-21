@@ -392,7 +392,7 @@ describe("NamespacePicker groups", () => {
     expect(within(dialog).queryByRole("button", { name: /col-|Research/ })).toBeNull();
     expect(within(dialog).queryByText(/col-/)).toBeNull();
     expect(within(dialog).getByText("Your namespaces")).toBeInTheDocument();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Open collections in the Library" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open collections in Documents" }));
     expect(useStore.getState().view).toBe("knowledge");
   });
 

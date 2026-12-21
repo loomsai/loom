@@ -1,8 +1,10 @@
-"""loom.read_receipts: one row per item an agent read's answer carried, with the
-revision the read held. Identifiers and a hash only: no content and no query text."""
+"""loom.read_receipts and loom.read_receipts_private: one row per item an agent read's
+answer carried, with the revision the read held. Identifiers and a hash only: no content
+and no query text."""
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -13,15 +15,19 @@ from server.core.datetimes import naive_utc_now_seconds
 from server.core.naming import SENTINEL, named
 from server.core.repo_base import _CHClient
 from server.memory.domain.read_receipts import Item, Noted
+from server.settings import settings
 
 TABLE = "loom.read_receipts"
+# The receipts of an answer that read a mirror, ran as private work or served a reserved
+# name: filed under each item's namespace, as in TABLE, which refuses those names.
+PRIVATE_TABLE = "loom.read_receipts_private"
 
-# The migration that adds the table; an older replica's erasure has no step for it.
-MIGRATION = 122  # tests/unit/test_read_receipts.py ties it to the file
-# The table's TTL in days, in that migration (tests/unit/test_read_receipts_cursor.py
-# checks the two agree): a read bound by it holds exactly the rows a merge would keep,
-# whatever whole monthly parts still hold past it.
-RECEIPT_TTL_DAYS = 190  # not a setting: migration 122's TTL fixes it
+# The migration that creates TABLE (tests/unit/test_read_receipts.py ties it to the file).
+MIGRATION = 122
+# The migration that adds the reader, source and leg columns and creates PRIVATE_TABLE.
+# Every receipt write waits until each live replica is at it: an older replica's erasure
+# knows neither the private table nor the person and audience a row names.
+MIGRATION_V2 = 276  # tests/unit/test_read_receipts.py ties it to the file
 
 
 @dataclass(frozen=True)
@@ -42,20 +48,33 @@ class Reader:
     # The record time of a read that carried a time field, in epoch nanoseconds; 0 for
     # a read of today's state.
     as_of_ns: int = 0
+    # The bot principal behind the read, '' for none.
+    bot: str = ""
+    # The person the read was made for: `unmapped:<id>` for an upstream user a trusted
+    # caller named (`server.auth.unmapped_person`), '' for none.
+    person: str = ""
+    # The principals the answer reached (`user:<p>`, `group:<g>`, ...).
+    audience: tuple[str, ...] = ()
 
 
-def build_rows(reader: Reader, served: Sequence[tuple[Item, Noted]]) -> list[dict[str, Any]]:
-    """The rows of one answer: each item under the namespace that holds it."""
+def build_rows(
+    reader: Reader, served: Sequence[tuple[Item, Noted]], *, private: bool = False
+) -> list[dict[str, Any]]:
+    """The rows of one answer: each item under the namespace that holds it, each with an
+    id of its own. A private row keeps no content hash: the private store holds which item
+    was read, never a value that could confirm what it says."""
     now = naive_utc_now_seconds()
+    audience = list(reader.audience)
     return [
         {
+            "receipt_id": uuid.uuid4(),
             "ts": now,
             "org": reader.org,
             "namespace": item.namespace,
             "kind": item.kind,
             "item_key": item.key,
             "version": int(noted.version),
-            "content_sha256": noted.sha256,
+            "content_sha256": "" if private else noted.sha256,
             "doc_version": int(noted.doc_version),
             "chunk_idx": int(item.chunk_idx),
             "operation": reader.operation,
@@ -68,16 +87,29 @@ def build_rows(reader: Reader, served: Sequence[tuple[Item, Noted]]) -> list[dic
             "session_id": reader.session_id or SENTINEL,
             "consumer": reader.consumer,
             "as_of_ns": int(reader.as_of_ns),
+            "bot": reader.bot,
+            "person": reader.person,
+            "audience": audience,
+            "source_id": item.source_id,
+            "leg": item.leg,
+            "credential_mode": item.credential_mode,
+            "op_digest": item.op_digest,
+            "rows": int(item.rows),
+            "bytes": int(item.bytes),
         }
         for item, noted in served
     ]
 
 
-async def insert(rows: list[dict[str, Any]], *, ch: _CHClient | None = None) -> None:
+async def insert(
+    rows: list[dict[str, Any]], *, table: str = TABLE, ch: _CHClient | None = None
+) -> None:
+    """Write the read batch's rows to `table` (TABLE or PRIVATE_TABLE) in the background
+    window: no read waits on them."""
     from server.core.repo_base import _default_client
 
     await (ch or _default_client()).insert(
-        TABLE, rows, settings=async_insert_settings(background=True)
+        table, rows, settings=async_insert_settings(background=True)
     )
 
 
@@ -93,8 +125,10 @@ async def insert_cursor(rows: list[dict[str, Any]], *, ch: _CHClient | None = No
 async def cursor_watermark(
     org: str, namespace: str, kind: str, item_key: str, actor: str, *, ch: _CHClient | None = None
 ) -> int:
-    """The highest version of `actor`'s receipts of one item inside the table's TTL: the
-    newest position kept for it, 0 for none. One range of the sort key."""
+    """The highest version of `actor`'s receipts of one item inside the receipt retention
+    (`retention_read_receipts_days`): the newest position kept for it, 0 for none. A read
+    bound by it holds exactly the rows retention keeps, whatever whole monthly parts still
+    hold past it. One range of the sort key."""
     from server.core.repo_base import _default_client
 
     row = await (ch or _default_client()).query_one(
@@ -111,7 +145,7 @@ async def cursor_watermark(
             "kind": kind,
             "key": item_key,
             "actor": actor,
-            "ttl": RECEIPT_TTL_DAYS,
+            "ttl": settings.retention_read_receipts_days,
         },
     )
     return int((row or {}).get("watermark") or 0)

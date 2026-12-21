@@ -1,0 +1,15 @@
+{
+  "name": "fetch-record",
+  "arguments": {
+    "id": "doc-0001"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "{\"id\":\"doc-0001\",\"title\":\"Deploy runbook\",\"body\":\"# Deploy runbook\\n\\nRoll one host first and watch its error rate.\",\"sharing\":{\"emails\":[\"ana@example.com\"],\"groups\":[\"platform\"],\"domains\":[],\"public\":false}}"
+      }
+    ],
+    "isError": false
+  }
+}

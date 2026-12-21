@@ -59,13 +59,13 @@ async def test_the_documents_step_deletes_every_version(monkeypatch) -> None:
     """Every row of the scope goes, a superseded version too, by the same WHERE for
     count and mutation."""
     ch = StubCH()
-    ch.query_one_returns.extend([{"n": 0}, {"n": 0}, {"n": 0}, {"n": 4}])
+    ch.query_one_returns.extend([{"n": 0}, {"n": 0}, {"n": 0}, {"n": 0}, {"n": 4}])
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
 
     n = await saga_steps._step_delete_documents_by_ns("clickhouse", "ns-a")
 
     assert n == 4
-    sel_sql, sel_params = ch.query_one_calls[3]
+    sel_sql, sel_params = ch.query_one_calls[4]
     assert "FROM loom.documents" in sel_sql and "superseded_at" not in sel_sql
     assert sel_params["org"] == "clickhouse"
     assert sel_params["ns"] == "ns-a"
@@ -167,7 +167,7 @@ async def test_the_documents_step_erases_the_blobs_first(monkeypatch) -> None:
     """The documents step owns the census rows of both tables, so it erases
     the originals — before it deletes the rows."""
     ch = StubCH()
-    ch.query_one_returns.extend([{"n": 1}, {"n": 1}, {"n": 0}, {"n": 1}])
+    ch.query_one_returns.extend([{"n": 1}, {"n": 1}, {"n": 0}, {"n": 0}, {"n": 1}])
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
 
     n = await saga_steps._step_delete_documents_by_ns("o", "ns-a")
@@ -186,12 +186,12 @@ async def test_an_erasure_deletes_documents_and_chunks(monkeypatch) -> None:
     from server.erasure.store import steps_memory as memory_steps
 
     ch = StubCH()
-    ch.query_one_returns.extend([{"n": 0}, {"n": 0}, {"n": 0}, {"n": 3}, {"n": 5}])
+    ch.query_one_returns.extend([{"n": 0}, {"n": 0}, {"n": 0}, {"n": 0}, {"n": 3}, {"n": 5}])
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
     monkeypatch.setattr(erasure_mutations, "_default_client", lambda: ch)
     assert await saga_steps._step_delete_documents_by_ns("o", ["a", "b"]) == 3
     assert await memory_steps.delete_chunks_by_namespace("o", ["a", "b"]) == 5
-    counts = [sql for sql, _ in ch.query_one_calls][3:]
+    counts = [sql for sql, _ in ch.query_one_calls][4:]
     assert "loom.documents" in counts[0] and "superseded_at" not in counts[0]
     assert "loom.chunks" in counts[1] and "doc_superseded_at" not in counts[1]
     deletes = [sql for sql, _ in ch.execute_calls if "DELETE" in sql]

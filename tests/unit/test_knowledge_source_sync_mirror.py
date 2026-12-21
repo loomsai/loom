@@ -17,7 +17,13 @@ import pytest
 from server.clients import gdrive
 from server.code.app.index.pass_budget import PassBudget
 from server.core.secrets_at_rest import seal
-from server.knowledge.app import mirrors, source_claims, source_sync, source_sync_mirror
+from server.knowledge.app import (
+    catalog_tags,
+    mirrors,
+    source_claims,
+    source_sync,
+    source_sync_mirror,
+)
 from server.knowledge.app import source_gdrive_items as gdrive_items
 from server.knowledge.domain import access_list
 from server.knowledge.domain.sources import MIRRORED_ACCESS, home, mirror_uri
@@ -37,6 +43,8 @@ from tests.unit.test_knowledge_source_sync import (
     _source,
 )
 from tests.unit.test_knowledge_source_sync import world as world  # the fixture
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 MIRROR = "acl-" + "a" * 24
 READERS = [{"type": "user", "role": "reader", "emailAddress": "Ann@example.com"}]
@@ -98,7 +106,7 @@ def _turn(world: Any, src: Any) -> Any:
 def test_a_mirrored_file_lands_in_the_mirror_with_its_list(
     world: Any, mirror: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(source_sync, "_repo_tag", lambda src: "repo:abc")  # a trunk namespace
+    monkeypatch.setattr(catalog_tags, "trunk_repo_tag", lambda src: "repo:abc")  # a trunk namespace
     src = _mirrored()
     world.files = [_file("doc1", DOCS, "2026-01-01T00:00:00.000Z", permissions=READERS)]
     result = _turn(world, src)
@@ -666,7 +674,7 @@ def test_a_cut_in_a_later_batch_keeps_the_earlier_batches_writes(
         out["reads"] += 1
         return []
 
-    monkeypatch.setattr(source_sync_mirror, "_REWRITE_BATCH", 1)
+    monkeypatch.setattr(source_sync_mirror, "REWRITE_BATCH", 1)
     monkeypatch.setattr(gdrive, "file_permissions", _permissions)
     monkeypatch.setattr(PassBudget, "exhausted", lambda self: out["reads"] >= 2)
     for f in world.files:
@@ -795,7 +803,7 @@ def test_a_deadline_with_every_list_already_listed_still_records_the_listing(
         out["read"] = True  # the deadline passes once the stored copies are read
         return copies
 
-    monkeypatch.setattr(source_sync_mirror, "_REWRITE_BATCH", 1)
+    monkeypatch.setattr(source_sync_mirror, "REWRITE_BATCH", 1)
     monkeypatch.setattr(source_sync_mirror.store, "every_copy", _then_out_of_time)
     monkeypatch.setattr(PassBudget, "exhausted", lambda self: out["read"])
     for f in world.files:
@@ -930,7 +938,7 @@ def test_a_copy_another_writer_holds_does_not_stop_later_narrowings(
             for d in docs
         ]
 
-    monkeypatch.setattr(source_sync_mirror, "_REWRITE_BATCH", 1)
+    monkeypatch.setattr(source_sync_mirror, "REWRITE_BATCH", 1)
     monkeypatch.setattr(documents, "get_many_by_uris", _first_taken)
     for f in world.files:
         f["permissions"] = []

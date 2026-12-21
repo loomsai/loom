@@ -43,8 +43,8 @@ from server.code.app.index.untrusted_files import FileRefused
 from server.code.domain.index import tier_health as tier_health_rules
 from server.code.domain.index.repos import checkout_for, externally_indexed
 from server.code.domain.index.tier_health import REFUSAL_HELD
-from server.core import org_registry, pg
-from server.core.errors import caller_text
+from server.core import governance_journal, org_registry, pg
+from server.core.errors import EgressRefused, caller_text
 from server.core.ttl_cache import TtlCache
 from server.observability import metrics_gauges
 from server.settings import settings
@@ -161,7 +161,7 @@ async def run_tier[R: TierResult](
 
     # Recorded so /v1/admin/workers.status shows last_run_at / outcome and a
     # stalled tier is diagnosable.
-    with record_pass(worker) as rec:
+    with record_pass(worker) as rec, governance_journal.not_journalled("code.reindex"):
         repo = CodeRepo()
         # A repo whose org is not active on this cell waits.
         entries = list(
@@ -951,6 +951,8 @@ async def git(
             )
         except GitProxyRefused as e:
             raise tier_health.ToolOutputError(e.reason) from None
+        except EgressRefused as e:  # a fixed sentence, as the proxy's
+            raise tier_health.ToolOutputError(e.message) from None
         except TimeoutError:
             attempt += 1
             if attempt > retries:
@@ -1043,6 +1045,8 @@ async def run_harness(
         )
     except TimeoutError:
         raise tier_health.ToolOutputError(f"harness timed out after {timeout_s}s") from None
+    except EgressRefused as e:  # a fixed sentence: the job named no host to check
+        raise tier_health.ToolOutputError(e.message) from None
     out = done.stdout.decode("utf-8", "replace")
     skipped = list(dict.fromkeys(ln for ln in out.splitlines() if ln.startswith(SKIPPED_WARNING)))
     for line in skipped[:_SKIPPED_LOGGED]:

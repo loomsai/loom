@@ -1,7 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WAITING_DRAFTS } from "./skillDrafts";
 import {
-  countSkillDrafts,
   decideSkill,
   deleteSkill,
   draftSkillFromMemories,
@@ -106,19 +104,20 @@ describe("listSkills", () => {
 });
 
 describe("the drafts that wait in a namespace", () => {
-  // Fails if the list and the count ask different questions (the Review queue's tab and
-  // its badge would show two numbers), if either reads another namespace of the caller, or
-  // if the count asks for rows.
-  it("lists and counts with one question", async () => {
-    const fetchMock = stubFetch({ skills: [], total: 4, next_cursor: "" }, { total: 4 });
+  // Fails if the list reads another namespace of the caller or asks for another page.
+  it("lists the drafts of one namespace", async () => {
+    const fetchMock = stubFetch({ skills: [], total: 4, next_cursor: "" });
     await listSkillDrafts({ org: "acme", namespace: "team" });
-    expect(await countSkillDrafts({ org: "acme", namespace: "team" })).toBe(4);
-    const question = { org: "acme", namespace: "team", ...WAITING_DRAFTS };
-    expect(question).toMatchObject({ namespace_scope: "this", state: "all", open_draft_only: true });
-    expect(sent(fetchMock, 0)).toMatchObject(question);
+    expect(sent(fetchMock, 0)).toMatchObject({
+      org: "acme",
+      namespace: "team",
+      namespace_scope: "this",
+      kind: "team",
+      state: "all",
+      open_draft_only: true,
+    });
     expect(sent(fetchMock, 0)).not.toHaveProperty("count_only");
     expect(sent(fetchMock, 0)).not.toHaveProperty("cursor");
-    expect(sent(fetchMock, 1)).toMatchObject({ ...question, count_only: true });
   });
 
   // Fails if the next page is asked without the cursor the previous one answered.
@@ -126,15 +125,6 @@ describe("the drafts that wait in a namespace", () => {
     const fetchMock = stubFetch({ skills: [], total: 0, next_cursor: "" });
     await listSkillDrafts({ org: "acme", namespace: "team" }, { cursor: "after-b" });
     expect(sent(fetchMock)).toMatchObject({ cursor: "after-b", open_draft_only: true });
-  });
-
-  // Fails if an answer with no count is read as zero: nothing waiting is a claim the
-  // server did not make.
-  it("answers no count as unknown, never zero", async () => {
-    stubFetch({});
-    expect(await countSkillDrafts({ org: "acme", namespace: "team" })).toBeNull();
-    stubFetch({ total: 0 });
-    expect(await countSkillDrafts({ org: "acme", namespace: "team" })).toBe(0);
   });
 });
 

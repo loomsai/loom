@@ -614,8 +614,11 @@ async def test_native_bootstrap_checks_persisted_independent_write_policy(
 
     native, instance, _, _, _ = keeper_config_case
     authority = {"authority": "postgres", "deployment_id": "deployment", "epoch": 1}
+    granted = [{"subject": "benchmark", "role": "admin"}]
     conn = SimpleNamespace(
-        fetchrow=AsyncMock(return_value=authority), fetchval=AsyncMock(return_value=0)
+        fetchrow=AsyncMock(return_value=authority),
+        fetchval=AsyncMock(return_value=0),
+        fetch=AsyncMock(return_value=granted),
     )
 
     @asynccontextmanager
@@ -631,8 +634,6 @@ async def test_native_bootstrap_checks_persisted_independent_write_policy(
             if "default_conflict_policy" in sql:
                 row["default_conflict_policy"] = policy
             return [row]
-        if ".namespace_grants " in sql:
-            return [{"subject": "benchmark", "role": "admin"}]
         raise AssertionError(sql)
 
     monkeypatch.setattr(native, "connections", connected)
@@ -645,6 +646,9 @@ async def test_native_bootstrap_checks_persisted_independent_write_policy(
     else:
         await native.proof(instance.s, output, bootstrap=True)
         assert native.read(output)["namespace_registered"] is True
+        sql, *args = conn.fetch.await_args.args
+        assert "FROM loom.namespace_grants WHERE" in sql
+        assert args == [instance.org, instance.namespace]
 
 
 @pytest.mark.parametrize("role", ["inspect", "keeper-prefix", "create", "private-role"])

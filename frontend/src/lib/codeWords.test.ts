@@ -32,7 +32,7 @@ describe("the Catch up header", () => {
       "Since Dec 3 (your last catch-up), folder server/tasks/",
     );
     expect(sinceHeader("default", NOV_13, "", folder, "on")).toBe(
-      "Since Nov 13, the last 30 days (no catch-up of yours here in the last 190 days), folder server/tasks/",
+      "Since Nov 13, the last 30 days (no catch-up of yours is still saved here), folder server/tasks/",
     );
     expect(sinceHeader("default", NOV_13, "", folder, "off")).toBe(
       "Since Nov 13, the last 30 days (catch-up positions are not saved on this deployment), folder server/tasks/",

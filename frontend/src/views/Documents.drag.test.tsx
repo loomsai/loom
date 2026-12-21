@@ -78,7 +78,7 @@ function main(width = TREE_PAGE_MIN): HTMLElement {
 
 const dataTransfer = () => ({ setData: vi.fn(), clearData: vi.fn(), effectAllowed: "", dropEffect: "" });
 const docRow = (title: string) => screen.getByText(title).closest("[data-doc-row]") as HTMLElement;
-const tree = () => screen.getByRole("navigation", { name: "Library places" });
+const tree = () => screen.getByRole("navigation", { name: "Document places" });
 const place = (name: string) => within(tree()).getByRole("link", { name }).closest(".library-tree-row") as HTMLElement;
 /** Each place in the tree that takes what is held (a dialog open over it too). */
 const takers = () =>
@@ -116,7 +116,7 @@ describe("dragging documents onto the Library's tree", () => {
       view: "knowledge",
       pendingDocSourceUri: null,
     });
-    history.replaceState(null, "", "/library?place=all");
+    history.replaceState(null, "", "/documents?place=all");
   });
   afterEach(() => {
     cleanup();
@@ -273,7 +273,7 @@ describe("dragging documents onto the Library's tree", () => {
     await waitFor(() => expect(bar).toHaveTextContent("1 selected"));
     expect(screen.getByRole("checkbox", { name: "Select Fill a lane" })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: "Select Drain a lane" })).not.toBeChecked();
-    expect(screen.queryByLabelText("Search library")).toBeNull();
+    expect(screen.queryByLabelText("Search documents")).toBeNull();
     expect(opener).toBeInTheDocument();
     await waitFor(() => expect(opener).toHaveFocus());
   });
@@ -289,7 +289,7 @@ describe("dragging documents onto the Library's tree", () => {
           return { found: true, results };
         },
       );
-      history.replaceState(null, "", view === "all" ? "/library?place=all" : "/library?collection=col-eng");
+      history.replaceState(null, "", view === "all" ? "/documents?place=all" : "/documents?collection=col-eng");
       render(<Documents />, { container: main() });
       await screen.findByText("Drain a lane");
       await userEvent.click(screen.getByRole("checkbox", { name: "Select Fill a lane" }));
@@ -304,7 +304,7 @@ describe("dragging documents onto the Library's tree", () => {
       await waitFor(() => expect(oldRow).not.toBeInTheDocument());
       expect(screen.getByRole("checkbox", { name: "Select Fill a lane" })).toBeChecked();
       expect(screen.getByLabelText("Search and filters")).toHaveTextContent("1 selected");
-      expect(screen.queryByLabelText("Search library")).toBeNull();
+      expect(screen.queryByLabelText("Search documents")).toBeNull();
       await waitFor(() => expect(screen.getByRole("heading", { level: 1 })).toHaveFocus());
     },
   );
@@ -312,7 +312,7 @@ describe("dragging documents onto the Library's tree", () => {
   it("drags no row without the tree beside the list", async () => {
     render(<Documents />, { container: main(TREE_PAGE_MIN - 1) });
     await screen.findByText("Services agreement");
-    expect(screen.queryByRole("navigation", { name: "Library places" })).toBeNull();
+    expect(screen.queryByRole("navigation", { name: "Document places" })).toBeNull();
     expect(docRow("Drain a lane")).not.toHaveAttribute("draggable");
   });
 });

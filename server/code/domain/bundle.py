@@ -1,8 +1,8 @@
 """A scope bundle (`code.read` with `prefix`): the indexed files under a directory as one
 reply within a token budget. Whole when the scope fits; else each file's outline plus
-the bodies of its most-called units. Estimates plan the bundle, and an exact pass over
-the text the reply carries, measured as an MCP client receives it (`json.dumps`,
-ASCII-escaped), holds it to the budget.
+the bodies of its most-called units. Estimates plan the bundle; an exact pass holds it
+to the budget, measuring the text the reply carries ASCII-escaped (`json.dumps`), an
+upper bound on what an MCP client receives.
 
 Pure: `server.code.app.read_bundle` reads the rows and the blobs and serializes."""
 
@@ -20,11 +20,11 @@ from server.code.domain.dir_scope import base_dir, counted
 from server.code.domain.extract.chunker import _MIN_CHUNK_CHARS
 from server.code.domain.units import (
     CHARS_PER_TOKEN,
-    MCP_REPLY_MAX_CHARS,
     estimate_json_tokens,
     fill_budget,
     kind_of_path,
     reply_chars,
+    reply_max_chars,
 )
 
 DEFAULT_BUDGET = 16_000  # not a setting: the token_budget field publishes it as its default
@@ -32,9 +32,6 @@ MIN_BUDGET = 500  # not a setting: the request schema publishes it as token_budg
 MCP_MAX = 20_000  # not a setting: the token_budget field publishes it as MCP's most
 HTTP_MAX = 64_000  # not a setting: the request schema publishes it as token_budget's most
 MCP_FILL = 0.85
-# 4.0 is the largest CHARS_PER_TOKEN rate, so a plan within this many estimated tokens is
-# close to MCP_REPLY_MAX_CHARS characters and seldom needs a character demotion.
-MCP_EFFECTIVE_MAX = MCP_REPLY_MAX_CHARS // 4
 # A bundle reads at most this many files; a larger scope answers with its per-directory
 # counts, so the caller picks a child.
 # not a setting: the count's schema publishes it, and the summary bound derives from it
@@ -117,20 +114,30 @@ class Budget:
     fill: float
     effective: int
     clamped: bool
-    max_chars: int | None  # MCP_REPLY_MAX_CHARS over MCP, else None
+    max_chars: int | None  # the reply's character budget over MCP, else None
+
+
+def effective_max(max_chars: int | None = None) -> int:
+    """The most estimated tokens an MCP bundle plans for: a quarter of the reply's
+    character budget (`units.reply_max_chars`). 4.0 is the largest CHARS_PER_TOKEN rate, so
+    a plan within it is close to that many characters and seldom needs a character
+    demotion."""
+    return (max_chars or reply_max_chars()) // 4
 
 
 def budget_for(token_budget: int | None, *, mcp: bool) -> Budget:
     """MCP caps the budget at MCP_MAX, fills 85 % of it and never more than
-    MCP_EFFECTIVE_MAX; HTTP, the SDK and the primer take up to HTTP_MAX, filled whole."""
+    `effective_max()`, under the request's reply budget (`units.reply_max_chars`); HTTP,
+    the SDK and the primer take up to HTTP_MAX, filled whole."""
     requested = token_budget or DEFAULT_BUDGET
     if not mcp:
         budget = min(requested, HTTP_MAX)
         return Budget(requested, budget, 1.0, budget, False, None)
     budget = min(requested, MCP_MAX)
-    effective = min(math.floor(budget * MCP_FILL), MCP_EFFECTIVE_MAX)
+    max_chars = reply_max_chars()
+    effective = min(math.floor(budget * MCP_FILL), effective_max(max_chars))
     clamped = effective < math.floor(requested * MCP_FILL)
-    return Budget(requested, budget, MCP_FILL, effective, clamped, MCP_REPLY_MAX_CHARS)
+    return Budget(requested, budget, MCP_FILL, effective, clamped, max_chars)
 
 
 def largest_budget(budget: Budget) -> Budget:
@@ -160,9 +167,9 @@ def rate(path: str) -> float:
 
 
 def escaped_len(text: str) -> int:
-    """The length of `text` inside a JSON string as the MCP text block writes it,
-    quotes excluded. Escaping is per character, so a concatenation's is the sum of its
-    parts'."""
+    """The length of `text` inside an ASCII-escaped JSON string, quotes excluded: at
+    least its length in the MCP text block, which writes a visible non-ASCII character as
+    itself. Escaping is per character, so a concatenation's is the sum of its parts'."""
     return len(json.dumps(text)) - 2
 
 
@@ -865,7 +872,7 @@ class _Reply:
 
 def json_lengths(row: Any) -> tuple[int, int]:
     """A row's JSON length compact, as `estimate_json_tokens` reads it, and ASCII-escaped,
-    as the MCP text block writes it (`reply_chars`)."""
+    which bounds the MCP text block (`reply_chars`)."""
     return len(json.dumps(row, separators=(",", ":"), ensure_ascii=False)), reply_chars(row)
 
 

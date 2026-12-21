@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { CONFIRM_MAX, confirmSections } from "../../api/livingDocs";
 import { axeViolations } from "../../test/axe";
 import { cleanup, render, screen, waitFor, within } from "../../test/rtl";
+import { toast } from "../Toast";
 import { mark } from "./fixtures";
 import { type GroupItem, GroupConfirmDialog } from "./GroupConfirmDialog";
 
@@ -102,6 +103,20 @@ describe("GroupConfirmDialog", () => {
     expect(within(dialog).getByRole("alert")).toHaveTextContent(
       "Documents not confirmed: 1. Not confirmed: Deploy changed again in 89abcdef0123. Read that change first.",
     );
+    expect(onDone).toHaveBeenCalled();
+  });
+
+  // Fails when a document an older server confirmed nothing of counts as confirmed.
+  it("says a confirm the server did not apply, and counts that document as not confirmed", async () => {
+    vi.mocked(confirmSections)
+      .mockResolvedValueOnce({ outcome: "updated", confirm_results: [] })
+      .mockResolvedValueOnce({ outcome: "updated", ignored_args: ["confirm"] });
+    const { dialog, onDone } = open([item("team", "Setup", "Install"), item("team", "Runbook", "Deploy")]);
+    await send(dialog);
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      `Documents not confirmed: 1. Not applied by this server: ${TITLE}. Try again after the upgrade.`,
+    );
+    expect(toast).toHaveBeenCalledExactlyOnceWith("Documents confirmed: 1.", "ok");
     expect(onDone).toHaveBeenCalled();
   });
 

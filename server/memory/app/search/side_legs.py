@@ -17,6 +17,7 @@ from server.memory.app.search.ann_entity_boosts import _ann_entity_boosts
 from server.memory.app.search.context import SearchContext, entities_for, hidden_in, identity_of
 from server.memory.app.search.scope import _retain_task_result
 from server.memory.app.search.vector_legs import _leg_or_empty
+from server.memory.domain.search_sql import hard_tag_filter
 from server.memory.domain.search_types import SearchHit
 
 # Underscore is IN the class: a consolidated technical entity is often a
@@ -181,8 +182,9 @@ async def _launch_entity_summary_leg(ctx: SearchContext) -> asyncio.Task[Any] | 
     # (covers bare maintainer names named without an @). The vocabulary read is cached.
     _es_entities: list[str] = []
     # Entity summaries are namespace-wide aggregates no run wrote, so a run-scoped read does
-    # not open that leg at all; nor does `reviewed_only`, which serves memory rows alone.
-    if input.run_id is None and not input.reviewed_only:
+    # not open that leg at all; nor does `reviewed_only`, which serves memory rows alone, or
+    # a hard tag filter, which a summary of rows of any tags cannot keep.
+    if input.run_id is None and not input.reviewed_only and hard_tag_filter(input) is None:
         from server.memory.app.retrieval import summary_entities_present
 
         _known = await summary_entities_present(get_client(), input.org, ctx.namespaces)
@@ -238,7 +240,8 @@ def _launch_observation_leg(ctx: SearchContext) -> asyncio.Task[Any] | None:
     embedder = ctx.embedder
     _stated_value_update = ctx.stated_value_update
     _observation_task: asyncio.Task[Any] | None = None
-    # An observation is no memory row: `reviewed_only` serves none.
+    # An observation is no memory row: `reviewed_only` serves none. A hard tag filter rides
+    # its statement (`tag_filter`).
     if _stated_value_update and not input.reviewed_only:
 
         async def _observation_legs() -> list[Any]:
@@ -252,6 +255,7 @@ def _launch_observation_leg(ctx: SearchContext) -> asyncio.Task[Any] | None:
                     query_vec=ctx.query_vec,
                     embedding_model=embedder.model_name,
                     entity_filter=entities_for(ctx, ns),
+                    tag_filter=hard_tag_filter(input),
                 )
 
             per_ns = await each(_observation_for_ns)(ctx.namespaces)

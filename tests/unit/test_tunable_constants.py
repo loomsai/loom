@@ -7,7 +7,7 @@ the configuration reference and from `loom settings`. The ones that predate this
 tests/unit/tunable_constants.txt. The list only shrinks: a new one goes into
 `server/settings/` instead, and one moved there leaves the list. A number that must
 not be a knob (another value is derived from it, or changing it breaks what is stored)
-says so on its line, or on a comment line directly above it: `# not a setting: <reason>`.
+says so on its line, or in the comment lines directly above it: `# not a setting: <reason>`.
 """
 
 from __future__ import annotations
@@ -36,13 +36,15 @@ def _numeric(node: ast.AST) -> bool:
 
 
 def _marked(lines: list[str], node: ast.AST) -> bool:
-    """`# not a setting: <reason>` on one of the node's lines, or on a comment line
-    directly above it (a marker ending the statement before covers that one only)."""
+    """`# not a setting: <reason>` on one of the node's lines, or in the comment lines
+    directly above it, a reason of several lines included (a marker ending the statement
+    before covers that one only, and so does a comment above the statement before)."""
     first = node.lineno - 1  # type: ignore[attr-defined]
     last = getattr(node, "end_lineno", None) or first + 1
-    above = lines[first - 1] if first > 0 else ""
-    own = lines[first:last] + ([above] if above.lstrip().startswith("#") else [])
-    return any("# not a setting: " in line for line in own)
+    above = first
+    while above > 0 and lines[above - 1].lstrip().startswith("#"):
+        above -= 1
+    return any("# not a setting: " in line for line in lines[above:last])
 
 
 def _constants(tree: ast.Module, lines: list[str]) -> list[str]:
@@ -105,12 +107,19 @@ def test_the_walk_sees_a_tunable_number() -> None:
         "C_TIMEOUT = 3\n"
         "# not a setting: a comment line above covers the line below\n"
         "D_TIMEOUT = 4\n"
+        "# not a setting: a reason that runs over two comment lines covers the\n"
+        "# statement below them, and no statement after that one\n"
+        "E_TIMEOUT = 5\n"
+        "F_TIMEOUT = 6\n"
+        "# not a setting: a blank line apart covers nothing\n\nG_TIMEOUT = 7\n"
     )
     assert _constants(ast.parse(src), src.splitlines()) == [
         "A_TTL",
         "_FETCH_TIMEOUT_S",
         "MAX_ROWS",
         "C_TIMEOUT",
+        "F_TIMEOUT",
+        "G_TIMEOUT",
     ]
 
 
@@ -138,7 +147,7 @@ def _literal(node: ast.AST) -> bool:
 def test_no_call_site_waits_a_literal_timeout() -> None:
     """A timeout or pool size written at a server call site is a knob nobody can turn:
     it reads a setting, or the call says why it is not one (`# not a setting: ...` on
-    one of its lines, or on a comment line directly above it).
+    one of its lines, or in the comment lines directly above it).
     The CLI waits on the user's terminal, so its own calls are out of scope."""
     found = []
     for path in sorted((ROOT / "server").rglob("*.py")):

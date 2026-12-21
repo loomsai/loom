@@ -26,7 +26,7 @@ from dataclasses import replace
 
 from server.auth.authz import row_reach
 from server.auth.fail_closed import note_answered_unverified
-from server.code.domain.index.remote import repo_tag
+from server.code.domain.index.remote import reference_tag, stored_reference
 from server.core.errors import ValidationError
 from server.identity.app.request_scope import request_narrowed, request_scope
 from server.memory.api.models_instructions import (
@@ -67,11 +67,11 @@ Key = tuple[str, str]  # (namespace, memory_id)
 
 def normalise_repo(repo: str) -> str:
     """The repository's `repo:<10 hex>` tag: `repo` itself when it is one, else the tag of
-    `repo` as a remote URL. Refused (422) when it names no repository; the refusal never
-    repeats the value, which may hold a credential."""
+    `repo` as a remote URL (`reference_tag`). Refused (422) when it names no repository;
+    the refusal never repeats the value, which may hold a credential."""
     if _REPO_TAG.match(repo):
         return repo
-    tag = repo_tag(repo)
+    tag = reference_tag(repo)
     if not _REPO_TAG.match(tag):
         raise ValidationError("repo: send the repository's repo:<id> tag or its remote URL")
     return tag
@@ -98,19 +98,24 @@ async def resolve_namespaces(
     """(reached, refused, skipped). Each named namespace, in order, is reached at `role` or
     refused. Then, while fewer than `TAKEN_UP_FILL` are reached, each `optional` namespace,
     and with `include_taken_up` and a request not narrowed to one user, each memory namespace
-    the caller took up: reached at `role`, or skipped. `skipped` keeps the order tried."""
+    the caller took up: reached at `role`, or skipped. `skipped` keeps the order tried.
+    A write never reaches `*`, which names every namespace a token reaches."""
     reached: list[str] = []
     refused: list[str] = []
     skipped: list[str] = []
+
+    async def reaches(ns: str) -> bool:
+        return not (ns == "*" and role >= Role.WRITER) and await _reaches(org, ns, role)
+
     for ns in dict.fromkeys(named):
-        (reached if await _reaches(org, ns, role) else refused).append(ns)
+        (reached if await reaches(ns) else refused).append(ns)
 
     async def add_reached(candidates: Iterable[str]) -> None:
         for ns in candidates:
             if len(reached) >= TAKEN_UP_FILL:
                 return
             if ns not in reached and ns not in refused and ns not in skipped:
-                (reached if await _reaches(org, ns, role) else skipped).append(ns)
+                (reached if await reaches(ns) else skipped).append(ns)
 
     await add_reached(optional)
     if include_taken_up and reached and not request_narrowed():
@@ -147,8 +152,9 @@ async def _sync_namespaces(
     input: InstructionsSyncInput,
 ) -> tuple[list[str] | None, list[str], list[str]]:
     """(written, refused, skipped): the named namespaces as `resolve_namespaces` reaches them
-    at WRITER; without names, those the token writes but the soft-deleted ones (a call that
-    names none never lands in one), or None past `MAX_DEFAULT_NAMESPACES`."""
+    at WRITER; without names, those the token writes but the soft-deleted ones and a grant
+    on the literal `*` (a call that names none never lands in one), or None past
+    `MAX_DEFAULT_NAMESPACES`."""
     if input.namespaces:
         return await resolve_namespaces(
             input.org,
@@ -164,7 +170,7 @@ async def _sync_namespaces(
     deleted = await namespace_kinds.deleted(input.org)
     written: list[str] = []
     for ns in await resolve_my_namespaces(input.org):
-        if ns not in deleted and await _reaches(input.org, ns, Role.WRITER):
+        if ns != "*" and ns not in deleted and await _reaches(input.org, ns, Role.WRITER):
             written.append(ns)
             if len(written) > MAX_DEFAULT_NAMESPACES:
                 return None, [], []
@@ -275,7 +281,11 @@ class _Writes:
             version = row.committed_at * 1000
         else:
             version = max(self._now_ms, stored.version + 1 if stored else 0)
-        self._rows[row.key] = replace(row, version=version)
+        # A stored name is written as the wire type reads it, as a sent one is: one the
+        # type refuses is written as ''.
+        self._rows[row.key] = replace(
+            row, version=version, repo_name=stored_reference(row.repo_name)
+        )
         self._counts[row.key] = count
 
     def changed(self) -> list[RefRow]:
@@ -615,7 +625,7 @@ def _instruction_ref(r: MemoryRef, sha8: str) -> InstructionRef:
     """One ref as a read shows it; `sha8` is the memory's current hash prefix ('' unknown)."""
     return InstructionRef(
         repo=f"repo:{r.repo_id}",
-        repo_name=r.repo_name,
+        repo_name=stored_reference(r.repo_name),
         path=r.path,
         commit=r.commit,
         state=r.state,  # type: ignore[arg-type]  # present | kept | declined

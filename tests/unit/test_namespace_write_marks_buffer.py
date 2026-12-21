@@ -463,7 +463,7 @@ def test_a_bump_sets_the_namespaces_key() -> None:
 
 
 def test_under_postgres_a_write_sets_no_key_and_its_answer_waits_for_none(monkeypatch) -> None:
-    """The search barrier decides read-your-writes under Postgres: a memory write sends
+    """The search's gap read decides read-your-writes under Postgres: a memory write sends
     no Keeper statement and defers nothing on its answer. Its marks still wait for the
     timer's flush (precedent reuse reads them)."""
     monkeypatch.setattr(pg, "enabled", lambda: True)
@@ -487,3 +487,26 @@ def test_under_postgres_a_bump_inserts_its_mark_alone(monkeypatch) -> None:
     ch = _KeyCH()
     asyncio.run(m.bump("o", "a", "memory", ch=ch))
     assert ch.inserts == [m.TABLE] and ch.statements == []
+
+
+def test_last_writes_with_planes_folds_only_those_planes() -> None:
+    """Fails when a planes read sends the statement without its plane condition, binds
+    that condition outside the parenthesised disjunction, or folds in an unflushed mark of
+    another plane: a chunk write would make the decision-link pass's namespace due."""
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    class _Read(_CH):
+        async def query_all(self, sql, params=None):
+            sent.append((sql, params))
+            return []
+
+    memory_at, chunk_at = datetime(2026, 10, 14, 12, 0), datetime(2026, 10, 14, 12, 5)
+    m.touch("o", "n", "memory", at=memory_at)
+    m.touch("o", "n", "chunk", at=chunk_at)
+    out = asyncio.run(m.last_writes("o", ["n"], planes=("memory",), ch=_Read()))
+    assert out == {"n": memory_at.replace(tzinfo=UTC)}
+    ((sql, params),) = sent
+    assert sql == m._LAST_WRITES_IN_PLANES and params["planes"] == ["memory"]
+    assert "WHERE ((org = {org:String}" in sql and "OR plane = 'restart')" in sql
+    assert asyncio.run(m.last_writes("o", ["n"], ch=_Read()))["n"] == chunk_at.replace(tzinfo=UTC)
+    assert sent[1][0] == m._LAST_WRITES

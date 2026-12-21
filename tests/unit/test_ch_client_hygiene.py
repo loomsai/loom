@@ -16,6 +16,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 import pytest
+from clickhouse_connect.driver.binding import use_form_encoding
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
 
 import server.core.ch as ch_mod
@@ -331,6 +332,23 @@ async def test_execute_insert_gets_a_token_and_a_mutation_does_not(
     ins, alt = (s for k, _t, s in fake.calls if k == "command")
     assert ins["insert_deduplicate"] == 1 and ins["insert_deduplication_token"]
     assert "insert_deduplication_token" not in alt
+
+
+async def test_form_params_send_long_parameters_in_the_body_under_the_class_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a statement asking for form parameters goes through `command`, which
+    keeps every parameter in the URL, loses its class deadline, or when the driver stops
+    moving parameters past 4 KiB into the body."""
+    fake = _FakeAsync()
+    c = _client(monkeypatch, fake, ch_timeout_ddl_s=300.0)
+    alter = "ALTER TABLE loom.t UPDATE a = {a:String} WHERE 1"
+    await c.execute(alter, {"a": "x"}, form_params=True)
+    [(kind, sql, sent)] = fake.calls
+    assert (kind, sql, sent["max_execution_time"]) == ("raw_query", alter, 300)
+    # What `raw_query` asks before it moves the parameters into form fields.
+    assert not use_form_encoding(alter, {"param_a": "x" * 1024})
+    assert use_form_encoding(alter, {"param_a": "x" * 5 * 1024})
 
 
 async def test_a_raw_insert_and_a_read_retry_a_dropped_socket_once(

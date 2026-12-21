@@ -238,12 +238,13 @@ def sha256_document_text(text: str) -> str:
 
 
 def hash_text(value: object) -> str:
-    """A content hash as read back from ClickHouse, as text.
+    """A stored hash, as text.
 
-    `content_sha256` columns are FixedString(64); the native client returns
-    them as `bytes`, and `str(b"…")` is the repr `"b'…'"`, which never equals
-    the hex the write path computed. Every read that compares a stored hash
-    goes through here."""
+    A hash column is FixedString(64) in some ClickHouse tables and String in others
+    (`schemas/schema.sql` names each); Postgres holds it as text. The ClickHouse client
+    returns a FixedString as `bytes` padded with NULs to its width, and a String or a
+    Postgres text as `str`. `str(b"…")` is the repr `"b'…'"`, which never equals the hex
+    the write path computed, so every read that compares a stored hash goes through here."""
     if value is None:
         return ""
     if isinstance(value, (bytes, bytearray)):

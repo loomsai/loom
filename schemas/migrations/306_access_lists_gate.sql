@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads a document source assigned to a worker with `access: mirrored`, a claim answer's
+-- `access_lists` and a `checked_at` in a stored access list (`ACCESS_LISTS_MIGRATION` in
+-- server/knowledge/domain/sources.py). knowledge.source.worker_assign writes a mirrored
+-- assignment, and a claim offers its turn, only once every live process runs this version
+-- (`machines.fleet_at`): an older build reads such a list as unread and serves no copy.

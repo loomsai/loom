@@ -1,11 +1,12 @@
 """A git working tree indexed commit by commit, for in-process tests of what reads the
 code index: `Repo` makes commits, `index_commit` does for one commit what the ingest
-worker does."""
+worker does, and `registry_snapshot` keeps the repositories the tests configured."""
 
 from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
 
 class Repo:
@@ -70,3 +71,12 @@ async def index_commit(org: str, ns: str, repo: Repo, sha: str, paths: list[str]
         else:
             await tombstone_file(code, org, ns, path=path, embedding_model="fake-ngram-1024")
     await code.set_state(org, ns, "git_head", sha)
+
+
+async def registry_snapshot(**_: Any) -> list[Any]:
+    """A stand-in for `repo_registry.refresh_db_repos`: the registry as the tests configured
+    it. A timed read of loom.code_repos, which holds none of their entries, would replace
+    them; a mentor warm-up's listing gate makes one, between tests too."""
+    from server.code.domain.index.repos import registry_repos
+
+    return registry_repos()

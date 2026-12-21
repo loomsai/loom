@@ -50,7 +50,7 @@ import httpx
 from server.cli import cell as cell_cli
 from server.cli import cell_attach_beats as beats
 from server.cli import cell_attach_pg as apg
-from server.cli import cell_control, cell_scan, cell_scim
+from server.cli import cell_control, cell_participants, cell_scan, cell_scim
 from server.cli._ch import writes
 from server.core import cell, cell_identity, cell_sync, cell_triggers, pg
 from server.core.cell_ch import Refusal, Refused, read_topology
@@ -552,7 +552,11 @@ class Run:
         async with pg.dedicated(statement_timeout_ms=_LOCK_STATEMENT_MS) as conn:
             await apg.wait_transactions(conn, xmax, self.wait)
         await self.cheap_checks("wait")
-        since = str((await self.ch.query_one("SELECT toString(now64(3)) AS t"))["t"])
+        # On each store's clock: Postgres stamps the heartbeats, ClickHouse the participants.
+        since = cell_participants.Since(
+            postgres=await self.lock_conn.fetchval("SELECT clock_timestamp()"),
+            clickhouse=str((await self.ch.query_one("SELECT toString(now64(3)) AS t"))["t"]),
+        )
         watch = beats.Watch(self.ch, since, self.name)
         task = asyncio.create_task(watch.run())
         try:

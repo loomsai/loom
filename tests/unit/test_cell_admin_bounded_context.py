@@ -140,7 +140,7 @@ async def test_the_registered_bot_is_read_through_the_ordinary_owners(
         asked.append(name)
         return machine
 
-    async def subjects_revoked(subjects: list[str], *, issued_at: int) -> bool:
+    async def subjects_revoked(subjects: list[str], *, issued_at: int, org: str) -> bool:
         asked.append((tuple(subjects), issued_at))
         return revoked == "subject"
 

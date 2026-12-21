@@ -9,13 +9,15 @@ full value is the procedure body the agent consumes. No schema changes.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import IdentityName
 from server.memory.domain.fact_scope import ServeLine
 from server.memory.domain.use_guidance import UseGuidance
+from server.operations.reply_shape import ReplyChars
 
 
 class ProcedureAddInput(BaseModel):
@@ -54,7 +56,7 @@ class ProcedureAddOutput(BaseModel):
     version: int
 
 
-class ProcedureMatchInput(BaseModel):
+class ProcedureMatchInput(ReplyChars):
     org: str
     namespace: str
     agent: str = "*"  # default fan-out — procedures from any agent in scope
@@ -109,14 +111,14 @@ ProcedureStatus = Literal["template", "exercised", "authored", "candidate", "qua
 class _ProcedureMatch(BaseModel):
     use_guidance: UseGuidance | None = None
     name: str
-    situation: str  # the stored situation that matched
-    steps: list[str]
-    tags: list[str] = Field(default_factory=list)
-    metadata: dict[str, Any] = Field(default_factory=dict)
+    situation: Annotated[str, CONTENT]  # the stored situation that matched
+    steps: Annotated[list[str], CONTENT]
+    tags: Annotated[list[str], CONTENT] = Field(default_factory=list)
+    metadata: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     similarity: float  # cosine similarity vs query situation
     memory_key: str
     namespace: str
-    graph: dict[str, Any] | None = None  # executable graph, when present
+    graph: Annotated[dict[str, Any] | None, CONTENT] = None  # executable graph, when present
     template: bool = False  # promoted to a reusable workflow template
     run_stats: dict[str, int] = Field(default_factory=dict)  # {total, ok}
     # template / exercised / authored / candidate / quarantined — see
@@ -126,7 +128,7 @@ class _ProcedureMatch(BaseModel):
     quarantined: dict[str, Any] | None = None
     # Steps evolve flagged as disproportionately on failed runs: read as
     # pitfalls for this procedure, not as steps to skip.
-    fail_prone_steps: list[str] = Field(default_factory=list)
+    fail_prone_steps: Annotated[list[str], CONTENT] = Field(default_factory=list)
     revision: int = 1
     # Topologies the acceptance gate reverted (digest, reason, before/after
     # success). An agent proposing an edit should not re-propose one of these.
@@ -163,7 +165,7 @@ class ProcedureMatchOutput(BaseModel):
     score: float = 0.0
 
 
-class ProcedureListInput(BaseModel):
+class ProcedureListInput(ReplyChars):
     org: str
     namespace: str
     agent: str = "*"
@@ -180,8 +182,8 @@ class ProcedureListInput(BaseModel):
 
 class _ProcedureSummary(BaseModel):
     name: str
-    situation: str
-    tags: list[str]
+    situation: Annotated[str, CONTENT]
+    tags: Annotated[list[str], CONTENT]
     memory_key: str
     created_at: datetime
 
@@ -304,11 +306,11 @@ class ProcedureEvolveOutput(BaseModel):
     # `success` or `cost` on a revert; "" otherwise.
     gate_reason: str = ""
     # Step texts no folded run ever traversed (demoted from the linear `steps`).
-    dead_end_steps: list[str] = Field(default_factory=list)
+    dead_end_steps: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Outcome contrast: steps / transitions disproportionately on failed runs
     # (failure share >= procedure base failure rate + margin, enough runs).
     # Transitions are "src -> dst" node ids.
-    fail_prone_steps: list[str] = Field(default_factory=list)
+    fail_prone_steps: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Transitions disproportionately on failed runs, as `src -> dst` node ids.
     fail_prone_transitions: list[str] = Field(default_factory=list)
     # The procedure's folded `{total, ok}` after this call.
@@ -363,7 +365,7 @@ class ProcedureReviseOutput(BaseModel):
     # Hash of the proposed topology; the gate uses it to recognise a rejected one.
     digest: str
     # The linear step list derived from the new graph.
-    steps: list[str] = Field(default_factory=list)
+    steps: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # `opened` (a revision under test), `superseded` (it replaced one under test) or
     # `withdrawn` (the accepted graph was proposed again: nothing is under test).
     outcome: Literal["opened", "superseded", "withdrawn"] = "opened"
@@ -401,13 +403,13 @@ class ProcedureForkOutput(BaseModel):
     # Name of the new procedure (`new_name` or the source's).
     name: str
     # The copied steps.
-    steps: list[str] = Field(default_factory=list)
+    steps: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Lineage: source org, namespace, key, revision, digest, template flag, run stats,
     # who forked it, why, and when.
-    forked_from: dict[str, Any] = Field(default_factory=dict)
+    forked_from: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
 
 
-class ProcedureLocateInput(BaseModel):
+class ProcedureLocateInput(ReplyChars):
     org: str
     namespace: str
     agent: str = "*"
@@ -441,9 +443,9 @@ class ProcedureLocateOutput(BaseModel):
     # True when `at` (or the last of `recent_path`) names a node of the graph.
     matched: bool
     # The node the agent is at; `None` when not matched.
-    active: dict[str, Any] | None = None
+    active: Annotated[dict[str, Any] | None, CONTENT] = None
     # hops[0] = one step ahead, hops[1] = two ahead, ... (dead ends omitted).
-    hops: list[list[dict[str, Any]]] = Field(default_factory=list)
+    hops: Annotated[list[list[dict[str, Any]]], CONTENT] = Field(default_factory=list)
     # When not matched: node ids with no incoming edge, where the procedure starts.
     entry_nodes: list[str] = Field(default_factory=list)
     # Next node ids along the proven path from the active node.
@@ -457,9 +459,9 @@ class ProcedureLocateOutput(BaseModel):
     # empty otherwise.
     exits: list[str] = Field(default_factory=list)
     # Notes agents left on failed runs that died on a transition ahead.
-    failure_notes: list[dict[str, Any]] = Field(default_factory=list)
+    failure_notes: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # Deterministic text of the above, ready to drop into a prompt.
-    rendered: str = ""
+    rendered: Annotated[str, CONTENT] = ""
     # The procedure's folded `{total, ok}`.
     run_stats: dict[str, int] = Field(default_factory=dict)
     # `{total, ok}` for the calling agent; empty for `*`, `-` or no runs.

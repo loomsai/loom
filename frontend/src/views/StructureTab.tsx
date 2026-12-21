@@ -1,4 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  memo,
+  type MutableRefObject,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Checkbox } from "@clickhouse/click-ui/Checkbox";
@@ -21,9 +32,12 @@ import {
   registerOntologyTerm,
   registerRecordSchema,
   setProfileSchema,
+  STALE_STATES,
   type Category,
+  type ConfirmAnswer,
   type OntologyEntry,
-  type OntologyKind,
+  type OntologyList,
+  type OntologyStatus,
   type ProfileSchema,
   type RecordConflict,
   type RecordSchema,
@@ -31,11 +45,13 @@ import {
   type SchemaFieldType,
   type TypedRecord,
 } from "../api/structure";
-import { useIdentity, useStore } from "../lib/state";
+import { setViewParam, urlParam, useIdentity, useStore } from "../lib/state";
+import { useUrlParam } from "../lib/useUrlParam";
 import { useAbortableEffect } from "../lib/hooks";
 import { ApiError } from "../lib/errors";
 import { humanizeError } from "../lib/errorWords";
-import { callReason } from "../lib/callReason";
+import { callReason, roleReason } from "../lib/callReason";
+import { openAssistantSoon, useDock } from "../lib/assistantDock";
 import { useNamespaceRoleRead } from "../lib/namespaceRole";
 import { confirmAction } from "../components/ConfirmDialog";
 import { toast, toastError } from "../components/Toast";
@@ -43,8 +59,28 @@ import { PastTimeControl, timeChosen, usePastTime } from "../components/PastTime
 import { NO_STATED_DATE, NOT_ANSWERED, RECORDED, SINCE } from "../lib/pastTimeWords";
 import { ListState } from "../components/ui/ListState";
 import { Modal, ModalFooter } from "../components/ui/Modal";
-import { Alert, ListTime, Loading, Panel, SectionHeading, Unavailable } from "../components/ui";
+import {
+  Alert,
+  ChoiceGroup,
+  type ChoiceOption,
+  ListRow,
+  ListTime,
+  Loading,
+  Panel,
+  SectionHeading,
+  Unavailable,
+} from "../components/ui";
+import { BusyButton } from "../components/ui/BusyButton";
+import { RowMenu } from "../components/ui/RowMenu";
 import { EntityIdentityPanel } from "./EntityIdentityPanel";
+import { TermDialog, kindLabel, pastCap, statusWord, termKey } from "../flows/TermDialog";
+import { docsCount, docsText, shortCommit, type DocsTextKey } from "../lib/docsText";
+import { fmtInt } from "../lib/format";
+import { openButtonRows, useRowNav } from "../lib/useRowNav";
+import { MORE_SHOWN, useShowMore } from "../lib/useShowMore";
+import { CodeRefChip, namesakeRepos, refParts } from "./structure/CodeRefChip";
+import { StaleTermPanel, confirmedLine, lastConfirmation } from "./structure/StaleTermPanel";
+import { TryPrompt } from "./structure/TryPrompt";
 
 /**
  * Settings → Structure: what a namespace declares about the shape of its memory. The
@@ -64,7 +100,10 @@ export function StructureTab() {
     <div className="max-w-4xl space-y-6">
       <RecordSchemas registerReason={why("memory_schema.register")} decideReason={why("memory_schema.approve")} />
       <ProfileSchemaPanel setReason={why("profile_schema.set")} clearReason={why("profile_schema.clear")} />
-      <Ontology registerReason={why("namespace.register_ontology")} />
+      <Vocabulary
+        registerReason={why("namespace.register_ontology")}
+        confirmReason={why("namespace.confirm_ontology")}
+      />
       <EntityIdentityPanel readReason={why("entity.history")} decideReason={why("entity.decide")} />
       <Categories addReason={why("namespace.register_category")} />
     </div>
@@ -607,126 +646,728 @@ function ProfileSchemaPanel({ setReason, clearReason }: { setReason: Reason; cle
   );
 }
 
-// ─── Ontology ──────────────────────────────────────────────────────────
+// ─── Team vocabulary ───────────────────────────────────────────────────
 
-const KIND_LABEL: Record<OntologyKind, string> = {
-  entity_type: "Entity type",
-  relation_verb: "Relation",
-  attribute: "Attribute",
+type Filter = "live" | "stale" | "retired";
+/** The filters, Possibly stale with its count. */
+const filters = (stale: number): ChoiceOption<Filter>[] => [
+  { value: "live", label: docsText("ui.structure.filter.live") },
+  { value: "stale", label: docsText("ui.trust.possibly_stale", { n: fmtInt(stale) }) },
+  { value: "retired", label: docsText("ui.structure.filter.retired") },
+];
+/** The filter the address names (`?filter=stale`, `?filter=retired`), else the default. */
+const filterOf = (value: string | null): Filter => (value === "stale" || value === "retired" ? value : "live");
+/** An accepted term a ref of which was renamed, changed or removed since it was confirmed. */
+const isStale = (e: OntologyEntry) => e.status === "accepted" && e.possibly_stale === true;
+
+/** The term confirmed last: its row keeps the sentence, and the commits it covers, until the
+ *  person's next action in the page reads the list again. */
+interface Settled {
+  key: string;
+  sentence: string;
+  commits: string[];
+}
+
+/** Find's comparison: case, `-`, `_` and spaces folded. */
+const findable = (text: string) => text.toLowerCase().replace(/[-_\s]+/g, "");
+/** Whether Find's folded `query` is in a term's name or one of its aliases. */
+const found = (e: OntologyEntry, query: string) =>
+  [e.name, ...(e.aliases ?? [])].some((n) => findable(n).includes(query));
+
+/** The rows `filter` lists, the pending terms before the accepted ones by default, narrowed
+ *  by Find's folded `query`. `kept`, the term confirmed last, stays under Possibly stale until
+ *  the list is read again. */
+function termsUnder(entries: OntologyEntry[], filter: Filter, query: string, kept?: string): OntologyEntry[] {
+  const all =
+    filter === "retired"
+      ? entries.filter((e) => e.status === "tombstoned")
+      : filter === "stale"
+        ? entries.filter((e) => isStale(e) || termKey(e) === kept)
+        : [...entries.filter((e) => e.status === "pending"), ...entries.filter((e) => e.status === "accepted")];
+  return query ? all.filter((e) => found(e, query)) : all;
+}
+
+/** Why a worklist link's term has no row under `filter`. */
+function notListed(term: string, filter: Filter): string {
+  const name = term.slice(term.indexOf("/") + 1);
+  return filter === "stale"
+    ? docsText("ui.structure.no_longer_stale", { name })
+    : docsText("ui.structure.not_listed", { name, filter: docsText(`ui.structure.filter.${filter}`) });
+}
+
+/**
+ * A worklist link (`?term=<kind>/<name>`, with its `filter`): `arrive` is called with the
+ * link's filter, its term and whether that filter lists the term, on a list read after the
+ * link. A tab already open read its list before the link, maybe before the term was flagged,
+ * so the link has it read again. Once the row `arrive` revealed is drawn, its open button
+ * takes the focus, which makes it the list's current row; then, as for a term not listed,
+ * the address drops the term, so a reload keeps the filter and moves the focus nowhere.
+ * Answers the term until it is dropped.
+ */
+function useTermLink(
+  data: OntologyEntry[] | null,
+  refresh: () => void,
+  list: MutableRefObject<HTMLUListElement | null>,
+  arrive: (filter: Filter, term: string, listed: boolean) => void,
+): string | null {
+  const term = useUrlParam("term");
+  // The list the link arrived over, which it does not decide on.
+  const over = useRef<OntologyEntry[] | null>(null);
+  // The listed term whose row takes the focus once drawn.
+  const landing = useRef<string | null>(null);
+  useEffect(() => {
+    if (!term) return;
+    over.current = data;
+    if (data !== null) refresh();
+  }, [term]);
+  useEffect(() => {
+    if (!term || data === null || data === over.current) return;
+    const filter = filterOf(urlParam("filter"));
+    const listed = termsUnder(data, filter, "").some((e) => termKey(e) === term);
+    arrive(filter, term, listed);
+    if (listed) landing.current = term;
+    else setViewParam("term", null);
+  }, [term, data]);
+  // After each render until the row is drawn: a reveal past Show more draws it a render late.
+  useLayoutEffect(() => {
+    const key = landing.current;
+    const open = key ? list.current?.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`) : null;
+    if (!open) return;
+    landing.current = null;
+    open.closest(".list-row")?.scrollIntoView?.({ block: "nearest" });
+    open.focus({ preventScroll: true });
+    setViewParam("term", null);
+  });
+  return term;
+}
+
+// One empty list for every render before the first answer: the memos key on it.
+const NO_TERMS: OntologyEntry[] = [];
+const NO_LIST: OntologyList = { entries: NO_TERMS, delivery: null };
+
+/** How the rows are told apart, and each one's open button found. */
+const TERM_ROWS = { key: termKey, rows: openButtonRows };
+
+/** A status write a row makes, and how its toast words the answer. */
+type RowAction = "accept" | "reject" | "retire" | "restore" | "restore_pending";
+const ACTION_STATUS: Record<RowAction, OntologyStatus> = {
+  accept: "accepted",
+  reject: "tombstoned",
+  retire: "tombstoned",
+  restore: "accepted",
+  restore_pending: "pending",
 };
 
-function Ontology({ registerReason }: { registerReason: Reason }) {
+/** Draft from code: the Assistant opens on a tune card of entity types drafted from the
+ *  domain types in the namespace's indexed repositories alone, read with no model call, its
+ *  controls offering the memories' drafts too. The server drafts from code for any reader,
+ *  but accepting or rejecting a draft takes an admin, so the button is an admin's, as the
+ *  card's own toggle is. The card's code loads with the panel's, not with this page. */
+function DraftFromCode() {
+  const namespace = useIdentity().namespace;
+  const whoami = useStore((s) => s.whoami);
+  const roleRead = useNamespaceRoleRead(namespace);
+  // While an answer comes in, no card joins the conversation.
+  const answering = useDock((s) => s.working);
+  const reason =
+    roleReason("admin", roleRead, whoami, namespace) ??
+    (answering ? docsText("ui.structure.draft_from_code_answering") : null);
+  const start = () =>
+    void import("./assistant/cards/cardStore")
+      .then((m) => {
+        m.startCodeDrafts(namespace, roleRead, whoami);
+        openAssistantSoon();
+      })
+      .catch((e: unknown) => toastError("Couldn't open the Assistant", e));
+  return (
+    <Unavailable reason={reason} tip={docsText("ui.structure.draft_from_code_tip")}>
+      <Button type="secondary" htmlType="button" onClick={start}>
+        {docsText("ui.structure.draft_from_code")}
+      </Button>
+    </Unavailable>
+  );
+}
+
+/**
+ * The team vocabulary: every term of every kind, the accepted and pending ones by default,
+ * the possibly stale and the retired and rejected ones under their own filters, which the
+ * address keeps. Find narrows the rows by name and alias. The rows are one tab stop, drawn a
+ * step at a time; a row's name opens TermDialog, and its button and menu change its status
+ * at once, a retire or a reject with an Undo. A possibly stale row shows what changed behind
+ * a disclosure, open under its filter, where Still accurate confirms it; the confirmation is
+ * said in the list's status line and in the row, and the list is read again only at the
+ * person's next action. A worklist link (`?term=<kind>/<name>`) opens at its row in a list
+ * read after the link, with the focus on it, and the address then drops the term
+ * (`useTermLink`). When a row leaves the list under the focus, the focus goes to the row
+ * after it, else the one before, else the heading (the filter, under Possibly stale). The
+ * heading says when delivery to agents is off or some terms are past its limit, a delivered
+ * term's row says so, and Try a prompt, under the list, shows what a prompt delivers.
+ */
+function Vocabulary({ registerReason, confirmReason }: { registerReason: Reason; confirmReason: Reason }) {
   const identity = useIdentity();
-  const { data, error, refresh } = useSection<OntologyEntry[]>((signal) => listOntology(identity, { signal }));
-  const [kind, setKind] = useState<OntologyKind>("entity_type");
-  const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  // A registration replaces the entry, so a listed name is accepted from its row, not added again.
-  const listed = data?.some((e) => e.kind === kind && e.name === name.trim()) ?? false;
+  const { data, setData, error, refresh } = useSection<OntologyList>((signal) => listOntology(identity, { signal }));
+  const [filter, setFilter] = useState<Filter>(() => filterOf(urlParam("filter")));
+  const [find, setFind] = useState("");
+  const query = findable(useDeferredValue(find).trim());
+  // The term the dialog edits: null for a new one, undefined while it is closed.
+  const [editing, setEditing] = useState<OntologyEntry | null | undefined>(undefined);
+  // A row drawn past Show more: the term "Open {other}" opened.
+  const [reveal, setReveal] = useState<string | null>(null);
+  // The rows whose status write runs: a row takes one write at a time, the others stay free.
+  const [busyKeys, setBusyKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const busy = useRef(new Set<string>());
+  // "What changed" opened or closed by hand, by term: open under Possibly stale otherwise.
+  const [disclosed, setDisclosed] = useState<Readonly<Record<string, boolean>>>({});
+  // The status line's sentence (a confirmation, a link to a term its filter does not list),
+  // kept until the next status replaces it: a re-read of the list does not.
+  const [notice, setNotice] = useState("");
+  const [settled, setSettled] = useState<Settled | null>(null);
+  const headingId = useId();
+  const filterBox = useRef<HTMLDivElement>(null);
+  const vocab = data ?? NO_LIST;
+  const { entries, delivery } = vocab;
+  const namesakes = useMemo(() => namesakeRepos(entries), [entries]);
+  const staleCount = useMemo(() => entries.filter(isStale).length, [entries]);
+  const rows = useMemo(() => termsUnder(entries, filter, query, settled?.key), [entries, filter, query, settled]);
+  const heading = () => document.getElementById(headingId);
+  const revealed = rows.find((e) => termKey(e) === reveal) ?? null;
+  const { shown, list, moreLabel, showMore } = useShowMore<OntologyEntry>(
+    rows,
+    MORE_SHOWN,
+    TERM_ROWS,
+    revealed,
+    heading,
+  );
+  const nav = useRowNav({ enabled: editing === undefined && shown.length > 0 });
+  // The list as last read. An Undo writes the status back over the term as it stands then:
+  // the register replaces the description and cardinality with what it is sent, and a toast
+  // with an action stays until it is used, so the term may have been edited meanwhile. An
+  // Accept reads from it whether the term is past the delivery limit, which its answer does
+  // not check.
+  const latest = useRef(vocab);
+  useEffect(() => {
+    latest.current = vocab;
+  }, [vocab]);
 
-  const accept = async (e: OntologyEntry) => {
-    setBusy(true);
-    try {
-      await registerOntologyTerm(identity, e);
-      toast(`Accepted ${e.name}`, "ok");
-      refresh();
-    } catch (err) {
-      toastError("Failed", err);
-    } finally {
-      setBusy(false);
-    }
+  // After a confirmation the list is read again at the person's next action in the page (a
+  // filter, Find, a row's button, Show more), never by a timer, so neither the sentence nor
+  // the focus is taken before it is read.
+  const settle = () => {
+    if (!settled) return;
+    setSettled(null);
+    refresh();
   };
-  const add = async () => {
-    setBusy(true);
-    try {
-      await registerOntologyTerm(identity, { kind, name: name.trim(), description: "", cardinality: "" });
-      toast(`Added ${name.trim()}`, "ok");
-      setName("");
-      refresh();
-    } catch (err) {
-      toastError("Failed", err);
-    } finally {
-      setBusy(false);
-    }
+  // The status line keeps its sentence through Find and a filter change, unless they empty
+  // the list: the list's own sentence then takes its place.
+  const changeFilter = (next: Filter) => {
+    settle();
+    if (termsUnder(entries, next, query).length === 0) setNotice("");
+    setFilter(next);
+    setViewParam("filter", next === "live" ? null : next);
+  };
+  const changeFind = (text: string) => {
+    settle();
+    if (termsUnder(entries, filter, findable(text.trim())).length === 0) setNotice("");
+    setFind(text);
   };
 
+  // The row the focus was last in, and its place: when a re-read takes it out from under
+  // the focus, the focus goes to the row that took its place, else the one before, else the
+  // heading. A focus already elsewhere (a toast's Undo, a dialog) stays there.
+  const lastRow = useRef<{ key: string; index: number } | null>(null);
+  useEffect(() => {
+    const el = list.current;
+    const note = (ev: FocusEvent) => {
+      const at = ev.target instanceof Element ? ev.target.closest(".list-row") : null;
+      const open = TERM_ROWS.rows(el);
+      const index = open.findIndex(([, button]) => at?.contains(button));
+      if (index >= 0) lastRow.current = { key: open[index][0], index };
+    };
+    el?.addEventListener("focusin", note);
+    return () => el?.removeEventListener("focusin", note);
+  }, [list]);
+  useLayoutEffect(() => {
+    const was = lastRow.current;
+    if (!was || shown.some((e) => termKey(e) === was.key)) return;
+    lastRow.current = null;
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const open = TERM_ROWS.rows(list.current);
+    const filterChoice =
+      filter === "stale" ? filterBox.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]') : null;
+    (open[was.index]?.[1] ?? open[was.index - 1]?.[1] ?? filterChoice ?? heading())?.focus();
+  }, [shown]);
+
+  // A worklist link: its filter, and its row drawn past Show more with "What changed" open;
+  // a term its filter does not list is said so.
+  const linked = useTermLink(data?.entries ?? null, refresh, list, (next, term, listed) => {
+    setFilter(next);
+    setFind("");
+    if (listed) {
+      setReveal(term);
+      setDisclosed((d) => ({ ...d, [term]: true }));
+    } else setNotice(notListed(term, next));
+  });
+
+  // The settled row's sentence takes the focus from the panel it replaces.
+  useLayoutEffect(() => {
+    if (settled) list.current?.querySelector<HTMLElement>("[data-settled]")?.focus();
+  }, [settled]);
+  // A confirmation, or an answer that nothing was flagged any more, settles the row.
+  const confirmed = (e: OntologyEntry, answer: ConfirmAnswer) => {
+    const key = termKey(e);
+    const words = { name: e.name, n: fmtInt(answer.cleared) };
+    const sentence = answer.confirmed
+      ? docsText(answer.cleared === 1 ? "ui.structure.confirmed_one" : "ui.structure.confirmed", words)
+      : docsText("ui.structure.nothing_to_confirm", words);
+    // The count and the row's badge follow the answer's refs at once; the row stays until the
+    // re-read.
+    setData(
+      (all) =>
+        all && {
+          ...all,
+          entries: all.entries.map((x) =>
+            termKey(x) === key
+              ? { ...x, refs: answer.refs, possibly_stale: answer.refs.some((r) => STALE_STATES.has(r.state)) }
+              : x,
+          ),
+        },
+    );
+    setNotice(sentence);
+    setSettled({ key, sentence, commits: answer.commits.map(shortCommit) });
+  };
+  const toggle = (key: string) => {
+    settle();
+    setDisclosed((d) => ({ ...d, [key]: !(d[key] ?? filter === "stale") }));
+  };
+  const edit = (e: OntologyEntry) => {
+    settle();
+    setEditing(e);
+  };
+
+  const act = useCallback(
+    async (e: OntologyEntry, action: RowAction) => {
+      const key = termKey(e);
+      if (busy.current.has(key)) return;
+      settle();
+      busy.current.add(key);
+      setBusyKeys(new Set(busy.current));
+      const name = e.name;
+      try {
+        const answer = await registerOntologyTerm(identity, e, { status: ACTION_STATUS[action] });
+        if (action === "accept") {
+          const told = answer.entry?.delivered && !pastCap(e, latest.current.entries, latest.current.delivery);
+          toast(docsText(told ? "ui.structure.accepted_delivered" : "ui.structure.accepted", { name }), "ok");
+        } else if (action === "restore") toast(docsText("ui.structure.restored", { name }), "ok");
+        else if (action === "restore_pending") toast(docsText("ui.structure.restored_pending", { name }), "ok");
+        else {
+          // The answer says which it was: a term never accepted is rejected, any other retired.
+          const said = answer.entry?.rejected ? "ui.structure.rejected" : "ui.structure.retired";
+          const undo = () =>
+            void registerOntologyTerm(identity, latest.current.entries.find((x) => termKey(x) === key) ?? e, {
+              status: e.status,
+            })
+              .then(() => {
+                toast(
+                  docsText(e.status === "pending" ? "ui.structure.restored_pending" : "ui.structure.restored", {
+                    name,
+                  }),
+                  "ok",
+                );
+                refresh();
+              })
+              .catch((err: unknown) => toastError(docsText("ui.structure.change_failed", { name }), err));
+          toast(docsText(said, { name }), "ok", { action: { label: docsText("ui.structure.undo"), run: undo } });
+        }
+        refresh();
+      } catch (err) {
+        toastError(docsText("ui.structure.change_failed", { name }), err);
+      } finally {
+        busy.current.delete(key);
+        setBusyKeys(new Set(busy.current));
+      }
+    },
+    [identity, refresh, settle],
+  );
+
+  // "Open {other}" in the dialog's name check: an accepted or pending term opens in the
+  // dialog, a retired or rejected one is shown with the focus on Restore. Either row is
+  // drawn, so it can take the focus: under the filter that lists it, with a Find that would
+  // hide it cleared, and even past Show more.
+  const opened = useRef<OntologyEntry | null>(null);
+  const openOther = (other: OntologyEntry) => {
+    opened.current = other;
+    changeFilter(other.status === "tombstoned" ? "retired" : "live");
+    if (!found(other, findable(find.trim()))) setFind("");
+    setReveal(termKey(other));
+    setEditing(undefined);
+  };
+  // A save that leaves the term possibly stale opens its "What changed", and the focus goes
+  // to its Still accurate when the dialog closes.
+  const toStill = useRef<string | null>(null);
+  const saved = (entry?: OntologyEntry | null) => {
+    refresh();
+    if (!entry?.possibly_stale) return;
+    const key = termKey(entry);
+    toStill.current = key;
+    setDisclosed((d) => ({ ...d, [key]: true }));
+  };
+  const afterDialog = (ev: Event) => {
+    const still = toStill.current;
+    toStill.current = null;
+    const stillButton = still && list.current?.querySelector<HTMLElement>(`[data-still="${CSS.escape(still)}"]`);
+    if (stillButton) {
+      ev.preventDefault();
+      stillButton.focus();
+      return;
+    }
+    const other = opened.current;
+    opened.current = null;
+    if (!other) return;
+    ev.preventDefault();
+    const at = (attr: string) => list.current?.querySelector<HTMLElement>(`[${attr}="${CSS.escape(termKey(other))}"]`);
+    if (other.status === "tombstoned") return void (at("data-restore") ?? heading())?.focus();
+    // Its row's open button, when drawn, is the next dialog's opener and takes the focus back.
+    at("data-key")?.focus();
+    setEditing(other);
+  };
+
+  const empty =
+    find.trim() !== ""
+      ? docsText("ui.structure.find_none", { text: find.trim() })
+      : filter === "retired"
+        ? docsText("ui.structure.empty_retired")
+        : filter === "stale"
+          ? docsText("ui.structure.empty_stale")
+          : docsText(registerReason ? "ui.structure.empty_viewer" : "ui.structure.empty");
   return (
     <Panel>
-      <SectionHeading label="Graph ontology" level={2} caption="The entity types and relations the graph uses." />
-      <SectionState error={error} loading={data === null} things="the ontology" onRetry={refresh} />
-      {data?.length === 0 && (
-        <p className="mt-2 text-sm text-text-muted">
-          {registerReason ? "No term registered." : "No term registered. Add one below."}
+      <SectionHeading
+        id={headingId}
+        focusable
+        label={docsText("ui.structure.heading")}
+        level={2}
+        caption={docsText("ui.structure.caption")}
+      />
+      <p className="m-0 text-xs text-text-muted">{docsText("ui.structure.help")}</p>
+      {delivery && !delivery.enabled && (
+        <p className="m-0 mt-1 text-xs text-text-muted">{docsText("ui.structure.delivery_off")}</p>
+      )}
+      {delivery?.enabled && delivery.capped > 0 && (
+        <p className="m-0 mt-1 text-xs text-text-muted">{docsCount("ui.structure.delivery_capped", delivery.capped)}</p>
+      )}
+      <div className="mt-3 flex flex-wrap items-end gap-x-4 gap-y-2">
+        <div className="w-56">
+          <TextField id="structure-find" label={docsText("ui.structure.find")} value={find} onChange={changeFind} />
+        </div>
+        <div ref={filterBox}>
+          <ChoiceGroup
+            inline
+            label={docsText("ui.structure.filter")}
+            value={filter}
+            onChange={changeFilter}
+            options={filters(staleCount)}
+          />
+        </div>
+        <Unavailable reason={registerReason}>
+          <Button type="secondary" htmlType="button" iconLeft="plus" onClick={() => setEditing(null)}>
+            {docsText("ui.structure.add")}
+          </Button>
+        </Unavailable>
+        <DraftFromCode />
+      </div>
+      <SectionState error={error} loading={data === null} things="the team vocabulary" onRetry={refresh} />
+      {/* Until the list is drawn, the arrival of a worklist link waits for the term's row. */}
+      {linked && <span hidden data-focus-pending={`term:${linked}`} />}
+      {/* Each sentence its own node, so a list emptied under a kept sentence says only that. */}
+      <p role="status" className="m-0 mt-2 text-sm text-text-muted">
+        {notice && <span>{notice} </span>}
+        {data !== null && rows.length === 0 && <span>{empty}</span>}
+      </p>
+      {rows.length > 0 && (
+        <p className="m-0 text-xs text-text-muted">
+          {shown.length < rows.length
+            ? docsText("ui.structure.terms_shown", { shown: fmtInt(shown.length), n: fmtInt(rows.length) })
+            : docsCount("ui.structure.terms", rows.length)}
         </p>
       )}
-      <ul className="mt-2 divide-y divide-border">
-        {data?.map((e) => (
-          <li key={`${e.kind}-${e.name}`} className="flex flex-wrap items-center gap-2 py-1.5">
-            <span className="text-xs text-text-muted w-24">{KIND_LABEL[e.kind] ?? e.kind}</span>
-            <span className="font-mono text-sm min-w-0 flex-1 truncate">{e.name}</span>
-            {e.status === "pending" && <Badge text="pending" state="warning" size="sm" />}
-            {e.status === "pending" && (
-              <Unavailable reason={registerReason}>
-                <Button
-                  type="secondary"
-                  htmlType="button"
-                  disabled={busy}
-                  aria-label={`Accept ${e.name}`}
-                  onClick={() => void accept(e)}
-                >
-                  Accept
-                </Button>
-              </Unavailable>
-            )}
-            {e.description && <span className="basis-full text-xs text-text-muted break-words">{e.description}</span>}
-          </li>
-        ))}
-      </ul>
-      {/* The form is for whoever can register; anyone else sees its button, unavailable. */}
-      {registerReason && (
-        <div className="mt-3">
-          <Unavailable reason={registerReason}>
-            <Button type="secondary" htmlType="button">
-              Add term
-            </Button>
-          </Unavailable>
-        </div>
+      <div ref={nav}>
+        <ul ref={list} aria-label={docsText("ui.structure.heading")} className="mt-2 space-y-2">
+          {shown.map((e) => (
+            <TermRow
+              key={termKey(e)}
+              scope={identity}
+              entry={e}
+              namesakes={namesakes}
+              registerReason={registerReason}
+              confirmReason={confirmReason}
+              busy={busyKeys.has(termKey(e))}
+              expanded={disclosed[termKey(e)] ?? filter === "stale"}
+              settled={settled?.key === termKey(e) ? settled : null}
+              onEdit={edit}
+              onAct={act}
+              onToggle={toggle}
+              onConfirmed={confirmed}
+              onChanged={refresh}
+            />
+          ))}
+        </ul>
+      </div>
+      {moreLabel && (
+        <Button
+          type="secondary"
+          htmlType="button"
+          className="mt-3"
+          onClick={() => {
+            settle();
+            showMore();
+          }}
+        >
+          {moreLabel}
+        </Button>
       )}
-      {!registerReason && (
-        <div className="mt-3 flex flex-wrap items-end gap-2">
-          <div className="w-40">
-            <Select
-              value={kind}
-              onSelect={(v) => setKind(v as OntologyKind)}
-              triggerProps={{ "aria-label": "Kind of term" }}
-            >
-              {(Object.keys(KIND_LABEL) as OntologyKind[]).map((k) => (
-                <Select.Item key={k} value={k}>
-                  {KIND_LABEL[k]}
-                </Select.Item>
-              ))}
-            </Select>
-          </div>
-          <TextField
-            id="ontology-name"
-            label="Name"
-            value={name}
-            onChange={setName}
-            error={listed ? "Already listed" : undefined}
-          />
-          <Button
-            type="secondary"
-            htmlType="button"
-            disabled={busy || !name.trim() || listed}
-            onClick={() => void add()}
-          >
-            Add term
-          </Button>
-        </div>
+      {/* After a list is read: its refs name the repositories a file path can be in. */}
+      {data !== null && <TryPrompt scope={identity} entries={entries} onGone={() => heading()?.focus()} />}
+      {editing !== undefined && (
+        <TermDialog
+          scope={identity}
+          entry={editing}
+          entries={entries}
+          delivery={delivery}
+          onClose={() => setEditing(undefined)}
+          onSaved={saved}
+          onOpenOther={openOther}
+          onCloseAutoFocus={afterDialog}
+        />
       )}
     </Panel>
   );
 }
+
+/** One term's row: its kind, name (the open button, which edits it), status, whether it is
+ *  possibly stale, whether agents are told it, and a relation's origin, inverse and last
+ *  change; its description, usage notes, aliases, last confirmation and code refs (each with
+ *  its state) in full; a possibly stale term's "What changed" panel, or the sentence of the
+ *  confirmation that settled it; and the status changes its status allows: one inline, and a
+ *  pending term's Reject in the row's menu, as every row list keeps one action beside its
+ *  open button. */
+const TermRow = memo(function TermRow({
+  scope,
+  entry: e,
+  namesakes,
+  registerReason,
+  confirmReason,
+  busy,
+  expanded,
+  settled,
+  onEdit,
+  onAct,
+  onToggle,
+  onConfirmed,
+  onChanged,
+}: {
+  scope: { org: string; namespace: string };
+  entry: OntologyEntry;
+  namesakes: ReadonlySet<string>;
+  registerReason: Reason;
+  confirmReason: Reason;
+  busy: boolean;
+  /** "What changed" is open. */
+  expanded: boolean;
+  /** The confirmation of this term the page has not read the list again after. */
+  settled: Settled | null;
+  onEdit: (e: OntologyEntry) => void;
+  onAct: (e: OntologyEntry, action: RowAction) => void;
+  onToggle: (key: string) => void;
+  onConfirmed: (e: OntologyEntry, answer: ConfirmAnswer) => void;
+  onChanged: () => void;
+}) {
+  const name = e.name;
+  const key = termKey(e);
+  const panelId = useId();
+  const openButton = useRef<HTMLButtonElement>(null);
+  // "What changed", or the sentence in its place, is in the row.
+  const drawsChange = settled !== null || isStale(e);
+  const drewChange = useRef(drawsChange);
+  // A re-read that no longer flags the term (another admin confirmed it) removes "What
+  // changed" from under the focus: the row's open button takes it.
+  useLayoutEffect(() => {
+    const dropped = !document.activeElement || document.activeElement === document.body;
+    if (drewChange.current && !drawsChange && dropped) openButton.current?.focus();
+    drewChange.current = drawsChange;
+  }, [drawsChange]);
+  const followedRefs = new Map((e.refs ?? []).map((r) => [r.declared, r]));
+  const confirmation = lastConfirmation(e.refs);
+  // A relation from a server that serves the relation fields.
+  const relation = e.kind === "relation_verb" && e.origin !== undefined;
+  const [action, label, named]: [RowAction, DocsTextKey, DocsTextKey] =
+    e.status === "pending"
+      ? ["accept", "ui.structure.accept", "ui.structure.accept_named"]
+      : e.status === "accepted"
+        ? ["retire", "ui.structure.retire", "ui.structure.retire_named"]
+        : e.rejected
+          ? ["restore_pending", "ui.structure.restore_pending", "ui.structure.restore_pending_named"]
+          : ["restore", "ui.structure.restore", "ui.structure.restore_named"];
+  return (
+    <li>
+      <ListRow
+        trailing={
+          <div className="list-row-control flex shrink-0 items-center gap-2">
+            <Unavailable reason={registerReason}>
+              <BusyButton
+                type="secondary"
+                htmlType="button"
+                busy={busy}
+                aria-label={docsText(named, { name })}
+                data-restore={action.startsWith("restore") ? termKey(e) : undefined}
+                onClick={() => onAct(e, action)}
+              >
+                {docsText(label)}
+              </BusyButton>
+            </Unavailable>
+            {e.status === "pending" && (
+              <RowMenu
+                name={name}
+                items={[
+                  {
+                    label: docsText("ui.structure.reject"),
+                    reason: registerReason,
+                    disabled: busy,
+                    onSelect: () => onAct(e, "reject"),
+                  },
+                ]}
+              />
+            )}
+          </div>
+        }
+      >
+        <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1">
+          <span className="w-24 text-xs text-text-muted">{kindLabel(e.kind)}</span>
+          <Unavailable reason={registerReason}>
+            <button
+              ref={openButton}
+              type="button"
+              data-row-open=""
+              data-key={key}
+              // A worklist link's arrival focuses it, and Back returns to it.
+              data-focus-key={`term:${key}`}
+              aria-label={docsText("ui.structure.edit", { name })}
+              className="list-row-open min-w-0 break-all font-mono text-sm text-text"
+              onClick={() => onEdit(e)}
+            >
+              {name}
+            </button>
+          </Unavailable>
+          {relation && (
+            <Badge
+              text={docsText(e.origin === "seed" ? "ui.structure.relation_seed" : "ui.structure.relation_namespace")}
+              state="neutral"
+              size="sm"
+            />
+          )}
+          {e.status !== "accepted" && (
+            <Badge text={statusWord(e)} state={e.status === "pending" ? "warning" : "neutral"} size="sm" />
+          )}
+          {isStale(e) && <Badge text={docsText("ui.label.possibly_stale")} state="warning" size="sm" />}
+          {e.delivered && <span className="text-xs text-text-muted">{docsText("ui.structure.delivered")}</span>}
+          {relation && e.inverse && (
+            <span className="font-mono text-xs text-text-muted">
+              {docsText("ui.structure.relation_inverse_shown", { inverse: e.inverse })}
+            </span>
+          )}
+          {relation && (
+            <span className="text-xs text-text-muted">
+              {e.origin === "seed" ? (
+                docsText("ui.structure.relation_no_change")
+              ) : (
+                <>
+                  {docsText("ui.structure.relation_updated")} <ListTime time={e.updated_at} quiet />
+                  {e.created_by && ` ${docsText("ui.structure.relation_by", { creator: e.created_by })}`}
+                </>
+              )}
+            </span>
+          )}
+        </div>
+        {e.description && <p className="m-0 mt-1 whitespace-pre-wrap break-words text-xs">{e.description}</p>}
+        {e.usage_notes && (
+          <p className="m-0 mt-1 whitespace-pre-wrap break-words text-xs">
+            <span className="text-text-muted">{docsText("ui.structure.row_notes")}</span> {e.usage_notes}
+          </p>
+        )}
+        {!!e.aliases?.length && (
+          <p className="m-0 mt-1 break-words text-xs text-text-muted">
+            {docsText("ui.structure.row_aliases", { aliases: e.aliases.join(", ") })}
+          </p>
+        )}
+        {/* Kept when the term is flagged again, so its reviewer reads why it was last kept. */}
+        {confirmation && <p className="m-0 mt-1 break-words text-xs text-text-muted">{confirmedLine(confirmation)}</p>}
+        {(e.code_refs.length > 0 || e.code_refs_hidden > 0) && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+            {e.code_refs.length > 0 && (
+              <ul aria-label={docsText("ui.structure.refs")} className="m-0 flex list-none flex-wrap gap-1.5 p-0">
+                {e.code_refs.map((shown, i) => (
+                  // The id form: two repositories can share an owner/name, and so a shown ref.
+                  <li key={e.code_refs_declared[i] ?? shown} className="max-w-full">
+                    <CodeRefChip
+                      shown={shown}
+                      declared={e.code_refs_declared[i] ?? ""}
+                      namesake={namesakes.has(refParts(shown).repo)}
+                      followed={followedRefs.get(e.code_refs_declared[i] ?? "")}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )}
+            {e.code_refs_hidden > 0 && (
+              <span className="text-xs text-text-muted">
+                {docsText("ui.structure.refs_hidden", { n: fmtInt(e.code_refs_hidden) })}
+              </span>
+            )}
+          </div>
+        )}
+        {settled ? (
+          // In place of the panel until the list is read again: the sentence takes the focus,
+          // and the commits, which a screen reader would spell out, sit outside it.
+          <div className="list-row-control mt-2">
+            <p data-settled="" tabIndex={-1} className="m-0 text-sm">
+              {settled.sentence}
+            </p>
+            {settled.commits.length > 0 && (
+              <p className="m-0 text-xs text-text-muted">
+                {docsText("ui.structure.commits_read", { commits: settled.commits.join(", ") })}
+              </p>
+            )}
+          </div>
+        ) : (
+          isStale(e) && (
+            <div className="list-row-control mt-2">
+              <Button
+                type="secondary"
+                htmlType="button"
+                iconLeft={expanded ? "chevron-down" : "chevron-right"}
+                aria-expanded={expanded}
+                aria-controls={expanded ? panelId : undefined}
+                aria-label={docsText("ui.structure.what_changed_named", { name })}
+                onClick={() => onToggle(key)}
+              >
+                {docsText("ui.structure.what_changed")}
+              </Button>
+              {expanded && (
+                <StaleTermPanel
+                  id={panelId}
+                  scope={scope}
+                  entry={e}
+                  roleReason={confirmReason}
+                  onConfirmed={onConfirmed}
+                  onChanged={onChanged}
+                />
+              )}
+            </div>
+          )
+        )}
+      </ListRow>
+    </li>
+  );
+});
 
 // ─── Categories ────────────────────────────────────────────────────────
 

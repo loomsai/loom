@@ -21,15 +21,16 @@ Look up SDKs, request and response fields, CLI commands, and server settings.
 
 These references describe what the server exposes with each release.
 
-| Page                              | What it lists                                             |
-| --------------------------------- | --------------------------------------------------------- |
-| [Configuration](configuration.md) | Settings, defaults, and allowed values.                   |
-| [Operations](operations.md)       | Operation names, roles, MCP listings, and audit behavior. |
-| [Workers](workers.md)             | Background workers and their schedules and settings.      |
-| [CLI](cli.md)                     | Commands and flags, with examples.                        |
-| [Errors](errors.md)               | Error codes, retry rules, and common fixes.               |
-| [Status](status.md)               | Operation maturity and settings that default to off.      |
-| [Schema](schema.md)               | Tables, materialized views, keys, TTLs, and indexes.      |
+| Page                                        | What it lists                                                        |
+| ------------------------------------------- | -------------------------------------------------------------------- |
+| [Configuration](configuration.md)           | Settings, defaults, and allowed values.                              |
+| [Operations](operations.md)                 | Operation names, roles, MCP listings, and audit behavior.            |
+| [Workers](workers.md)                       | Background workers and their schedules and settings.                 |
+| [CLI](cli.md)                               | Commands and flags, with examples.                                   |
+| [Errors](errors.md)                         | Error codes, retry rules, and common fixes.                          |
+| [Status](status.md)                         | Operation maturity and settings that default to off.                 |
+| [Schema](schema.md)                         | Tables, materialized views, keys, TTLs, and indexes.                 |
+| [Governance journal](governance-journal.md) | Delete paths, the record each writes, and why the others write none. |
 
 Contributors can read how to update these pages in [Code generation](../development/code-generation.md).
 
@@ -45,6 +46,7 @@ Contributors can read how to update these pages in [Code generation](../developm
 | [Rust SDK](./rust-sdk.md)                     | Install, async and blocking clients, stored login renewal, generated contracts, routes, identity, call options, errors and retries.                                |
 | [Environment variables](./environment.md)     | Variables read outside the settings model: provider keys, the image, compose files, the CLI, the SDKs and the operator scripts.                                    |
 | [SQL surface](./sql-surface.md)               | The read-only `sql_v1_*` views over a tenant's data: columns, compatibility rule, what they withhold, freshness, `loom sql-access`.                                |
+| [Read envelope](./read-envelope.md)           | The fields a read answer uses to say what it covered and where it was cut: coverage and its vocabularies, the summary sentence, the continuation.                  |
 | [Extractor contract](./extractor-contract.md) | Version 1 of the HTTP contract an extractor service serves: capabilities, extraction, error codes, the artifact's fields and rules.                                |
 
 ## Which page answers…

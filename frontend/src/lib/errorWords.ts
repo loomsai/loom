@@ -80,6 +80,7 @@ export const ERROR_CODE_PREFIXES: Record<string, string> = {
   // A refresh of a worker source that was paused after the list was read.
   SOURCE_PAUSED: "Paused: resume it first.",
   REPO_EXISTS: "This repository is already indexed:",
+  DOCUMENTS_PLACED: "This repository's documents are in a collection:",
   REPO_QUOTA: "The repository limit is reached:",
   QUOTA_EXCEEDED: "This org holds as much as its limit allows:",
 };
@@ -147,7 +148,9 @@ function retryTail(err: ApiError, read: boolean): string {
   return "";
 }
 
-function joinSentence(friendly: string, message: string): string {
+/** A lead-in and the server's words after it as one sentence; the lead-in alone, its colon
+ *  a full stop, when the server said nothing. */
+export function joinSentence(friendly: string, message: string): string {
   const msg = message.trim();
   if (!msg) return friendly.endsWith(":") ? friendly.slice(0, -1) + "." : friendly;
   // The server's words close the line, whatever introduced them.
@@ -237,8 +240,9 @@ export const CONDITIONAL_SENTENCES = {
 };
 
 /** Refusals about the token itself, not the caller's role (the assistant's, in
- *  `server/assistant/app/runtime.py`; docs/reference/errors.md). */
-const TOKEN_REASONS = new Set(["org_wide", "narrowed", "token_expires_soon"]);
+ *  `server/assistant/app/runtime.py`, and a coding-agent token asked for from a session that
+ *  is no password or SSO sign-in; docs/reference/errors.md). */
+const TOKEN_REASONS = new Set(["org_wide", "narrowed", "token_expires_soon", "sign_in_required"]);
 
 /** The code's own sentence, when it says more than its category or status. */
 function codeSentence(err: ApiError): string | undefined {
@@ -280,6 +284,18 @@ function listedErrors(err: ApiError): string {
   return said.join("; ");
 }
 
+/** The line for a call refused until every live server runs this release (503 `OVERLOADED`,
+ *  reason `rollout_incomplete`): an upgrade, not load. It names no control, so every page says
+ *  it the same way, and it carries its own "try again", so no retry tail follows; the server's
+ *  words are left to the command line, which prints them. */
+export const ROLLOUT_LINE = "Loom is finishing an upgrade on its servers; try again in a minute.";
+
+/** A call refused until every live server runs this release. The code and the reason together:
+ *  an `OVERLOADED` without this reason is load, and keeps the busy line and its retry tail. */
+export function isRolloutIncomplete(err: unknown): boolean {
+  return err instanceof ApiError && err.code === "OVERLOADED" && err.detail.reason === "rollout_incomplete";
+}
+
 function humanizeApiError(err: ApiError, bare: boolean, read: boolean): string {
   // A page that read while its session was away says so plainly (the dashboard's card
   // offers the sign-in), not as a rejected credential. Behind a proxy, or with auth off,
@@ -292,6 +308,8 @@ function humanizeApiError(err: ApiError, bare: boolean, read: boolean): string {
   )
     return "Your session ended — sign in again.";
   if (isPublicationPending(err)) return PUBLICATION_PENDING;
+  // Ahead of the code's sentence, so no sentence for `OVERLOADED` ever words an upgrade as load.
+  if (isRolloutIncomplete(err)) return ROLLOUT_LINE;
   // The server's words for it carry only the request id: the line says it once, in words,
   // wherever it is shown; a caller that also prints ids beside a line skips one it holds.
   if (err.code === "INTERNAL_ERROR") {
@@ -331,6 +349,15 @@ export function errorLine(err: unknown, opts: { read?: boolean } = {}): string {
   const rid = errorRequestId(err);
   const text = humanizeError(err, { bare: true, read: opts.read === true });
   return rid && !text.includes(rid) ? withTail(text, `Request id ${rid}.`) : text;
+}
+
+/** A dialog's line for a refused change, shown beside the control that sent it: the
+ *  server's words alone as a sentence, since the dialog already names the change, and
+ *  `humanizeError` for a failure the server did not word. A refusal that waits for every
+ *  server to run the release reads `ROLLOUT_LINE` here too, as on every other page. */
+export function refusalLine(err: unknown): string {
+  if (isRolloutIncomplete(err)) return ROLLOUT_LINE;
+  return err instanceof ApiError && err.serverMessage ? asSentence(err.serverMessage) : humanizeError(err);
 }
 
 /** The control of the Library's passage search a refusal is shown under, by the server's

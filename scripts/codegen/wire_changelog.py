@@ -16,8 +16,9 @@ role, budget, MCP tier) at two git revisions and prints the diff.
 
 A revision is materialised with `git archive` into a temporary directory and
 its registry is imported by a child interpreter (`PYTHONPATH=<checkout>`); the
-inline probe needs only `server.operations.registry.ALL_OPERATIONS` and
-`server.operations.toolsets` (`server.transport.mcp_config` at an older revision).
+inline probe reads `server.operations.registry.ALL_OPERATIONS`,
+`server.operations.toolsets` (`server.transport.mcp_config` at an older revision) and,
+where the revision has it, `server.operations.capabilities.OPERATION_ROW_FIELDS`.
 """
 
 from __future__ import annotations
@@ -45,8 +46,17 @@ try:
 except ImportError:  # a revision from before the rosters left the transport
     from server.transport import mcp_config as _mc
 hidden = set(_mc._MCP_HIDDEN_OPS)
-core = set(_mc._MCP_CORE_OPS)
+# As the capability catalogue counts them: a synthetic tool's op (`search.query`, the
+# `loom_search` tool) is core.
+core = set(_mc._MCP_CORE_OPS) | set(getattr(_mc, "SYNTHETIC_TOOL_OPS", ()))
 code = set(_mc._MCP_CODE_CORE_OPS)
+# `replays` only where the revision's catalogue serves it: before that, `Operation.replays`
+# existed with another meaning (the gate kept no answer of an op that was not idempotent).
+try:
+    from server.operations.capabilities import OPERATION_ROW_FIELDS as _served
+except ImportError:  # a revision from before the catalogue's row projection
+    _served = ()
+serves_replays = "replays" in _served
 def tier(n):
     if n in hidden: return "hidden"
     if n in core: return "core"
@@ -56,7 +66,7 @@ ops = {}
 for op in ALL_OPERATIONS:
     ops[op.name] = {
         "path": "/v1/" + op.name,
-        "mcp_tool": "loom_" + op.name.replace(".", "_"),
+        "mcp_tool": getattr(op, "mcp_tool_name", "") or "loom_" + op.name.replace(".", "_"),
         "mcp_tier": tier(op.name),
         "required_role": op.required_role.name,
         "budget_p99_ms": int(op.budget_p99_ms),
@@ -65,6 +75,10 @@ for op in ALL_OPERATIONS:
         "request_fields": sorted(op.input_model.model_fields),
         "response_fields": sorted(op.output_model.model_fields),
     }
+    # As the catalogue serves it; elsewhere left out, and the diff skips an attribute
+    # missing on either side.
+    if serves_replays:
+        ops[op.name]["replays"] = not op.read_only and op.replays
 json.dump({"ops": dict(sorted(ops.items()))}, sys.stdout)
 """
 
@@ -114,9 +128,21 @@ def snapshot_at(rev: str, *, repo: Path, python: str | None = None) -> dict[str,
     return snap
 
 
+_COMPARED_ATTRS = (
+    "required_role",
+    "budget_p99_ms",
+    "mcp_tier",
+    "mcp_tool",
+    "idempotent",
+    "replays",
+    "audit",
+)
+
+
 def diff_snapshots(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     """Per-op changes a client can see: ops added/removed; request and
-    response fields added/removed; role, budget, tier, idempotency changes."""
+    response fields added/removed; role, budget, tier, tool name, idempotency,
+    replay and audit changes."""
     ops_a, ops_b = a.get("ops", {}), b.get("ops", {})
     out: dict[str, Any] = {
         "from": a.get("build_commit", ""),
@@ -134,7 +160,7 @@ def diff_snapshots(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
                 ch[f"{side}_added"] = sorted(fb - fa)
             if fa - fb:
                 ch[f"{side}_removed"] = sorted(fa - fb)
-        for attr in ("required_role", "budget_p99_ms", "mcp_tier", "idempotent", "audit"):
+        for attr in _COMPARED_ATTRS:
             va, vb = oa.get(attr), ob.get(attr)
             if va != vb and va is not None and vb is not None:
                 ch[attr] = {"from": va, "to": vb}
@@ -196,7 +222,7 @@ def render_markdown(d: dict[str, Any], a: dict[str, Any], b: dict[str, Any]) -> 
                 parts.append("response +" + _names(ch["response_fields_added"]))
             if ch.get("response_fields_removed"):
                 parts.append("response −" + _names(ch["response_fields_removed"]))
-            for attr in ("required_role", "budget_p99_ms", "mcp_tier", "idempotent", "audit"):
+            for attr in _COMPARED_ATTRS:
                 if attr in ch:
                     parts.append(f"{attr} {ch[attr]['from']} → {ch[attr]['to']}")
             lines.append(f"- `{name}`: " + "; ".join(parts))

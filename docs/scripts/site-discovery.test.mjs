@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
-import { publishSiteDiscovery } from "./site-discovery.mjs";
+import { agentRoutes, publishSiteDiscovery, siteHeaders } from "./site-discovery.mjs";
 
 function staticFixture(t, sitemap, unlistedPages = []) {
   const directory = mkdtempSync(join(tmpdir(), "loom-docs-discovery-"));
@@ -26,6 +26,41 @@ function publish(t, sitemap, unlistedPages) {
     aliases: ["/docs/platform"],
   });
 }
+
+test("the public site serves the generated agent files directly at the root", () => {
+  for (const [path, type] of [
+    ["/llms.txt", "text/plain; charset=utf-8"],
+    ["/llms-full.txt", "text/plain; charset=utf-8"],
+    ["/.well-known/ai-catalog.json", "application/ai-catalog+json"],
+    ["/.well-known/mcp.json", "application/json"],
+    ["/.well-known/mcp/server-card.json", "application/mcp-server-card+json"],
+  ]) {
+    const route = agentRoutes.find(({ src }) => new RegExp(src).test(path));
+    assert.ok(route, path);
+    assert.equal(route.dest, `/docs${path}`);
+    assert.equal(route.status, undefined);
+    assert.equal(route.headers["Content-Type"], type);
+    assert.equal(route.headers["Access-Control-Allow-Origin"], "*");
+  }
+  for (const path of ["/llmsXtxt", "/.well-known/loom-revision.txt", "/.well-known/mcp.json/other", "/docs/mcp"]) {
+    assert.ok(!agentRoutes.some(({ src }) => new RegExp(src).test(path)), path);
+  }
+});
+
+test("site headers apply before rewrites without ending a request", () => {
+  for (const path of ["/", "/docs", "/adoption", "/.well-known/mcp/server-card.json"]) {
+    assert.match(path, new RegExp(siteHeaders.src));
+  }
+  assert.equal(siteHeaders.continue, true);
+  const { headers } = siteHeaders;
+  assert.equal(headers["Strict-Transport-Security"], "max-age=31536000");
+  assert.match(headers["Content-Security-Policy"], /frame-ancestors 'none'/);
+  assert.equal(headers["X-Frame-Options"], "DENY");
+  assert.equal(headers["X-Content-Type-Options"], "nosniff");
+  assert.equal(headers["Referrer-Policy"], "strict-origin-when-cross-origin");
+  assert.equal(headers["Permissions-Policy"], "camera=(), microphone=(), geolocation=()");
+  assert.equal(headers["Access-Control-Allow-Origin"], undefined);
+});
 
 test("points published Markdown and MDX mirrors to their HTML canonicals", (t) => {
   const origin = "https://loom.clickhouse.com";

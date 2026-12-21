@@ -81,6 +81,7 @@ function sectionStatus(a: TrackerAnswer, template: string): { status: BoardStatu
   if (s.status === "empty") return { status: "empty", rows: [] };
   if (s.status === "tracker_unavailable") return { status: "tracker_unavailable", rows: [] };
   if (s.status === "restricted_required") return { status: "restricted_required", rows: [] };
+  if (s.status === "not_provided") return { status: "not_provided", rows: [] };
   return { status: "empty", rows: s.rows || [] };
 }
 

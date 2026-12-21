@@ -1,9 +1,17 @@
-"""A reader that lists, fetches and checks removals through a protocol server's tools.
+"""A reader that lists, fetches and checks removals through a protocol server's tools,
+and the mapping's live operations, run through the same tools.
 
 The mapping names the tools, pins their definitions and says how a result is read. The
 reader holds no credential and no organization: the caller it is given is its whole
 reach. A tool definition that changed, a result cut short and a result the mapping
 cannot read all refuse; none becomes a partial document.
+
+A mapping with a field profile (`fields`) has each fetched record read through it before
+any path of the fetch is, and a record it cannot be applied to refuses with
+`profile_refused`. The document is then built from the profiled record alone: without a
+text path its text is the record's rendering, and the listing gives it only its walk's
+id, revision and modified time, never a title, link, author or creation time that did
+not pass the profile.
 """
 
 from __future__ import annotations
@@ -12,18 +20,45 @@ import asyncio
 import hashlib
 import json
 import re
+from collections import abc
 from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 from urllib.parse import quote
 
-from .._syntax import MAX_METADATA_BYTES
-from ..direct_backend import _link_origin
-from ..mapping import Mapping, Matcher, TextFrame, canonical, definition_digest, fill
+from .._syntax import MAX_METADATA_BYTES, canonical, link_origin
+from ..conformance.fake_upstream import Recorded
+from ..field_profile import FieldCounts, NonFinite, TooLarge, Unappliable, render
+from ..mapping import (
+    PARAM,
+    Fetch,
+    Listing,
+    LiveOp,
+    Mapping,
+    Matcher,
+    TextFrame,
+    ToolCall,
+    definition_digest,
+    fill,
+)
+from ..mapping_read import (
+    at,
+    date_at,
+    effective_revision,
+    every,
+    next_cursor,
+    optional,
+    size,
+    strings,
+    unsupported,
+    utc,
+    written,
+)
 from ..sync_types import (
     Listed,
     Page,
     ReaderError,
+    SyncAccess,
     SyncDocument,
     ToolCaller,
     ToolDefinition,
@@ -31,92 +66,107 @@ from ..sync_types import (
 )
 
 MAX_CHECKPOINT_BYTES = 4096
-# The next listing by time starts this far before the newest time the last one saw:
-# an upstream may list a change a little after the time it stamps on it. It starts no
-# later than this far before the last one began, so it names a change made while that
-# one ran, and a time stamped in the future never moves it past the clock.
-_SINCE_MARGIN = timedelta(seconds=60)
 _TITLE_BYTES = 4096
 
 
-def _at(value: Any, path: tuple[str, ...]) -> Any:
-    for key in path:
-        if not isinstance(value, dict) or key not in value:
-            raise ReaderError("protocol")
-        value = value[key]
-    return value
-
-
-def _optional(value: Any, path: tuple[str, ...] | None) -> str:
-    """The string at an optional path: empty when the path is unmapped or its last key
-    is absent, null or empty."""
-    if path is None:
-        return ""
-    parent = _at(value, path[:-1])
-    if not isinstance(parent, dict):
+def _access(value: Any, fetch: Fetch, checked_at: datetime) -> SyncAccess | None:
+    """The access list at the fetch's access paths, read at `checked_at`; None when the
+    mapping names no access path. A value missing at a named path refuses the
+    document: it is never read without its list."""
+    paths = fetch.access_paths()
+    if all(path is None for path in paths):
+        return None
+    emails, groups, domains, anyone = paths
+    everyone = False if anyone is None else at(value, anyone)
+    if not isinstance(everyone, bool):
         raise ReaderError("protocol")
-    found = parent.get(path[-1])
-    if found is None:
-        return ""
-    if not isinstance(found, str):
-        raise ReaderError("protocol")
-    _size(found)
-    return found
+    return SyncAccess(
+        emails=strings(value, emails),
+        groups=strings(value, groups),
+        domains=strings(value, domains),
+        anyone=everyone,
+        checked_at=checked_at.astimezone(UTC).isoformat(),
+    )
 
 
-def _tags(value: Any, path: tuple[str, ...] | None) -> tuple[str, ...]:
-    """The tags at an optional path: none when the path is unmapped or absent, or its
-    value is not a list of strings that are UTF-8 text. No value there refuses the
-    document."""
-    for key in path or ():
-        value = value.get(key) if isinstance(value, dict) else None
-    if path is None or not isinstance(value, list):
-        return ()
+def _lenient[**P](read: Callable[P, str], *args: P.args, **kwargs: P.kwargs) -> str:
+    """What `read` reads, or '' where it refuses."""
     try:
-        for tag in value:
-            if not isinstance(tag, str):
-                return ()
-            _size(tag)
+        return read(*args, **kwargs)
     except ReaderError:
-        return ()
-    return tuple(value)
-
-
-def _cursor(value: Any, path: tuple[str, ...] | None) -> str:
-    """The next page's cursor: as `_optional`, and empty too when a member above the
-    last key is absent or null. A server may leave out the whole member that holds
-    its cursor on a listing's last page."""
-    for key in (path or ())[:-1]:
-        if not isinstance(value, dict):
-            raise ReaderError("protocol")
-        value = value.get(key)
-        if value is None:
-            return ""
-    return _optional(value, path and path[-1:])
-
-
-def _size(text: str) -> int:
-    """The text's bytes; a string that is not UTF-8 text is refused."""
-    try:
-        return len(text.encode())
-    except UnicodeError:
-        raise ReaderError("protocol") from None
+        return ""
 
 
 def _identity(value: Any) -> str:
-    if not isinstance(value, str) or not 0 < _size(value) <= MAX_METADATA_BYTES:
+    if not isinstance(value, str) or not 0 < size(value) <= MAX_METADATA_BYTES:
         raise ReaderError("protocol")
     return value
 
 
-def _time(value: str) -> datetime:
-    """A time written with its offset, in UTC."""
+def _tool(call: Fetch | Listing) -> str:
+    """The tool a fetch or a listing calls."""
+    assert call.tool is not None  # the constructor refuses an HTTP call (`unsupported`)
+    return call.tool
+
+
+async def _advertised(caller: ToolCaller) -> dict[str, ToolDefinition]:
+    """The tools the caller advertises, by name; a name advertised twice refuses."""
+    advertised: dict[str, ToolDefinition] = {}
+    for tool in await caller.list_tools():
+        if tool.name in advertised:
+            raise ReaderError("mapping_changed")
+        advertised[tool.name] = tool
+    return advertised
+
+
+def _pin(advertised: dict[str, ToolDefinition], tool: str, definition_sha256: str | None) -> None:
+    """Refuse unless `tool` is advertised read-only with the definition the mapping pins."""
+    pinned = advertised.get(tool)
+    if (
+        pinned is None
+        or pinned.read_only is not True
+        or definition_digest(pinned) != definition_sha256
+    ):
+        raise ReaderError("mapping_changed")
+
+
+def _sized(result: ToolResult, most: int) -> ToolResult:
+    """`result`, refused `too_large` when its texts and structured content pass `most`
+    bytes."""
     try:
-        parsed = datetime.fromisoformat(value)
-        if parsed.tzinfo is None:
-            raise ValueError
-        return parsed.astimezone(UTC)
-    except (ValueError, OverflowError):
+        total = sum(map(size, result.texts))
+        if result.structured is not None:
+            total += len(canonical(result.structured))
+    except (TypeError, ValueError):
+        raise ReaderError("protocol") from None
+    if total > most:
+        raise ReaderError("too_large")
+    return result
+
+
+def _refuse_error(denied: Matcher | None, result: ToolResult) -> None:
+    """Raise for an answer that carries no value: the mapped denial, or any other
+    error, which costs only the one call."""
+    if _matches(denied, result):
+        raise ReaderError("denied")
+    if result.is_error:
+        raise ReaderError("protocol")
+
+
+def _value(result: ToolResult, mode: str) -> Any:
+    """The value a result holds, read as `mode` says: its structured content, its one
+    text block, or that block parsed as JSON."""
+    if mode == "structured":
+        if result.structured is None:
+            raise ReaderError("protocol")
+        return result.structured
+    if len(result.texts) != 1:
+        raise ReaderError("protocol")
+    if mode == "text":
+        return result.texts[0]
+    try:
+        return json.loads(result.texts[0])
+    except (ValueError, RecursionError):
         raise ReaderError("protocol") from None
 
 
@@ -170,7 +220,7 @@ def _decode(checkpoint: str | None) -> tuple[str | None, str | None, str | None,
         raise ReaderError("protocol") from None
     for time in (since, newest, started):
         if time is not None:
-            _time(time)
+            utc(time)
     return since, cursor, newest, started
 
 
@@ -183,7 +233,7 @@ def _encode(since: str | None, cursor: str | None, newest: str | None, started: 
         separators=(",", ":"),
     )
     # A cursor that does not fit is refused: a shortened one would resume elsewhere.
-    if _size(checkpoint) > MAX_CHECKPOINT_BYTES:
+    if size(checkpoint) > MAX_CHECKPOINT_BYTES:
         raise ReaderError("protocol")
     return checkpoint
 
@@ -192,7 +242,11 @@ class MappedReader:
     """One source read through one mapping. `items` are the registration's selected
     ids, listed when the mapping has no listing; `scope` is the container a listing
     names; `now` is the wall clock. A reader lives for one turn: what it listed and
-    read is its evidence."""
+    read is its evidence. A mapping that holds a feature this reader does not run
+    (`mapping_read.unsupported`) is refused: a half-run feature would read a partial
+    document."""
+
+    budgeted: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -203,7 +257,14 @@ class MappedReader:
         scope: str,
         now: Callable[[], datetime] = _now,
     ) -> None:
+        if missing := unsupported(mapping):
+            raise ValueError(f"the mapped reader does not run {', '.join(missing)}")
         self._mapping = mapping
+        # A version 2 mapping reads its dates in their declared format, and when its
+        # listing maps a link a moved link is a new revision of the document.
+        self._v2 = mapping.version == 2
+        listing = mapping.listing
+        self._moves = self._v2 and listing is not None and listing.link_path is not None
         self._caller = caller
         self._items = list(items)
         self._scope = scope
@@ -215,26 +276,20 @@ class MappedReader:
         # while the scope still answers: the listing names an item again, or this
         # document reads again. Otherwise it may be a lost connection.
         self._read: str | None = None
+        self._profile = mapping.fields.profile if mapping.fields is not None else None
+        # The profile each document is read through, '' for none, and what it did over
+        # the turn's fetches (`sync_types.Profiled`).
+        self.fields_digest = self._profile.digest if self._profile is not None else ""
+        self.field_counts = FieldCounts()
 
     async def _verify(self) -> None:
         """Refuse before any call unless every mapped tool is advertised as pinned."""
         if self._verified:
             return
-        advertised: dict[str, ToolDefinition] = {}
-        for tool in await self._caller.list_tools():
-            if tool.name in advertised:
-                raise ReaderError("mapping_changed")
-            advertised[tool.name] = tool
+        advertised = await _advertised(self._caller)
         for mapped in (self._mapping.fetch, self._mapping.listing):
-            if mapped is None:
-                continue
-            found = advertised.get(mapped.tool)
-            if (
-                found is None
-                or found.read_only is not True
-                or definition_digest(found) != mapped.definition_sha256
-            ):
-                raise ReaderError("mapping_changed")
+            if mapped is not None:
+                _pin(advertised, _tool(mapped), mapped.definition_sha256)
         self._verified = True
 
     async def _call(self, name: str, arguments: dict[str, Any], deadline: float) -> ToolResult:
@@ -244,42 +299,11 @@ class MappedReader:
                 result = await self._caller.call_tool(name, arguments, deadline=deadline)
         except TimeoutError:
             raise ReaderError("timeout") from None
-        try:
-            size = sum(map(_size, result.texts))
-            if result.structured is not None:
-                size += len(canonical(result.structured))
-        except (TypeError, ValueError):
-            raise ReaderError("protocol") from None
-        if size > self._mapping.limits.max_result_bytes:
-            raise ReaderError("too_large")
-        return result
-
-    def _refuse_error(self, result: ToolResult) -> None:
-        """Raise for an answer that carries no value: the mapped denial, or any other
-        error, which costs only the one call."""
-        if _matches(self._mapping.denied, result):
-            raise ReaderError("denied")
-        if result.is_error:
-            raise ReaderError("protocol")
-
-    @staticmethod
-    def _value(result: ToolResult, mode: str) -> Any:
-        if mode == "structured":
-            if result.structured is None:
-                raise ReaderError("protocol")
-            return result.structured
-        if len(result.texts) != 1:
-            raise ReaderError("protocol")
-        if mode == "text":
-            return result.texts[0]
-        try:
-            return json.loads(result.texts[0])
-        except (ValueError, RecursionError):
-            raise ReaderError("protocol") from None
+        return _sized(result, self._mapping.limits.max_result_bytes)
 
     def _link(self, link: str) -> str:
         """The link when it is https on an approved origin, else no link."""
-        return link if link and _link_origin(link) in self._mapping.link_origins else ""
+        return link if link and link_origin(link) in self._mapping.link_origins else ""
 
     async def list_since(
         self, checkpoint: str | None, *, full: bool, deadline: float
@@ -301,34 +325,28 @@ class MappedReader:
         resumed = cursor is not None
         # A listing that resumes keeps the time it began at.
         if cursor is not None and started is not None:
-            began = _time(started)
+            began = utc(started)
         else:
             began = self._now().astimezone(UTC)
+        # The filter is sent as the listing writes its dates; the checkpoint keeps it in
+        # ISO 8601.
+        sent_since = None if since is None else written(since, listing.date_format)
         for _ in range(limits.max_pages_per_turn):
-            values = {"scope": self._scope, "since": since, "cursor": cursor}
-            result = await self._call(listing.tool, fill(listing.arguments, values), deadline)
-            self._refuse_error(result)
-            value = self._value(result, listing.result)
-            found = _at(value, listing.items_path)
-            if not isinstance(found, list):
+            values = {"scope": self._scope, "since": sent_since, "cursor": cursor}
+            arguments = fill(listing.arguments, values)
+            result = await self._call(_tool(listing), arguments, deadline)
+            _refuse_error(self._mapping.denied, result)
+            value = _value(result, listing.result)
+            listed = at(value, listing.items_path)
+            if not isinstance(listed, list):
                 raise ReaderError("protocol")
-            items = []
-            for item in found:
-                modified = _optional(item, listing.modified_path)
-                if modified:
-                    when = _time(modified)
-                    if newest is None or when > _time(newest):
-                        newest = modified
-                items.append(
-                    Listed(
-                        id=_identity(_at(item, listing.id_path)),
-                        revision=_optional(item, listing.revision_path),
-                        modified_at=modified,
-                        title=_optional(item, listing.title_path),
-                        link=self._link(_optional(item, listing.link_path)),
-                    )
-                )
-            following = _cursor(value, listing.next_cursor_path) or None
+            items = [self._item(item, listing) for item in listed]
+            for item in items:
+                if item.modified_at:
+                    when = utc(item.modified_at)
+                    if newest is None or when > utc(newest):
+                        newest = item.modified_at
+            following = next_cursor(value, listing.next_cursor_path) or None
             if following is not None and following == cursor:
                 raise ReaderError("protocol")
             self._listed.update((item.id, item) for item in items)
@@ -342,16 +360,51 @@ class MappedReader:
             complete = listing.complete and since is None and not resumed
             if listing.changed_since and newest is not None:
                 try:
-                    since = _stamp(min(_time(newest), began) - _SINCE_MARGIN)
+                    margin = timedelta(seconds=listing.lag_s)
+                    since = _stamp(min(utc(newest), began) - margin)
                 except OverflowError:
                     # A newest time with no margin before it is no modified time.
                     raise ReaderError("protocol") from None
             yield Page(items, [], _encode(since, None, None, None), complete)
             return
 
-    def _document(self, document_id: str, result: ToolResult) -> SyncDocument:
+    def _item(self, item: Any, listing: Listing) -> Listed:
+        """One listed item. Under version 2 its times are read in the listing's
+        `date_format`, and its revision carries its link when the listing maps one. A
+        creation time or an author that does not read is empty: neither drives the
+        walk, so one item's value never fails the listing."""
+        if self._v2:
+            modified = date_at(item, listing.modified_path, listing.date_format)
+        else:
+            modified = optional(item, listing.modified_path)
+        revision = optional(item, listing.revision_path)
+        link = self._link(optional(item, listing.link_path))
+        return Listed(
+            id=_identity(at(item, listing.id_path)),
+            revision=effective_revision(revision, link) if self._moves else revision,
+            modified_at=modified,
+            title=optional(item, listing.title_path),
+            link=link,
+            created_at=_lenient(date_at, item, listing.created_path, listing.date_format),
+            author=_lenient(optional, item, listing.author_path),
+        )
+
+    def _revision(self, revision: str, listed: Listed | None, text: str) -> str:
+        """The fetched document's revision: its own, the listed one, or its text's
+        SHA-256, in that order. When the listing's link moves revisions, the listed
+        link is folded in, so the listing and the fetch name one revision a state."""
+        link = listed.link if self._moves and listed is not None else ""
+        if revision:
+            return effective_revision(revision, link)
+        if listed is not None and listed.revision:
+            return listed.revision
+        return effective_revision(hashlib.sha256(text.encode()).hexdigest(), link)
+
+    def _document(self, document_id: str, result: ToolResult, counts: FieldCounts) -> SyncDocument:
+        """The document a fetch's `result` holds; what a field profile did adds to
+        `counts`."""
         fetch, listed = self._mapping.fetch, self._listed.get(document_id)
-        self._refuse_error(result)
+        _refuse_error(self._mapping.denied, result)
         if _matches(self._mapping.removed.not_found, result):
             # No document; `removed` is the call that reports the id gone.
             raise ReaderError("protocol")
@@ -362,9 +415,21 @@ class MappedReader:
                 read = [canonical(result.structured).decode()]
             if any(marker in text for text in read):
                 raise ReaderError("too_large")
-        value = self._value(result, fetch.result)
-        title = link = revision = ""
+        value = _value(result, fetch.result)
+        title = link = revision = modified = created = author = ""
         tags: tuple[str, ...] = ()
+        access: SyncAccess | None = None
+        mime_type = fetch.media_type
+        profile = self._profile
+        if profile is not None:
+            try:
+                value = profile.apply(value, counts)
+            except Unappliable:
+                raise ReaderError("profile_refused") from None
+        # The listing's entry fills what the fetch left empty. Under a field profile only
+        # its revision and modified time do, which the walk compares and no field of the
+        # record holds: its title, link, creation time and author did not pass.
+        fills = profile is None
         if fetch.result == "text":
             text = _framed(value, fetch.text_frame)
             if fetch.title_regex is not None:
@@ -372,41 +437,58 @@ class MappedReader:
                 match = re.search(fetch.title_regex, head)
                 title = match.group(1) if match else ""
         else:
-            assert fetch.id_path is not None and fetch.text_path is not None  # checked by load
-            if _identity(_at(value, fetch.id_path)) != document_id:
+            assert fetch.id_path is not None  # checked by load
+            if _identity(at(value, fetch.id_path)) != document_id:
                 raise ReaderError("protocol")
-            text = _at(value, fetch.text_path)
+            if fetch.text_path is None:  # a profiled record; load refuses it otherwise
+                try:
+                    text = render(value, self._mapping.limits.max_text_bytes)
+                except TooLarge:
+                    raise ReaderError("too_large") from None
+                except NonFinite:
+                    raise ReaderError("protocol") from None
+                mime_type = "text/plain"
+            else:
+                text = at(value, fetch.text_path)
             if not isinstance(text, str):
                 raise ReaderError("protocol")
-            title = _optional(value, fetch.title_path)
-            link = self._link(_optional(value, fetch.link_path))
-            revision = _optional(value, fetch.revision_path)
-            tags = _tags(value, fetch.tags_path)
-        if _size(text) > self._mapping.limits.max_text_bytes:
+            title = optional(value, fetch.title_path)
+            link = self._link(optional(value, fetch.link_path))
+            revision = optional(value, fetch.revision_path)
+            tags = every(value, fetch.tags_path)
+            access = _access(value, fetch, self._now())
+            modified = date_at(value, fetch.modified_path, fetch.date_format)
+            created = date_at(value, fetch.created_path, fetch.date_format)
+            author = optional(value, fetch.author_path)
+        if size(text) > self._mapping.limits.max_text_bytes:
             raise ReaderError("too_large")
-        if not link and listed is not None:
+        if not link and listed and fills:
             link = listed.link
         if not link and fetch.link_template is not None:
             link = self._link(fetch.link_template.replace("{id}", quote(document_id, safe="")))
         return SyncDocument(
             id=document_id,
-            title=title or (listed.title if listed else "") or document_id,
+            title=title or (listed.title if listed and fills else "") or document_id,
             text=text,
             link=link,
-            revision=revision
-            or (listed.revision if listed else "")
-            or hashlib.sha256(text.encode()).hexdigest(),
-            modified_at=listed.modified_at if listed else "",
+            revision=self._revision(revision, listed, text),
+            modified_at=modified or (listed.modified_at if listed else ""),
             tags=tags,
+            mime_type=mime_type,
+            access=access,
+            created_at=created or (listed.created_at if listed and fills else ""),
+            author=author or (listed.author if listed and fills else ""),
+            fields_digest=self.fields_digest,
         )
 
     async def _fetch(self, document_id: str, deadline: float) -> ToolResult:
         fetch = self._mapping.fetch
         values = {"document_id": _identity(document_id), "scope": self._scope}
-        return await self._call(fetch.tool, fill(fetch.arguments, values), deadline)
+        return await self._call(_tool(fetch), fill(fetch.arguments, values), deadline)
 
     async def fetch(self, document_id: str, *, deadline: float) -> SyncDocument:
-        document = self._document(document_id, await self._fetch(document_id, deadline))
+        result = await self._fetch(document_id, deadline)
+        document = self._document(document_id, result, self.field_counts)
         self._read = document_id
         return document
 
@@ -419,17 +501,18 @@ class MappedReader:
         if listing is not None and self._listed:
             try:
                 arguments = fill(listing.arguments, {"scope": self._scope})
-                result = await self._call(listing.tool, arguments, deadline)
-                self._refuse_error(result)
-                found = _at(self._value(result, listing.result), listing.items_path)
-                if isinstance(found, list) and found:
-                    _identity(_at(found[0], listing.id_path))
+                result = await self._call(_tool(listing), arguments, deadline)
+                _refuse_error(self._mapping.denied, result)
+                listed = at(_value(result, listing.result), listing.items_path)
+                if isinstance(listed, list) and listed:
+                    _identity(at(listed[0], listing.id_path))
                     return True
             except ReaderError:
                 pass
         if self._read is None or self._read == document_id:
             return False
-        self._document(self._read, await self._fetch(self._read, deadline))
+        # A check reads no document for the turn: what its profile did is not counted.
+        self._document(self._read, await self._fetch(self._read, deadline), FieldCounts())
         return True
 
     async def removed(
@@ -445,8 +528,64 @@ class MappedReader:
             result = await self._fetch(document_id, deadline)
             if _matches(self._mapping.removed.not_found, result):
                 return "gone" if await self._still_reads(document_id, deadline) else "unknown"
-            self._document(document_id, result)
+            self._document(document_id, result, FieldCounts())
         except ReaderError:
             return "unknown"
         self._read = document_id
         return "present"
+
+
+class MappedOperation:
+    """A live operation of a mapping, as the conformance harness runs it
+    (`conformance.harness.LiveOperation`). `caller_of` answers the caller of a recorded
+    epoch, or of the upstream itself for None. A live HTTP call is refused, as the
+    reader refuses every feature `unsupported` names."""
+
+    def __init__(
+        self,
+        op: LiveOp,
+        mapping: Mapping,
+        caller_of: Callable[[Recorded | None], ToolCaller],
+    ) -> None:
+        if not isinstance(op.call, ToolCall):
+            raise ValueError("the mapped reader does not run http")
+        self._op, self._call, self._mapping, self._caller_of = op, op.call, mapping, caller_of
+
+    @property
+    def name(self) -> str:
+        return self._op.name
+
+    @property
+    def deadline_s(self) -> float:
+        return self._op.deadline_s
+
+    @property
+    def golden(self) -> abc.Mapping[str, Any]:
+        return self._op.golden
+
+    @property
+    def result_schema(self) -> abc.Mapping[str, Any] | None:
+        return self._op.result_schema
+
+    def binding_read_only(self) -> bool:
+        """True: the binding is one tool, which `run` calls only while the upstream
+        advertises it read-only under the definition the mapping pins."""
+        return True
+
+    async def run(
+        self, params: abc.Mapping[str, Any], *, upstream: Recorded | None, deadline: float
+    ) -> Any:
+        """The operation's answer to `params`: its tool's result, read as `result` says
+        and at `result_path` when the operation names one, under the mapping's result
+        bound and its denial. A tool that is not advertised as pinned refuses with
+        `mapping_changed` before any call; the deadline raises TimeoutError."""
+        op, call = self._op, self._call
+        caller = self._caller_of(upstream)
+        async with asyncio.timeout_at(deadline):
+            _pin(await _advertised(caller), call.tool, call.definition_sha256)
+            arguments = fill(call.arguments, params, PARAM)
+            result = await caller.call_tool(call.tool, arguments, deadline=deadline)
+        _sized(result, self._mapping.limits.max_result_bytes)
+        _refuse_error(self._mapping.denied, result)
+        value = _value(result, op.result)
+        return value if op.result_path is None else at(value, op.result_path)

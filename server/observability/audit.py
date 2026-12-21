@@ -221,13 +221,22 @@ async def emit_many(
     namespace: str,
     actor: str,
     subjects: list[dict[str, Any]],
+    request_id: str = "",
+    wait: bool = True,
 ) -> None:
-    """`emit` for several subjects of one event, in one insert. Never raises."""
+    """`emit` for several subjects of one event, in one insert. Never raises. `wait=False`
+    answers once a ClickHouse server holds the rows in its async insert queue, as
+    `emit_unawaited` does; chDB writes them before it answers either way."""
     if not subjects:
         return
     try:
-        rows = [audit_row(event_type, org, namespace, actor, s) for s in subjects]
-        await get_client().insert("loom.audit_log", rows, settings=batched_insert_settings())
+        rows = [
+            audit_row(event_type, org, namespace, actor, s, request_id=request_id) for s in subjects
+        ]
+        if wait:
+            await get_client().insert("loom.audit_log", rows, settings=batched_insert_settings())
+        else:
+            await get_client().insert("loom.audit_log", rows, settings=unawaited_insert_settings())
         pg_pipeline.record_insert("audit_log", len(rows))
     except Exception as e:  # fail open: an audit write never fails the op it records
         _count_dropped(event_type, len(subjects))

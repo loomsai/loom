@@ -30,6 +30,7 @@ from typing import Any
 
 from server.core.datetimes import UNIX_EPOCH
 from server.core.errors import BackendTimeoutError
+from server.workers import pass_context
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +45,7 @@ FLUSH_INTERVAL_S = 15.0
 FLUSH_ROWS = 200
 _DETAIL_LIMIT = 2000
 _ERROR_LIMIT = 1000
-_CURSOR_LIMIT = 512
+_CURSOR_LIMIT = pass_context.MAX_CURSOR
 _NAMESPACE_LIMIT = 256
 
 # Registry outcome keys, by what they count. Workers report their own

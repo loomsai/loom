@@ -2325,6 +2325,12 @@ test("the hook answers a whole run with the call's own input and the longer time
   assert.deepEqual(answered, {
     hookSpecificOutput: { hookEventName: "PreToolUse", updatedInput: { ...call, timeout: 210000 } },
   });
+  // A replaced tool input is written as given, a character that is not drawn in it too.
+  const marked = { ...call, description: "Run the\u{200b} tests" };
+  assert.deepEqual(JSON.parse((await before(marked)).stdout).hookSpecificOutput.updatedInput, {
+    ...marked,
+    timeout: 210000,
+  });
   // A selection of the file, a call that asks for enough, and the report switched off.
   assert.deepEqual(await before({ command: FILTERED_COMMAND }), QUIET);
   assert.deepEqual(await before({ ...call, timeout: 300000 }), QUIET);

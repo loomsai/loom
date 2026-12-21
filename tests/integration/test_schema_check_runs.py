@@ -30,6 +30,7 @@ from server.knowledge.api.models_schema_checks import (
 )
 from server.knowledge.domain import schema_checks as rules
 from server.memory.domain import reminders as reminder_rules
+from tests.integration import _knowledge_reports
 from tests.integration._resources import past_rate_limit, unique_org
 from tests.integration._schema_checks import CheckedSource
 from tests.integration._spawn import loom_server
@@ -819,13 +820,9 @@ async def test_a_report_cites_a_drift_result_and_a_second_tenant_cannot_resolve_
     report = {"report_id": filed["report_id"]}
     got = await call("knowledge.reports.get", reporter, **report)
     assert got["found"] and got["report"]["evidence"] == [cited]
-    # The report holds the reference and no word of the result.
-    count = "SELECT count() FROM loom.knowledge_reports FINAL WHERE org = {org:String}"
-    held = ch_client.query(
-        "SELECT evidence, problem, suggested_correction FROM loom.knowledge_reports FINAL"
-        " WHERE org = {org:String} AND report_id = {id:String}",
-        parameters={"org": team.org, "id": filed["report_id"]},
-    ).result_rows
+    # The organization's one report holds the reference and no word of the result.
+    columns = "evidence, problem, suggested_correction"
+    held = await _knowledge_reports.held(ch_client, team.org, columns)
     assert [list(row[0]) for row in held] == [[cited]]
     assert "column_missing" not in json.dumps(held)
 
@@ -861,7 +858,8 @@ async def test_a_report_cites_a_drift_result_and_a_second_tenant_cannot_resolve_
     }
     outside = await asyncio.to_thread(team.refused, "knowledge.reports.get", writer, **report)
     assert outside.status_code == 403 and cited not in outside.text
-    assert ch_client.query(count, parameters={"org": team.org}).result_rows == [(1,)]
+    only = [(filed["report_id"],)]
+    assert await _knowledge_reports.held(ch_client, team.org, "report_id") == only
 
 
 @pytest.mark.slow

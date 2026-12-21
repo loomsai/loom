@@ -1,15 +1,12 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
-import {
-  canWrite,
-  needsRole,
-  roleOnNamespace,
-  canEditGuide,
-  resetNamespaceRoleCache,
-  useNamespaceRoleRead,
-} from "./namespaceRole";
+import { canWrite, needsRole, roleOnNamespace, resetNamespaceRoleCache, useNamespaceRoleRead } from "./namespaceRole";
 import { useStore } from "./state";
+import { useWriterReason } from "./callReason";
+import { canEditGuide } from "./namespaceUpdate";
+
+const LIMITS = "its own role, and any grant it acts within there, limit it.";
 
 const listMine = vi.fn<(org: string) => Promise<MyNamespaceEntry[]>>();
 vi.mock("../api", async (importOriginal) => ({
@@ -74,6 +71,32 @@ describe("roleOnNamespace", () => {
     expect(roleOnNamespace(user([]), mine, "reporter-public")).toBeNull();
   });
 
+  it("takes the role the server's gate gives the token there (token_role) over the claim and the grant", () => {
+    // A token scoped per namespace (`ns_roles`) carries no flat role.
+    const scoped: WhoAmI = { ...user([]), ns_roles: { gated: "admin", team: "viewer" } };
+    const mine = [
+      { ...row("gated", "jwt"), token_role: "admin" as const },
+      { ...row("team", "admin"), token_role: "viewer" as const },
+      row("notes", "writer"),
+    ];
+    expect(roleOnNamespace(scoped, mine, "gated")).toBe("admin");
+    // The person admins team; this token holds viewer there.
+    expect(roleOnNamespace(scoped, mine, "team")).toBe("viewer");
+    // A grant row without one (from a replica that does not answer it) is the server's to
+    // decide: the person's writer grant is the most this token holds there, not what it holds.
+    expect(roleOnNamespace(scoped, mine, "notes")).toBeNull();
+    // A flat token's claim-only row the gate could not read takes the flat claim.
+    expect(roleOnNamespace(user(["WRITER"]), [{ ...row("x", "jwt"), token_role: null }], "x")).toBe("writer");
+  });
+
+  it("reads a delegated token's admin claim per namespace, as its creator's grants cap it", () => {
+    const delegated: WhoAmI = { ...user(["ADMIN"]), delegated: true };
+    const mine = [{ ...row("team", "admin"), token_role: "viewer" as const }, row("ops", "admin")];
+    expect(roleOnNamespace(delegated, mine, "team")).toBe("viewer");
+    expect(roleOnNamespace(delegated, mine, "ops")).toBeNull();
+    expect(roleOnNamespace(delegated, mine, "elsewhere")).toBeNull();
+  });
+
   it("a pending join or a namespace not in the list is unknown, not viewer", () => {
     expect(roleOnNamespace(user(["WRITER"]), [row("team", "writer", "pending")], "team")).toBeNull();
     expect(roleOnNamespace(user(["WRITER"]), [row("other", "writer")], "team")).toBeNull();
@@ -90,8 +113,8 @@ describe("roleOnNamespace", () => {
 
 describe("needsRole", () => {
   it("names the role, the namespace and who grants it", () => {
-    expect(needsRole("writer", "team")).toBe("Needs writer on team. An admin of it can grant that.");
-    expect(needsRole("admin", "team")).toBe("Needs admin on team. An admin of it can grant that.");
+    expect(needsRole("writer", "team", null)).toBe("Needs writer on team. An admin of it can grant that.");
+    expect(needsRole("admin", "team", null)).toBe("Needs admin on team. An admin of it can grant that.");
   });
 });
 
@@ -168,6 +191,29 @@ describe("useNamespaceRoleRead", () => {
     useStore.setState({ whoami: user(["USER"]), identity: null, myNamespaces: null });
     const { result } = renderHook(() => useNamespaceRoleRead("team"));
     expect(result.current).toMatchObject({ role: null, loading: false });
+  });
+
+  it("gives a scoped token the one line whichever of its own role and the grant limits it", () => {
+    const line = `Needs writer on team. This token acts as viewer there: ${LIMITS}`;
+    const scoped = (role: string) => ({ ...user([]), ns_roles: { team: role } });
+    // Its own role (viewer) below the person's admin grant.
+    useStore.setState({
+      whoami: scoped("viewer"),
+      identity: { org: "dev", namespace: "team", agent: "loom-ui" },
+      myNamespaces: [{ ...row("team", "admin"), token_role: "viewer" }],
+    });
+    expect(renderHook(() => useWriterReason()).result.current("team")).toBe(line);
+    // Its own role (admin) above the person's viewer grant.
+    useStore.setState({
+      whoami: scoped("admin"),
+      myNamespaces: [{ ...row("team", "viewer"), token_role: "viewer" }],
+    });
+    expect(renderHook(() => useWriterReason()).result.current("team")).toBe(line);
+    // A flat token keeps the grant line.
+    useStore.setState({ whoami: user(["USER"]), myNamespaces: [row("team", "viewer")] });
+    expect(renderHook(() => useWriterReason()).result.current("team")).toBe(
+      "Needs writer on team. An admin of it can grant that.",
+    );
   });
 
   it("reads nothing when the store already holds the rows", () => {

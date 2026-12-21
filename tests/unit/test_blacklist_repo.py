@@ -95,7 +95,8 @@ async def test_find_active_pattern_falls_back_to_global() -> None:
 async def test_tombstone_pattern_uses_mutations_sync() -> None:
     """mutations_sync=2 so the next list call doesn't see the row."""
     ch = StubCH()
-    await tombstone_pattern("pid-1", datetime(2026, 5, 17, tzinfo=UTC), ch=ch)
+    found = {"org": "acme", "namespace": "team", "pattern_id": "pid-1"}
+    await tombstone_pattern(found, datetime(2026, 5, 17, tzinfo=UTC), ch=ch)
     sql, params = ch.execute_calls[0]
     assert "ALTER TABLE loom.blacklist" in sql
     assert "tombstoned_at = {ts:DateTime}" in sql

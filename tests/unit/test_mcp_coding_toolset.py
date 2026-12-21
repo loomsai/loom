@@ -292,11 +292,18 @@ def test_activation_triggers_are_one_list_on_both_tiers():
     assert len(coding_text["description"]) < len(core_text["description"])
     # the search tool's coding text derives from the core text: the two store
     # parentheticals go, every call / paging / do-not-call sentence stays
-    from server.transport.mcp_descriptions import coding_search_description
+    from server.transport.mcp_descriptions import (
+        coding_search_description,
+        every_tag_to_document_search,
+    )
 
     core_s = next(d for d in synthetic_descriptors("core") if d["name"] == "loom_search")
     coding_s = next(d for d in synthetic_descriptors("coding") if d["name"] == "loom_search")
-    assert coding_s["description"] == coding_search_description(core_s["description"])
+    # Its schema leaves out `tags_every`, so it sends documents carrying every tag to
+    # knowledge.search.
+    assert coding_s["description"] == every_tag_to_document_search(
+        coding_search_description(core_s["description"])
+    )
     assert (
         "profile, knowledge, past conversations and readable issues and pull requests"
         in coding_s["description"]
@@ -305,19 +312,45 @@ def test_activation_triggers_are_one_list_on_both_tiers():
     for must in (
         "One call per question",
         "Paging",
-        "next_page",
+        "cut.next",
         "Do NOT call for general knowledge",
     ):
         assert must in coding_s["description"], must
-    # The same schema less the date window, which the coding listing does not list.
+    # The same schema less the date window, the every-tag and excluded-tag filters, the
+    # section options and the live deadline, which the coding listing does not list.
+    unlisted = (
+        "since",
+        "until",
+        "tags_every",
+        "exclude_tags",
+        "sections",
+        "coverage",
+        "live_deadline_ms",
+    )
     core_schema = core_s["inputSchema"]
-    assert {"since", "until"} <= core_schema["properties"].keys()
+    assert set(unlisted) <= core_schema["properties"].keys()
     assert coding_s["inputSchema"] == {
         **core_schema,
-        "properties": {
-            k: v for k, v in core_schema["properties"].items() if k not in ("since", "until")
-        },
+        "properties": {k: v for k, v in core_schema["properties"].items() if k not in unlisted},
     }
+    # The tag filters are on the core listing with and without code tools, its compact
+    # profile and the atomic listing. The coding and tasks listings, at their ceilings,
+    # leave them out, and their text sends documents carrying every tag to
+    # knowledge.search.
+    tag_filters = {"tags_every", "exclude_tags"}
+    for toolset, code, profile in (
+        ("core", True, None),
+        ("core", False, None),
+        ("core", True, "compact"),
+        ("atomic", False, None),
+        ("coding", False, None),
+        ("tasks", False, None),
+    ):
+        search = {t["name"]: t for t in _listing(toolset, code, profile=profile)}["loom_search"]
+        listed = tag_filters & search["inputSchema"]["properties"].keys()
+        left_out = toolset in ("coding", "tasks")
+        assert listed == (set() if left_out else tag_filters), (toolset, code, profile)
+        assert ("every tag" in search["description"]) == left_out, (toolset, code, profile)
     # the inert-default rule reaches the synthetic schemas on every tier
     props = core_s["inputSchema"]["properties"]
     assert "default" not in props["recipe"] and "default" not in props["page"]

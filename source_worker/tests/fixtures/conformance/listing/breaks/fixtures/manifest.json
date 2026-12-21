@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "transport": "mcp",
+  "scope": "scope-0001",
+  "epochs": ["e0"],
+  "expect": {
+    "ids": ["doc-0001", "doc-0002", "doc-0003"]
+  }
+}

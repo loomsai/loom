@@ -19,6 +19,7 @@ from server.code.app.common import (
 from server.code.app.spans import code_span, set_code_span_attributes, span_attrs
 from server.code.domain import pr_check as pc
 from server.code.domain.extract.tokenize import code_tokens
+from server.code.domain.index.repos import repo_for_namespace
 from server.code.store.index import CodeRepo
 from server.core.datetimes import naive_utc_now
 from server.core.errors import ValidationError
@@ -165,6 +166,7 @@ async def handle_code_pr_check(input: Any) -> Any:
     require_code_intel()
     started = time.monotonic()
     org, ns = resolve_code_identity(input.org, input.namespace)
+    entry = repo_for_namespace(org, ns)
     draft = pc.Draft.build(
         title=input.title,
         body=input.body,
@@ -172,6 +174,7 @@ async def handle_code_pr_check(input: Any) -> Any:
         symbols=list(input.symbols),
         issues=list(input.issues),
         pr_number=int(input.pr_number or 0),
+        repo=entry.repo if entry is not None else "",
     )
     if draft.empty():
         raise ValidationError("code.pr_check needs a title, changed paths or an issue number")

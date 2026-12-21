@@ -1,7 +1,7 @@
 ---
 description: Connect Gemini CLI to one Loom server so it shares the team's memories and code index over MCP.
 seo:
-  title: Shared agent memory for Gemini CLI with MCP
+  title: "Gemini CLI memory extension: shared memory and a code index with ClickHouse Loom"
 ---
 
 # Gemini CLI

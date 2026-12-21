@@ -14,13 +14,14 @@ test("english use-case, reference and operations routes include the use-case ind
   const routes = englishSectionRoutes();
   assert.ok(routes.includes("/docs/use-cases"));
   assert.ok(routes.includes("/docs/use-cases/decisions"));
+  assert.ok(routes.includes("/docs/use-cases/development-knowledge"));
   assert.ok(routes.includes("/docs/use-cases/loom-lite"));
   assert.ok(routes.includes("/docs/use-cases/parallel-coding-agents"));
   assert.ok(routes.includes("/docs/reference/operations"));
   assert.ok(routes.includes("/docs/operations/deployment"));
   assert.equal(
     routes.filter((route) => route === "/docs/use-cases" || route.startsWith("/docs/use-cases/")).length,
-    16,
+    17,
   );
 });
 

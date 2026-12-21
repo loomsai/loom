@@ -158,13 +158,13 @@ describe("The Review queue's Skills tab", () => {
     expect(within(rowOf("by-hand")).queryByText(/service account|recorded work/)).toBeNull();
   });
 
-  // Fails if a role below admin reads the drafts, sees an error in place of the role the
-  // decision needs, or sees no tab content at all.
-  it("makes no call below admin", async () => {
+  // Fails if a viewer, to whom the server lists no draft, reads the drafts, sees an error
+  // in place of the role it needs, or sees no tab content at all.
+  it("makes no call below writer", async () => {
     const fetchMock = stubFetch();
-    seed("writer");
+    seed("viewer");
     render(<SkillDraftsPanel />);
-    expect(await screen.findByText("Needs admin on team. An admin of it can grant that.")).toBeVisible();
+    expect(await screen.findByText("Needs writer on team. An admin of it can grant that.")).toBeVisible();
     await act(async () => {});
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();

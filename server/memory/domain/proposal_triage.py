@@ -11,6 +11,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from server.core.errors import suite_repin_remedy
+
 # The closed set a result's `code` is drawn from: "" for a decided key, else why the key
 # is left as it is. `not_proposed` words its sentence with the status the row holds, and
 # `checks_required` with the suite and what its checks say (`checks_reason`). A writer
@@ -30,10 +32,17 @@ NOT_REJECTED = "not_rejected"
 
 REASONS: dict[str, str] = {
     NOT_FOUND: "no memory holds this key",
-    HASH_REQUIRED: "send the content hash of the text you read for this key",
+    HASH_REQUIRED: (
+        "send this key's content_sha256 in approved_sha256, as memory.get_by_id or "
+        "memory.proposals served it for the text you read"
+    ),
     CHANGED: "the text changed since it was read; read it again",
     AMBIGUOUS: "several pending proposals of this key match",
-    NOT_INDEPENDENT: "the reviewer proposed it; another administrator accepts it",
+    NOT_INDEPENDENT: (
+        "the reviewer proposed it; another administrator accepts it, or the reviewer from "
+        "the dashboard, the CLI or an SDK where the namespace does not require "
+        "independent review"
+    ),
     PROPOSER_UNKNOWN: (
         "no proposer is recorded, so it cannot be accepted; reject it and propose it again"
     ),
@@ -48,18 +57,27 @@ REASONS: dict[str, str] = {
 Head = Mapping[str, Any]
 
 
-def checks_reason(suite: str, revision: int, state: str, failed: int, unavailable: int) -> str:
+def checks_reason(
+    suite: str, revision: int, state: str, failed: int, unavailable: int, drifted: int = 0
+) -> str:
     """The sentence of `checks_required`: the required suite that covers the key, at its
     current revision, and what its checks say of the proposed content. `state` is the
     content's state under the suite, not `satisfied`; `failed` and `unavailable` count
-    the deciding set's cases. A set with a case that could not run and no set at all both
-    read `missing`, and the sentence tells them apart."""
+    the deciding set's cases, `drifted` the revision's cases whose pinned evidence
+    drifted, with or without a set. A set with a case that could not run, one with a
+    drifted case and no set at all all read `missing`, and the sentence tells them
+    apart. Drift comes before results that are outdated, missing or incomplete: only a
+    publish that pins the current evidence clears it, and that publish makes a revision
+    whose results a runner then records, so the next refusal names what still needs
+    results."""
 
     def cases(n: int) -> str:
         return f"{n} case" if n == 1 else f"{n} cases"
 
     if state == "failed":
         what = f"{cases(failed)} failed for this content"
+    elif drifted:
+        what = suite_repin_remedy(suite, drifted)
     elif state == "outdated":
         what = "its results are for other content or an earlier revision"
     elif unavailable:

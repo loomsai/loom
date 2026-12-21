@@ -26,6 +26,9 @@ export interface SuiteChanges {
   documentPrefixes: NameChanges;
   /** The requirement to publish, when it differs from the suite's. */
   required?: boolean;
+  /** The published cases whose pins are sent with no revision and no digest, so the
+   *  publish pins the current evidence of each. */
+  repin?: string[];
 }
 
 export const NO_CHANGES: SuiteChanges = {
@@ -44,7 +47,8 @@ export const changeCount = (c: SuiteChanges): number =>
   nameCount(c.prefixes) +
   nameCount(c.documents) +
   nameCount(c.documentPrefixes) +
-  (c.required === undefined ? 0 : 1);
+  (c.required === undefined ? 0 : 1) +
+  (c.repin?.length ?? 0);
 
 /** The requirement as one of the changes, or nothing when `held`, the suite's own, is it. */
 const requirement = (required: boolean | undefined, held: boolean | undefined) =>
@@ -59,13 +63,29 @@ export const setRequired = (base: SuiteDocument, c: SuiteChanges, required: bool
   documents: c.documents,
   documentPrefixes: c.documentPrefixes,
   ...requirement(required, base.required),
+  ...repinning(c.repin),
 });
+
+/** The re-pinned cases as one of the changes, or nothing when there are none. */
+const repinning = (ids: readonly string[] | undefined) => (ids?.length ? { repin: [...ids] } : {});
+
+/** The changes with the pins of `caseId`, a published case, to be pinned again at the
+ *  current evidence. */
+export const repin = (c: SuiteChanges, caseId: string): SuiteChanges => ({
+  ...c,
+  repin: [...new Set([...(c.repin ?? []), caseId])].sort(),
+});
+
+/** `pins` with no revision and no digest: a publish stores each at its item's current
+ *  revision. */
+const emptied = (pins: SuiteCase["pins"]) => pins?.map((p) => ({ ...p, revision: "", digest: "" }));
 
 const byId = (a: SuiteCase, b: SuiteCase) => (a.case_id < b.case_id ? -1 : a.case_id > b.case_id ? 1 : 0);
 const cased = (doc: SuiteDocument) => new Map(doc.cases.map((c) => [c.case_id, c]));
 
 /** Whether two cases ask and expect the same. The origin is the server's: it is set when a
- *  case is first published and a publish cannot change it. */
+ *  case is first published and a publish cannot change it. The pins are not edited here:
+ *  a case keeps the ones it was served with (`repin` pins them again). */
 export function sameCase(a: SuiteCase | undefined, b: SuiteCase | undefined): boolean {
   if (!a || !b) return a === b;
   return a.kind === b.kind && a.prompt === b.prompt && a.expectation === b.expectation && a.withdrawn === b.withdrawn;
@@ -83,16 +103,21 @@ const applyNames = (head: string[], c: NameChanges): string[] =>
   [...new Set([...head, ...c.added])].filter((n) => !c.removed.includes(n)).sort();
 
 /** The document to send: `head` with exactly the changes. A removal of a case the head no
- *  longer holds removes nothing, and a case the head holds keeps the origin the head was
- *  served with, which the server accepts back. The two document lists are set only when
- *  one of them changed: left out, the server keeps the suite's selection, and the request
- *  is the one a server a release behind expects. */
+ *  longer holds removes nothing, and a case the head holds keeps the origin and the pins
+ *  the head was served with, which the server accepts back; a re-pinned one sends its pins
+ *  with no revision and no digest. The two document lists are set only when one of them
+ *  changed: left out, the server keeps the suite's selection, and the request is the one a
+ *  server a release behind expects. */
 export function applyChanges(head: SuiteDocument, changes: SuiteChanges): SuiteDocument {
   const cases = cased(head);
   for (const c of changes.cases) {
     const held = cases.get(c.case_id);
     if (c.change === "remove") cases.delete(c.case_id);
-    else cases.set(c.case_id, held ? { ...c.next, origin: held.origin } : c.next);
+    else cases.set(c.case_id, held ? { ...c.next, origin: held.origin, pins: held.pins } : c.next);
+  }
+  for (const caseId of changes.repin ?? []) {
+    const held = cases.get(caseId);
+    if (held?.pins?.length) cases.set(caseId, { ...held, pins: emptied(held.pins) });
   }
   const stated = nameCount(changes.documents) + nameCount(changes.documentPrefixes) > 0;
   return {
@@ -131,8 +156,9 @@ const rebaseNames = (head: string[], c: NameChanges): NameChanges => ({
 });
 
 /** The changes as they read on `head`: one the head already holds is dropped, an added
- *  case whose id the head holds is an edit of it, and an edit of a case the head no longer
- *  holds adds it. `applyChanges(head, …)` gives the same document before and after. */
+ *  case whose id the head holds is an edit of it, an edit of a case the head no longer
+ *  holds adds it, and a re-pin of a case the head pins nothing for is dropped.
+ *  `applyChanges(head, …)` gives the same document before and after. */
 export function rebase(head: SuiteDocument, changes: SuiteChanges): SuiteChanges {
   const now = cased(head);
   const cases: CaseChange[] = [];
@@ -144,7 +170,7 @@ export function rebase(head: SuiteDocument, changes: SuiteChanges): SuiteChanges
       cases.push({
         case_id: c.case_id,
         change: held ? "edit" : "add",
-        next: held ? { ...c.next, origin: held.origin } : c.next,
+        next: held ? { ...c.next, origin: held.origin, pins: held.pins } : c.next,
       });
     }
   }
@@ -155,6 +181,8 @@ export function rebase(head: SuiteDocument, changes: SuiteChanges): SuiteChanges
     documents: rebaseNames(head.source_uris ?? [], changes.documents),
     documentPrefixes: rebaseNames(head.source_uri_prefixes ?? [], changes.documentPrefixes),
     ...requirement(changes.required, head.required),
+    // A re-pin of a case the head no longer pins has nothing to send.
+    ...repinning(changes.repin?.filter((caseId) => now.get(caseId)?.pins?.length)),
   };
 }
 
@@ -171,17 +199,22 @@ export function saveCase(
   const published = cased(base).get(next.case_id);
   if (published && sameCase(published, next)) return { ...changes, cases: rest };
   const change: CaseChange = published
-    ? { case_id: next.case_id, change: "edit", next: { ...next, origin: published.origin } }
+    ? { case_id: next.case_id, change: "edit", next: { ...next, origin: published.origin, pins: published.pins } }
     : { case_id: next.case_id, change: "add", next };
   return { ...changes, cases: [...rest, change] };
 }
 
 /** The changes with the case removed: a removal of a published case, or an added case
- *  taken back. */
+ *  taken back. A removed case is not re-pinned. */
 export function removeCase(base: SuiteDocument, changes: SuiteChanges, caseId: string): SuiteChanges {
   const rest = changes.cases.filter((c) => c.case_id !== caseId);
   const published = base.cases.some((c) => c.case_id === caseId);
-  return { ...changes, cases: published ? [...rest, { case_id: caseId, change: "remove" }] : rest };
+  const { repin: pinned, ...kept } = changes;
+  return {
+    ...kept,
+    cases: published ? [...rest, { case_id: caseId, change: "remove" }] : rest,
+    ...repinning(pinned?.filter((id) => id !== caseId)),
+  };
 }
 
 /** One selection's changes with `name` covered, or with `covered` false, not covered. */

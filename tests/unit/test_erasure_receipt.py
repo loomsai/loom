@@ -39,7 +39,13 @@ def test_every_saga_records_that_it_deletes(
         org="o", scope_type=scope_type, scope_value=scope_value, requester="r", purge=requested
     )
     row = saga.request_row_template(
-        erasure_id="e", input=input, actor="a", requested_at=_AT, attempts=1
+        erasure_id="e",
+        input=input,
+        actor="a",
+        requested_at=_AT,
+        attempts=1,
+        reference="",
+        detail="",
     )
     assert row["purge"] is True
 

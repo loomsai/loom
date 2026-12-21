@@ -1860,12 +1860,18 @@ async def test_code_repos_rows_name_the_repositorys_primary_namespace(
     plane: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from server.code.api.models_repos import CodeReposInput
+    from server.code.app import pr_decisions_state
     from server.code.domain import pr_decisions
 
     async def undecided(pairs: list[tuple[str, str]]) -> dict[tuple[str, str], int]:
         return {("clickhouse", "code-loom"): 2}
 
+    async def uncapped(org: str, ns: str, **kw: Any) -> Any:
+        return SimpleNamespace(cap_source="uncapped")
+
     monkeypatch.setattr(plane.code_plane_reads, "undecided_pr_decisions", undecided)
+    monkeypatch.setattr(pr_decisions_state, "budget_snapshot", uncapped)
+    monkeypatch.setattr(pr_decisions_state, "model_ok", lambda: True)
 
     out = await plane.handle_code_repos(CodeReposInput(org="clickhouse"))
     got = {r.namespace: r.primary_namespace for r in out.repos}
@@ -1890,6 +1896,13 @@ async def test_code_repos_rows_name_the_repositorys_primary_namespace(
             "paths": ["**/*.md"],
             "link_template": "",
             "namespace": "code-loom",
+            "collection": "",
+            "link_strip_prefix": "",
+            "link_extension": "keep",
+            "link_index_names": [],
+            "path_tag_segments": 0,
+            "unavailable": "",
+            "leaving": False,
             "count": 0,
             "head": "",
             "left_out": 0,
@@ -1904,7 +1917,20 @@ async def test_code_repos_rows_name_the_repositorys_primary_namespace(
         "pr_decisions": {  # always returned; a maintainer's rows carry the switches
             "namespace": "code-loom",
             "offers": True,
-            "effects": {"offers": pr_decisions.offers_sentence("ClickHouse/loom", "github")},
+            "read_back": False,
+            "read_back_since": "",
+            "effects": {
+                "offers": pr_decisions.offers_sentence("ClickHouse/loom", "github"),
+                "read_back": pr_decisions.read_back_sentence(
+                    "ClickHouse/loom", per_day=200, capped=False
+                ),
+            },
+            # PR history is off by default, and the fixture's entry was never indexed
+            "inactive_because": ["pr_history_off", "awaiting_first_index"],
+            "inactive_lines": [
+                pr_decisions.cause_line("pr_history_off", "github.com"),
+                pr_decisions.cause_line("awaiting_first_index", "github.com"),
+            ],
             "undecided": 2,
             "set_at": "",  # the switches were never set
         },

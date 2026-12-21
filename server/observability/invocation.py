@@ -11,15 +11,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import re
 from collections.abc import Iterator, Mapping
 from typing import Any, Literal, NamedTuple, cast
 
 from server.core.diagnostics import codes_only
 from server.core.errors import TIMEOUT_CODES, LoomServerError, error_class
-from server.core.naming import org_or_sentinel
+from server.core.naming import declared_id, org_or_sentinel
 
-_ID = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
 Transport = Literal["", "http", "mcp"]
 _declared: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
     "loom_invocation", default=None
@@ -50,6 +48,8 @@ _ATTRIBUTES = {
     "benchmark_variant": "loom.benchmark.variant",
 }
 _DECLARED = tuple(key for key in _ATTRIBUTES if key not in ("origin", "transport", "caller_type"))
+# What a nested bind keeps from the call it runs in.
+_INHERITED = ("transport", "prompt_id", "tool_call_id")
 # A caller cannot claim to be a worker: the server binds that origin itself.
 _ORIGINS = {"tool", "hook", "unknown"}
 _CALLERS = {"plugin", "sdk", "cli", "agent"}
@@ -58,14 +58,10 @@ _REFUSALS = {"input", "auth", "capacity"}
 _TOOL_OBSERVATION = {"langfuse.observation.type": "tool"}
 
 
-def _identifier(value: Any) -> str:
-    return value if isinstance(value, str) and _ID.fullmatch(value) else ""
-
-
 def parse(value: Any) -> dict[str, str]:
     """The caller metadata a request may declare, dropping anything malformed."""
     source = value if isinstance(value, dict) else {}
-    parsed = {key: _identifier(source.get(key)) for key in _DECLARED}
+    parsed = {key: declared_id(source.get(key)) for key in _DECLARED}
     caller = source.get("caller_type")
     if isinstance(caller, str) and caller in _CALLERS:
         parsed["caller_type"] = caller
@@ -89,10 +85,12 @@ def from_headers(headers: Mapping[str, str]) -> dict[str, str]:
 
 @contextlib.contextmanager
 def bind(values: Mapping[str, str]) -> Iterator[None]:
-    """Declare `values` for the block. A nested bind that names no `transport` keeps the
-    enclosing call's: a worker pass run inside a request still runs under its transport."""
-    outer = (_declared.get() or {}).get("transport")
-    token = _declared.set({"transport": outer, **values} if outer else dict(values))
+    """Declare `values` for the block. A nested bind keeps each `_INHERITED` value of the
+    enclosing call that it does not name: a worker pass run inside a request still runs
+    under its transport and books to its turn."""
+    outer = _declared.get() or {}
+    kept = {key: outer[key] for key in _INHERITED if outer.get(key)}
+    token = _declared.set({**kept, **values})
     try:
         yield
     finally:

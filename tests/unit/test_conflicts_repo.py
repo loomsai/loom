@@ -22,6 +22,7 @@ from server.memory.store.conflicts import (
     mark_active_by_ids,
     settle,
 )
+from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, LocalCH, ddl
 
 
 class StubCH:
@@ -61,9 +62,10 @@ async def test_conflict_backlog_counts_rows_by_mark_and_provenance() -> None:
 
     out = await count_conflict_backlog("o", "n", scope=WHOLE_NAMESPACE, ch=ch)
 
-    assert out["pending_judgement"] == {"plugin_captured": 2, "caller_written": 0, "unknown": 0}
-    assert out["resolver_judged"] == {"plugin_captured": 0, "caller_written": 1, "unknown": 0}
-    assert out["cosine_only"] == {"plugin_captured": 0, "caller_written": 0, "unknown": 3}
+    none = {"plugin_captured": 0, "caller_written": 0, "agent_written": 0, "unknown": 0}
+    assert out["pending_judgement"] == {**none, "plugin_captured": 2}
+    assert out["resolver_judged"] == {**none, "caller_written": 1}
+    assert out["cosine_only"] == {**none, "unknown": 3}
     sql, params = ch.query_all_calls[0]
     assert "FROM loom.memory FINAL" in sql
     assert "FROM loom.memory_embeddings FINAL" in sql
@@ -71,16 +73,59 @@ async def test_conflict_backlog_counts_rows_by_mark_and_provenance() -> None:
     assert "ifNull(e.matched, 0) = 0, 'pending_judgement'" in sql
     assert "USING (org, namespace, agent, user_id, session_id, memory_key, content_sha256)" in sql
     assert "GROUP BY judgement, provenance" in sql
-    assert "toUnixTimestamp(e.conflict_checked_at) = 2" in sql
-    assert "e.conflict_checked_at > toDateTime(2, 'UTC'), 'pending_judgement'" in sql
+    assert "toUnixTimestamp(e.conflict_checked_at) IN (2, 3), 'resolver_judged'" in sql
+    assert "e.conflict_checked_at > toDateTime(3, 'UTC'), 'pending_judgement'" in sql
     assert "source_trace" not in sql
     assert "m.capture_origin IN ('claude-code', 'codex')" in sql
     assert "capture_sha256 = content_sha256, capture_origin, ''" in sql
     assert "AS provenance" in sql
     assert "m.source_class = 'asserted' AND startsWith(m.actor, 'human:')" in sql
+    assert "startsWith(m.actor, 'process:'), 'agent_written'" in sql
     # The vector side reads the conflicted rows' keys alone, not the namespace.
     assert "AND (agent, user_id, session_id, memory_key) IN (" in sql
     assert params == {"org": "o", "ns": "n"}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+@pytest.mark.asyncio
+async def test_conflict_backlog_counts_agent_and_service_writes_apart_from_unknown() -> None:
+    """A conflicted row an agent's or a service's token wrote (`process:` actor), or one of
+    Loom's own jobs, counts as written by an agent or service, not as from an unknown
+    source. A plugin capture stays a capture whoever wrote it, and a person's row that is
+    not their own assertion, or a row with no actor, stays unknown."""
+
+    def row(key: str, actor: str, source_class: str, origin: str = "") -> str:
+        capture = f", '{origin}', repeat('a', 64)" if origin else ", '', ''"
+        return (
+            f"('o', 'n', 'a', '-', '-', '{key}', 1, 'conflicted', repeat('a', 64), "
+            f"'{actor}', '{source_class}'{capture})"
+        )
+
+    rows = [
+        row("sa", "process:sa:agent-1", "asserted"),
+        row("job", "process:extraction-worker", "extracted"),
+        row("person", "human:ann@example.test", "asserted"),
+        row("extracted", "human:ann@example.test", "extracted"),
+        row("none", "", "asserted"),
+        row("captured", "process:sa:coder", "asserted", origin="claude-code"),
+    ]
+    ch = LocalCH(
+        ddl("memory"),
+        *EMBEDDINGS,
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_key, "
+        "version, status, content_sha256, actor, source_class, capture_origin, "
+        "capture_sha256) VALUES " + ", ".join(rows),
+    )
+
+    out = await count_conflict_backlog("o", "n", scope=WHOLE_NAMESPACE, ch=ch)
+
+    # No row has an embedding mark yet, so every one waits for the resolver.
+    assert out["pending_judgement"] == {
+        "plugin_captured": 1,
+        "caller_written": 1,
+        "agent_written": 2,
+        "unknown": 2,
+    }
 
 
 @pytest.mark.asyncio
@@ -355,18 +400,18 @@ async def test_allowlist_insert_skips_empty() -> None:
 @pytest.mark.asyncio
 async def test_allowlist_remove_emits_soft_delete_mutation() -> None:
     ch = StubCH()
-    await allowlist_remove(
-        "clickhouse",
-        "ns",
-        "a",
-        "b",
-        "unallow:x",
-        datetime(2026, 5, 17, tzinfo=UTC),
-        ch=ch,
-    )
+    ch.query_one_returns.append({"1": 1})
+    assert await allowlist_remove("clickhouse", "ns", "a", "b", reason="x", removed_by="me", ch=ch)
     sql, params = ch.execute_calls[0]
     assert "ALTER TABLE loom.conflict_allowlist" in sql
     assert "tombstoned_at = {ts:DateTime}" in sql
     assert "reason = concat(reason, ' | ', {note:String})" in sql
     assert params["a"] == "a"
-    assert params["note"] == "unallow:x"
+    assert params["note"] == "unallow:x:me"
+
+
+@pytest.mark.asyncio
+async def test_allowlist_remove_of_no_live_pair_sends_no_mutation() -> None:
+    ch = StubCH()
+    assert not await allowlist_remove("clickhouse", "ns", "a", "b", reason="", removed_by="", ch=ch)
+    assert ch.execute_calls == []

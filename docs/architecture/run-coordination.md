@@ -92,11 +92,15 @@ except that the overlap read takes a key's `summary` from its row seen last (`ar
 `last_seen`): the rows of two days or two principals never merge, and rows not yet merged
 come in no fixed order.
 
-`repo_id` is the 10-hex id a remote names (`repo_id_of` and `repo_tag` in
-`server/code/domain/index/remote.py`), the id the coding plugins compute from the
-`origin` remote. It exists whether or not the repository is in the code index; a run
-that names only `owner/name` or a code namespace gets the id the code registry holds for
-it (`server/tasks/app/repo_ref.py`, `resolve`), and a known id gets the registry's
+`repo_id` is the 10-hex id a remote names (`repo_id_of` and `reference_tag` in
+`server/code/domain/index/remote.py`): the id the coding plugins compute from the same
+remote, which they read when it has at most 1,024 characters.
+For a reference with a
+[repository identity](../features/code-index/repositories.md#how-loom-reads-a-repository-reference)
+it exists whether or not the repository is in the code index; a run that names only
+`owner/name` or a code namespace, or whose reference has no identity, gets the id the
+code registry holds for it (`server/tasks/app/repo_ref.py`, `resolve`), and a known id
+gets the registry's
 `owner/name`. Both come only from a repository whose trunk code namespace the writer may
 read (`readable_repo_namespace` in `server/code/app/repo_scope.py`): any other answers as
 one the registry does not hold, so a reference never confirms that a restricted
@@ -119,7 +123,12 @@ row an older build inserts carries them too. A bloom index on `q_run_id` serves 
 of one run's questions. A question's `kind`, `inbox`, `namespace` and brief are the same
 in every version of its row, since no op edits or moves a question, so the question reads
 filter them in `PREWHERE` under `FINAL` and filter `status` and `is_deleted`, which
-change, after it.
+change, after it. Under the Postgres authority a question is a row of Postgres
+`loom.tasks`, whose insert writes the same three columns from the brief as ClickHouse
+computes them (`question_columns` in `server/tasks/domain/questions.py`, Postgres
+migration `089_task_questions.sql`); partial indexes serve a run's questions, a
+namespace's open ones, and the open questions addressed to a person that `task.counts`
+counts apart from the caller's.
 
 ## Live state
 
@@ -911,11 +920,15 @@ closes the task. The handlers are in `server/tasks/app/questions.py`, the pure r
   (`question.answer/<task id>`), reads the row again, records the decision (with
   `DecisionProvenance`: `answered_via` from `answer_via`, `addressed_to` from the brief,
   `question_id`) and only then writes the `done` version, so an acknowledged answer is
-  durable. The task's `outcome` keeps `ANSWER_OUTCOME_KEYS` alone: the choice and the
-  decision's key, namespace and record id, never the answer's text, note or answerer,
-  and the `done` version is written as `ANSWER_ACTOR`, so the answerer is named in the
-  decision alone. A replay of an ask's key found under the create claim is waited on
-  after the claim is released, so a concurrent ask of the key replays it too.
+  durable. A decision whose row's publication is pending under Postgres is committed with
+  its record, so the question closes on it and then answers `PUBLICATION_PENDING`. Under
+  Postgres a decision whose row was deleted while it was recorded answers 409
+  `PRECONDITION_FAILED`, pending or not, and leaves the question open. The task's `outcome`
+  keeps `ANSWER_OUTCOME_KEYS` alone: the choice and the decision's key, namespace and record
+  id, never the answer's text, note or answerer, and the `done` version is written as
+  `ANSWER_ACTOR`, so the answerer is named in the decision alone. A replay of an ask's key
+  found under the create claim is waited on after the claim is released, so a concurrent ask
+  of the key replays it too.
 - **Serving an answer.** Every answer to one question text in one namespace writes the
   same decision key, so a later answer supersedes the key's active record. `answer_view`
   therefore reads the record version the outcome names (`decision_versions`, active or
@@ -1304,7 +1317,8 @@ WHERE client IN ('claude-code', 'codex')
 
 The pull requests merged in the last 30 days that have a linked run, per repository; of
 those, the ones a link by branch name alone resolved, and the ones whose linked runs
-reported a check. `repo_name` is the repository's `owner/name`, as its runs reported it:
+reported a check. `repo_name` is the `owner/name` of the repository, as the links of its
+runs copied it:
 
 ```sql
 SELECT repo_id,

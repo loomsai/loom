@@ -1,0 +1,5 @@
+{
+  "word": "document_permissions",
+  "outcome": "failed",
+  "reason": "grant_mismatch"
+}

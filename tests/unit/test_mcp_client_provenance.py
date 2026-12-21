@@ -29,6 +29,13 @@ from server.transport.mcp_identity import (
     _resolve_client_name,
     client_name_of,
 )
+from server.transport.mcp_runs import CallerSession, caller_session
+
+
+def _session(session_id: str | None) -> CallerSession:
+    """The session `session_id` names for the caller with no token."""
+    return caller_session(None, session_id)
+
 
 # ---- _client_name_to_agent (pure slugifier) ----
 
@@ -66,11 +73,11 @@ def test_client_name_truncated_to_64() -> None:
 def test_resolve_prefers_inline_client_info() -> None:
     req = {"method": "initialize", "params": {"clientInfo": {"name": "Cursor"}}}
     # Inline clientInfo wins even when a session has a different cached value.
-    _remember_client_for_session("sess-inline", "Custom Chat")
+    _remember_client_for_session(_session("sess-inline"), "Custom Chat")
     try:
-        assert _resolve_client_name(req, "sess-inline") == "Cursor"
+        assert _resolve_client_name(req, _session("sess-inline")) == "Cursor"
     finally:
-        _MCP_AGENT_BY_SESSION.pop("sess-inline", None)
+        _MCP_AGENT_BY_SESSION.pop(_session("sess-inline"), None)
 
 
 def _named(name: Any) -> dict[str, Any]:
@@ -98,47 +105,51 @@ def test_a_client_name_that_is_blank_or_cannot_be_listed_is_no_name(name: Any) -
     """A string that is not blank, valid UTF-8 and within a listed name's bytes names a
     client; with any other value the request is its session's."""
     assert client_name_of(_named(name)) is None
-    assert _resolve_client_name(_named(name), "a" * 32 + ".cursor") == "cursor"
-    assert _resolve_client_name(_named(name), None) is None
+    assert _resolve_client_name(_named(name), _session("a" * 32 + ".cursor")) == "cursor"
+    assert _resolve_client_name(_named(name), _session(None)) is None
 
 
 def test_resolve_falls_back_to_session_cache() -> None:
-    _remember_client_for_session("sess-cache", "Cursor")
+    _remember_client_for_session(_session("sess-cache"), "Cursor")
     try:
         call = {"method": "tools/call", "params": {"name": "loom_memory_set"}}
-        assert _resolve_client_name(call, "sess-cache") == "cursor"
+        assert _resolve_client_name(call, _session("sess-cache")) == "cursor"
     finally:
-        _MCP_AGENT_BY_SESSION.pop("sess-cache", None)
+        _MCP_AGENT_BY_SESSION.pop(_session("sess-cache"), None)
 
 
 def test_resolve_returns_none_without_signal() -> None:
     call = {"method": "tools/call", "params": {"name": "loom_memory_set"}}
-    assert _resolve_client_name(call, None) is None
-    assert _resolve_client_name(call, "unknown-session") is None
+    assert _resolve_client_name(call, _session(None)) is None
+    assert _resolve_client_name(call, _session("unknown-session")) is None
 
 
 def test_remember_ignores_blank_and_default() -> None:
     # No session id, or no name → no cache entry.
-    _remember_client_for_session(None, "Cursor")
-    _remember_client_for_session("sess-x", None)
-    assert "sess-x" not in _MCP_AGENT_BY_SESSION
+    _remember_client_for_session(_session(None), "Cursor")
+    _remember_client_for_session(_session("sess-x"), None)
+    assert _session(None) not in _MCP_AGENT_BY_SESSION
+    assert _session("sess-x") not in _MCP_AGENT_BY_SESSION
     # A client that slugs to the default agent isn't worth caching.
-    _remember_client_for_session("sess-default", "Claude Desktop")
-    assert "sess-default" not in _MCP_AGENT_BY_SESSION
+    _remember_client_for_session(_session("sess-default"), "Claude Desktop")
+    assert _session("sess-default") not in _MCP_AGENT_BY_SESSION
 
 
-def test_past_its_cap_a_recent_session_without_a_slug_keeps_its_client(monkeypatch) -> None:
+def test_past_its_callers_share_a_recent_session_without_a_slug_keeps_its_client(
+    monkeypatch,
+) -> None:
     """A session id the client chose carries no slug: only the cache names its agent, so
-    the cap drops the least recent session, never every one."""
-    monkeypatch.setattr(_MCP_AGENT_BY_SESSION, "_maxsize", 2)
+    past its holder's share of the cap, two sessions of 128, the least recent session is
+    dropped, never every one."""
+    monkeypatch.setattr(_MCP_AGENT_BY_SESSION, "_maxsize", 128)
     call = {"method": "tools/call", "params": {"name": "loom_memory_set"}}
-    _remember_client_for_session("own-a", "Cursor")
-    _remember_client_for_session("own-b", "Cursor")
-    assert _resolve_client_name(call, "own-a") == "cursor"
-    _remember_client_for_session("own-c", "Cursor")
-    assert _resolve_client_name(call, "own-a") == "cursor"
-    assert _resolve_client_name(call, "own-c") == "cursor"
-    assert _resolve_client_name(call, "own-b") is None
+    _remember_client_for_session(_session("own-a"), "Cursor")
+    _remember_client_for_session(_session("own-b"), "Cursor")
+    assert _resolve_client_name(call, _session("own-a")) == "cursor"
+    _remember_client_for_session(_session("own-c"), "Cursor")
+    assert _resolve_client_name(call, _session("own-a")) == "cursor"
+    assert _resolve_client_name(call, _session("own-c")) == "cursor"
+    assert _resolve_client_name(call, _session("own-b")) is None
 
 
 # ---- _caller_defaults integrated agent derivation (CH-free) ----
@@ -440,19 +451,19 @@ def test_a_worker_that_missed_initialize_reads_the_slug_from_the_id() -> None:
     from server.transport.mcp_identity import new_session_id
 
     sid = new_session_id("Claude Code")
-    assert sid not in _MCP_AGENT_BY_SESSION
+    assert _session(sid) not in _MCP_AGENT_BY_SESSION
     call = {"method": "tools/call", "params": {"name": "loom_memory_history"}}
-    assert _client_name_to_agent(_resolve_client_name(call, sid)) == "claude-code"
+    assert _client_name_to_agent(_resolve_client_name(call, _session(sid))) == "claude-code"
 
 
 def test_foreign_session_ids_are_not_parsed() -> None:
     call = {"method": "tools/call", "params": {"name": "loom_memory_set"}}
     # A client-chosen id with a dot, a short head, or a non-slug tail names
     # no agent; the cache miss stays a miss.
-    assert _resolve_client_name(call, "abc.cursor") is None
-    assert _resolve_client_name(call, "z" * 32 + ".cursor") is None
-    assert _resolve_client_name(call, "a" * 32 + ".Cursor App") is None
-    assert _resolve_client_name(call, "a" * 32 + ".") is None
+    assert _resolve_client_name(call, _session("abc.cursor")) is None
+    assert _resolve_client_name(call, _session("z" * 32 + ".cursor")) is None
+    assert _resolve_client_name(call, _session("a" * 32 + ".Cursor App")) is None
+    assert _resolve_client_name(call, _session("a" * 32 + ".")) is None
 
 
 @pytest.mark.parametrize("op_name", ["memory.history", "memory.related"])

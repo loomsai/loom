@@ -3,10 +3,10 @@
 A namespace whose document vector search method is `hnsw` has a row in
 `loom.chunk_vectors` for each live chunk of the serving model. A live chunk with no
 index row is a chunk no index search finds, so the order is fixed here, for the three
-ways a chunk becomes live: a batch insert, a move's copy and a restore. The index row
-goes in first and its failure is the write's failure, before `loom.chunks` holds
-anything. A chunk statement that fails after it leaves an index row with no live
-chunk, which no read returns.
+ways a chunk becomes live: a batch insert, a copy (a move's, a re-flag's or a tag
+rewrite's) and a restore. The index row goes in first and its failure is the write's
+failure, before `loom.chunks` holds anything. A chunk statement that fails after it
+leaves an index row with no live chunk, which no read returns.
 
 An index row has the width the table's index is declared for. Where the serving model
 has another width, as on a plain deployment whose model was chosen at another width
@@ -14,7 +14,9 @@ than the configured one until its next embedding rebuild, a write takes no index
 a part that holds a vector of another width cannot be merged into a part with a graph.
 
 A namespace with no method row costs one cached lookup and the chunk statement alone.
-Retiring and deleting chunks write nothing to the index table.
+A tag rewrite copies many documents' chunks in one statement (`copy_revisions`), and
+their index rows in one more. Retiring and deleting chunks write nothing to the index
+table.
 """
 
 from __future__ import annotations
@@ -135,6 +137,31 @@ async def copy_revision(
         to_revision=to_revision,
         stamp=(stamp.retention_days, stamp.org_retention_days, stamp.warm_days),
         flags=flags,
+    )
+
+
+async def copy_revisions(
+    org: str, namespace: str, moves: Sequence[chunks_repo.RevisionMove]
+) -> bool:
+    """A tag rewrite's copy of many documents' chunks to their new versions with their new
+    tags (`chunks.copy_revisions`), their index rows first when the namespace's method is
+    `hnsw`. Whether every chunk landed."""
+    if not moves:
+        return True
+    width = await _width_of_index(org, namespace)
+    if width:
+        async with _index_write(namespace):
+            await vector_index_repo.copy_revisions_rows(
+                org, namespace, moves, model=get_embedder().model_name, dim=width
+            )
+    from server.identity.app import retention_stamp
+
+    stamp = (await retention_stamp.stamps({(org, namespace)}))[(org, namespace)]
+    return await chunks_repo.copy_revisions(
+        org,
+        namespace,
+        moves,
+        stamp=(stamp.retention_days, stamp.org_retention_days, stamp.warm_days),
     )
 
 

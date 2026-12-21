@@ -10,11 +10,11 @@ sends nothing and exits 2.
 from __future__ import annotations
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlsplit
 
-from loom.cli_docs import confirm_on_terminal, on_terminal, warn
+from loom.cli_docs import confirm_on_terminal, line, on_terminal, warn
 
 # An op only a person calls, with what it does.
 PERSON_ONLY_OPS: Mapping[str, str] = {
@@ -24,7 +24,7 @@ PERSON_ONLY_OPS: Mapping[str, str] = {
 # The fields only a person sends, by op.
 PERSON_ONLY_FIELDS: Mapping[str, tuple[str, ...]] = {
     "knowledge.update_metadata": ("protected", "hidden_visible"),
-    "namespace.register": ("protected_prefixes", "document_review"),
+    "namespace.register": ("protected_prefixes", "document_review", "classification"),
 }
 LIMIT_TEXT = (
     "Loom tells a person from an agent by token kind only: sign-in, loom login and "
@@ -36,6 +36,8 @@ SINGLE_USER_TEXT = (
     "On this single-user server, protection and Agent drafts hold against MCP calls only."
 )
 PROMPT = "{cmd}: {reason}. Send it as you? [y/N] "
+# For an act that cannot be undone: the person types a name instead of y.
+TYPED_PROMPT = "{cmd}: {reason}. Type {typed} to send it as you: "
 # The ops that record the client a person decided from.
 CHANNEL_OPS = frozenset(
     {"collection.document_rules_set", "knowledge.update_metadata", "knowledge.draft_decide"}
@@ -104,16 +106,34 @@ async def checked(
     return from_cli(op, body or {})
 
 
-def require_terminal(cmd: str, reason: str, *, tokenless: bool) -> None:
+def require_terminal(
+    cmd: str, reason: str, *, tokenless: bool, typed: str = "", lines: Sequence[str] = ()
+) -> None:
     """Ask the person at the terminal before `cmd` sends a person's act, and stop unless
     they say yes: exit 2 without a terminal (it says who must run the command), 1 on a
-    no. Nothing is sent either way."""
+    no. With `typed` the act cannot be undone: `lines` say what it does, and only typing
+    `typed` exactly says yes. Nothing is sent on a refusal."""
     if not on_terminal():
         warn("cli.no_terminal", cmd=f"{cmd} ({reason})")
         raise SystemExit(2)
     print(LIMIT_TEXT, file=sys.stderr)
     if tokenless:
         print(SINGLE_USER_TEXT, file=sys.stderr)
-    if not confirm_on_terminal(PROMPT.format(cmd=cmd, reason=reason)):
+    for text in lines:
+        print(line(text, out=sys.stderr), file=sys.stderr)
+    agreed = (
+        _typed_on_terminal(TYPED_PROMPT.format(cmd=cmd, reason=reason, typed=typed), typed)
+        if typed
+        else confirm_on_terminal(PROMPT.format(cmd=cmd, reason=reason))
+    )
+    if not agreed:
         warn("cli.declined")
         raise SystemExit(1)
+
+
+def _typed_on_terminal(prompt: str, typed: str) -> bool:
+    """Whether the person at the terminal typed `typed` exactly."""
+    try:
+        return input(line(prompt)).strip() == typed
+    except EOFError:
+        return False

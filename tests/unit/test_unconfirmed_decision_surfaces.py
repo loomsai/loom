@@ -75,6 +75,64 @@ def test_a_loom_search_hit_line_reads_an_unconfirmed_decision_as_a_lead() -> Non
     assert not any("unconfirmed" in line for line in confirmed)
 
 
+_FLAGS = [
+    {
+        "category": "number",
+        "text": "18%",
+        "suggestion": "",
+        "reviewed": False,
+        "offset_text": "12:34 into the recording",
+    },
+    {
+        "category": "name",
+        "text": "Russia",
+        "suggestion": "",
+        "reviewed": False,
+        "offset_text": "12:34 into the recording",
+    },
+    {
+        "category": "term_near",
+        "text": "Russia",
+        "suggestion": "Rusk",
+        "reviewed": False,
+        "offset_text": "12:34 into the recording",
+    },
+]
+_CHECKS = [
+    "Check the number 18% at 12:34 into the recording",
+    "Check the name Russia at 12:34 into the recording, it may be Rusk",
+]
+
+
+def test_a_loom_search_hit_line_prints_its_open_check_flags_under_it() -> None:
+    from server.transport.mcp_tools import _memory_section_lines
+
+    lines = _memory_section_lines({}, [_hit(**UNCONFIRMED, check_flags=_FLAGS)], 10)
+    at = next(i for i, line in enumerate(lines) if line.startswith("  - [store]"))
+    assert lines[at + 1 : at + 3] == [f"    {c}" for c in _CHECKS]
+    reviewed = [{**f, "reviewed": True} for f in _FLAGS]
+    checked = _memory_section_lines({}, [_hit(**CONFIRMED, check_flags=reviewed)], 10)
+    assert not any("Check the " in line for line in checked)
+
+
+def test_the_reader_block_prints_a_decisions_open_check_flags_under_its_paragraph() -> None:
+    from server.memory.app.ask.reader_render import render_reader_block
+    from server.transport.mcp_tools import _memory_section_lines
+
+    hit = _hit(**UNCONFIRMED, check_flags=_FLAGS)
+    block = render_reader_block([hit])
+    head, *checks = block.split("\n\n")[-1].splitlines()
+    assert (
+        head == "[2026-11-03] [store] (decision) (unconfirmed meeting) pick a store => ClickHouse"
+    )
+    assert checks == [f"  {c}" for c in _CHECKS]
+    # loom_search's first page prints the block, check lines and all.
+    lines = _memory_section_lines({"reader_block": block}, [hit], 10)
+    assert lines[-1] == block
+    reviewed = [{**f, "reviewed": True} for f in _FLAGS]
+    assert "Check the " not in render_reader_block([_hit(**CONFIRMED, check_flags=reviewed)])
+
+
 def test_the_reader_block_and_the_cli_label_an_unconfirmed_chat_decision() -> None:
     from server.cli.shell import _hit_label
     from server.memory.app.ask.reader_render import render_reader_block
@@ -162,6 +220,33 @@ async def test_a_file_block_labels_and_guides_an_unconfirmed_decision(
     # one trust read, for what the hit serves and what its guidance is decided with
     (want,) = wanted
     assert decision_trust.GUIDANCE_WIRE <= want
+
+
+async def test_a_file_block_prints_a_decisions_open_check_flags_under_its_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.memory.api.models_trust import CheckFlagOut
+
+    flags = [
+        CheckFlagOut(
+            field="outcome",
+            quote_index=None,
+            char_start=0,
+            char_end=1,
+            offset_ms=None,
+            said_at=None,
+            **f,
+        )
+        for f in _FLAGS
+    ]
+    monkeypatch.setattr(mff, "get_client", lambda: _FileCH([_file_row("store")]))
+    _meeting_trust(monkeypatch, mff, check_flags=flags)
+    out = await mff.handle_memory_for_file(
+        MemoryForFileInput(org="o", namespace="eng", path="src/a.py")
+    )
+    lines = out.rendered.splitlines()
+    at = lines.index("- store [decision]: (unconfirmed meeting) store => ClickHouse")
+    assert lines[at + 1 : at + 3] == [f"  {c}" for c in _CHECKS], out.rendered
 
 
 async def test_a_listed_lesson_is_guided_with_its_decisions_trust(

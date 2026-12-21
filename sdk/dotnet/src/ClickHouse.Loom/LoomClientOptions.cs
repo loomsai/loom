@@ -3,7 +3,13 @@ namespace ClickHouse.Loom;
 /// <summary>The server a <see cref="LoomClient"/> calls and the identity it stamps on every call.</summary>
 public sealed class LoomClientOptions
 {
-    /// <summary>The server, for example <c>http://localhost:7777</c>; else <c>LOOM_BASE_URL</c>.</summary>
+    /// <summary>
+    /// The server, for example <c>http://localhost:7777</c>; else <c>LOOM_BASE_URL</c>. An address
+    /// that is no http(s) URL with a host, or that holds an <c>@</c>, is refused: the
+    /// <see cref="LoomClient"/> constructor throws <see cref="ArgumentException"/>, whose message
+    /// names the option and holds no part of the address. An <c>@</c> in a path is written
+    /// <c>%40</c>.
+    /// </summary>
     public string? BaseUrl { get; init; }
 
     /// <summary>

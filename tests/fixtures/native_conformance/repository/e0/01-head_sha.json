@@ -1,0 +1,15 @@
+{
+  "name": "head_sha",
+  "arguments": {
+    "branch": "main"
+  },
+  "result": {
+    "content": [
+      {
+        "type": "text",
+        "text": "985b71e017d30cc4395cb3df52154284ca1750a6"
+      }
+    ],
+    "isError": false
+  }
+}

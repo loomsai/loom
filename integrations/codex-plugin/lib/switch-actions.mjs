@@ -145,7 +145,8 @@ export async function saveWindow(payload, { view, env, now, deadline, deps }) {
     }),
     deadline,
   );
-  if (briefEnabled(env) && Date.now() < deadline) {
+  // The timer can fire while the wall clock still shows a millisecond left.
+  if (r !== undefined && briefEnabled(env) && Date.now() < deadline) {
     await within(deps.briefHandOff("save", payload, { view, headers: SAVE_HEADERS }), deadline);
   }
   if (r?.status === "sent") return answer(startedLine(r), r.id);
@@ -313,9 +314,14 @@ function branchList(g) {
   return all.length > BRANCHES_SHOWN ? `${all.slice(0, BRANCHES_SHOWN).join(", ")}, …` : all.join(", ");
 }
 
-/** The repository a brief was saved from, else its project (the checkout
- *  directory's name) when it stores none. */
-const briefRepo = (g) => repoName((g.repos ?? []).at(-1) ?? "") || plain(g.project, FIELD_MAX);
+/** The one repository a brief_get answer's revisions were saved from, or "".
+ *  `repos` lists them first reached first and no field names the head's, so a
+ *  brief saved from more than one names none. */
+const soleRepo = (g) => (g.repos?.length === 1 ? g.repos[0] : "");
+
+/** The repository's name per soleRepo, else the project (the checkout
+ *  directory's name) of a brief that stores no repository. */
+const briefRepo = (g) => (g.repos?.length ? repoName(soleRepo(g)) : plain(g.project, FIELD_MAX));
 
 /** How long ago the server time `at` is, in spokenAge's words. */
 const ageOf = (at, now) => spokenAge(now - msOf(at));
@@ -359,12 +365,10 @@ function listLine(i, { old, slug, now }) {
 }
 
 /** A brief_get answer (with sections) as a brief_list item: its branch
- *  count, goal and repository. It says nothing of who the caller is or which
- *  repository the head was saved from (`repos` lists them first saved
- *  first), so the repository is named only for a brief saved from one. */
+ *  count, goal and repository (soleRepo). It says nothing of who the caller is. */
 const listItem = (g) => ({
   ...g,
-  repo: g.repos?.length === 1 ? g.repos[0] : "",
+  repo: soleRepo(g),
   branches_count: g.branches?.length ?? 0,
   goal: g.sections?.goal ?? "",
 });

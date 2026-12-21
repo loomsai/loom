@@ -8,7 +8,10 @@ the default one. Each emits its own dim and cosine distribution, which
 `LOOM_ADAPTIVE_THRESHOLDS` calibrates the search gates to, and switching to or from
 one needs a full re-embed.
 
-`fastembed` is the optional `local-embedder` extra, imported lazily.
+Each model counts an input with its own tokenizer and refuses one past its pinned limit
+(`PinnedModel.max_input_tokens`): the runtime would otherwise keep its head silently.
+
+`fastembed` and `tokenizers` are the optional `local-embedder` extra, imported lazily.
 """
 
 from __future__ import annotations
@@ -16,12 +19,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar, Protocol
 
 from server.embedding import local_models
 from server.embedding._cache import cached_embed
+from server.embedding._provider import check_size, fit_query
 from server.settings.catalog import DEFAULT_LOCAL_EMBEDDING_MODEL, LOCAL_EMBEDDING_MODELS
 
 log = logging.getLogger(__name__)
@@ -37,6 +42,17 @@ class _TextEmbedding(Protocol):
     """The part of `fastembed.TextEmbedding` this module calls."""
 
     def embed(self, documents: list[str], *, batch_size: int) -> Iterable[_Vector]: ...
+
+
+class _Encoding(Protocol):
+    @property
+    def ids(self) -> list[int]: ...
+
+
+class _Tokenizer(Protocol):
+    """The part of `tokenizers.Tokenizer` this module calls."""
+
+    def encode(self, sequence: str) -> _Encoding: ...
 
 
 def _alias(spec: str) -> str:
@@ -84,6 +100,10 @@ class LocalEmbedder:
         self.alias = _alias(spec)
         self.model_name = spec
         self.hf_model_id, self.dim = LOCAL_EMBEDDING_MODELS[self.alias]
+        # Pinned, so knowing the limit reads no file; only a count loads the tokenizer.
+        self.max_input_tokens = local_models.PINNED[self.alias].max_input_tokens
+        self._tok: _Tokenizer | None = None
+        self._tok_lock = threading.Lock()
         # The query cache's model names the weights, not the spec: `local` and
         # `local:<default alias>` share entries, and none outlives a change of the default.
         self._cache_model = f"local:{self.alias}@{local_models.PINNED[self.alias].revision}"
@@ -111,6 +131,28 @@ class LocalEmbedder:
             processes,
         )
 
+    def _tokenizer(self) -> _Tokenizer:
+        """The model's tokenizer, loaded once with no truncation and no padding, so a
+        count is the whole text's: its files may state a truncation at the limit, which
+        would cap every count there."""
+        if self._tok is not None:
+            return self._tok
+        with self._tok_lock:
+            if self._tok is None:
+                from tokenizers import Tokenizer
+
+                tok = Tokenizer.from_file(
+                    str(local_models.tokenizer_dir(self.alias) / "tokenizer.json")
+                )
+                tok.no_truncation()
+                tok.no_padding()
+                self._tok = tok
+            return self._tok
+
+    def count_tokens(self, text: str) -> int:
+        """The tokens the model sees for `text`, its special tokens included."""
+        return len(self._tokenizer().encode(text).ids)
+
     async def _ensure_loaded(self) -> None:
         if self._embedder is not None:
             return
@@ -121,6 +163,7 @@ class LocalEmbedder:
 
             def _load() -> _TextEmbedding:
                 path = local_models.model_dir(self.alias)
+                self._tokenizer()
                 threads = onnx_threads() if self._streams is None else 1
                 log.info(
                     "loading local embedder %s from %s (dim=%d, threads=%d)",
@@ -129,8 +172,13 @@ class LocalEmbedder:
                     self.dim,
                     threads,
                 )
+                # fastembed makes a cache directory even for a model it only reads, under the
+                # temporary directory (`fastembed_cache`) unless one is named: the model's own is.
                 embedder: _TextEmbedding = TextEmbedding(
-                    model_name=self.hf_model_id, specific_model_path=str(path), threads=threads
+                    model_name=self.hf_model_id,
+                    specific_model_path=str(path),
+                    cache_dir=str(path),
+                    threads=threads,
                 )
                 return embedder
 
@@ -143,7 +191,10 @@ class LocalEmbedder:
         context.pack (memories, procedures) and the legs of one search embed the
         same text at the same moment, and in a server process an inference holds
         every thread the process has (`onnx_threads`), so the second one waits for the
-        first instead of running."""
+        first instead of running. A query past the model's limit is cut to it, counted."""
+        if self._tok is None:
+            await asyncio.to_thread(self._tokenizer)
+        text = fit_query(self, text)
         vec, _ = await cached_embed(
             self._cache_model, text, self._embed_one, dim=self.dim, remote=False
         )
@@ -154,8 +205,16 @@ class LocalEmbedder:
 
     async def embed_many(self, texts: list[str]) -> list[list[float]]:
         """One vector per raw text, in input order, off the event loop: from one
-        inference call (fastembed batches internally), or across the streams."""
+        inference call (fastembed batches internally), or across the streams. A text
+        past the model's limit refuses the call before any inference."""
+        if live := [t for t in texts if t and t.strip()]:
+            await asyncio.to_thread(self._check_sizes, live)
         return await self._embed(texts)
+
+    def _check_sizes(self, texts: list[str]) -> None:
+        """Refuses the first text past the model's limit (EmbedderInputTooLarge)."""
+        for text in texts:
+            check_size(text, self.max_input_tokens, self.model_name, count=self.count_tokens)
 
     async def _embed(self, texts: list[str]) -> list[list[float]]:
         from server.llm import customer

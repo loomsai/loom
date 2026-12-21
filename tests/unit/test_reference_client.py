@@ -269,6 +269,18 @@ async def test_probe_reports_an_op_the_catalogue_lacks_as_missing() -> None:
     assert "missing cost.summary" in p.summary()
 
 
+async def test_probe_follows_a_cut_catalogue_to_its_last_page() -> None:
+    """A catalogue cut to its budget names the cursor that lists the rest: the probe reads
+    every page, and a page whose cursor does not read on ends the walk."""
+    needed = ARCHETYPES["harness"]
+    first = {"build_commit": "abc", "ops": [{"name": needed[0]}], "next_cursor": needed[0]}
+    rest = {"build_commit": "abc", "ops": [{"name": n} for n in needed[1:]], "next_cursor": "!"}
+    c, t = client({"ops.capabilities": [first, rest]})
+    p = await c.probe("harness")
+    assert p.ok and p.served == list(needed) and p.build_commit == "abc"
+    assert [b.get("cursor") for b in t.payloads("ops.capabilities")] == [None, needed[0]]
+
+
 async def test_probe_does_not_flip_fail_soft_off_permanently() -> None:
     c, _t = client({}, fail_soft=False)
     await c.probe("plugin")

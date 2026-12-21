@@ -4,18 +4,20 @@ account, one turn at a time, until the process is told to stop.
 The process listens to nothing and keeps no state: its settings, its profiles and its
 token are files an operator mounts, and a turn that stops anywhere is resumed by the
 next claim from the checkpoint the server holds. A person reads a source's status in
-Loom; the process logs one line a turn.
+Loom; the process logs one line a turn. `loom-source-sync qualify` proves a profile's
+capability words and exits (`conformance.cli`), and `loom-source-sync spec-check` checks
+a read mapping, a service profile or both offline (`spec_check`).
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
 import logging
 import os
 import random
 import signal
-import sys
 from collections.abc import Awaitable, Callable
 from functools import partial
 from pathlib import Path
@@ -24,8 +26,11 @@ from typing import Annotated, Any
 import httpx
 from pydantic import Field
 
-from ._startup import StartupError, Strict, read_file, read_token, tls_roots, unique_pairs
-from ._syntax import https_origin, visible_ascii
+from . import spec_check
+from ._startup import StartupError, Strict, read_file, read_token, tls_roots
+from ._syntax import canonical, https_origin, loads_once, visible_ascii
+from .conformance import cli as conformance_cli
+from .field_profile import FieldsSpec
 from .loom_client import HttpLoom, LoomOps
 from .service_backend import Profile, ServiceBackend, load_profiles
 from .sync import SyncLimits, run_turn
@@ -36,6 +41,14 @@ CONFIG_VARIABLE = "LOOM_SOURCE_SYNC_CONFIG"
 _CONFIG_BYTES = 64 * 1024
 # A wait is this fraction longer at most, so workers started together spread out.
 JITTER = 0.1
+_SERVE_HELP = (
+    f"Claim the sources assigned to a service account and sync them, one turn at a time, "
+    f"until told to stop. The settings file is the one {CONFIG_VARIABLE} names."
+)
+_CHECK_HELP = (
+    "print each approved profile's digest and file name, with how many paths its field "
+    "profile keeps and redacts, then exit"
+)
 
 
 class _Settings(Strict):
@@ -89,12 +102,15 @@ class _UntilStopped:
     async def commit(self, arguments: dict[str, Any]) -> dict[str, Any]:
         return await self._go().commit(arguments)
 
+    async def renew(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        return await self._go().renew(arguments)
+
 
 def parse_settings(raw: bytes) -> _Settings:
     """The settings `raw` holds. An unknown or repeated key, a Loom origin that is not
     https and a path that is not absolute are refused."""
     try:
-        document = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+        document = loads_once(raw.decode("utf-8"))
         settings = _Settings.model_validate_json(json.dumps(document, allow_nan=False))
         paths = (settings.loom_token_file, settings.profiles_dir, settings.loom_ca_file or "/")
         if (
@@ -149,6 +165,7 @@ async def serve(
                     digests=digests,
                     limits=limits,
                     now=asyncio.get_running_loop().time,
+                    sleep=partial(_sit_out, stop),
                 )
             except _Stopped:
                 return
@@ -226,6 +243,30 @@ async def _run(
         await backend.aclose()
 
 
+def _fields_line(profile: Profile) -> str:
+    """How many paths a profile's field profile keeps and redacts, '' for none. The
+    field profile is read here as a reader reads it, since the backend builds no reader
+    of a profile whose reader does not run here; StartupError for one it refuses."""
+    fields = profile.config.get("fields")
+    if fields is None:
+        return ""
+    try:
+        spec = FieldsSpec.model_validate_json(canonical(fields))
+    except ValueError:
+        raise StartupError("invalid reader profile") from None
+    return f"  fields keep={len(spec.keep)} redact={len(spec.redact)}"
+
+
+def parser() -> argparse.ArgumentParser:
+    """The entry point's arguments: none to serve, `--check`, or a subcommand."""
+    entry = argparse.ArgumentParser(prog="loom-source-sync", description=_SERVE_HELP)
+    entry.add_argument("--check", action="store_true", help=_CHECK_HELP)
+    commands = entry.add_subparsers(dest="command", metavar="command")
+    conformance_cli.add_parser(commands)
+    spec_check.add_parser(commands)
+    return entry
+
+
 def main() -> None:
     # Only the package's own lines are logged: an HTTP client's can carry a document's
     # address.
@@ -233,19 +274,24 @@ def main() -> None:
     logging.getLogger(__package__).setLevel(logging.INFO)
     os.environ.pop("SSLKEYLOGFILE", None)
     os.umask(0o077)
+    # A usage error exits 2 with the parser's usage, which names every subcommand.
+    args = parser().parse_args()
     try:
-        if sys.argv[1:] not in ([], ["--check"]):
-            raise StartupError("the only argument is --check")
+        if args.command:
+            # A subcommand reads no settings file and calls no Loom op.
+            raise SystemExit(args.run(args))
         try:
             raw = read_file(Path(os.environ[CONFIG_VARIABLE]), _CONFIG_BYTES)
         except (KeyError, OSError):
             raise StartupError(f"{CONFIG_VARIABLE} names no settings file") from None
         settings = parse_settings(raw)
         profiles, backend = _backend(settings)
-        if sys.argv[1:]:
+        if args.check:
             # What an administrator approves: each profile's digest, by its file.
-            for name, profile in profiles.items():
-                print(f"{profile.digest}  {name}")
+            # Every line is built first, so a profile refused here prints none.
+            lines = [f"{p.digest}  {name}{_fields_line(p)}" for name, p in profiles.items()]
+            for line in lines:
+                print(line)
             return
         stop = asyncio.Event()
         asyncio.run(_run(settings, _loom(settings, stop), backend, stop))

@@ -157,12 +157,14 @@ def mean_by_kind(rows: list[dict]) -> dict[str, dict[str, float]]:
 # searched, the filters that would score a subset of the corpus as the whole, and the
 # order and its cursor: a page ordered by date is not a ranking these metrics score.
 # `known_as_of` is one of those filters and stays unset: a record time reads the passages
-# the namespace held at that instant, not the corpus `check_corpus` counted. `match` and
-# `contains` are two more: the queries ask by meaning, and a search that keeps only the
-# passages holding every word or a literal string is measured by the literal leg of
-# `bench/documents_scale.py`. `include_hidden` stays unset too: it adds the passages an
-# original hid, which no agent's search reads. `include_turns` lists a meeting hit's
-# turns, which changes no ranking.
+# the namespace held at that instant, not the corpus `check_corpus` counted. `match`,
+# `contains` and `contains_whole` are three more: the queries ask by meaning, and a search
+# that keeps only the passages holding every word or a literal, whole or not, is measured
+# by the literal leg of `bench/documents_scale.py`. `include_hidden` stays unset too: it
+# adds the passages an original hid, which no agent's search reads. `include_turns` lists
+# a meeting hit's turns, which changes no ranking, and `coverage` how much the answer's
+# coverage block lists. `page` reads a later page and `reply_chars` cuts the reply, so a
+# run scores the first page whole.
 FIXED_FIELDS = (
     "top_k",
     "org",
@@ -172,8 +174,10 @@ FIXED_FIELDS = (
     "query",
     "match",
     "contains",
+    "contains_whole",
     "tags",
     "tags_every",
+    "exclude_tags",
     "uri_prefix",
     "since_seconds",
     "since",
@@ -187,15 +191,29 @@ FIXED_FIELDS = (
     # The fixture promotes no definition, so `glossary` would add nothing to measure.
     "glossary",
     "glossary_namespaces",
+    # The run's namespace archives nothing, so `lifecycle` would change no hit; its
+    # `exclude_archived` is one more filter.
+    "lifecycle",
     "order",
     "cursor",
     "include_hidden",
     "include_turns",
+    "coverage",
+    "page",
+    "reply_chars",
 )
 # The ranking knobs an arm may set. An allow-list: a field added to knowledge.search later
 # is refused until it is named here, and the unit test fails until it is in one list.
 SEARCH_FIELDS = frozenset(
-    ("search_mode", "lexical_weight", "narrow_spans", "collapse_sections", "rerank", "brute_force")
+    (
+        "search_mode",
+        "lexical_weight",
+        "narrow_spans",
+        "collapse_sections",
+        "rerank",
+        "brute_force",
+        "literal",
+    )
 )
 
 

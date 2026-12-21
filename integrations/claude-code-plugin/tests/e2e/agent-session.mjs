@@ -877,10 +877,12 @@ async function codexSwitch(opts, box, url, fake) {
 
 /** A Loom call only one event's hooks make, by that event: the primer's
  *  startup pack, the run the first prompt opens, the tool call's record, the
- *  turns the Stop reports and, under Claude Code, the run's close: its
- *  SessionEnd hook hands the close to a detached process, so the call comes
- *  from a process the client's exit did not end. PreToolUse sends nothing
- *  outside an indexed checkout; Claude Code reports its hook results instead. */
+ *  turns the Stop reports and the call that ends the turn or the run: under
+ *  Codex the Stop's report of the turn's end, under Claude Code the run's
+ *  close, which its SessionEnd hook hands to a detached process, so the call
+ *  comes from a process the client's exit did not end. PreToolUse sends
+ *  nothing outside an indexed checkout; Claude Code reports its hook results
+ *  instead. */
 function expectedCalls(agent) {
   return {
     SessionStart: (s) => s.path === "/v1/context.pack" && s.mode === "startup",
@@ -889,9 +891,13 @@ function expectedCalls(agent) {
     // Claude Code also appends the conversation at SessionEnd; its usage
     // hook runs at Stop alone.
     Stop: (s) => s.path === (agent === "claude" ? "/v1/cost.record_turns" : "/v1/conversation.append"),
-    // The run's report of the turn's end.
-    "Stop's run report": (s) => s.path === "/v1/run.progress" && s.progress?.turn_open === false,
-    ...(agent === "claude" ? { SessionEnd: (s) => s.path === "/v1/run.complete" } : {}),
+    // Codex waits for the Stop hook that reports the turn's end. Claude Code's
+    // Stop hands the report to a detached copy, and a session that ends at once
+    // can close the run first: a closed run takes no report, so the close is
+    // the call it owes.
+    ...(agent === "claude"
+      ? { SessionEnd: (s) => s.path === "/v1/run.complete" }
+      : { "Stop's run report": (s) => s.path === "/v1/run.progress" && s.progress?.turn_open === false }),
   };
 }
 

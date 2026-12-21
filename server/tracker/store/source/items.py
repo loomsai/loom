@@ -5,14 +5,17 @@ counts and cells, release blockers and the nightly snapshots.
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Any
 
+from server.tracker.domain.catalogue import RISK_SNAPSHOT
+from server.tracker.domain.contract import REL_DUPLICATE_OF, REL_FIXES, REL_REFERENCES
+from server.tracker.domain.current import CurrentRead, rule_needs
 from server.tracker.store.source.base import SourceBase
 from server.tracker.store.source.rows import (
     ISSUE_COLS,
     PR_COLS,
     doc_row,
-    ids_of,
     issue_row,
     pr_row,
     str_list,
@@ -25,8 +28,46 @@ from server.tracker.store.source.sql import all_tokens, any_tokens, text_match, 
 # covers every cell and the statement stays a point read (65-132 ms,
 # 117 KB for MergeTree x low, 208 rows).
 CELL_LIMIT = 300
+# an edge without a creation time sorts before every dated one
+_NEVER = datetime.min
 # the severity order every ranked read shares
 SEVERITY_NAMES = ("critical", "major", "medium", "minor", "low", "unrated")
+_RISK_TABLE, _HEALTH_TABLE = "component_risk_snapshot", "release_health_snapshot"
+# A release's health row is its counts, read from its current snapshot: a count the
+# source defaults reads as none
+_HEALTH = (
+    *rule_needs(_HEALTH_TABLE),
+    f"{_HEALTH_TABLE}.open_blockers",
+    f"{_HEALTH_TABLE}.critical_untested",
+    f"{_HEALTH_TABLE}.total_items",
+)
+# The columns a component's risk row shows, and those a test-gap row shows
+_RISK_ROW = (
+    "total_bugs",
+    "critical_bugs",
+    "open_bugs",
+    "bugs_with_test",
+    "bugs_without_test",
+    "gap_ratio",
+    "risk_score",
+    "trend_delta",
+    "core_incident_count",
+    "support_case_count",
+    "reviewer_no_test_count",
+    "avg_time_to_fix_days",
+)
+_GAP_ROW = (
+    "total_bugs",
+    "bugs_without_test",
+    "gap_ratio",
+    "risk_score",
+    "trend_delta",
+    "open_bugs",
+    "critical_bugs",
+    "core_incident_count",
+    "support_case_count",
+    "reviewer_no_test_count",
+)
 
 
 def normalise_severities(values: list[str] | None) -> list[str]:
@@ -53,6 +94,12 @@ _SEVERITY_RANK = (
     "multiIf(severity_level = 'critical', 0, severity_level = 'major', 1,"
     " severity_level = 'medium', 2, severity_level = 'low', 3, 4)"
 )
+# The board's per-cell counts, each a part of the `severity_board` template
+_BOARD_COUNTS = {
+    "untested": "countIf(coalesce(has_test, 0) = 0)",
+    "flaky": "countIf(is_flaky_test = 1)",
+    "bisected": "countIf(triage_bisect_outcome != '')",
+}
 
 
 class ItemReads(SourceBase):
@@ -63,7 +110,7 @@ class ItemReads(SourceBase):
         namespace's predicate (the dashboard's source card):
         `{issues, prs, last_refresh_at}`. Two bounded count reads, cached.
         """
-        priv = self._privacy()
+        priv = self._item_scope()
 
         async def one(table: str) -> dict[str, Any]:
             rows = await self._rows(
@@ -96,7 +143,7 @@ class ItemReads(SourceBase):
         if not nums or not repos:
             return {}
         refs = [f"{repo}#{n}" for repo in repos for n in nums]
-        priv = self._privacy()
+        priv = self._item_scope()
         # two key reads side by side: the issue and PR column lists differ in
         # width, so one UNION ALL is refused (verified live)
         issues, prs = await asyncio.gather(
@@ -134,7 +181,7 @@ class ItemReads(SourceBase):
         sql = f"""
             SELECT title, substring(body, 1, {{chars:UInt32}}) AS body
             FROM {self.db}.github_issues FINAL
-            WHERE {self._privacy()}source_id IN {{refs:Array(String)}}
+            WHERE {self._item_scope()}source_id IN {{refs:Array(String)}}
             LIMIT 1
         """
         rows = await self._rows(
@@ -158,126 +205,160 @@ class ItemReads(SourceBase):
     ) -> list[dict[str, Any]]:
         """The graph around `refs` (`repo#number`): edges asserted FROM them
         (`direction = out`) and TO them (`direction = in`), the other end
-        resolved to its `repo#number`. An end the credential cannot see is
-        dropped with its edge."""
+        resolved to its current `repo#number`. `rel_types` are relation names
+        (`contract.CONTRACT_RELATIONS`), None every registered one; each edge
+        answers its relation name, whichever spelling the view wrote. Rows of
+        one (relation, from, to) are one edge. A ref outside the namespace's
+        scope has no edges, and an end outside it is dropped with its edge. An
+        item's edges are read under every id an edge row may name it by
+        (`_our_items`)."""
         wanted = sorted({str(r) for r in refs if r})[:64]
         if not wanted:
             return []
-        rels = sorted({str(r) for r in (rel_types or []) if r})
-        rel_pred = " AND rel_type IN {rels:Array(String)}" if rels else ""
-        assert self.cfg is not None
-        ours = ids_of(wanted, bool(self.cfg.is_private))
+        spellings, relations = await self._relation_arrays(*{str(r) for r in rel_types or [] if r})
+        if not spellings:
+            return []
+        budget = budget_ms or self._text_budget()
+        ours = await self._our_items(wanted, budget_ms=budget)
+        if not ours:
+            return []
         ids = sorted(ours)
-        # our ends are derived, not looked up: one keyed read of
-        # the edges table on both sides, then the other ends resolved
+        # the limit counts logical links: the grouping runs over the rows the scan reads
         sql = f"""
-            SELECT rel_type, from_type, to_type, from_id, to_id, created_at
-            FROM {self.db}.edges
-            WHERE (from_id IN {{ids:Array(UUID)}} OR to_id IN {{ids:Array(UUID)}}){rel_pred}
+            SELECT relation, from_id, to_id, any(from_type) AS from_type,
+                   any(to_type) AS to_type, max(created_at) AS created_at
+            FROM (
+                SELECT transform(rel_type, {{spellings:Array(String)}}, {{names:Array(String)}}, '')
+                           AS relation,
+                       from_type, to_type, from_id, to_id, created_at
+                FROM {self.db}.edges
+                WHERE (from_id IN {{ids:Array(UUID)}} OR to_id IN {{ids:Array(UUID)}})
+                  AND rel_type IN {{spellings:Array(String)}}
+            )
+            GROUP BY relation, from_id, to_id
+            ORDER BY relation, from_id, to_id
             LIMIT 2000
         """
-        # `edges` is keyed (rel_type, from_id, to_id) but a read by our ids is a
-        # range scan whatever its shape (live, typed parameters: OR of
-        # the two sides 223k rows / 249 ms warm; the two keyed legs unioned 413k
-        # rows / 387 ms; cold 600–2,600 ms) — the point-read budget lost the
-        # whole QA half of four ops to it, so the graph reads under the scan
-        # budget
+        # `edges` is keyed (rel_type, from_id, to_id), so a read by our ids is a
+        # scan whatever its shape, and the graph reads under the scan budget
         raw = await self._rows(
             "edges",
             sql,
-            {"ids": ids, "rels": rels},
-            cache_key=[ids, rels],
-            budget_ms=budget_ms or self._text_budget(),
+            {"ids": ids, "spellings": spellings, "names": relations},
+            cache_key=[ids, spellings, relations],
+            budget_ms=budget,
         )
         edges: list[dict[str, Any]] = []
         for e in raw:
             fid, tid = str(e.get("from_id") or ""), str(e.get("to_id") or "")
-            if fid in ours:
-                edges.append(
-                    {
-                        **e,
-                        "our_ref": ours[fid][0],
-                        "other_id": tid,
-                        "direction": "out",
-                        "other_type": str(e.get("to_type") or ""),
-                    }
-                )
-            elif tid in ours:
-                edges.append(
-                    {
-                        **e,
-                        "our_ref": ours[tid][0],
-                        "other_id": fid,
-                        "direction": "in",
-                        "other_type": str(e.get("from_type") or ""),
-                    }
-                )
+            outward = fid in ours
+            mine = ours.get(fid if outward else tid)
+            if mine is None:
+                continue
+            edges.append(
+                {
+                    **e,
+                    "our_ref": mine,
+                    "other_id": tid if outward else fid,
+                    "direction": "out" if outward else "in",
+                    "other_type": str(e.get("to_type" if outward else "from_type") or ""),
+                }
+            )
         if not edges:
             return []
-        other_ids = sorted({str(e["other_id"]) for e in edges if e["other_id"]})[:512]
-        kinds = {str(e["other_type"]) for e in edges}
-        resolved = await self._resolve_ids(
-            other_ids, kinds, tag="edge_refs", budget_ms=budget_ms or self._text_budget()
+        far = {str(e["other_id"]): str(e["other_type"]) for e in edges if e["other_id"]}
+        resolved = await self._resolve_far(
+            dict(sorted(far.items())[:512]), tag="edge_refs", budget_ms=budget
         )
-        by_id = {str(r["id"]): str(r["source_id"]) for r in resolved}
-        out: list[dict[str, Any]] = []
+        # a source can hold one link under two forms of an end (written while the item
+        # was private and again once public, or before and after a move), and two ids
+        # can resolve to one ref: one edge per (relation, ends, direction), the newest kept
+        out: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         for e in edges:
-            other = by_id.get(str(e.get("other_id")))
+            other = resolved.get(str(e.get("other_id")))
             if not other:
                 continue
             outward = e.get("direction") == "out"
-            out.append(
-                {
-                    "src_kind": str(e.get("from_type" if outward else "to_type") or ""),
-                    "src_ref": str(e.get("our_ref") or ""),
-                    "rel_type": str(e.get("rel_type") or ""),
-                    "dst_kind": str(e.get("to_type" if outward else "from_type") or ""),
-                    "dst_ref": other,
-                    "direction": "out" if outward else "in",
-                    "observed_at": upstream_dt(e.get("created_at")),
-                }
-            )
-        out.sort(key=lambda x: (x["rel_type"], x["dst_ref"], x["direction"]))
-        return out
+            edge: dict[str, Any] = {
+                "src_kind": str(e.get("from_type" if outward else "to_type") or ""),
+                "src_ref": str(e.get("our_ref") or ""),
+                "rel_type": str(e.get("relation") or ""),
+                "dst_kind": str(e.get("to_type" if outward else "from_type") or ""),
+                "dst_ref": str(other.get("source_id") or ""),
+                "direction": "out" if outward else "in",
+                "observed_at": upstream_dt(e.get("created_at")),
+            }
+            key = (edge["rel_type"], edge["src_ref"], edge["dst_ref"], edge["direction"])
+            kept = out.get(key)
+            if kept is None or (edge["observed_at"] or _NEVER) > (kept["observed_at"] or _NEVER):
+                out[key] = edge
+        return sorted(out.values(), key=lambda x: (x["rel_type"], x["dst_ref"], x["direction"]))
 
     async def duplicates_of(
         self, org: str, ns: str, *, number: int, limit: int = 20
     ) -> list[dict[str, Any]]:
-        """Issues the graph marks as duplicates of, duplicated by, or related
-        to `number` (either direction), with their state — the "already
-        reported" answer a triager wants first."""
+        """Issues the graph marks as duplicates of, duplicated by, or
+        referenced by or from the issue or PR `number` (either direction), with
+        their state — the "already reported" answer a triager wants first.
+        `rel_type` is the relation name (`duplicate_of` or `references`)."""
         repos = self.repos()
         if not repos or int(number) <= 0:
             return []
+        spellings, relations = await self._relation_arrays(REL_DUPLICATE_OF, REL_REFERENCES)
+        if not spellings:
+            return []
         refs = [f"{repo}#{int(number)}" for repo in repos]
-        priv = self._privacy()
-        assert self.cfg is not None
-        ids = sorted(ids_of(refs, bool(self.cfg.is_private)))
-        # `me` is derived, not looked up; `reproduces` edges do
-        # not exist upstream (verified live) and cost nothing to keep
+        ids = sorted(await self._our_items(refs))
+        if not ids:
+            return []
+        priv = self._item_scope()
+        # `ids` is every form of the row in scope `number` names, an issue or a PR; the
+        # side an edge is ours on is the one naming one of them, and the other end matches
+        # an issue row under every form it answers to. Rows of one relation and other end
+        # are one link, and an issue linked under two of our forms is answered once, so the
+        # limit counts issues
         sql = f"""
             WITH linked AS (
-                SELECT rel_type, if(from_id IN {{ids:Array(UUID)}}, 'out', 'in') AS direction,
-                       if(from_id IN {{ids:Array(UUID)}}, to_id, from_id) AS other_id
+                SELECT transform(rel_type, {{spellings:Array(String)}}, {{names:Array(String)}},
+                                 '') AS relation,
+                       from_id IN {{ids:Array(UUID)}} AS from_ours,
+                       if(from_ours, 'out', 'in') AS direction,
+                       if(from_ours, to_id, from_id) AS other_id
                 FROM {self.db}.edges
-                WHERE rel_type IN ('duplicate_of', 'related_to', 'reproduces')
-                  AND (from_id IN {{ids:Array(UUID)}} OR to_id IN {{ids:Array(UUID)}})
+                WHERE rel_type IN {{spellings:Array(String)}}
+                  AND (from_ours OR to_id IN {{ids:Array(UUID)}})
+                GROUP BY relation, from_ours, other_id
             )
-            SELECT l.rel_type AS rel_type, l.direction AS direction, i.source_id AS source_id,
+            SELECT l.relation AS rel_type, l.direction AS direction, i.source_id AS source_id,
                    i.url AS url, i.title AS title, i.severity_level AS severity_level,
                    i.primary_component AS primary_component, i.created_at AS created_at,
                    i.closed_at AS closed_at, i.state_reason AS state_reason
             FROM linked AS l
-            INNER JOIN (SELECT id, source_id, url, title, severity_level, primary_component,
-                               created_at, closed_at, state_reason
+            INNER JOIN (SELECT f AS end_id, source_id, url, title, severity_level,
+                               primary_component, created_at, closed_at, state_reason
                         FROM {self.db}.github_issues FINAL
-                        WHERE {priv}id IN (SELECT other_id FROM linked)) AS i ON i.id = l.other_id
-            ORDER BY rel_type = 'duplicate_of' DESC, created_at DESC
+                        ARRAY JOIN {self._end_forms("github_issues")} AS f
+                        WHERE {priv}f IN (SELECT other_id FROM linked)) AS i
+              ON i.end_id = l.other_id
+            ORDER BY rel_type = {{duplicate:String}} DESC, created_at DESC
+            LIMIT 1 BY rel_type, direction, source_id
             LIMIT {{limit:UInt32}}
         """
         lim = max(1, min(int(limit), 50))
+        # the edge graph and the issues it names are scans, so the read takes the scan
+        # budget, as `edges_from` does
         rows = await self._rows(
-            "duplicates", sql, {"ids": ids, "limit": lim}, cache_key=["dups", refs, lim]
+            "duplicates",
+            sql,
+            {
+                "ids": ids,
+                "spellings": spellings,
+                "names": relations,
+                "duplicate": REL_DUPLICATE_OF,
+                "limit": lim,
+            },
+            cache_key=["dups", ids, lim, spellings, relations],
+            budget_ms=self._text_budget(),
         )
         return [
             {
@@ -290,39 +371,41 @@ class ItemReads(SourceBase):
         ]
 
     async def component_risk_latest(
-        self, org: str, ns: str, components: list[str]
+        self, org: str, ns: str, components: list[str], *, unknown_lacks: bool = False
     ) -> dict[str, dict[str, Any]]:
-        """The newest nightly snapshot row per component (≤ 64). Snapshots
-        are repository-agnostic aggregates (counts, ratios); any tracker namespace
-        serves them."""
+        """Each component's current snapshot row (≤ 64): its latest within the rule's
+        window (`current.CURRENT`), with `snapshot_date`, `snapshot_at` and what it
+        counted; a component without a recent snapshot maps to what the read counted
+        alone. Snapshots are repository-agnostic aggregates (counts, ratios); any tracker
+        namespace serves them. An empty dict when the source lacks the snapshot's counts:
+        `tracker.component` and the ask route call this outside the router's `needs`, as
+        a part of their answer (`unknown_lacks`, see `lacking`)."""
         comps = sorted({str(c) for c in components if c})[:64]
-        if not comps:
+        if not comps or await self.lacking(RISK_SNAPSHOT, unknown_lacks=unknown_lacks):
             return {}
+        cur = await self._current(_RISK_TABLE)
+        current = cur.sql(*_RISK_ROW, key_filter="component IN {comps:Array(String)}")
         sql = f"""
-            SELECT component, toDate(computed_at) AS snapshot_date, computed_at, total_bugs,
-                   critical_bugs, open_bugs, bugs_with_test, bugs_without_test, gap_ratio,
-                   risk_score, trend_delta, core_incident_count, support_case_count,
-                   reviewer_no_test_count, avg_time_to_fix_days
-            FROM {self.db}.component_risk_snapshot
-            WHERE component IN {{comps:Array(String)}}
-            ORDER BY component, computed_at DESC
-            LIMIT 1 BY component
+            SELECT component, toDate(snapshot_at) AS snapshot_date, snapshot_at,
+                   {", ".join(_RISK_ROW)}
+            FROM {current}
         """
-        rows = await self._rows("risk", sql, {"comps": comps}, cache_key=comps)
-        return {str(r["component"]): r for r in rows}
+        rows = await self._rows("risk", sql, {"comps": comps, **cur.params}, cache_key=comps)
+        found = {str(r["component"]): r for r in rows}
+        return {c: {**found.get(c, {}), "counted": cur.counted} for c in comps}
 
     async def test_gap_components(
         self, org: str, ns: str, *, limit: int = 10, min_bugs: int = 20, days: int = 365
     ) -> list[dict[str, Any]]:
-        """Components by untested-bug ratio from the latest nightly snapshot
-        (the QA team's own gap formula), at least `min_bugs` bugs."""
+        """Components by untested-bug ratio, each from its current snapshot row
+        (`current.CURRENT`) with `snapshot_at` and what it counted, at least `min_bugs`
+        bugs."""
+        cur = await self._current(_RISK_TABLE)
         sql = f"""
-            SELECT component, total_bugs, bugs_without_test, gap_ratio, risk_score, trend_delta,
-                   open_bugs, critical_bugs, core_incident_count, support_case_count,
-                   reviewer_no_test_count, toDate(computed_at) AS snapshot_date
-            FROM {self.db}.component_risk_snapshot
-            WHERE computed_at = (SELECT max(computed_at) FROM {self.db}.component_risk_snapshot)
-              AND total_bugs >= {{min_bugs:UInt32}}
+            SELECT component, {", ".join(_GAP_ROW)}, toDate(snapshot_at) AS snapshot_date,
+                   snapshot_at
+            FROM {cur.sql(*_GAP_ROW)}
+            WHERE total_bugs >= {{min_bugs:UInt32}}
             ORDER BY gap_ratio DESC, total_bugs DESC
             LIMIT {{limit:UInt32}}
         """
@@ -330,39 +413,44 @@ class ItemReads(SourceBase):
         rows = await self._rows(
             "test_gaps",
             sql,
-            {"min_bugs": max(1, int(min_bugs)), "limit": lim},
+            {"min_bugs": max(1, int(min_bugs)), "limit": lim, **cur.params},
             cache_key=[min_bugs, lim],
         )
         return [
-            {k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()}
+            {
+                **{k: (v.isoformat() if hasattr(v, "isoformat") else v) for k, v in r.items()},
+                "counted": cur.counted,
+            }
             for r in rows
         ]
 
     async def release_items(self, org: str, ns: str, version: str) -> list[dict[str, Any]]:
-        """Blocker rows of one release version for the namespace's
-        repositories, plus the latest health snapshot as an `item_kind =
-        health` row."""
+        """Blocker rows of one release version for the namespace's repositories, plus its
+        current health snapshot as an `item_kind = health` row with what the read counted;
+        a release without one in the window has a health row of what was counted alone."""
         repos = self.repos()
         if not repos:
             return []
-        # The health row reads an optional table; a source
-        # without it answers the blockers alone instead of failing the read
-        # (an UNKNOWN_TABLE here tripped the shared breaker for every op).
-        health = (
-            f"""
+        # The health row reads an optional table; a source without it, not
+        # known to have it, or without its counts, answers the blockers alone
+        # instead of failing the read or claiming no blocker.
+        params: dict[str, Any] = {"v": version, "repos": repos}
+        health = ""
+        cur: CurrentRead | None = None
+        if not await self.lacking(_HEALTH, unknown_lacks=True):
+            cur = await self._current(_HEALTH_TABLE)
+            snapshot = cur.sql(
+                "open_blockers",
+                "critical_untested",
+                "total_items",
+                key_filter="release_version = {v:String}",
+            )
+            health = f"""
             UNION ALL
-            SELECT 'health', 'health', '', '', '', computed_at,
-                   open_blockers, critical_untested, total_items, toDate(computed_at)
-            FROM (
-                SELECT computed_at, open_blockers, critical_untested, total_items
-                FROM {self.db}.release_health_snapshot
-                WHERE release_version = {{v:String}}
-                ORDER BY computed_at DESC
-                LIMIT 1
-            )"""
-            if self._has_optional("release_health_snapshot")
-            else ""
-        )
+            SELECT 'health', 'health', '', '', '', snapshot_at,
+                   open_blockers, critical_untested, total_items, toDate(snapshot_at)
+            FROM {snapshot}"""
+            params.update(cur.params)
         sql = f"""
             SELECT 'blocker' AS item_kind,
                    concat(issue_repo, '#', toString(issue_number)) AS item_ref,
@@ -372,23 +460,28 @@ class ItemReads(SourceBase):
             FROM {self.db}.release_items FINAL
             WHERE release_version = {{v:String}} AND issue_repo IN {{repos:Array(String)}}{health}
         """
-        rows = await self._rows(
-            "release", sql, {"v": version, "repos": repos}, cache_key=[version, repos]
-        )
+        rows = await self._rows("release", sql, params, cache_key=[version, repos])
+        if cur is not None:
+            # the health row says what it counted; without a current snapshot, a health
+            # row says only that
+            if not any(r.get("item_kind") == "health" for r in rows):
+                rows = [*rows, {"item_kind": "health", "item_ref": "health"}]
+            rows = [
+                {**r, "counted": cur.counted} if r.get("item_kind") == "health" else r for r in rows
+            ]
         return sorted(rows, key=lambda r: (str(r.get("item_kind")), str(r.get("item_ref"))))
 
     async def release_blockers_with_fixes(
         self, org: str, ns: str, *, version: str, limit: int = 30
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """Open blockers of a release with the PRs that fix them (graph
         `fixes` edges) and whether those merged and in which release —
-        the "blocked but already fixed" list, with assignees."""
-        from server.tracker.domain.namespaces import doc_id as _doc_id
-
+        the "blocked but already fixed" list, with assignees. The fixes are a
+        part: a source whose PRs carry no merge flag gets the blockers alone, as
+        `rows` beside `not_provided` naming the flag."""
         repos = self.repos()
         if not repos:
             return []
-        assert self.cfg is not None
         lim = max(1, min(int(limit), 100))
         blockers = await self._rows(
             "release_blockers",
@@ -403,77 +496,83 @@ class ItemReads(SourceBase):
         sids = sorted({str(b.get("sid") or "") for b in blockers if b.get("sid")})
         if not sids:
             return []
-        # the blockers' ids are derived: the issue rows by key
-        # and their `fixes` edges read side by side; the fixing PRs by id
-        issue_kind = "github_issue_private" if self.cfg.is_private else "github_issue"
-        id_of = {_doc_id(issue_kind, sid): sid for sid in sids}
-        issues, fixes = await asyncio.gather(
-            self._rows(
-                "blocker_issues",
-                f"""SELECT source_id, url, title, severity_level, primary_component, assignees
-                    FROM {self.db}.github_issues FINAL
-                    WHERE {self._privacy()}source_id IN {{refs:Array(String)}}""",
-                {"refs": sids},
-                cache_key=["blocker_issues", sids],
-            ),
-            self._rows(
-                "blocker_fixes",
-                f"""SELECT to_id, from_id FROM {self.db}.edges
-                    WHERE rel_type = 'fixes' AND to_id IN {{ids:Array(UUID)}} LIMIT 1000""",
-                {"ids": sorted(id_of)},
-                cache_key=["blocker_fixes", sorted(id_of)],
-            ),
+        lacking = await self._parts_lacking("release_blockers")
+        # the blockers' issue rows by key, which give every id an edge may name each by;
+        # then their `fixes` edges joined to the fixing PRs under every form an edge end
+        # names each by, whose ids are not in their sort key: a scan of two narrow columns,
+        # under the text budget as `fix_prs_of_issues`
+        issues = await self._item_rows(
+            "blocker_issues",
+            sids,
+            tables=("github_issues",),
+            cols=("url", "title", "severity_level", "primary_component", "assignees"),
         )
-        pr_ids = sorted({str(f.get("from_id") or "") for f in fixes if f.get("from_id")})
-        prs = (
+        ours = self._forms_of(issues)
+        ids = sorted(ours)
+        # a lacking `fixes` part reads no edges, nor the registry that spells them
+        fix_spellings = [] if lacking or not ids else await self._spellings(REL_FIXES)
+        fixes = (
+            f"SELECT DISTINCT to_id, from_id FROM {self.db}.edges"
+            " WHERE rel_type IN {fixes:Array(String)} AND to_id IN {ids:Array(UUID)}"
+        )
+        fixed = (
             await self._rows(
-                "blocker_prs",
-                f"""SELECT id, source_id, is_merged, minor_version FROM {self.db}.github_prs FINAL
-                WHERE {self._privacy()}id IN {{ids:Array(UUID)}}""",
-                {"ids": pr_ids},
-                cache_key=["blocker_prs", pr_ids],
+                "blocker_fixes",
+                f"""SELECT e.to_id AS to_id, p.source_id AS source_id,
+                           p.is_merged AS is_merged, p.minor_version AS minor_version
+                    FROM ({fixes}) AS e
+                    INNER JOIN (
+                        SELECT f AS end_id, source_id, is_merged, minor_version
+                        FROM {self.db}.github_prs FINAL
+                        ARRAY JOIN {self._end_forms("github_prs")} AS f
+                        WHERE {self._item_scope()}f IN (SELECT from_id FROM ({fixes}))
+                    ) AS p ON p.end_id = e.from_id
+                    LIMIT 1000""",
+                {"fixes": fix_spellings, "ids": ids},
+                cache_key=[ids, fix_spellings],
+                budget_ms=self._text_budget(),
             )
-            if pr_ids
+            if fix_spellings
             else []
         )
-        pr_of = {str(p.get("id")): p for p in prs}
         merged: dict[str, list[str]] = {}
         open_: dict[str, list[str]] = {}
         releases: dict[str, list[str]] = {}
-        for f in fixes:
-            sid = id_of.get(str(f.get("to_id") or ""))
-            pr = pr_of.get(str(f.get("from_id") or ""))
-            if not sid or not pr:
+        for f in fixed:
+            sid = ours.get(str(f.get("to_id") or ""))
+            if sid is None:
                 continue
-            ref = str(pr.get("source_id") or "")
-            if int(pr.get("is_merged") or 0) == 1:
+            ref = str(f.get("source_id") or "")
+            if int(f.get("is_merged") or 0) == 1:
                 merged.setdefault(sid, []).append(ref)
-                if pr.get("minor_version"):
-                    releases.setdefault(sid, []).append(str(pr["minor_version"]))
+                if f.get("minor_version"):
+                    releases.setdefault(sid, []).append(str(f["minor_version"]))
             else:
                 open_.setdefault(sid, []).append(ref)
-        out = [
-            {
-                "source_id": str(r.get("source_id") or ""),
+        out = []
+        for r in issues:
+            sid = str(r.get("source_id") or "")
+            row: dict[str, Any] = {
+                "source_id": sid,
                 "url": str(r.get("url") or ""),
                 "title": str(r.get("title") or "")[:140],
                 "severity": str(r.get("severity_level") or ""),
                 "component": str(r.get("primary_component") or ""),
                 "assignees": str_list(r.get("assignees")),
-                "merged_fixes": sorted(set(merged.get(str(r.get("source_id") or ""), []))),
-                "open_fixes": sorted(set(open_.get(str(r.get("source_id") or ""), []))),
-                "fix_releases": sorted(set(releases.get(str(r.get("source_id") or ""), []))),
             }
-            for r in issues
-        ]
+            if not lacking:
+                row["merged_fixes"] = sorted(set(merged.get(sid, [])))
+                row["open_fixes"] = sorted(set(open_.get(sid, [])))
+                row["fix_releases"] = sorted(set(releases.get(sid, [])))
+            out.append(row)
         out.sort(
             key=lambda x: (
-                -len(x["merged_fixes"]),
+                -len(x.get("merged_fixes", ())),
                 _severity_index(str(x["severity"])),
                 x["source_id"],
             )
         )
-        return out[:lim]
+        return {"rows": out[:lim], "not_provided": lacking} if lacking else out[:lim]
 
     async def open_issues_by_component(
         self,
@@ -499,9 +598,8 @@ class ItemReads(SourceBase):
         sql = f"""
             SELECT {ISSUE_COLS}
             FROM {self.db}.github_issues FINAL
-            WHERE {self._privacy()}primary_component = {{component:String}}
+            WHERE {self._item_scope()}primary_component = {{component:String}}
               AND closed_at <= toDateTime64(0, 3)
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
               {sev_pred}
             ORDER BY multiIf(severity_level = 'critical', 0, severity_level = 'major', 1,
                              severity_level = 'medium', 2, 3) ASC,
@@ -509,7 +607,7 @@ class ItemReads(SourceBase):
             LIMIT {{limit:UInt32}}
         """
         lim = max(1, min(int(limit), CELL_LIMIT if sevs else 50))
-        params: dict[str, Any] = {"component": component, "repos": repos, "limit": lim}
+        params: dict[str, Any] = {"component": component, "limit": lim}
         if sevs:
             params["sev"] = sevs
         rows = await self._rows(
@@ -527,7 +625,7 @@ class ItemReads(SourceBase):
         *,
         components: list[str] | None = None,
         days: int = 0,
-    ) -> list[dict[str, Any]]:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         """The bug board: open issues of the namespace's
         repositories counted per `(primary_component, severity_level)` cell,
         every component or the ones named (≤ 64), opened in the last `days`
@@ -535,18 +633,23 @@ class ItemReads(SourceBase):
         `github_issues FINAL`, ≤ 2000 cells, components alphabetical and
         the severities most severe first. `untested` counts the cells' issues
         with no linked test (`has_test` is Nullable upstream and NULL on
-        most open issues — no test is known, so none is claimed); `flaky`
-        the flaky-test issues; `bisected` the ones the triage bot bisected."""
+        most open issues — no test is known, so none is claimed); `flaky` the
+        flaky-test issues; `bisected` the ones the triage bot bisected. A count
+        whose column the source lacks or defaults is None in every cell, and the
+        cells come back as `rows` beside `not_provided` naming it."""
         repos = self.repos()
         if not repos:
             return []
+        # a count over a default is no count (a default `has_test` is NULL on every
+        # row: counted, every issue is untested): the source's missing ones are None
+        lacking = await self._parts_lacking("severity_board")
+        held = [part for part in _BOARD_COUNTS if part not in lacking]
         comps = sorted({str(c) for c in (components or []) if c})[:64]
         window = int(days or 0)
         conds = [
-            f"{self._privacy()}closed_at <= toDateTime64(0, 3)",
-            "splitByChar('#', source_id)[1] IN {repos:Array(String)}",
+            f"{self._item_scope()}closed_at <= toDateTime64(0, 3)",
         ]
-        params: dict[str, Any] = {"repos": repos}
+        params: dict[str, Any] = {}
         if comps:
             conds.append("primary_component IN {comps:Array(String)}")
             params["comps"] = comps
@@ -557,12 +660,10 @@ class ItemReads(SourceBase):
         # column, so the contract aliases the name to `severity`
         # (the label class: '', bug, crash, memory, major),
         # so the alias is given in SELECT only
+        counts = "".join(f", {_BOARD_COUNTS[part]} AS {part}" for part in held)
         sql = f"""
             SELECT primary_component AS component, severity_level AS severity,
-                   count() AS open,
-                   countIf(coalesce(has_test, 0) = 0) AS untested,
-                   countIf(is_flaky_test = 1) AS flaky,
-                   countIf(triage_bisect_outcome != '') AS bisected
+                   count() AS open{counts}
             FROM {self.db}.github_issues FINAL
             WHERE {" AND ".join(conds)}
             GROUP BY primary_component, severity_level
@@ -571,19 +672,18 @@ class ItemReads(SourceBase):
             LIMIT 2000
         """
         rows = await self._rows(
-            "severity_board", sql, params, cache_key=[comps, params.get("days", 0)]
+            "severity_board", sql, params, cache_key=[comps, params.get("days", 0), held]
         )
-        return [
+        cells = [
             {
                 "component": str(r.get("component") or ""),
                 "severity": str(r.get("severity") or "") or "unrated",
                 "open": int(r.get("open") or 0),
-                "untested": int(r.get("untested") or 0),
-                "flaky": int(r.get("flaky") or 0),
-                "bisected": int(r.get("bisected") or 0),
+                **{part: int(r.get(part) or 0) if part in held else None for part in _BOARD_COUNTS},
             }
             for r in rows
         ]
+        return {"rows": cells, "not_provided": lacking} if lacking else cells
 
     async def flaky_issues_matching(
         self, org: str, ns: str, test_name: str, *, limit: int = 10
@@ -595,13 +695,12 @@ class ItemReads(SourceBase):
         if not repos or not toks:
             return []
         lim = max(1, min(int(limit), 50))
-        params: dict[str, Any] = {"repos": repos, "limit": lim}
+        params: dict[str, Any] = {"limit": lim}
         sql = f"""
             SELECT {ISSUE_COLS}
             FROM {self.db}.github_issues FINAL
-            WHERE {self._privacy()}is_flaky_test = 1
+            WHERE {self._item_scope()}is_flaky_test = 1
               AND {all_tokens("title", toks, params)}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
             ORDER BY created_at DESC
             LIMIT {{limit:UInt32}}
         """
@@ -621,13 +720,12 @@ class ItemReads(SourceBase):
         if not repos or not toks:
             return []
         lim = max(1, min(int(limit), 20))
-        params: dict[str, Any] = {"repos": repos, "limit": lim}
+        params: dict[str, Any] = {"limit": lim}
         sql = f"""
             SELECT {ISSUE_COLS}
             FROM {self.db}.github_issues FINAL
-            WHERE {self._privacy()}closed_at <= toDateTime64(0, 3)
+            WHERE {self._item_scope()}closed_at <= toDateTime64(0, 3)
               AND {any_tokens("body", toks, params)}
-              AND splitByChar('#', source_id)[1] IN {{repos:Array(String)}}
             ORDER BY multiIf(severity_level = 'critical', 0, severity_level = 'major', 1,
                              severity_level = 'medium', 2, 3) ASC,
                      created_at DESC
@@ -654,8 +752,9 @@ class ItemReads(SourceBase):
         limit: int = 10,
     ) -> list[dict[str, Any]]:
         """Bugs whose title or body carries every token of `text`, across the
-        sources the namespace may see: issues on a standard namespace; issues,
-        incidents and escalations on a restricted one. Component and version
+        sources the namespace may see: its repositories' public issues on a
+        standard namespace; on a restricted one also the private issues,
+        incidents and escalations its audience reaches. Component and version
         narrow it; newest first, then most reacted."""
         toks = text_tokens(text)
         if len(" ".join(toks)) < 4:
@@ -673,19 +772,13 @@ class ItemReads(SourceBase):
                 "(has(affected_versions, {version:String}) OR position(body, {version:String}) > 0)"
             )
             params["version"] = version
-        assert self.cfg is not None
-        sources = (
-            ("github_issue", "github_issue_private", "core_incident", "support_case")
-            if (self.cfg.restricted)
-            else ("github_issue",)
-        )
-        params["sources"] = list(sources)
+        scope = await self._bugs_scope()
         sql = f"""
             SELECT source_id, url, title, source, severity_level, primary_component, labels,
                    affected_versions, has_test, reactions_total, created_at, closed_at,
                    error_type, top_function
             FROM {self.db}.qa_bugs
-            WHERE source IN {{sources:Array(String)}} AND {" AND ".join(conds)}
+            WHERE {scope} AND {" AND ".join(conds)}
             ORDER BY {all_tokens("title", toks, params)} DESC, created_at DESC, reactions_total DESC
             LIMIT {{limit:UInt32}}
         """
@@ -708,7 +801,7 @@ class ItemReads(SourceBase):
                    affected_versions, has_test, reactions_total, created_at, closed_at,
                    error_type, top_function, {score} AS matched
             FROM {self.db}.qa_bugs
-            WHERE source IN {{sources:Array(String)}} AND {" AND ".join(conds)}
+            WHERE {scope} AND {" AND ".join(conds)}
               AND {score} >= {{need:UInt32}}
             ORDER BY matched DESC, created_at DESC, reactions_total DESC
             LIMIT {{limit:UInt32}}

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from typing import Any
 
 import pytest
 
+from server.core.errors import BackendUnavailableError
 from server.memory.app.loom_search import tracker_leg as ql
 from server.tracker.api.models import TrackerDuplicateCheckOutput
 from server.transport import mcp_tools
@@ -81,14 +81,11 @@ def _out(**kw: Any) -> TrackerDuplicateCheckOutput:
 
 
 @pytest.mark.asyncio
-async def test_the_duplicate_verdict_runs_only_for_a_scoped_defect_and_fails_open(
+async def test_the_duplicate_verdict_runs_only_for_a_scoped_defect_and_raises_its_failures(
     monkeypatch,
 ) -> None:
     from unittest.mock import AsyncMock
 
-    from server.identity.domain.read_scope import WHOLE_NAMESPACE
-
-    monkeypatch.setattr("server.identity.app.request_scope.request_scope", lambda: WHOLE_NAMESPACE)
     monkeypatch.setattr(
         "server.tracker.app.dupcheck_fanout.readable_tracker_namespaces", AsyncMock(return_value=[])
     )
@@ -151,27 +148,31 @@ async def test_the_duplicate_verdict_runs_only_for_a_scoped_defect_and_fails_ope
             namespaces=[],
         )
 
+    # The tracker section reports each failure as its leg's state.
     monkeypatch.setattr("server.tracker.app.dupcheck.execute_duplicate_check", _down)
-    assert await _run(DRAFT, org="clickhouse") is None, "an unavailable record is no section"
+    with pytest.raises(BackendUnavailableError):
+        await _run(DRAFT, org="clickhouse")
 
     async def _boom(plan):
         raise RuntimeError("gate closed")
 
     monkeypatch.setattr("server.tracker.app.dupcheck.execute_duplicate_check", _boom)
-    assert await _run(DRAFT, org="clickhouse") is None, "an error is no section"
+    with pytest.raises(RuntimeError, match="gate closed"):
+        await _run(DRAFT, org="clickhouse")
 
     async def _slow(plan):
         await asyncio.sleep(0.2)
         return _out()
 
     monkeypatch.setattr("server.tracker.app.dupcheck.execute_duplicate_check", _slow)
-    assert await _run(DRAFT, org="clickhouse", timeout_s=0.01) is None, "a timeout is no section"
+    with pytest.raises(TimeoutError):
+        await _run(DRAFT, org="clickhouse", timeout_s=0.01)
     from server.settings import settings
 
+    # The setting bounds a leg that names no timeout.
     monkeypatch.setattr(settings, "mcp_loom_search_tracker_timeout_s", 0.01)
-    assert await _run(DRAFT, org="clickhouse") is None, (
-        "the setting bounds a leg that names no timeout"
-    )
+    with pytest.raises(TimeoutError):
+        await _run(DRAFT, org="clickhouse")
 
 
 def test_the_text_block_leads_with_the_verdict() -> None:
@@ -199,20 +200,57 @@ def test_the_text_block_leads_with_the_verdict() -> None:
     assert ql.tracker_text_lines(None) == []
 
 
-def test_the_handler_gathers_the_leg_and_leads_the_payload_with_it() -> None:
-    from server.memory.app.loom_search import fanout
+async def test_the_tracker_section_runs_beside_the_others_and_leads_the_answer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the tracker is not a section that runs with the others and is listed in
+    coverage, or when its verdict does not lead the payload and the text."""
+    import math
 
-    fan = inspect.getsource(fanout.search_sections)
-    assert "tracker_leg(query, plan=tracker_plan, top_k=top_k)" in fan, (
-        "the fifth leg rides the same gather"
+    from server.memory.api.models_search import MemorySearchOutput
+    from server.memory.app.loom_search import fanout
+    from tests.unit._search_plan import NO_DEADLINE, search_plan
+
+    async def namespaces(org: str, namespace: str, scope: str) -> tuple[list[str], list[str]]:
+        return [namespace], []
+
+    async def memory(inp: Any, *, repo_namespace: str) -> MemorySearchOutput:
+        out = MemorySearchOutput(results=[], embedding_model="fake")
+        out._settled_input = inp
+        return out
+
+    async def nothing(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    asked: list[str] = []
+
+    async def tracker(query: str, *, plan: Any, top_k: int) -> dict[str, Any]:
+        asked.append(query)
+        return ql.lean_tracker_section(_out(verdict="duplicate_of"), {})
+
+    monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces)
+    monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory)
+    monkeypatch.setattr(fanout, "drop_off_line_search_hits", nothing)
+    monkeypatch.setattr(fanout, "tracker_leg", tracker)
+    plan = await search_plan(
+        org="acme",
+        namespace="home",
+        query=DRAFT,
+        namespace_scope="this",
+        sections=["memory", "tracker"],
+        tracker_plan=ql.TrackerSearchPlan("acme", ("tracker-clickhouse",), math.inf, 1),
     )
-    assert '{"tracker": t_section} if isinstance(t_section, dict) else {}' in fan
-    answer = inspect.getsource(mcp_tools.search_answer)
-    assert "lines = _count_lines(" in answer, "the text opens with the lines that lead"
-    src = inspect.getsource(mcp_tools._count_lines)
-    assert 'return tracker_text_lines(payload.get("tracker"), top_k) + [' in src, (
-        "the text opens with the verdict"
-    )
-    assert fan.index('"tracker": t_section') < fan.index('payload["memory"]'), (
-        "tracker is the first section"
-    )
+    payload, cov = await fanout.search_sections(plan, NO_DEADLINE)
+    assert asked == [DRAFT]
+    assert list(payload)[0] == "tracker"
+    assert [(leg.leg, leg.state) for leg in cov.legs] == [
+        ("memory", "searched"),
+        ("tracker", "searched"),
+    ]
+    payload.pop(fanout.SERVED_MEMORY_HITS)
+    text = mcp_tools.search_answer(
+        {**payload, "coverage": cov.model_dump()},
+        {"query": DRAFT},
+        "home",
+    )["content"][0]["text"]
+    assert text.index("this looks ALREADY REPORTED") < text.index("loom_search '")

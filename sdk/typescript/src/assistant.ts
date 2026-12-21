@@ -28,7 +28,9 @@ export const ASSISTANT_ROUTE = "/v1/assistant/chat/completions";
  * call runs, and Node's fetch cuts a body read that waits longer than this anyway. */
 export const DEFAULT_READ_TIMEOUT_MS = 300_000;
 
-/** One citation the answer wrote, whether Loom verified it, and why not. */
+/** One citation the answer wrote, whether Loom verified it, and why not. A verified
+ *  citation also carries what the item of the read it matched holds; each such field is
+ *  empty where the read carried none, and from an older server. */
 export interface AssistantCitation {
   kind: "memory" | "doc" | "help" | "code" | "sql" | string;
   text: string;
@@ -38,6 +40,39 @@ export interface AssistantCitation {
   ref: string;
   /** A verified help citation's section anchor on its page; '' otherwise. */
   anchor: string;
+  /** The cited item's title. */
+  title: string;
+  /** The item's https link at its source. */
+  link: string;
+  /** The date to show, ISO UTC: the modified date, else the created one. */
+  date: string;
+  /** Which date `date` is: `created`, `modified`, or '' for none. */
+  dateKind: "created" | "modified" | "";
+  /** When the item last changed at its source, ISO UTC. */
+  modifiedAt: string;
+  /** When the item was created at its source, ISO UTC. */
+  createdAt: string;
+  /** When its source last confirmed the copy current, ISO UTC. */
+  syncedAt: string;
+  /** The item's lifecycle status, such as `current` or `archived`. */
+  status: string;
+  /** How far readers may rely on the item's source, as graded. */
+  authority: string;
+  /** True when the read covered the cited item completely. */
+  complete: boolean;
+  /** Where the cited passage sits in its item (its locator); null for none. */
+  origin: Record<string, unknown> | null;
+  /** The namespace the read found the item in. */
+  namespace: string;
+  /** The name of the source that wrote the item, and its kind. */
+  source: string;
+  sourceKind: string;
+  /** The item's tags, at most 20. */
+  tags: string[];
+  /** The passage of the cited item that a provider citation points at, else the start of its text, at most 200 characters. */
+  snippet: string;
+  /** For sql: the digest of the statement the read ran. */
+  sqlDigest: string;
 }
 
 /** How far an answer rests on what Loom holds: `supported`, `unsupported`, `unchecked` or
@@ -287,17 +322,40 @@ function supportOf(v: unknown): AssistantSupport {
   return typeof v === "string" && SUPPORTS.includes(v) ? (v as AssistantSupport) : "unchecked";
 }
 
+/** One citation as the server sent it; a field an older server leaves out reads as empty. */
+function citationOf(c: Record<string, unknown>): AssistantCitation {
+  const text = (v: unknown) => String(v ?? "");
+  return {
+    kind: text(c.kind),
+    text: text(c.text),
+    verified: c.verified === true,
+    reason: text(c.reason),
+    ref: text(c.ref),
+    anchor: text(c.anchor),
+    title: text(c.title),
+    link: text(c.link),
+    date: text(c.date),
+    dateKind: c.date_kind === "created" || c.date_kind === "modified" ? c.date_kind : "",
+    modifiedAt: text(c.modified_at),
+    createdAt: text(c.created_at),
+    syncedAt: text(c.synced_at),
+    status: text(c.status),
+    authority: text(c.authority),
+    complete: c.complete === true,
+    origin: isObject(c.origin) ? c.origin : null,
+    namespace: text(c.namespace),
+    source: text(c.source),
+    sourceKind: text(c.source_kind),
+    tags: Array.isArray(c.tags) ? c.tags.map(String) : [],
+    snippet: text(c.snippet),
+    sqlDigest: text(c.sql_digest),
+  };
+}
+
 /** Fold one chunk into `answer`; the text it adds. */
 function fold(event: Record<string, unknown>, answer: AssistantAnswer): string {
   if (event.object === "loom.citations") {
-    answer.citations = (Array.isArray(event.citations) ? event.citations : []).filter(isObject).map((c) => ({
-      kind: String(c.kind ?? ""),
-      text: String(c.text ?? ""),
-      verified: c.verified === true,
-      reason: String(c.reason ?? ""),
-      ref: String(c.ref ?? ""),
-      anchor: String(c.anchor ?? ""),
-    }));
+    answer.citations = (Array.isArray(event.citations) ? event.citations : []).filter(isObject).map(citationOf);
     answer.support = supportOf(event.support);
     answer.unknownNames = (Array.isArray(event.unknown_names) ? event.unknown_names : []).map(String);
     answer.steps = (Array.isArray(event.steps) ? event.steps : []).filter(isObject).map((s) => ({

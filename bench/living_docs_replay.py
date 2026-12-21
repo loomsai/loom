@@ -232,6 +232,11 @@ def remote_of(url: str) -> str:
     return f"{ref}.git"
 
 
+def repo_of(url: str) -> str:
+    """The `repo` of URL's entry: the `<owner>/<name>` of its clone's path."""
+    return remote_of(url).removesuffix(".git").split("/", 1)[1]
+
+
 def diff_fields(url: str, base: str, tip: str) -> dict[str, str]:
     """Where a labeller reads a unit's changes from `base` to `tip`: `diff_url`, their
     GitHub page ('' on another host), and `revs`, what `git diff` takes in the clone. A
@@ -265,7 +270,7 @@ def repos_json(specs: Sequence[Spec], state: Mapping[str, Any], work: Path, org:
             {
                 "org": org,
                 "namespace": s.namespace,
-                "repo": remote_of(s.url).removesuffix(".git").split("/", 1)[1],
+                "repo": repo_of(s.url),
                 "git_dir": str(work / "mirrors" / f"{s.name}.git"),
                 "git_remote": remote_of(s.url),
                 "git_branch": state["repos"][s.name]["trunk"],
@@ -605,7 +610,7 @@ async def replay_repository(
     from server.core.ch import set_query_tag
 
     rs = state["repos"][spec.name]
-    rid = repo_id(remote_of(spec.url), "")
+    rid = repo_id(remote_of(spec.url), repo_of(spec.url))
     notes.path = None
     if rs["done"] < 0:
         set_query_tag(f"living-docs-replay {spec.name} baseline")
@@ -641,7 +646,7 @@ async def corpus_rows(org: str, spec: Spec) -> list[dict[str, Any]]:
     from server.code.domain.index.repo_documents import repo_id
     from server.knowledge.store import document_anchors, document_parses
 
-    rid = repo_id(remote_of(spec.url), "")
+    rid = repo_id(remote_of(spec.url), repo_of(spec.url))
     rows: list[dict[str, Any]] = []
     after: tuple[str, str] | None = None
     while keys := await document_parses.scoped_page(org, rid, after, batch=CORPUS_PAGE):

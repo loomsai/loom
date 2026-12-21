@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any
 
+from server.core import pg_org_retention, pg_registry
 from server.core.retention_stamps import EPOCH, FOREVER_DAYS, read_time
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
@@ -105,8 +106,8 @@ def reads_stamps(targets: frozenset[str], done: frozenset[tuple[str, str]], tabl
 
 
 async def older_build_live(ch: Any) -> bool:
-    """Whether a live process of any deployment on this ClickHouse runs a schema below
-    this release's: its writers stamp without the send deadline and its leader could
+    """Whether a live process that beats into the same `loom.instances` runs a schema
+    below this release's: its writers stamp without the send deadline and its leader could
     put a multiIf clause back."""
     from server.core import instances
 
@@ -162,36 +163,55 @@ class Hold:
         return len(self.pairs) <= HOLD_PAIRS_CAP and len(self.orgs) <= HOLD_ORGS_CAP
 
 
+# The registry columns `holds` reads, an org owing a mirror delivery's from Postgres.
+_LENGTHENED = ("org", "namespace", "retention_days", "retention_lengthened_at")
+
+
 async def holds(ch: Any, tables: list[str]) -> dict[str, Hold]:
     """Per table of `tables`, the namespaces and orgs lengthened since the last restamp
     of their rows there finished."""
     if not tables:
         return {}
-    pairs = await ch.query_all(
-        """
-        SELECT n.table_name AS table_name, n.org AS org, n.namespace AS namespace,
-               cityHash64(n.org, n.namespace) AS h, n.retention_days AS own_days,
-               o.retention_days AS org_days
-        FROM (
-            SELECT org, namespace, retention_days, retention_lengthened_at,
-                   arrayJoin({tables:Array(String)}) AS table_name
-            FROM loom.namespaces FINAL
-            WHERE retention_lengthened_at > 0
-        ) AS n
-        LEFT JOIN (
-            SELECT org, namespace, table_name, done_changed_at
-            FROM loom.retention_restamps FINAL
-            WHERE table_name IN {tables:Array(String)} AND namespace != ''
-        ) AS r ON r.org = n.org AND r.namespace = n.namespace AND r.table_name = n.table_name
-        LEFT JOIN (
-            SELECT org, retention_days FROM loom.org_retention FINAL
-        ) AS o ON o.org = n.org
-        WHERE n.retention_lengthened_at > r.done_changed_at
-        ORDER BY table_name, org, namespace
-        SETTINGS select_sequential_consistency = 1, join_use_nulls = 0
-        """,
-        params={"tables": tables},
+    params: dict[str, Any] = {"tables": tables}
+    org_params: dict[str, Any] = {"tables": tables}
+    # What the two statements read of the org defaults: those set, beside the lengthened
+    # namespaces (a missing org reads 0 under join_use_nulls = 0), and those lengthened.
+    defaults = await pg_org_retention.source(
+        params, "org_defaults", ("org", "retention_days"), "retention_days > 0"
     )
+    lengthened = await pg_org_retention.source(
+        org_params,
+        "org_lengthened",
+        ("org", "retention_days", "retention_lengthened_at"),
+        "retention_lengthened_at > 'epoch'",
+    )
+    with pg_registry.patching(_LENGTHENED, "retention_lengthened_at > 'epoch'") as registry:
+        source = await registry.source(params)
+        pairs = await ch.query_all(
+            """
+            SELECT n.table_name AS table_name, n.org AS org, n.namespace AS namespace,
+                   cityHash64(n.org, n.namespace) AS h, n.retention_days AS own_days,
+                   o.retention_days AS org_days
+            FROM (
+                SELECT org, namespace, retention_days, retention_lengthened_at,
+                       arrayJoin({tables:Array(String)}) AS table_name
+                FROM {namespaces}
+                WHERE retention_lengthened_at > 0
+            ) AS n
+            LEFT JOIN (
+                SELECT org, namespace, table_name, done_changed_at
+                FROM loom.retention_restamps FINAL
+                WHERE table_name IN {tables:Array(String)} AND namespace != ''
+            ) AS r ON r.org = n.org AND r.namespace = n.namespace AND r.table_name = n.table_name
+            LEFT JOIN (
+                SELECT org, retention_days FROM {defaults}
+            ) AS o ON o.org = n.org
+            WHERE n.retention_lengthened_at > r.done_changed_at
+            ORDER BY table_name, org, namespace
+            SETTINGS select_sequential_consistency = 1, join_use_nulls = 0
+            """.replace("{namespaces}", source).replace("{defaults}", defaults),
+            params=params,
+        )
     orgs = await ch.query_all(
         """
         SELECT o.table_name AS table_name, o.org AS org, cityHash64(o.org) AS h,
@@ -199,7 +219,7 @@ async def holds(ch: Any, tables: list[str]) -> dict[str, Hold]:
         FROM (
             SELECT org, retention_days, retention_lengthened_at,
                    arrayJoin({tables:Array(String)}) AS table_name
-            FROM loom.org_retention FINAL
+            FROM {lengthened}
             WHERE retention_lengthened_at > 0
         ) AS o
         LEFT JOIN (
@@ -210,8 +230,8 @@ async def holds(ch: Any, tables: list[str]) -> dict[str, Hold]:
         WHERE o.retention_lengthened_at > r.done_changed_at
         ORDER BY table_name, org
         SETTINGS select_sequential_consistency = 1, join_use_nulls = 0
-        """,
-        params={"tables": tables},
+        """.replace("{lengthened}", lengthened),
+        params=org_params,
     )
     out: dict[str, Hold] = {t: Hold() for t in tables}
     for r in pairs:

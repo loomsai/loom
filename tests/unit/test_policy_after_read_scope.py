@@ -1,6 +1,8 @@
-"""The history policy runs after the read scope, on the input it pins, in both
-transports: a token pinned to one user never has a rule evaluated (or a decision
-recorded) for another user, which a POLICY_FORBIDDEN answer would leak."""
+"""The history policy runs after the read scope in both transports. The gate reads the
+labels of the call's ledger row, which names the user the token is pinned to, and a
+breadth leaf reads the input the read scope pinned: a token pinned to one user never has
+a rule evaluated (or a decision recorded) for another user, which a POLICY_FORBIDDEN
+answer would leak."""
 
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
 from server.memory.api.models_crud import MemorySetInput
 from server.operations.registry import OPERATIONS_BY_NAME
+from server.settings import settings
 from server.transport import gates, http, mcp_call
 
 PINNED = AuthInfo(
@@ -39,6 +42,8 @@ def evaluated(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[dict[str, str]]]
         seen.append(identity)
 
     monkeypatch.setattr(policy_gate, "gate", gate)
+    # The transports ask the gate in every mode but `off`.
+    monkeypatch.setattr(settings, "policy_mode", "shadow")
     set_current_auth(PINNED)
     try:
         yield seen
@@ -79,6 +84,8 @@ def test_http_refuses_another_user_before_any_rule_runs(evaluated: list) -> None
 def test_http_evaluates_rules_for_the_pinned_user(evaluated: list) -> None:
     assert _http(_body("-")).user_id == "u1"
     assert [i["user_id"] for i in evaluated] == ["u1"]
+    # The transport hands the gate the input the read scope pinned (agent, user, session).
+    assert [i["exposed_as"][1] for i in evaluated] == ["u1"]
 
 
 def test_mcp_refuses_another_user_before_any_rule_runs(evaluated: list) -> None:
@@ -92,6 +99,8 @@ def test_mcp_evaluates_rules_for_the_pinned_user(evaluated: list, monkeypatch) -
     refusal, call = _mcp(_body("-"))
     assert refusal is None and call.input_obj.user_id == "u1"
     assert [i["user_id"] for i in evaluated] == ["u1"]
+    # The transport hands the gate the input the read scope pinned (agent, user, session).
+    assert [i["exposed_as"][1] for i in evaluated] == ["u1"]
 
 
 @pytest.fixture

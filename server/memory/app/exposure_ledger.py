@@ -81,7 +81,9 @@ def build_row(
             "namespace": namespace,
             "actor": str(getattr(auth, "subject", "") or "") if auth is not None else "",
             "token_id": str(getattr(auth, "token_id", "") or "") if auth is not None else "",
-            "agent": str(agent or ""),
+            # `-` for a read that names no agent and a named one as it stands: the label a
+            # `breadth_within` leaf keyed by agent counts under (`compile_breadth`).
+            "agent": str(agent or _SENTINEL),
             "user_id": _ident(user_id),
             "session_id": _ident(session_id),
             "run_id": _ident(run_id),
@@ -124,6 +126,7 @@ def record_exposure(
     if not enabled() or not keys:
         return None
     from server.auth.context import current_auth
+    from server.core import request_work
     from server.core.logging_config import request_id_var
     from server.observability.run_context import ledger_run_for
 
@@ -131,7 +134,9 @@ def record_exposure(
         operation=operation,
         org=org,
         namespace=namespace,
-        agent=agent,
+        # The agent the transports' gate counts the call under, whatever agent the
+        # handler hands the read it makes; the one handed where no gate judged a call.
+        agent=request_work.exposed_agent() or agent,
         user_id=user_id,
         session_id=session_id,
         # The read's own run (a scope) when it carried one, else the run the transport

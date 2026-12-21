@@ -45,17 +45,13 @@ export interface ConversationSearchAnswer {
 
 export type SearchScope = "this" | "all_mine";
 
-/** lexical ranks by the words (BM25), semantic by meaning (embeddings, recorded turns only),
- *  hybrid fuses both. */
-export type ConversationSearchMode = "hybrid" | "semantic" | "lexical";
-
+/** Searched under the server's default mode, which fuses the words and meaning rankings. */
 export async function searchConversations(
   id: Identity,
   query: string,
   opts: {
     /** Keep only the turns that hold this exact phrase. */
     phrase?: string;
-    search_mode?: ConversationSearchMode;
     /** Only the sessions the caller wrote. */
     mine?: boolean;
     thread_id?: string;
@@ -77,7 +73,6 @@ export async function searchConversations(
     ...(opts.namespace_scope ? { namespace_scope: opts.namespace_scope } : {}),
   };
   if (opts.phrase) body["phrase"] = opts.phrase;
-  if (opts.search_mode) body["search_mode"] = opts.search_mode;
   if (opts.mine) body["mine"] = true;
   if (opts.thread_id) body["thread_id"] = opts.thread_id;
   if (opts.role) body["role"] = opts.role;

@@ -4,14 +4,16 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
-from server.core.past_time import Coverage
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import Coverage
+from server.operations.reply_shape import ReplyChars
 
 
-class NamespaceGuideGetInput(BaseModel):
+class NamespaceGuideGetInput(ReplyChars):
     org: str
     namespace: str
     # A past revision to read; 0 (the default) reads the current guide.
@@ -32,7 +34,7 @@ class NamespaceGuideGetOutput(BaseModel):
     # One line for directories (`namespace.browse`) and the session-start pack.
     summary: str = ""
     # The writer's note on what this revision changed.
-    note: str = ""
+    note: Annotated[str, CONTENT] = ""
     # The actor (`human:<subject>` or `process:<subject>`) that wrote the revision.
     updated_by: str = ""
     # When the revision was written (UTC); None when the namespace never had a guide.
@@ -78,7 +80,7 @@ class NamespaceGuideSetOutput(BaseModel):
     current: NamespaceGuideGetOutput | None = None
 
 
-class NamespaceGuideHistoryInput(BaseModel):
+class NamespaceGuideHistoryInput(ReplyChars):
     org: str
     namespace: str
     # Newest revisions to list, at most 200.
@@ -91,7 +93,7 @@ class _GuideRevision(BaseModel):
     # Its one-line summary; empty when it had none or cleared the guide.
     summary: str
     # The writer's note on what it changed.
-    note: str
+    note: Annotated[str, CONTENT]
     # The actor (`human:<subject>` or `process:<subject>`) that wrote it.
     updated_by: str
     # When it was written (UTC).

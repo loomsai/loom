@@ -2,7 +2,7 @@
 granted a namespace are listed with their views and how the grant covers it; a
 caller who does not administer the namespace sees no name; a revoked user and a
 restricted namespace list nothing. Grants are made in-process on the test's
-ClickHouse and the op is called through the server. Skips without LOOM_CH_HOST."""
+stores and the op is called through the server. Skips without LOOM_CH_HOST."""
 
 from __future__ import annotations
 
@@ -16,11 +16,18 @@ import httpx
 import pytest
 
 from server.cli.sql_access import _login_check
+from server.core import pg
 from server.core.ch import get_client
 from server.insights.app import sql_access
 from server.insights.domain import sql_surface as surface
 from server.insights.domain.sql_surface import Scope
-from tests.integration._resources import ch_client_from_env, past_rate_limit, unique_org
+from tests.integration._resources import (
+    ch_client_from_env,
+    grant_rows,
+    past_rate_limit,
+    seed_namespaces,
+    unique_org,
+)
 
 pytestmark = [
     pytest.mark.asyncio,
@@ -43,6 +50,25 @@ async def ch() -> AsyncIterator[Any]:
 
 def _name(label: str) -> str:
     return f"it_sqlr_{label}_{uuid.uuid4().hex[:8]}"
+
+
+async def _store_scope(raw: Any, rows: list[list[Any]]) -> None:
+    """Scope rows `[user, org, namespace, granted]` written where the server reads them, as
+    a grant the command would refuse: the Postgres table under its authority, else
+    `loom.sql_access` in ClickHouse through `raw`."""
+    if not pg.enabled():
+        raw.insert("loom.sql_access", rows, column_names=surface.ACCESS_COLUMNS[:4])
+        return
+    users, orgs, namespaces, granted = (list(c) for c in zip(*rows, strict=True))
+    await pg.execute(
+        "INSERT INTO loom.sql_access (user_name, org, namespace, granted) "
+        "SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::boolean[]) "
+        "ON CONFLICT (org, namespace, user_name) DO UPDATE SET granted = EXCLUDED.granted",
+        users,
+        orgs,
+        namespaces,
+        granted,
+    )
 
 
 async def _granted(ch: Any, user: str, scope: Scope, *views: str) -> None:
@@ -169,7 +195,7 @@ async def test_an_organisation_wide_grant_has_scope_organization_and_all_has_sco
 
 
 async def test_a_restricted_namespace_answers_no_grants(
-    control_plane_url: str, mint_test_token: Any
+    ch: Any, control_plane_url: str, mint_test_token: Any
 ) -> None:
     org, user = unique_org("sqlr-restricted"), _name("lead")
     raw = ch_client_from_env()
@@ -177,19 +203,23 @@ async def test_a_restricted_namespace_answers_no_grants(
     # The directory row before any request names the org. The command refuses a
     # scope that names a restricted namespace, so the row is written as one a
     # grant made before the classification left behind.
-    raw.insert(
-        "loom.namespaces",
-        [[org, NS, "alice", "restricted", [], True, "memory", "private", "restricted", now, now]],
-        column_names=["org", "namespace", "owner_email", "description", "tags", "active", "kind"]
-        + ["visibility", "classification", "created_at", "updated_at"],
-    )
-    raw.insert(
-        "loom.namespace_grants",
-        [[org, NS, "alice", "admin", now, "alice", None, 1, "active"]],
-        column_names=["org", "namespace", "subject", "role", "granted_at", "granted_by"]
-        + ["revoked_at", "version", "status"],
-    )
-    raw.insert("loom.sql_access", [[user, org, NS, True]], column_names=surface.ACCESS_COLUMNS[:4])
+    columns = ["org", "namespace", "owner_email", "description", "tags", "active", "kind"]
+    columns += ["visibility", "classification", "created_at", "updated_at"]
+    values = [org, NS, "alice", "restricted", [], True, "memory", "private", "restricted"]
+    seed_namespaces(raw, [dict(zip(columns, [*values, now, now], strict=True))])
+    grant = {
+        "org": org,
+        "namespace": NS,
+        "subject": "alice",
+        "role": "admin",
+        "granted_at": now,
+        "granted_by": "alice",
+        "revoked_at": None,
+        "version": 1,
+        "status": "active",
+    }
+    await grant_rows(ch, [grant])
+    await _store_scope(raw, [[user, org, NS, True]])
     try:
         admin = mint_test_token(org=org, namespaces=[NS], roles=["admin"], subject="alice")
         r = await _ask(control_plane_url, admin, org)
@@ -201,9 +231,7 @@ async def test_a_restricted_namespace_answers_no_grants(
             "This namespace is restricted: the SQL views leave it out, so no SQL user reads it."
         )
     finally:
-        raw.insert(
-            "loom.sql_access", [[user, org, NS, False]], column_names=surface.ACCESS_COLUMNS[:4]
-        )
+        await _store_scope(raw, [[user, org, NS, False]])
         raw.close()
 
 
@@ -236,20 +264,21 @@ async def test_five_hundred_sql_users_are_listed_in_two_statements(
 ) -> None:
     """520 users whose rows cover the namespace among 5,000 rows of other
     namespaces: one scope read and one grants read list them, the scope read
-    returns one user more than the answer lists, and the answer stops at 500."""
+    returns one user more than the answer lists, and the answer stops at 500.
+    Under the Postgres authority the scope read is Postgres's, and ClickHouse
+    logs the grants read alone."""
     org, tag = unique_org("sqlr-many"), uuid.uuid4().hex[:8]
     cap = surface.LISTED_USERS
     real = [f"it_sqlr_{tag}_{n:04d}" for n in range(10)]
     raw = ch_client_from_env()
     admin = mint_test_token(org=org, namespaces=[NS], roles=["admin"], subject="alice")
-    columns = surface.ACCESS_COLUMNS[:4]
     covering = [[f"it_sqlr_{tag}_{n:04d}", org, NS, True] for n in range(cap + 20)]
     elsewhere = [[f"it_sqlr_{tag}_{n:04d}", org, f"other-{n}", True] for n in range(5000)]
     try:
         # Ten of the users exist and hold the runs view; the rest are rows only.
         for user in real:
             await _granted(ch, user, Scope(org, (NS,)), "runs")
-        raw.insert("loom.sql_access", covering[len(real) :] + elsewhere, column_names=columns)
+        await _store_scope(raw, covering[len(real) :] + elsewhere)
         r = await _ask(control_plane_url, admin, org)
         request_id = r.request.headers["X-Request-Id"]
         assert r.status_code == 200, r.text[:300]
@@ -271,17 +300,21 @@ async def test_five_hundred_sql_users_are_listed_in_two_statements(
             "AND hasAny(tables, ['system.grants', 'loom.sql_access'])",
             parameters={"rid": request_id},
         ).result_rows
-        # One read of the scope rows and one of the grants, however many users are listed.
-        assert sorted(str(read) for read, _ in logged) == ["grants", "scope"], logged
-        (returned,) = [int(rows) for read, rows in logged if read == "scope"]
-        # The scope read hands the server one user more than it lists, not all 520
-        # and none of the 5,000 other rows. Its read_rows is no bound: under FINAL
-        # ClickHouse counts a row once for each stream that reads its granule where
-        # two parts' keys overlap.
-        assert returned == cap + 1, logged
+        if pg.enabled():
+            assert [str(read) for read, _ in logged] == ["grants"], logged
+        else:
+            # One read of the scope rows and one of the grants, however many users are
+            # listed.
+            assert sorted(str(read) for read, _ in logged) == ["grants", "scope"], logged
+            (returned,) = [int(rows) for read, rows in logged if read == "scope"]
+            # The scope read hands the server one user more than it lists, not all 520 and
+            # none of the 5,000 other rows. Its read_rows is no bound: under FINAL
+            # ClickHouse counts a row once for each stream that reads its granule where two
+            # parts' keys overlap.
+            assert returned == cap + 1, logged
     finally:
         for user in real:
             await sql_access.revoke(user, ch=ch)
         gone = [[row[0], row[1], row[2], False] for row in covering[len(real) :] + elsewhere]
-        raw.insert("loom.sql_access", gone, column_names=columns)
+        await _store_scope(raw, gone)
         raw.close()

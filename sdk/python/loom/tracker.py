@@ -43,7 +43,7 @@ class TrackerClient:
         items are candidates) or a stack trace (`frames`). Read `legs` on
         the answer (which legs served, which said `not_computed` or
         `restricted_required`), `why` and `relation` (duplicate_of |
-        related_to | fixed_by | none — what the tracker graph records) on
+        references | fixed_by | none — what the tracker graph records) on
         every hit, and `epistemic`, which is always `lower_bound`:
         an empty list is "nothing found"."""
         body: dict[str, Any] = {"namespace": namespace, "top_k": top_k}

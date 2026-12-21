@@ -149,6 +149,47 @@ def test_a_begin_reads_the_task_after_the_stored_state_and_outside_its_scope(
     assert reads == [("state", True), ("inbox", False)]
 
 
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "https://ci@corp.example:made-up@git.example/acme/api.git",
+        "https://ci:made/up@git.example/acme/api.git",
+        "\ufeffhttps://ci:made-up@git.example/acme/api.git",
+    ],
+    ids=["at-in-user", "raw-slash", "u+feff"],
+)
+def test_a_begin_files_a_url_with_user_info_under_the_repository_it_names(
+    monkeypatch: pytest.MonkeyPatch, repo: str
+) -> None:
+    """Fails when a run begun with a URL that holds user info is filed under another id
+    than the URL without it derives, or stores a part of the user info as its name."""
+    ch = _install(monkeypatch, None)
+    _begin(repo=repo)
+    (row,) = ch.inserted("run_state")
+    assert (row["repo_id"], row["repo_name"]) == ("f838eeb29e", "acme/api")
+
+
+@pytest.mark.parametrize(
+    "repo",
+    [
+        "https:/made-up@git.example/acme/api",
+        "ci:made/up/more@git.example/acme/api",
+        "https://git.example/acme/api.git?name=made-up",
+    ],
+    ids=["at-in-the-name", "at-past-the-name", "query"],
+)
+def test_a_begin_stores_no_id_and_no_name_for_a_reference_that_names_no_repository(
+    monkeypatch: pytest.MonkeyPatch, repo: str
+) -> None:
+    """Fails when a run begun with a reference whose reduction holds an `@` or a `?` in
+    a part stores an id or a name taken from it: with no repository of that name in the
+    registry the run has no repository."""
+    ch = _install(monkeypatch, None)
+    _begin(repo=repo)
+    (row,) = ch.inserted("run_state")
+    assert (row["repo_id"], row["repo_name"]) == ("", "")
+
+
 def test_a_re_begin_reads_neither_its_task_nor_its_repository_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

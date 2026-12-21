@@ -38,7 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
-from server.core import org_registry, pg
+from server.core import governance_journal, org_registry, pg
 from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import caller_text
@@ -280,9 +280,10 @@ async def run_pass(cfg: ExpiryConfig | None = None) -> ExpiryResult:
 
         cancelled = False
         try:
-            version_rows, mirrors = await _over_unmoved_heads(
-                version_rows, mirrors, res, ch=ch, on_commit=committed
-            )
+            with governance_journal.not_journalled("memory.expiry_sweep"):
+                version_rows, mirrors = await _over_unmoved_heads(
+                    version_rows, mirrors, res, ch=ch, on_commit=committed
+                )
             committed(version_rows, mirrors)
         except asyncio.CancelledError:
             cancelled = True

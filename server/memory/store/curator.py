@@ -23,7 +23,7 @@ from collections.abc import Collection, Mapping, Sequence
 from datetime import date, timedelta
 from typing import Any
 
-from server.core import org_registry
+from server.core import org_registry, pg, pg_registry
 from server.core.ch_params import chunks
 from server.core.datetimes import naive_utc_now
 from server.core.hashing import hash_text
@@ -55,26 +55,37 @@ _FILED_SQL = """
       AND created_at >= now() - INTERVAL 7 DAY
 """
 
-# The audit log's sort key is (org, namespace, event_type, ts): the two decision events
-# of the window are two key ranges. One audit row is one decided proposal, whoever
-# decided it and whatever identity the proposal was filed under.
+# The audit log's sort key is (org, namespace, event_type, ts): the three decision events
+# of the window are three key ranges. One audit row is one decision on a proposal,
+# whoever made it and whatever identity the proposal was filed under, and it stands
+# unless it is a rejection whose next decision row on the same proposal is a reopen
+# (the rejection's Undo): that proposal waits again, and the rejection counts as none.
 _DECISIONS_SQL = """
     SELECT countIf(event_type = 'memory.proposal_accept'
                    AND ts >= now64(3) - INTERVAL 7 DAY) AS accepted_7d,
-           countIf(event_type = 'memory.proposal_reject'
+           countIf(event_type = 'memory.proposal_reject' AND NOT undone
                    AND ts >= now64(3) - INTERVAL 7 DAY) AS rejected_7d,
            countIf(event_type = 'memory.proposal_accept') AS accepted_30d,
-           countIf(event_type = 'memory.proposal_reject') AS rejected_30d
-    FROM loom.audit_log
-    WHERE org = {org:String} AND namespace = {ns:String}
-      AND event_type IN ('memory.proposal_accept', 'memory.proposal_reject')
-      AND ts >= now64(3) - INTERVAL 30 DAY
+           countIf(event_type = 'memory.proposal_reject' AND NOT undone) AS rejected_30d
+    FROM (
+        SELECT event_type, ts,
+               leadInFrame(event_type) OVER (
+                   PARTITION BY JSONExtractString(subject, 'memory_id') ORDER BY ts
+                   ROWS BETWEEN CURRENT ROW AND 1 FOLLOWING
+               ) = 'memory.proposal_reopen' AS undone
+        FROM loom.audit_log
+        WHERE org = {org:String} AND namespace = {ns:String}
+          AND event_type IN ('memory.proposal_accept', 'memory.proposal_reject',
+                             'memory.proposal_reopen')
+          AND ts >= now64(3) - INTERVAL 30 DAY
+    )
 """
 
-# The decisions of the same two key ranges that a person made on the proposals named,
-# no earlier than the window of `_DECISIONS_SQL` and than `since_ms`. The subject is the
-# audit row's JSON: the id and the content hash of the decided proposal are read from
-# it, and nothing else of it.
+# The decisions of the same three key ranges on the proposals named, no earlier than the
+# window of `_DECISIONS_SQL` and than `since_ms`: the acceptances and rejections a person
+# made, and every reopen, which undoes the rejection before it whoever sent it. The
+# subject is the audit row's JSON: the id and the content hash of the decided proposal
+# are read from it, and nothing else of it.
 _DECISIONS_BY_PEOPLE_SQL = """
     SELECT event_type,
            toUnixTimestamp64Milli(ts) AS decided_ms,
@@ -82,9 +93,10 @@ _DECISIONS_BY_PEOPLE_SQL = """
            JSONExtractString(subject, 'content_sha256') AS content_sha256
     FROM loom.audit_log
     WHERE org = {org:String} AND namespace = {ns:String}
-      AND event_type IN ('memory.proposal_accept', 'memory.proposal_reject')
+      AND event_type IN ('memory.proposal_accept', 'memory.proposal_reject',
+                         'memory.proposal_reopen')
       AND ts >= greatest(now64(3) - INTERVAL 30 DAY, fromUnixTimestamp64Milli({since_ms:Int64}))
-      AND startsWith(actor, {person:String})
+      AND (event_type = 'memory.proposal_reopen' OR startsWith(actor, {person:String}))
       AND JSONExtractString(subject, 'memory_id') IN {ids:Array(String)}
     LIMIT {lim:UInt32}
 """
@@ -260,9 +272,9 @@ async def proposals_filed(org: str, namespace: str, *, ch: _CHClient | None = No
 async def proposal_decisions(
     org: str, namespace: str, *, ch: _CHClient | None = None
 ) -> dict[str, int]:
-    """The proposal decisions the audit log holds for the namespace: those accepted and
-    those rejected in the last 7 days (`accepted_7d`, `rejected_7d`) and in the last 30
-    (`accepted_30d`, `rejected_30d`)."""
+    """The proposal decisions the audit log holds for the namespace that stand: those
+    accepted and those rejected in the last 7 days (`accepted_7d`, `rejected_7d`) and in
+    the last 30 (`accepted_30d`, `rejected_30d`). A rejection a reopen undid is in none."""
     row = await (ch or _default_client()).query_one(
         _DECISIONS_SQL, params={"org": org, "ns": namespace}
     )
@@ -282,9 +294,10 @@ async def decisions_by_people(
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """The decisions of the last 30 days, none before `since_s` (epoch seconds), that a
-    person made on the proposals `ids`: each with its `event_type`, the millisecond it
-    was made (`decided_ms`), the proposal's `id` and the `content_sha256` the decision
-    recorded. An actor that does not begin with the person prefix made none of them.
+    person made on the proposals `ids`, and the reopens of those days on them, whoever
+    sent them: each with its `event_type`, the millisecond it was made (`decided_ms`),
+    the proposal's `id` and the `content_sha256` the decision recorded. An acceptance or
+    a rejection whose actor does not begin with the person prefix is not read.
     The ids are bound a slice at a time, and the read stops once it holds more than
     `limit` rows: an answer of more than `limit` was cut."""
     client = ch or _default_client()
@@ -626,7 +639,8 @@ async def used_since(
 # ---- the scheduled pass ---------------------------------------------------------------
 
 # A namespace a scheduled pass may read: active, of kind `memory`, with a mode that is
-# set and not `off`.
+# set and not `off`. Both the ClickHouse statements and the Postgres head reads use it, so
+# it stays valid in both dialects.
 _OPTED_IN = "active AND kind = 'memory' AND curator_mode NOT IN ('', 'off')"
 
 _PASS_MODE_SQL = f"""
@@ -643,7 +657,19 @@ async def opted_in(
     """Up to `limit` of the namespaces a scheduled pass may read, in every org, by org
     and name: each with its `org`, its `namespace` and the `mode` its registry row
     holds. It is the worker's selection, the one statement here that names no org. The
-    `refused` orgs' namespaces wait and take no slot."""
+    `refused` orgs' namespaces wait and take no slot, nor under Postgres a deleted org's."""
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("org", "namespace", "curator_mode"),
+            f"{_OPTED_IN} AND {org_registry.pg_refused_sql('namespaces.org', 1)}",
+            sorted(refused),
+            order=("org", "namespace"),
+            limit=limit,
+        )
+        return [
+            {"org": str(r["org"]), "namespace": str(r["namespace"]), "mode": str(r["curator_mode"])}
+            for r in rows
+        ]
     params: dict[str, Any] = {"lim": limit}
     left_out = org_registry.ch_refused_sql("org", refused, params)
     rows = await (ch or _default_client()).query_all(
@@ -663,6 +689,11 @@ async def pass_mode(org: str, namespace: str, *, ch: _CHClient | None = None) ->
     """The mode a scheduled pass may read (org, namespace) under: the word its registry
     row holds, or `off` for a namespace that set none, is not active or is not of kind
     `memory`."""
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("curator_mode",), f"org = $1 AND namespace = $2 AND {_OPTED_IN}", org, namespace
+        )
+        return str(rows[0]["curator_mode"]) if rows else MODE_OFF
     row = await (ch or _default_client()).query_one(
         _PASS_MODE_SQL, params={"org": org, "ns": namespace}
     )

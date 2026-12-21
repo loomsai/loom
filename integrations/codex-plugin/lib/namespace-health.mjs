@@ -11,8 +11,9 @@
 // the transcript viewer, not the model; the block-once reason is the one
 // channel the harness gives a hook to the agent, so the line rides it — once
 // per session, and never on a stop the hook itself caused. Fail-open: no
-// token, no scope, server down or slow, a healthy namespace — nothing is
-// printed and the agent stops as normal.
+// token, no scope, server down or slow, an audit the server refuses (a token
+// narrowed to one user or session gets none), a healthy namespace — nothing
+// is printed and the agent stops as normal.
 //
 // The session's state file says how far that has got:
 //   {asked_at}              a detached copy is asking (started at a prompt);

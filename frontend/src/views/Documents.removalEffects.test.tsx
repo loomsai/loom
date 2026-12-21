@@ -141,8 +141,8 @@ describe("Library removals and the decisions mined from them", () => {
       { org: "acme", namespace: "team" },
       expect.objectContaining({ deletedOnly: true }),
     );
-    expect(screen.queryByLabelText("Search library")).toBeNull();
+    expect(screen.queryByLabelText("Search documents")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Back to documents" }));
-    expect(await screen.findByLabelText("Search library")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Search documents")).toBeInTheDocument();
   });
 });

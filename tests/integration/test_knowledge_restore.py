@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from server.core import pg
 from server.core.ch import get_client
 from server.erasure.app import ledger_reads
 from server.erasure.store import ledger
@@ -193,12 +194,17 @@ def _erase(control_plane_url: str, scope_type: str, value: str) -> None:
     assert r.status_code == 200 and r.json()["status"] == "completed", r.text
 
 
-def _forget_erasure(ch_client, value: str) -> None:
-    """Remove the erasure's ledger rows, as their TTL would."""
+async def _forget_erasure(ch_client, value: str) -> None:
+    """Remove the erasure's ledger rows, as their TTL would: ClickHouse's and, under the
+    Postgres authority, `loom.erasure_ledger`, which that authority's fences read."""
     ch_client.command(
         "DELETE FROM loom.erasure_requests WHERE org = {org:String} AND scope_value = {v:String}",
         parameters={"org": ORG, "v": value},
     )
+    if pg.enabled():
+        await pg.execute(
+            "DELETE FROM loom.erasure_ledger WHERE org = $1 AND scope_value = $2", ORG, value
+        )
 
 
 @pytest.mark.asyncio
@@ -218,7 +224,7 @@ async def test_an_erased_document_is_gone(
             await a.knowledge.delete(uri)
         _erase(control_plane_url, "namespace", ns)
         if deleted_first:
-            _forget_erasure(ch_client, ns)
+            await _forget_erasure(ch_client, ns)
         out = await a.knowledge.restore(uri)
     assert (out["restored"], out["reason"]) == (False, "not_found")
     assert _rows_left(ch_client, ns, uri) == 0
@@ -245,11 +251,11 @@ async def test_a_user_erasure_holds_only_that_user_s_deleted_document(
         _erase(control_plane_url, "user_id", erased)
         try:
             if writer_erased:
-                _forget_erasure(ch_client, erased)
+                await _forget_erasure(ch_client, erased)
             out = await a.knowledge.restore(uri)
         finally:
             # A user scope spans the org: the other tests' restores must not meet it.
-            _forget_erasure(ch_client, erased)
+            await _forget_erasure(ch_client, erased)
     if writer_erased:
         assert (out["restored"], out["reason"]) == (False, "not_found")
         assert _rows_left(ch_client, ns, uri) == 0
@@ -279,6 +285,21 @@ def _queue_erasure(ch_client, scope_type: str, value: str, *, completed_at=None)
     )
 
 
+async def _queue_pending(ch_client, scope_type: str, value: str) -> None:
+    """A queued erasure in each ledger `erasure.request` writes: ClickHouse's and, under
+    the Postgres authority, `loom.erasure_ledger`, which that authority's fences read."""
+    _queue_erasure(ch_client, scope_type, value)
+    if pg.enabled():
+        await pg.execute(
+            "INSERT INTO loom.erasure_ledger (org, id, scope_type, scope_value, requested_at) "
+            "VALUES ($1, $2, $3, $4, now())",
+            ORG,
+            uuid.uuid4(),
+            scope_type,
+            value,
+        )
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("scope_type", ["namespace", "user_id"])
 async def test_a_pending_erasure_of_the_namespace_or_the_writer_keeps_the_document(
@@ -295,11 +316,11 @@ async def test_a_pending_erasure_of_the_namespace_or_the_writer_keeps_the_docume
     async with agent as a:
         await a.knowledge.add(content="Umber newts hide.", source_uri=uri, title="n")
         await a.knowledge.delete(uri)
-        _queue_erasure(ch_client, scope_type, value)
+        await _queue_pending(ch_client, scope_type, value)
         try:
             out = await a.knowledge.restore(uri)
         finally:
-            _forget_erasure(ch_client, value)
+            await _forget_erasure(ch_client, value)
     assert (out["restored"], out["reason"]) == (False, "not_restorable")
     assert _live_chunks(ch_client, ns, uri) == 0
 
@@ -331,7 +352,7 @@ async def test_the_ledger_read_returns_the_rows_that_may_reach_the_namespace(ch_
     finally:
         await client.disconnect()
         for value in names:
-            _forget_erasure(ch_client, value)
+            await _forget_erasure(ch_client, value)
     mine = {ns, writer, other, listed}
     got = sorted((r["scope_type"], r["scope_value"]) for r in rows if r["scope_value"] in mine)
     want = [
@@ -357,11 +378,11 @@ async def test_a_pending_erasure_listing_the_namespace_keeps_the_document(
         await a.knowledge.add(content="Russet voles burrow early.", source_uri=uri, title="v")
         await a.knowledge.delete(uri)
         scope = json.dumps({"namespaces": [f" {ns} "], "external": False})
-        _queue_erasure(ch_client, "namespace_list", scope)
+        await _queue_pending(ch_client, "namespace_list", scope)
         try:
             out = await a.knowledge.restore(uri)
         finally:
-            _forget_erasure(ch_client, scope)
+            await _forget_erasure(ch_client, scope)
     assert (out["restored"], out["reason"]) == (False, "not_restorable")
     assert _live_chunks(ch_client, ns, uri) == 0
 
@@ -403,7 +424,7 @@ async def test_a_restore_that_failed_after_its_chunks_is_finished(
         )
         assert _live_chunks(ch_client, ns, uri) == live
         out = await a.knowledge.restore(uri)
-    assert (out["restored"], out["chunks_restored"]) == (True, live)
+    assert (out["restored"], out["chunks_restored"]) == (True, live), out
     assert _doc_row(ch_client, ns, uri)["superseded_at"] is None
 
 

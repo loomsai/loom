@@ -180,8 +180,9 @@ def test_a_hidden_op_is_refused_as_a_direct_call_is(monkeypatch: pytest.MonkeyPa
 def test_knowledge_search_is_called_by_name_on_every_listing_and_listed_on_all_and_readonly() -> (
     None
 ):
-    """`loom_search` passes a document search its query, `top_k`, `tags` and
-    `namespace_scope`; the date, folder, format, block type and every-tag filters are
+    """`loom_search` passes a document search its query, `top_k`, `tags`,
+    `namespace_scope`, `since`, `until` and `include_turns`; the folder, format, block type
+    and every-tag filters, and the date window a `coding` listing does not show, are
     reached by calling the op by name, on every listing that carries `loom_op`. Fails
     when `loom_op` refuses the op or changes its arguments, when a curated listing
     carries its tool or `all`, `readonly` or `assistant` lacks it, or when the help row

@@ -24,8 +24,7 @@ for (const status of ["failed", "completed"] as const) {
     await page.route("**/v1/erasure.status", (r) =>
       r.fulfill({ json: { ...row, found: true, current_step: 3, residue: {}, census: null } }),
     );
-    await page.goto("/admin/activity");
-    await page.getByRole("tab", { name: "Erasures", exact: true }).click();
+    await page.goto("/admin/legal-holds?tab=erasures");
     await page.getByRole("button", { name: /Details of the erasure of/ }).click();
     const dialog = page.getByRole("dialog", { name: "Erasure details" });
     await expect(dialog.getByText("Counts unavailable", { exact: true })).toBeVisible();

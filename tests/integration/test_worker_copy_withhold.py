@@ -1,7 +1,7 @@
 """The withhold bound of a source assigned to a worker subject, against ClickHouse and
 the server: search and the list of documents leave out the copies of a source nobody
-verified within the bound, delete nothing, and serve them again when the worker's next
-turn ends without an error.
+verified within the bound, `knowledge.access.explain` counts them for no reader, nothing
+is deleted, and they are served again when the worker's next turn ends without an error.
 
 Each process of the server keeps a namespace's stamps for `STAMP_CACHE_SECONDS`, a test
 back-dates a stamp behind their backs, and a worker's commit drops the stamp of the one
@@ -373,6 +373,38 @@ async def test_a_members_document_under_a_withheld_prefix_is_withheld_with_it(
         )
 
     assert await within_cache_life(served_again)
+
+
+@pytest.mark.asyncio
+async def test_explain_counts_a_withheld_copy_for_no_reader(
+    control_plane_url: str, mint_test_token: Any, ch_client: Any, worker_source_org: Any
+) -> None:
+    """Fails when `knowledge.access.explain` answers that a person with a grant on the
+    namespace reads a copy every read leaves out, or does not name it `copy_withheld`,
+    or withholds it while its source is verified within the bound."""
+    from server.knowledge.domain.assigned_source import assigned_uri
+
+    org, worker = _assigned(
+        control_plane_url, mint_test_token, ch_client, worker_source_org, "withhold-explain"
+    )
+    source_id = _imported(control_plane_url, worker, org, {"notes"})["notes"]
+    admin = _host(mint_test_token, org)
+    grant = {"org": org, "namespace": HOME, "subject": "vera", "role": "viewer"}
+    granted = _post(control_plane_url, admin, "grants.create", grant)
+    assert granted.status_code == 200, granted.text[:300]
+    item = assigned_uri(source_id, "page-1")
+    body = {"org": org, "namespace": HOME, "item": item, "principal": "vera"}
+
+    def explained() -> dict[str, Any]:
+        answer = _post(control_plane_url, admin, "knowledge.access.explain", body)
+        assert answer.status_code == 200, answer.text[:300]
+        return dict(answer.json())
+
+    assert explained() == {"reads": True, "codes": ["namespace_grant"]}
+    _left(ch_client, org, "notes", "ok", TWO_DAYS)
+    withheld = {"reads": False, "codes": ["namespace_grant", "copy_withheld"]}
+    assert await within_cache_life(lambda: explained() == withheld)
+    assert item not in _listed(control_plane_url, _reader(mint_test_token, org), org)
 
 
 @pytest.mark.parametrize("leg", sorted(LEGS))
@@ -1217,6 +1249,7 @@ STAMP_ASKS = 8
 def _stamp_source(org: str, namespace: str) -> Any:
     """The registry row of a source assigned in `namespace`, as the assign op writes it."""
     from server.knowledge.domain import assigned_source
+    from server.knowledge.domain.sources import NAMESPACE_ACCESS
 
     return assigned_source.encode_assigned_source(
         org=org,
@@ -1225,6 +1258,7 @@ def _stamp_source(org: str, namespace: str) -> Any:
         source_id=str(uuid.uuid4()),
         worker_subject="sa:stamp-worker",
         registrant="sa:stamp-host",
+        access=NAMESPACE_ACCESS,
         config=assigned_source.AssignedSourceConfig(
             version=1,
             reader="pages",
@@ -1251,25 +1285,18 @@ async def _each(calls: list[Any], at_once: int = STAMP_IN_FLIGHT) -> list[Any]:
     return list(await asyncio.gather(*(one(call) for call in calls)))
 
 
-@pytest.mark.slow
-@pytest.mark.asyncio
-async def test_gets_of_copy_addresses_read_a_namespaces_stamps_once_in_a_cache_life(
-    control_plane_url: str,
-    mint_test_token: Any,
-    worker_source_org: Any,
-    connected: Any,  # noqa: F811
-) -> None:
-    """Fails when, under concurrent `knowledge.get` calls of the copies of 20 namespaces,
-    half of their sources two days unverified, a withheld copy is answered or a served
-    one is not; when a process of the server reads a namespace's stamps more often
-    than its cache allows, one registry statement and one state statement in each 30
-    seconds, however many calls name the namespace; or when a get of an address that is
-    no copy address, in a namespace that holds a withheld source, reads a stamp at all.
-    The statements are counted in `system.query_log` by the org their text names and
-    the process that sent them, so another test's reads count for nothing here."""
+async def _stamp_run(
+    control_plane_url: str, mint_test_token: Any, worker_source_org: Any, ch: Any
+) -> tuple[list[dict[str, Any]], float, list[str], str]:
+    """Concurrent `knowledge.get` calls of the copies of 20 namespaces, half of their
+    sources two days unverified, with gets of addresses that are no copy address in one
+    more namespace that holds a withheld source. Fails when a withheld copy is answered
+    or a served one is not. Returns the stamp statements `system.query_log` holds of the
+    run, counted by the org their text names and the process that sent them, so another
+    test's reads count for nothing; how long the run took; the 20 namespaces; and the
+    one more."""
     from functools import partial
 
-    from server.knowledge.app.copy_freshness import STAMP_CACHE_SECONDS
     from server.knowledge.domain.assigned_source import assigned_uri
     from server.knowledge.store import sources as sources_store
     from tests.integration._resources import unique_org
@@ -1335,8 +1362,8 @@ async def test_gets_of_copy_addresses_read_a_namespaces_stamps_once_in_a_cache_l
                 for name in names
             ]
         )
-        await connected.execute("SYSTEM FLUSH LOGS query_log")
-        began_at = (await connected.query_one("SELECT toString(now64(6)) AS at"))["at"]
+        await ch.execute("SYSTEM FLUSH LOGS query_log")
+        began_at = (await ch.query_one("SELECT toString(now64(6)) AS at"))["at"]
         began = time.monotonic()
 
         async def get(n: int) -> tuple[str, bool]:
@@ -1354,28 +1381,69 @@ async def test_gets_of_copy_addresses_read_a_namespaces_stamps_once_in_a_cache_l
     refused = {name for name, found in answers if not found}
     assert served == set(names) - withheld and refused == withheld, (served, refused)
 
-    await connected.execute("SYSTEM FLUSH LOGS query_log")
-    logged = await connected.query_all(
+    await ch.execute("SYSTEM FLUSH LOGS query_log")
+    logged = await ch.query_all(
         "SELECT http_user_agent AS process, tables[1] AS read, "
+        "position(query, 'startsWith(state_key') > 0 AS switches, "
         "extract(query, '(stamp-ns-[0-9a-z]+)') AS namespace, count() AS statements "
         "FROM system.query_log WHERE type = 'QueryFinish' AND event_date >= yesterday() "
         "AND event_time_microseconds >= toDateTime64({began:String}, 6) "
         "AND startsWith(log_comment, 'knowledge.copy_stamps') "
         "AND multiSearchAny(query, {orgs:Array(String)}) "
-        "GROUP BY process, read, namespace",
+        "GROUP BY process, read, switches, namespace",
         params={"orgs": [org, plain], "began": began_at},
     )
+    return logged, took, names, aside.namespace
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+@pytest.mark.skipif(pg.enabled(), reason="the ClickHouse authority's stamp reads; Postgres's below")
+async def test_gets_of_copy_addresses_read_a_namespaces_stamps_once_in_a_cache_life(
+    control_plane_url: str,
+    mint_test_token: Any,
+    worker_source_org: Any,
+    connected: Any,  # noqa: F811
+) -> None:
+    """Fails when the calls of `_stamp_run` answer wrongly; when a process of the server
+    reads a namespace's stamps more often than its cache allows, one registry statement,
+    one state statement and one statement of the switches still retiring copies in each
+    30 seconds, however many calls name the namespace; or when a get of an address that
+    is no copy address reads a stamp at all."""
+    from server.knowledge.app.copy_freshness import STAMP_CACHE_SECONDS
+
+    logged, took, names, aside = await _stamp_run(
+        control_plane_url, mint_test_token, worker_source_org, connected
+    )
     read = {str(row["namespace"]) for row in logged}
-    assert aside.namespace not in read, "a stamp was read for an address that is no copy address"
-    # Every namespace's stamps were read in the run, by the two statements of the read; in
-    # Postgres mode the states' statement is Postgres's, which this log does not hold.
+    assert aside not in read, "a stamp was read for an address that is no copy address"
+    # Every namespace's stamps were read in the run, by the three statements of the read.
     assert read == set(names), sorted(read ^ set(names))[:5]
-    states = set() if pg.enabled() else {"loom.code_index_state"}
-    assert {str(row["read"]) for row in logged} == {"loom.knowledge_sources", *states}
+    assert {(str(row["read"]), bool(row["switches"])) for row in logged} == {
+        ("loom.knowledge_sources", False),
+        ("loom.code_index_state", False),
+        ("loom.code_index_state", True),
+    }
     # One read when the run begins, and one more each time the kept stamps run out.
     allowed = int(took // STAMP_CACHE_SECONDS) + 1
     over = [row for row in logged if int(row["statements"]) > allowed]
     assert not over, (allowed, took, over[:5])
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+@pytest.mark.skipif(not pg.enabled(), reason="the Postgres authority's stamp reads")
+async def test_under_postgres_gets_of_copy_addresses_read_no_stamp_from_clickhouse(
+    control_plane_url: str,
+    mint_test_token: Any,
+    worker_source_org: Any,
+    connected: Any,  # noqa: F811
+) -> None:
+    """Fails when the calls of `_stamp_run` answer wrongly, or when a stamp statement
+    reaches ClickHouse: under the Postgres authority the registry and the states are both
+    Postgres rows. The ClickHouse case above counts the reads against the cache."""
+    logged, *_ = await _stamp_run(control_plane_url, mint_test_token, worker_source_org, connected)
+    assert not logged, logged[:5]
 
 
 # ---- what the source list and the inspection say of a withheld source ----
@@ -1597,7 +1665,7 @@ async def test_a_reader_of_another_namespace_sees_none_of_the_fields(
     beside the withheld one carries one of the three fields or is counted."""
     import dataclasses
 
-    from server.knowledge.domain.sources import MIRRORED_ACCESS, KnowledgeSource
+    from server.knowledge.domain.sources import KnowledgeSource
     from server.knowledge.store import sources as store
     from tests.integration.test_assigned_source_ch import _row
 
@@ -1606,9 +1674,8 @@ async def test_a_reader_of_another_namespace_sees_none_of_the_fields(
     _left(ch_client, org, "notes", "ok", TWO_DAYS)
     shown, _counts = _sources(base, worker, org)
     _copies(ch_client, org, shown["notes"]["source_id"], 2)
-    private = dataclasses.replace(
-        _row(org, str(uuid.uuid4())), name="owned", access=MIRRORED_ACCESS
-    )
+    # An access this build does not write: a worker row it reads as no assignment.
+    private = dataclasses.replace(_row(org, str(uuid.uuid4())), name="owned", access="team")
     assert private.worker_history is not None
     await store._insert(private, store._history_columns(private, private.worker_history), ch=None)
     await store.insert_source(

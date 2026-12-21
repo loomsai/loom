@@ -58,6 +58,8 @@ from server.core.ch import get_client
 from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import AuthInsufficientError, PreconditionFailedError
 from server.core.hashing import served_content_sha256
+from server.core.listed_names import quoted_name
+from server.identity.app.policy_gate import gate_row
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_crud import MemoryVerifyInput, MemoryVerifyOutput
 from server.memory.app import decision_review, id_namespace
@@ -115,6 +117,7 @@ async def _resolve_row(input: MemoryVerifyInput) -> MemoryRow | None:
         )
         if namespace is None:
             return None
+        id_namespace.refuse_wildcard_row(namespace)
         return await id_namespace.live_head_by_id(input.org, namespace, input.memory_id)
     if not (input.namespace and input.memory_key):
         raise HTTPException(
@@ -185,27 +188,28 @@ async def handle_memory_verify(input: MemoryVerifyInput) -> MemoryVerifyOutput:
     # check (grants count; a scoped token's ns_roles entry is its ceiling).
     # Addressed by (namespace, key): refuse before the lookup, so the answer is
     # the same whether or not the key exists there.
-    if (
-        not input.memory_id
-        and input.namespace
-        and not await row_in_scope(input.org, input.namespace, Role.WRITER, files_row=True)
-    ):
-        raise HTTPException(
-            status_code=403,
-            detail={
-                "code": "FORBIDDEN",
-                "message": unwielded_note(
-                    f"no access to namespace {input.namespace!r}",
-                    await wielding_admits_read(
-                        current_auth(), Role.WRITER, input.org, input.namespace
+    if not input.memory_id and input.namespace:
+        if not await row_in_scope(input.org, input.namespace, Role.WRITER, files_row=True):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "FORBIDDEN",
+                    "message": unwielded_note(
+                        f"no access to namespace {quoted_name(input.namespace)}",
+                        await wielding_admits_read(
+                            current_auth(), Role.WRITER, input.org, input.namespace
+                        ),
+                        current_auth(),
                     ),
-                    current_auth(),
-                ),
-            },
-        )
+                },
+            )
+        # Asked before the lookup: a rule's refusal does not tell whether the key exists.
+        await gate_row("memory.verify")
     row = await _resolve_row(input)
     if row is None:
         return _not_found(bool(input.memory_id))
+    # By id the lookup noted the row's namespace; by key this pair was asked above.
+    await gate_row("memory.verify")
 
     sha = _matched_sha(row, input.if_match_sha256)
     before = trust.verification_state(row.verified_by, row.verified_sha256, sha)

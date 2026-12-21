@@ -98,4 +98,28 @@ describe("a link to a page of the dashboard", () => {
     expect(window.location.pathname + window.location.search).toBe(HERE);
     expect(useStore.getState().identity?.namespace).toBe("team");
   });
+
+  // Fails when a Documents address the browser loads (another namespace's link, or any link
+  // opened in a new tab) names /documents, which a replica of the earlier build answers with
+  // its 404, or when a plain click in the page's own namespace stops moving in place.
+  it("gives Documents as /library, which every build serves, and still moves in place", async () => {
+    render(
+      <>
+        <PageLink view="knowledge" query={{ doc: "a.md" }} namespace="other">
+          elsewhere
+        </PageLink>
+        <PageLink view="knowledge" query={{ doc: "a.md" }} namespace="team">
+          here
+        </PageLink>
+      </>,
+    );
+    expect(screen.getByRole("link", { name: "elsewhere" })).toHaveAttribute(
+      "href",
+      "/library?namespace=other&doc=a.md",
+    );
+    expect(screen.getByRole("link", { name: "here" })).toHaveAttribute("href", "/library?namespace=team&doc=a.md");
+    await userEvent.click(screen.getByRole("link", { name: "here" }));
+    expect(useStore.getState().view).toBe("knowledge");
+    expect(window.location.pathname + window.location.search).toBe("/documents?namespace=team&doc=a.md");
+  });
 });

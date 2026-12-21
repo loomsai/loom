@@ -12,6 +12,8 @@ import html
 import re
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
+from urllib.parse import parse_qs, urlsplit
 
 import jwt as pyjwt
 import pytest
@@ -789,6 +791,34 @@ def test_a_password_posted_for_an_org_with_its_own_connection_is_refused(
     assert r.status_code == 302 and "code=" in r.headers["location"]
 
 
+def test_a_code_redirect_names_the_issuer_of_the_host_the_client_called(
+    monkeypatch: pytest.MonkeyPatch, namespaces: _Namespaces
+) -> None:
+    monkeypatch.setattr(scim, "refuses_subject", AsyncMock(return_value=False))
+    form = {"identifier": "alice@example.com", "password": "same"}
+    for base, named in ((ACME, {}), (OWN, {"org": "beta"})):
+        c = _client(base)
+        r = c.post("/oauth/authorize", data=_client_registered(c) | form | named)
+        assert r.status_code == 302, r.text
+        issuer = c.get("/.well-known/oauth-authorization-server").json()["issuer"]
+        assert parse_qs(urlsplit(r.headers["location"]).query)["iss"] == [issuer] == [base]
+
+
+@pytest.mark.parametrize(("decision", "answer"), [("approve", "code"), ("deny", "error")])
+def test_a_consent_answer_after_a_hand_off_names_the_org_hosts_issuer(
+    monkeypatch: pytest.MonkeyPatch, decision: str, answer: str
+) -> None:
+    from tests.unit.test_oauth import _consent_waiting
+
+    ticket = _consent_waiting(monkeypatch, "http://127.0.0.1:9999/cb", "acme")
+    c = _client()
+    r = c.post("/oauth/authorize/approve", data={"ticket": ticket, "decision": decision})
+    assert r.status_code == 302, r.text
+    q = parse_qs(urlsplit(r.headers["location"]).query)
+    issuer = c.get("/.well-known/oauth-authorization-server").json()["issuer"]
+    assert answer in q and q["iss"] == [issuer] == [ACME]
+
+
 def _boot_flags(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, org: str) -> dict[str, str]:
     """The dashboard boot snippet's sign-in flags on `org`'s host ('' : the own host)."""
     from starlette.requests import Request as StarletteRequest
@@ -862,6 +892,9 @@ def test_no_cookie_names_a_domain() -> None:
 CENSUS = {
     "server/auth/oauth.py:own_issuer": "c",
     "server/auth/oauth.py:issuer": "b",
+    "server/auth/oauth.py:idp_return_issuer": "b",
+    "server/auth/oauth.py:authorize_submit": "b",
+    "server/auth/oauth.py:connect_approve": "b",
     "server/auth/oauth.py:as_metadata": "b",
     "server/auth/oauth.py:prm_metadata": "b",
     "server/auth/platform_signin.py:start_hand_off": "c",
@@ -886,16 +919,16 @@ CENSUS = {
     "server/core/cell.py:fingerprint_for": "d",
     "server/core/cell.py:settings_problem": "d",
     "server/transport/mcp_auth.py:_oauth_challenge_header": "b",
+    "server/transport/mcp_server_card.py:server_card_route": "b",
     "server/cli/sso.py:_run": "c",
     "server/clients/connected_oauth.py:__post_init__": "d",
     "server/clients/connected_oauth.py:redirect_uri": "c",
     "server/memory/app/reminders.py:_turn": "c",
     "server/knowledge/app/source_push.py:callback_url": "c",
     "server/knowledge/app/connection_routes.py:worker_start": "c",
-    "server/knowledge/app/connections.py:handle_connection_list": "c",
+    "server/knowledge/app/connections.py:connect_url": "c",
     "server/knowledge/app/connected_accounts.py:client": "c",
     "server/knowledge/app/drafts.py:dashboard_origin": "b",
-    "server/knowledge/app/mcp_worker_setup_accounts.py:_choice": "c",
     "server/identity/app/admin_account_routes.py:sso_password_link": "b",
     "server/identity/app/me_service_accounts.py:_create_token": "b",
     "server/identity/app/dashboard_routes.py:_from_own_origin": "a",

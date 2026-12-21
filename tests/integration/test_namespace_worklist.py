@@ -13,7 +13,10 @@ first and without their text; the corrections that stopped or whose change plan 
 are entries of the `correction` kind, listed to an admin whole and to a writer by
 opener, the oldest change first; the regression suites whose draft cases wait are
 entries of the `suite_draft` kind, one a suite, listed to an admin, the suite whose
-oldest pending draft was filed first leading.
+oldest pending draft was filed first leading; the Slack channels waiting for their notice
+are entries of the `channel_pending_notice` kind, one a channel, listed to an admin until
+a confirmation. The open conflicts, the proposals and the duplicates are counted as
+`conflicts.list`, `memory.proposals` and `memory.dedup_list` count them.
 
 Rows that need no embedding are inserted directly; a read whose rule is under test is a
 real `memory.search`. Served rows are background inserts, so a test that reads one
@@ -37,16 +40,21 @@ from typing import Any
 import httpx
 import pytest
 
+from server.core import pg
 from server.knowledge.domain import citation_pointer
 from server.knowledge.domain import suites as suite_rules
 from server.knowledge.domain.reports import FINAL_STATES, OPEN_STATES
-from server.memory.app.worklist import DRAFT_COUNT_CAP
+from server.memory.app.worklist import CANDIDATE_COUNT_CAP
 from server.memory.domain import trust
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND
 from server.memory.domain.stewardship import MAX_ITEMS
 from server.memory.domain.worklist import (
+    DISCUSSION_DECISION,
+    DUPLICATE,
     EVIDENCE_CHANGED,
     GRADED_COVERS,
+    LEARNING,
+    LINK_SUGGESTION,
     RUNS_EXAMINED,
     STALE_SECTION,
     UPSTREAM_CHANGED,
@@ -56,9 +64,12 @@ from server.memory.store.rows import version_time
 from server.memory.store.sql import attested_sql
 from server.settings import settings
 from server.settings.catalog import OP_BUDGETS_P99_MS
+from tests.integration import _corrections, _knowledge_reports
 from tests.integration._eventually import overrides_adopted_sync, wait_until
+from tests.integration._in_process import run
 from tests.integration._resources import unique_org
 from tests.integration._skills import folder
+from tests.integration._sources import put_source
 from tests.integration.test_stewardship import AGENT, _at_the_ceiling, _Team, _wording
 
 NS = "worklist"
@@ -70,6 +81,7 @@ DISPUTE = "definition_dispute"
 CONTRADICTED = "user_contradicted"
 DRAFT = "skill_draft"
 SUITE = "suite_draft"
+CHANNELS = "channel_pending_notice"
 DOC_DRAFT = "document_draft"
 REPORT = "report"
 CHANGED = EVIDENCE_CHANGED
@@ -305,12 +317,12 @@ class _Tenant:
         )
 
     def reports(self, count: int, **columns: Any) -> list[str]:
-        """`count` waiting reports written directly in one insert, each about its own
-        memory key and in the next of the three waiting states. Each is filed a second
-        after the one before and last changed a second before it: the oldest filed is
-        the newest changed. `columns` sets columns by name on every row; one left out
-        takes its default. Returns the ids, the oldest filed first; an id says nothing
-        of the order."""
+        """`count` waiting reports, stored together as the server's store holds them,
+        each about its own memory key and in the next of the three waiting states. Each
+        is filed a second after the one before and last changed a second before it: the
+        oldest filed is the newest changed. `columns` sets columns by name on every row;
+        one left out takes its default. Returns the ids, the oldest filed first; an id
+        says nothing of the order."""
         ids = [uuid.uuid4().hex for _ in range(count)]
         rows = [
             {
@@ -330,15 +342,11 @@ class _Tenant:
             }
             for n, report_id in enumerate(ids)
         ]
-        self.ch.insert(
-            "loom.knowledge_reports",
-            [list(row.values()) for row in rows],
-            column_names=list(rows[0]),
-        )
+        _knowledge_reports.seed(self.ch, *rows)
         return ids
 
     def corrections(self, count: int, **columns: Any) -> list[str]:
-        """`count` corrections written directly in one insert, as the record's writer
+        """`count` corrections written directly in one batch, as the record's writer
         writes version 1: open, with an idle limit of 60 seconds and a last write an
         hour ago, so each reads as interrupted, and each last changed a second after the
         one before. `columns` sets columns by name on every row; a callable is given the
@@ -348,54 +356,26 @@ class _Tenant:
         ids = [f"cor-{uuid.uuid4().hex[:20]}-01" for _ in range(count)]
         rows = [
             {
-                "org": self.org,
-                "namespace": self.ns,
-                "agent": "cli",
-                "correction_id": correction_id,
-                "version": 1,
-                "attempt": 1,
-                "opened_by": "process:sa:host",
-                "people": ["host"],
-                "max_idle_s": 60,
-                "state": "open",
-                "result": "",
-                "plan_state": "",
-                "plan_items": 0,
-                "applied_items": 0,
-                "actor": "process:sa:host",
-                "source_class": "asserted",
-                "opened_at": changed,
-                "updated_at": changed + timedelta(seconds=n),
+                **_corrections.first_version(
+                    self.org,
+                    self.ns,
+                    correction_id,
+                    max_idle_s=60,
+                    opened_at=changed,
+                    updated_at=changed + timedelta(seconds=n),
+                ),
                 **{name: value(n) if callable(value) else value for name, value in columns.items()},
             }
             for n, correction_id in enumerate(ids)
         ]
-        self.ch.insert(
-            "loom.corrections", [list(row.values()) for row in rows], column_names=list(rows[0])
-        )
+        run(lambda: _corrections.insert(*rows))
         return ids
 
     def correction_changed(self, ids: list[str], *, idle_s: int = 0, **columns: Any) -> None:
         """The next version of each stored correction in `ids`, as the record's writer
         writes a change: the whole row with `columns` set, last written `idle_s` seconds
         ago."""
-        sets = "".join(
-            f", {{set_{name}:{'UInt32' if isinstance(value, int) else 'String'}}} AS {name}"
-            for name, value in columns.items()
-        )
-        self.ch.command(
-            "INSERT INTO loom.corrections SELECT * REPLACE (version + 1 AS version,"
-            f" now64(3) - toIntervalSecond({{idle:UInt32}}) AS updated_at{sets})"
-            " FROM loom.corrections FINAL WHERE org = {org:String} AND namespace = {ns:String}"
-            " AND correction_id IN {ids:Array(String)}",
-            parameters={
-                "org": self.org,
-                "ns": self.ns,
-                "ids": ids,
-                "idle": idle_s,
-                **{f"set_{name}": value for name, value in columns.items()},
-            },
-        )
+        run(lambda: _corrections.changed(self.org, self.ns, ids, idle_s=idle_s, **columns))
 
     def answer_drafts(self, count: int, **columns: Any) -> list[str]:
         """`count` pending drafted answers of the curator written directly in one insert,
@@ -855,8 +835,59 @@ def test_the_totals_add_up_to_the_review_badge(tenant: _Tenant) -> None:
     )
     assert (kinds["proposal"]["settle_op"], kinds["proposal"]["settle_role"]) == (
         "memory.proposal_decide",
-        "writer",
+        "admin",
     )
+
+
+def test_the_open_conflicts_are_those_conflicts_list_counts(tenant: _Tenant) -> None:
+    """Fails when the conflict kind's `open_conflicts` is not the number `conflicts.list`
+    counts, or when another kind carries one."""
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    tenant.row("deploy/window", "conflicted", memory_id=first, conflict_with=[second])
+    tenant.row("deploy/window-2", "conflicted", memory_id=second, conflict_with=[first])
+    # A conflicted row no conflicted row names back is a conflict on its own.
+    tenant.row("backup/schedule", "conflicted")
+    badge = tenant.call("conflicts.list", {"count_only": True, "fresh": True})
+    kinds = _kinds(tenant.worklist(kinds=[]))
+    assert (badge["total"], badge["open_conflicts"]) == (3, 2)
+    conflict = kinds.pop("conflict")
+    assert (conflict["total"], conflict["open_conflicts"], conflict["groups_total"]) == (3, 2, None)
+    assert [n for n, k in kinds.items() if k["open_conflicts"] is not None] == []
+
+
+def test_the_proposals_are_those_memory_proposals_counts(tenant: _Tenant) -> None:
+    """Fails when the proposal kind counts or lists other proposals than `memory.proposals`
+    counts: where sign-in is required, a session memory another writer captured is hidden
+    from both outside the caller's own namespace."""
+    shown = tenant.row("search/resize", "proposed")
+    captured = tenant.row(
+        "deploy/window",
+        "proposed",
+        session="s-1",
+        source_class="extracted",
+        actor="sa:other-writer",
+    )
+    # Without sign-in every namespace is the caller's own, where every capture is shown.
+    listed = [shown] if settings.auth_actually_required() else [shown, captured]
+    out = tenant.worklist(kinds=["proposal"])
+    counted = tenant.call("memory.proposals", {"count_only": True})
+    assert _totals(out)["proposal"] == counted["total"] == len(listed)
+    assert [i["memory_id"] for i in _items(out, "proposal")] == listed
+
+
+def test_the_duplicates_are_those_memory_dedup_list_lists(tenant: _Tenant) -> None:
+    """Fails when the duplicate kind counts or lists a row `memory.dedup_list` does not
+    list, or leaves out one it does."""
+    canonical = tenant.row("deploy/window", "active")
+    duplicate = tenant.row("deploy/window-2", "duplicate", duplicate_of=canonical)
+    # A duplicate that names no row and a deleted one are in no cluster.
+    tenant.row("deploy/unnamed", "duplicate")
+    tenant.row("deploy/deleted", "duplicate", tombstoned=True, duplicate_of=canonical)
+    clusters = tenant.call("memory.dedup_list")["clusters"]
+    out = tenant.worklist(kinds=[DUPLICATE])
+    assert [d["memory_id"] for c in clusters for d in c["duplicates"]] == [duplicate]
+    assert _totals(out)[DUPLICATE] == sum(c["dup_count"] for c in clusters) == 1
+    assert [(i["kind"], i["memory_id"]) for i in out["items"]] == [(DUPLICATE, duplicate)]
 
 
 def test_limit_is_per_kind_and_total_is_exact(tenant: _Tenant) -> None:
@@ -874,11 +905,16 @@ def test_limit_is_per_kind_and_total_is_exact(tenant: _Tenant) -> None:
         REPORT,
         STALE,
         REVIEW,
+        DISCUSSION_DECISION,
         "proposal",
+        LINK_SUGGESTION,
+        DUPLICATE,
+        LEARNING,
         ANSWER,
         DRAFT,
         DOC_DRAFT,
         SUITE,
+        CHANNELS,
         QUESTION,
         CORRECTION,
     ]
@@ -913,12 +949,17 @@ def test_a_resolved_or_deleted_row_leaves_the_list(tenant: _Tenant) -> None:
         CONTRADICTED: 0,
         DRAFT: 0,
         SUITE: 0,
+        CHANNELS: 0,
         DOC_DRAFT: 0,
         REPORT: 0,
         CHANGED: 0,
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: 0,
+        DISCUSSION_DECISION: 0,
+        LINK_SUGGESTION: 0,
+        DUPLICATE: 0,
+        LEARNING: 0,
         QUESTION: 0,
         CORRECTION: 0,
     }
@@ -953,12 +994,17 @@ def test_a_resolved_or_deleted_row_leaves_the_list(tenant: _Tenant) -> None:
         CONTRADICTED: 0,
         DRAFT: 0,
         SUITE: 0,
+        CHANNELS: 0,
         DOC_DRAFT: 0,
         REPORT: 0,
         CHANGED: 0,
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: 0,
+        DISCUSSION_DECISION: 0,
+        LINK_SUGGESTION: 0,
+        DUPLICATE: 0,
+        LEARNING: 0,
         QUESTION: 0,
         CORRECTION: 0,
     }
@@ -980,11 +1026,16 @@ def test_an_empty_namespace_answers_every_kind_with_zero(tenant: _Tenant) -> Non
         (REPORT, 0, False),
         (STALE, 0, False),
         (REVIEW, 0, False),
+        (DISCUSSION_DECISION, 0, False),
         ("proposal", 0, False),
+        (LINK_SUGGESTION, 0, False),
+        (DUPLICATE, 0, False),
+        (LEARNING, 0, False),
         (ANSWER, 0, False),
         (DRAFT, 0, False),
         (DOC_DRAFT, 0, False),
         (SUITE, 0, False),
+        (CHANNELS, 0, False),
         (QUESTION, 0, False),
         (CORRECTION, 0, False),
     ]
@@ -994,15 +1045,18 @@ def test_an_empty_namespace_answers_every_kind_with_zero(tenant: _Tenant) -> Non
     assert (out["entries"], out["not_listed"], out["unknown_kinds"]) == ([], [], [])
     assert all(k["capped"] is False for k in out["kinds"])
     # Every reader lists every kind but the skill and document drafts and the corrections,
-    # which are their writers', and the reports, the curator's drafted answers and the
-    # suites whose draft cases wait, which are their admins'.
+    # which are their writers', and the reports, the duplicates, the curator's drafted
+    # answers, the suites whose draft cases wait and the channels waiting for their notice,
+    # which are their admins'.
     assert {
         k["kind"]: k["listing_role"] for k in out["kinds"] if k["listing_role"] != "viewer"
     } == {
         DRAFT: "writer",
         DOC_DRAFT: "writer",
         SUITE: "admin",
+        CHANNELS: "admin",
         REPORT: "admin",
+        DUPLICATE: "admin",
         ANSWER: "admin",
         CORRECTION: "writer",
     }
@@ -1153,11 +1207,16 @@ def test_a_conflicted_stale_row_is_listed_under_both_kinds(tenant: _Tenant) -> N
         (REPORT, 0),
         (STALE, 1),
         (REVIEW, 0),
+        (DISCUSSION_DECISION, 0),
         ("proposal", 1),
+        (LINK_SUGGESTION, 0),
+        (DUPLICATE, 0),
+        (LEARNING, 0),
         (ANSWER, 0),
         (DRAFT, 0),
         (DOC_DRAFT, 0),
         (SUITE, 0),
+        (CHANNELS, 0),
         (QUESTION, 0),
         (CORRECTION, 0),
     ]
@@ -1219,12 +1278,17 @@ def test_the_call_writes_nothing(tenant: _Tenant) -> None:
         CONTRADICTED: 0,
         DRAFT: 0,
         SUITE: 0,
+        CHANNELS: 0,
         DOC_DRAFT: 0,
         REPORT: 0,
         CHANGED: 0,
         UPSTREAM: 0,
         SECTION: 0,
         ANSWER: 0,
+        DISCUSSION_DECISION: 0,
+        LINK_SUGGESTION: 0,
+        DUPLICATE: 0,
+        LEARNING: 0,
         QUESTION: 0,
         CORRECTION: 0,
     }
@@ -1255,7 +1319,9 @@ def test_kinds_empty_answers_totals_and_no_item(tenant: _Tenant) -> None:
     proposals = [tenant.row(f"proposal/{i}", "proposed") for i in range(2)]
     whole = {"conflict": 3, "proposal": 2, STALE: 0, REVIEW: 0, DISPUTE: 0, DRAFT: 0, REPORT: 0}
     whole |= {CHANGED: 0, UPSTREAM: 0, SECTION: 0, ANSWER: 0, CORRECTION: 0, CONTRADICTED: 0}
-    whole |= {SUITE: 0, DOC_DRAFT: 0, QUESTION: 0}
+    whole |= {SUITE: 0, CHANNELS: 0, DOC_DRAFT: 0, QUESTION: 0, DISCUSSION_DECISION: 0}
+    whole |= {DUPLICATE: 0}
+    whole |= {LEARNING: 0, LINK_SUGGESTION: 0}
     # An empty list counts every kind and lists none.
     out = tenant.worklist(kinds=[], limit=2)
     assert _totals(out) == whole
@@ -1276,6 +1342,7 @@ def test_kinds_empty_answers_totals_and_no_item(tenant: _Tenant) -> None:
         assert tenant.post("namespace.worklist", bad).status_code == 422, bad
 
 
+@pytest.mark.skipif(pg.enabled(), reason="the ClickHouse authority's memory rows")
 def test_forty_parallel_reads_during_writes_stay_inside_the_budget(tenant: _Tenant) -> None:
     seeded, readers, stewarded, drafted, reported = 200, 40, MAX_ITEMS, 200, 200
     stopped = 100
@@ -1294,7 +1361,7 @@ def test_forty_parallel_reads_during_writes_stay_inside_the_budget(tenant: _Tena
     # stops its count of the second, and both kinds answer a floor.
     tenant.call("knowledge.add", {"source_uri": CITED_DOC, "content": CITED_TEXT})
     changed = set(tenant.citing(SCAN_CAP + 100, CITED_DOC))
-    tenant.answer_drafts(DRAFT_COUNT_CAP + 1)
+    tenant.answer_drafts(CANDIDATE_COUNT_CAP + 1)
     # The corrections that stopped: every read counts them and lists the oldest.
     tenant.corrections(stopped)
     # Every listed key was served to more runs than one read examines, each with a run
@@ -1347,12 +1414,18 @@ def test_forty_parallel_reads_during_writes_stay_inside_the_budget(tenant: _Tena
         DOC_DRAFT: 0,
         # No suite holds a draft: the kind's one statement runs in every call all the same.
         SUITE: 0,
+        # No Slack source: the kind reads the registry alone.
+        CHANNELS: 0,
         REPORT: reported,
         # The newest facts the citing rule scanned, and the drafts counted up to the cap.
         CHANGED: SCAN_CAP,
         UPSTREAM: 0,
         SECTION: 0,
-        ANSWER: DRAFT_COUNT_CAP,
+        ANSWER: CANDIDATE_COUNT_CAP,
+        DISCUSSION_DECISION: 0,
+        LINK_SUGGESTION: 0,
+        DUPLICATE: 0,
+        LEARNING: 0,
         QUESTION: 0,
         CORRECTION: stopped,
         CONTRADICTED: 0,
@@ -1468,13 +1541,15 @@ def test_a_late_review_is_listed_and_leaves_when_reviewed(
         "viewer",
     )
     assert out["items"] == []
-    # A viewer reads every kind but the three an admin lists and the three a writer lists.
+    # A viewer reads every kind but the five an admin lists and the three a writer lists.
     assert [(n["kind"], n["cause"]) for n in out["not_listed"]] == [
         (REPORT, "role"),
+        (DUPLICATE, "role"),
         (ANSWER, "role"),
         (DRAFT, "role"),
         (DOC_DRAFT, "role"),
         (SUITE, "role"),
+        (CHANNELS, "role"),
         (CORRECTION, "role"),
     ]
     # The list's order: by state, so the item with no review comes before the late one.
@@ -1801,13 +1876,16 @@ def test_an_open_skill_draft_is_listed_to_a_writer_and_leaves_when_decided(
         "admin",
         "writer",
     )
-    # A writer reads every kind but the reports, the curator's drafted answers and the
-    # suites whose draft cases wait, which an admin lists.
+    # A writer reads every kind but the reports, the duplicates, the curator's drafted
+    # answers, the suites whose draft cases wait and the channels waiting for their
+    # notice, which an admin lists.
     assert out["items"] == []
     assert [(n["kind"], n["cause"]) for n in out["not_listed"]] == [
         (REPORT, "role"),
+        (DUPLICATE, "role"),
         (ANSWER, "role"),
         (SUITE, "role"),
+        (CHANNELS, "role"),
     ]
     listed = {
         s["name"]: s["open_draft"]
@@ -1872,10 +1950,12 @@ def test_a_viewer_gets_the_skill_draft_kind_in_not_listed(tenant: _Tenant) -> No
         assert DRAFT not in _kinds(out)
         assert out["not_listed"] == [
             {"kind": REPORT, "cause": "role", "listing_role": "admin", "code": ""},
+            {"kind": DUPLICATE, "cause": "role", "listing_role": "admin", "code": ""},
             {"kind": ANSWER, "cause": "role", "listing_role": "admin", "code": ""},
             {"kind": DRAFT, "cause": "role", "listing_role": "writer", "code": ""},
             {"kind": DOC_DRAFT, "cause": "role", "listing_role": "writer", "code": ""},
             {"kind": SUITE, "cause": "role", "listing_role": "admin", "code": ""},
+            {"kind": CHANNELS, "cause": "role", "listing_role": "admin", "code": ""},
             {"kind": CORRECTION, "cause": "role", "listing_role": "writer", "code": ""},
         ]
         assert out["entries"] == [] and name not in str(out)
@@ -1964,11 +2044,13 @@ def test_a_draft_saved_during_the_read_never_fails_it(
     drafted = {(name, revision) for _, name, revision in saved}
     for r in answers:
         out = r.json()
-        # No read failed: the kinds not listed are the three above a writer's role.
+        # No read failed: the kinds not listed are the five above a writer's role.
         assert [(n["kind"], n["cause"]) for n in out["not_listed"]] == [
             (REPORT, "role"),
+            (DUPLICATE, "role"),
             (ANSWER, "role"),
             (SUITE, "role"),
+            (CHANNELS, "role"),
         ]
         assert 1 <= _kinds(out)[DRAFT]["total"] <= skills
         assert {(e["target_key"], e["revision"]) for e in out["entries"]} <= drafted
@@ -2098,6 +2180,109 @@ def test_a_suite_with_pending_drafts_is_listed_to_an_admin_until_they_are_taken_
     neighbour = mint_test_token(org=tenant.org, namespaces=[elsewhere], roles=["admin"])
     out = _suite_drafts(tenant, neighbour, namespace=elsewhere)
     assert (_kinds(out)[SUITE]["total"], out["entries"], out["not_listed"]) == (0, [], [])
+
+
+def _slack_following(tenant: _Tenant, name: str, waiting: dict[str, str]) -> None:
+    """A Slack source of the namespace that follows channels by name, registered where the
+    server keeps it, and its sync state as a turn leaves it when each channel of `waiting`
+    ({id: name}) began to wait for its notice, a minute after the one before: no Slack
+    call makes this state, so it is written."""
+    from server.knowledge.domain.slack_follow import FollowItem, pending_summary
+    from server.knowledge.domain.sources import KnowledgeSource
+    from server.knowledge.store import sources as sources_store
+
+    follow = {"type": "follow", "include": ["eng-*"], "exclude": []}
+    src = KnowledgeSource(
+        tenant.org, tenant.ns, name, "slack", str(uuid.uuid4()), items=[follow], created_by="ana"
+    )
+    put_source(tenant.ch, sources_store._row(src, sources_store._raw_columns(src)))
+    entries = {
+        cid: {
+            "name": label,
+            "follow": "pending_notice",
+            "pending_since": (BASE_AT + timedelta(minutes=n)).isoformat(),
+        }
+        for n, (cid, label) in enumerate(waiting.items())
+    }
+    count, oldest = pending_summary(entries, {}, FollowItem.of(follow), "")
+    detail = {"slack_channels": entries, "follow_pending_count": count}
+    detail |= {"follow_pending_oldest": oldest}
+    run(
+        lambda: sources_store.write_state(
+            tenant.org, tenant.ns, name, source_id=src.source_id, state_value="", detail=detail
+        )
+    )
+
+
+def test_channels_waiting_for_their_notice_are_listed_to_an_admin_until_confirmed(
+    tenant: _Tenant, mint_test_token: Callable[..., str]
+) -> None:
+    """Fails when a channel waiting for its notice is not one entry for an admin, when a
+    confirmed channel stays counted, when a writer or a viewer learns a channel or a count,
+    or when another namespace's admin, or a caller naming a namespace it does not hold, is
+    answered this namespace's channels."""
+    waiting = {"C0123API0": "eng-api", "C0123WEB0": "eng-web", "C0123OPS0": "eng-ops"}
+    _slack_following(tenant, "eng-slack", waiting)
+
+    out = tenant.call("namespace.worklist", {"kinds": [CHANNELS]})
+    kind = _kinds(out)[CHANNELS]
+    assert (kind["total"], kind["truncated"], kind["capped"]) == (3, False, False)
+    assert (kind["settle_op"], kind["settle_role"], kind["listing_role"]) == (
+        "knowledge.source.update",
+        "admin",
+        "admin",
+    )
+    first = out["entries"][0]
+    assert _since(first.pop("waiting_since")) == BASE_AT
+    assert first == {
+        "kind": CHANNELS,
+        "target_kind": "channel",
+        "target_key": "eng-slack",
+        "agent": "-",
+        "ref": "C0123API0",
+        "revision": None,
+        "state": "pending_notice",
+        "label": "#eng-api",
+        **NO_STEWARD,
+    }
+    assert [e["ref"] for e in out["entries"]] == list(waiting)
+
+    # A writer and a viewer get the kind's name and no more.
+    for role in ("writer", "viewer"):
+        below = tenant.call("namespace.worklist", {}, tenant.token_for(role, f"sa:{role}"))
+        assert CHANNELS not in _kinds(below)
+        assert (CHANNELS, "role", "admin") in [
+            (n["kind"], n["cause"], n["listing_role"]) for n in below["not_listed"]
+        ]
+        assert "eng-slack" not in json.dumps(below) and "C0123" not in json.dumps(below)
+
+    # Two of the three confirmed: the badge's count reads one at once.
+    confirm = {"name": "eng-slack", "confirm_channels": ["C0123API0", "C0123WEB0"]}
+    confirmed = tenant.call("knowledge.source.update", confirm | {"members_notified": True})
+    assert sorted(confirmed["confirmed"]) == ["C0123API0", "C0123WEB0"]
+    counted = tenant.call(
+        "namespace.worklist", {"kinds": [CHANNELS], "count_only": True, "limit": 1}
+    )
+    assert (_kinds(counted)[CHANNELS]["total"], counted["entries"]) == (1, [])
+    out = tenant.call("namespace.worklist", {"kinds": [CHANNELS]})
+    assert [(e["target_key"], e["ref"]) for e in out["entries"]] == [("eng-slack", "C0123OPS0")]
+
+    # An admin of another namespace of the org is answered that namespace's, none here.
+    elsewhere = "worklist-elsewhere"
+    neighbour = mint_test_token(org=tenant.org, namespaces=[elsewhere], roles=["admin"])
+    out = tenant.call(
+        "namespace.worklist", {"kinds": [CHANNELS], "namespace": elsewhere}, neighbour
+    )
+    assert (_kinds(out)[CHANNELS]["total"], out["entries"], out["not_listed"]) == (0, [], [])
+    # Naming this namespace without holding it is answered as naming one that does not
+    # exist, and names nothing of it.
+    answers = [
+        tenant.post("namespace.worklist", {"kinds": [CHANNELS], "namespace": ns}, neighbour)
+        for ns in (tenant.ns, "worklist-nowhere")
+    ]
+    held, unknown = ((r.status_code, r.json()["detail"]["code"]) for r in answers)
+    assert held == unknown == (403, "AUTH_INSUFFICIENT"), [r.text for r in answers]
+    assert "eng-slack" not in answers[0].text and "C0123" not in answers[0].text
 
 
 def _suite_read_rows(org: str, ns: str, limit: int) -> tuple[int, int, int]:

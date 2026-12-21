@@ -54,9 +54,9 @@ DELETED_ONLY_EXCLUSIVE: tuple[str, ...] = (
     "cause",
     "rests_on",
 )
-# The fields a `deleted_only` page applies: the scope, the page, the projection, and
-# `uri_prefix`, which finds one document's tombstone by its address (a prefix of the
-# table's sort key, so it narrows the read without changing the order).
+# The fields a `deleted_only` page applies: the scope, the page, the projection, the reply
+# budget, and `uri_prefix`, which finds one document's tombstone by its address (a prefix
+# of the table's sort key, so it narrows the read without changing the order).
 # Every KnowledgeListInput field is in exactly one of the two tuples
 # (tests/unit/test_list_filters.py census).
 DELETED_ONLY_COMPATIBLE: tuple[str, ...] = (
@@ -67,6 +67,7 @@ DELETED_ONLY_COMPATIBLE: tuple[str, ...] = (
     "cursor",
     "fields",
     "deleted_only",
+    "reply_chars",
 )
 
 ONE_FOLDER = "delimiter lists one folder: send at most one uri_prefix"

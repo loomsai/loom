@@ -1,0 +1,118 @@
+{
+  "op": "knowledge.get",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "source_uri": "slack://T0123ABCD/C0123ABCD/1796306640.000000",
+    "include_turns": true
+  },
+  "answer": {
+    "found": true,
+    "source_uri": "slack://T0123ABCD/C0123ABCD/1796306640.000000",
+    "title": "#ops · thread started 14:04 UTC · 3 Dec 2026",
+    "description": "Slack thread in #ops",
+    "content": "# 3 Dec 2026 UTC\n\nMonitor (14:04 UTC): Disk usage high\nHost: db-1\n\nAna Lima (14:09 UTC): on it",
+    "line_count": null,
+    "tags": ["source-kind:design_doc", "source:chat"],
+    "metadata": {
+      "ingested_format": "slack",
+      "ingested_from": "C0123ABCD/1796306640.000000",
+      "source_channel_id": "C0123ABCD",
+      "source_item_type": "slack_thread",
+      "source_kind": "slack",
+      "source_modified_at": "2026-12-03T14:09:00+00:00",
+      "source_name": "chat",
+      "source_revision": "2026-12-03T14:09:00+00:00"
+    },
+    "ingested_at": "2026-12-19T01:37:51",
+    "superseded": false,
+    "doc_id": "3ddbff94-4ff2-4836-9c88-4ae7c9faf030",
+    "revision": 1,
+    "format": null,
+    "parser": null,
+    "coverage": null,
+    "content_sha256": "537ef897d45dc0aae355d9550ec32a2347ef4811af7f72251ce9e10d373a1f2e",
+    "source_link": null,
+    "source_modified_at": "2026-12-03T14:09:00+00:00",
+    "properties": {},
+    "text_owner": {
+      "kind": "source",
+      "repo": "",
+      "repo_name": "",
+      "repo_path": "",
+      "link": "",
+      "source_name": "chat",
+      "source_link": "",
+      "redraft": ""
+    },
+    "write_note": "fix it in chat; an edit here lasts until the next sync",
+    "stale_sections": [],
+    "derived_from": [],
+    "replaced_by": null,
+    "replaces": [],
+    "rests_on": [],
+    "protected": false,
+    "protected_by": "",
+    "protected_at": null,
+    "protected_prefix": null,
+    "change_note": "",
+    "published_by": "",
+    "your_draft": null,
+    "draft": null,
+    "drafts": null,
+    "hidden_omitted": 0,
+    "hidden_note": "",
+    "hidden_passages": [],
+    "discussion": {
+      "kind": "chat",
+      "title": "#ops · thread started 14:04 UTC · 3 Dec 2026",
+      "topic": "#ops",
+      "item_time": "2026-12-03T14:09:00Z",
+      "recording_link": null,
+      "recording_files": 0,
+      "time_precision": "turn",
+      "confidence_available": false,
+      "low_confidence_spans": [],
+      "participants": [
+        {
+          "name": "Monitor",
+          "email": null
+        },
+        {
+          "name": "Ana Lima",
+          "email": null
+        }
+      ],
+      "turns": [
+        {
+          "turn_id": 1,
+          "speaker": "Monitor",
+          "author_kind": "bot",
+          "offset_start_ms": null,
+          "offset_end_ms": null,
+          "recording_file": 0,
+          "said_at": "2026-12-03T14:04:00Z",
+          "permalink": "https://acme.slack.com/archives/C0123ABCD/p1796306640000000",
+          "char_start": 18,
+          "char_end": 65,
+          "asr_confidence": null
+        },
+        {
+          "turn_id": 2,
+          "speaker": "Ana Lima",
+          "author_kind": "person",
+          "offset_start_ms": null,
+          "offset_end_ms": null,
+          "recording_file": 0,
+          "said_at": "2026-12-03T14:09:00Z",
+          "permalink": "https://acme.slack.com/archives/C0123ABCD/p1796306940000000?thread_ts=1796306640.000000&cid=C0123ABCD",
+          "char_start": 67,
+          "char_end": 94,
+          "asr_confidence": null
+        }
+      ],
+      "next_turns_cursor": null
+    }
+  },
+  "volatile": []
+}

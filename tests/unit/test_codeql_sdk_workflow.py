@@ -30,7 +30,7 @@ _WORKFLOW = _ROOT / ".github/workflows/codeql.yml"
 _BOT = {"login": "github-actions[bot]"}
 # The size one source file may have in both checking steps of the SDK analysis job.
 # Each step runs below at the bound and one byte over it: a step with another bound fails.
-_PER_FILE_BOUND = 4 * 1024 * 1024
+_PER_FILE_BOUND = 6 * 1024 * 1024
 
 
 def _step_run(step: str) -> str:
@@ -227,7 +227,9 @@ class ExtractedSDKSource(unittest.TestCase):
     ) -> None:
         script = _step_script("Require actual SDK bytes in the extracted source archive")
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            # The step names files by their resolved path; macOS keeps temporary files under
+            # a link (/var -> /private/var).
+            root = Path(directory).resolve()
             workspace = root / "checkout"
             name = "sdk/go/client.go"
             expected_name = str(workspace / name).lstrip("/")

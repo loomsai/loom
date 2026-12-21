@@ -158,6 +158,11 @@ def _is_list(hint: Any) -> bool:
 def _unknown(op: str, path: Sequence[str], depth: int, keys: Sequence[str]) -> UnknownField:
     """The refusal of `path`, whose segment at `depth` is none of `keys`."""
     near = difflib.get_close_matches(path[depth], keys, n=1)
+    if not near:
+        # The one field whose name holds the key's words: `key` for `memory_key`.
+        words = set(path[depth].split("_"))
+        holding = [k for k in keys if words < set(k.split("_"))]
+        near = holding if len(holding) == 1 else []
     guess = f"; did you mean {'.'.join([*path[:depth], *near])!r}?" if near else "."
     return UnknownField(
         f"{op} has no field {'.'.join(path[: depth + 1])!r}{guess} A field this SDK does "

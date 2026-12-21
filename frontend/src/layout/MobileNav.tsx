@@ -1,9 +1,9 @@
 import { Suspense, lazy, useState } from "react";
 import { Icon } from "@clickhouse/click-ui/Icon";
 import { runsBadgeLabel } from "../api/runsNeedYou";
-import { useStore, viewHref } from "../lib/state";
-import { MAIN, NavBadge, type NavItem } from "./Sidebar";
-import { ACTIVE, PRIMARY_IDS, primaryView } from "./mobileTabs";
+import { useStore } from "../lib/state";
+import { MAIN, NavBadge, openRailItem, railHref, type NavItem } from "./Sidebar";
+import { ACTIVE, PRIMARY_IDS, isPrimaryTab, primaryView } from "./mobileTabs";
 
 // The "More" sheet opens on a click: a chunk of its own.
 const MoreSheet = lazy(() => import("./MobileMore"));
@@ -13,14 +13,13 @@ const MoreSheet = lazy(() => import("./MobileMore"));
  * Click UI's dialog fills the screen below 640 px). The assistant opens from the top bar's
  * Ask AI button.
  */
-const PRIMARY: NavItem[] = MAIN.filter((m) => PRIMARY_IDS.includes(m.id));
+const PRIMARY: NavItem[] = MAIN.filter(isPrimaryTab);
 
 // One tab of the bar: its icon over its word.
 const TAB = "relative flex flex-col items-center justify-center gap-0.5 flex-1 min-w-0 min-h-14";
 
 export function MobileNav() {
   const view = useStore((s) => s.view);
-  const setView = useStore((s) => s.setView);
   const [open, setOpen] = useState(false);
   const moreActive = !PRIMARY_IDS.includes(primaryView(view));
   // The sidebar stays mounted below md and reads the Runs badge; the tab shows its count.
@@ -37,12 +36,12 @@ export function MobileNav() {
           const badge = p.id === "runs" ? runsNeedYou : null;
           return (
             <a
-              key={p.id}
-              href={viewHref(p.id)}
+              key={p.key ?? p.id}
+              href={railHref(p)}
               onClick={(e) => {
                 if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
                 e.preventDefault();
-                setView(p.id);
+                openRailItem(p);
               }}
               className={`${TAB} transition-colors no-underline hover:no-underline ${
                 active ? `${ACTIVE} text-text` : "text-text-muted"

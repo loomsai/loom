@@ -16,7 +16,15 @@ from collections.abc import Mapping, Sequence, Set
 from datetime import datetime
 from typing import Any, Literal, NamedTuple
 
-from server.core import election_fence, org_quota, org_registry, pg, pg_lease, usage_counts
+from server.core import (
+    election_fence,
+    governance_journal,
+    org_quota,
+    org_registry,
+    pg,
+    pg_lease,
+    usage_counts,
+)
 from server.core.datetimes import as_aware_utc, to_naive_utc_second
 from server.core.errors import NotFoundError, PreconditionFailedError
 from server.knowledge.domain.owed_originals import NEEDS_ORIGINAL, OPEN_JOB, OWED_SHAS
@@ -148,7 +156,7 @@ async def commit(
     """Commit `rows` (loom.documents rows of one namespace) as their sources' heads, each
     only over the version `over[source_uri]` its writer read (0: none), and record what
     each owes ClickHouse (`targets[source_uri]`, bits of DOCUMENT_ROW and RETIRE_OLDER) under
-    COMMIT_TOKEN for LOOM_PG_REQUEST_LEASE_SECONDS. HeadMoved when a head moved. For the
+    COMMIT_TOKEN for LOOM_PG_PUBLISH_LEASE_SECONDS. HeadMoved when a head moved. For the
     sources in `chunked`, whose write inserted chunks at the row's version, the head
     serves those chunks from now on (`serves`); another commit keeps the ones it serves.
 
@@ -168,7 +176,7 @@ async def commit(
         raise ValueError("one commit holds one row per source")
     uris = sorted(by_uri)
     encoded = [(by_uri[u], encode_row(by_uri[u])) for u in uris]  # refused before any lock
-    lease_s = float(settings.pg_request_lease_seconds)
+    lease_s = float(settings.pg_publish_lease_seconds)
     started = time.monotonic()  # before the commit: the lease runs from its start
     async with pg.transaction() as conn:
         await pg.bound_lock_waits(conn)
@@ -227,6 +235,8 @@ async def commit(
                 int(targets[uri]),
                 lease_s,
             )
+        # A removal's governance record commits with its tombstone (`governance_journal`).
+        await governance_journal.commit_pending(conn)
         # Last, so the counter row is the last lock taken and held only to the commit.
         live = {u for u in uris if by_uri[u].get("superseded_at") is None}
         delta = len(live - was_live) - len(was_live - live)
@@ -256,16 +266,17 @@ async def complete_own(rows: Sequence[Mapping[str, Any]]) -> None:
     """The deliveries a commit's own publication finished (under COMMIT_TOKEN), for each
     of one namespace's committed rows: deleted, in one statement. A delivery another
     holder took over is left to it, which settles it (`complete`)."""
-    await pg.execute(
-        "DELETE FROM loom.knowledge_deliveries d USING unnest($3::text[], $4::bigint[]) "
-        "AS k(source_uri, version) WHERE d.org = $1 AND d.namespace = $2 "
-        "AND (d.source_uri, d.version) = (k.source_uri, k.version) AND d.lease_token = $5",
-        rows[0]["org"],
-        rows[0]["namespace"],
-        [str(r["source_uri"]) for r in rows],
-        [int(r["version"]) for r in rows],
-        COMMIT_TOKEN,
-    )
+    with governance_journal.not_journalled("store.settled"):
+        await pg.execute(
+            "DELETE FROM loom.knowledge_deliveries d USING unnest($3::text[], $4::bigint[]) "
+            "AS k(source_uri, version) WHERE d.org = $1 AND d.namespace = $2 "
+            "AND (d.source_uri, d.version) = (k.source_uri, k.version) AND d.lease_token = $5",
+            rows[0]["org"],
+            rows[0]["namespace"],
+            [str(r["source_uri"]) for r in rows],
+            [int(r["version"]) for r in rows],
+            COMMIT_TOKEN,
+        )
 
 
 class Head(NamedTuple):
@@ -572,7 +583,7 @@ async def release(deliveries: Sequence[Delivery]) -> None:
 async def owed_originals(org: str, namespace: str) -> set[str]:
     """The originals and extraction artifacts the live documents of the namespace's
     unpublished commits name (owed or parked deliveries; a tombstone or an erased
-    original needs none), and the originals its open ingestion jobs read: their
+    original needs none), and the originals and transcripts its open ingestion jobs read: their
     ClickHouse rows may not have landed, so the originals sweep, which reads ClickHouse,
     may not see them named."""
     if pg.unstorable([org, namespace]):
@@ -581,7 +592,10 @@ async def owed_originals(org: str, namespace: str) -> set[str]:
         f"SELECT sha FROM loom.knowledge_deliveries, {OWED_SHAS} AS sha "
         f"WHERE org = $1 AND namespace = $2 AND {NEEDS_ORIGINAL} "
         "UNION SELECT row->>'sha256' FROM loom.knowledge_jobs "
-        f"WHERE org = $1 AND namespace = $2 AND {OPEN_JOB}",
+        f"WHERE org = $1 AND namespace = $2 AND {OPEN_JOB} "
+        "UNION SELECT row->>'transcript_sha256' FROM loom.knowledge_jobs "
+        f"WHERE org = $1 AND namespace = $2 AND {OPEN_JOB} "
+        "AND coalesce(row->>'transcript_sha256', '') <> ''",
         org,
         namespace,
     )
@@ -665,9 +679,6 @@ async def owed_heads(
     the limit, and for each the head at its address (`_owed_heads`)."""
     if pg.unstorable([org, namespace, prefix, after]):
         return []  # no delivery holds what Postgres cannot store
-    # The columns compare bytewise (COLLATE "C"), so the prefix's range ends where its
-    # last character, always ':', is raised by one.
-    end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
     span = "d.source_uri >= $4 AND d.source_uri < $5 AND d.source_uri > $6"
     rows = await pg.fetch(
         f"{_owed_heads(span, tombstones=tombstones)} LIMIT $7",
@@ -675,11 +686,40 @@ async def owed_heads(
         namespace,
         actor,
         prefix,
-        end,
+        _past(prefix),
         after,
         limit,
     )
     return [str(r["source_uri"]) for r in rows]
+
+
+def _past(prefix: str) -> str:
+    """The end of the range of addresses under `prefix`: the columns compare bytewise
+    (COLLATE "C"), so it is the prefix with its last character, always ':', raised by
+    one."""
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+async def owed_prefixes(org: str, namespace: str, prefixes: list[str], actor: str) -> set[str]:
+    """Which of `prefixes` hold an address whose live head `actor` wrote and whose head's
+    own delivery is owed or parked (`owed_heads`), in one statement: for each prefix the
+    deliveries of its range of addresses, in order until the first such head."""
+    if pg.unstorable([org, namespace]):
+        return set()
+    prefixes = sorted({p for p in prefixes if not pg.unstorable(p)})
+    if not prefixes:
+        return set()
+    span = "d.source_uri >= r.lo AND d.source_uri < r.hi"
+    rows = await pg.fetch(
+        "SELECT r.lo FROM unnest($4::text[], $5::text[]) AS r(lo, hi) "
+        f"CROSS JOIN LATERAL ({_owed_heads(span, tombstones=False)} LIMIT 1) o",
+        org,
+        namespace,
+        actor,
+        prefixes,
+        [_past(p) for p in prefixes],
+    )
+    return {str(r["lo"]) for r in rows}
 
 
 async def owed_heads_in(org: str, namespace: str, *, limit: int) -> list[tuple[str, int, bool]]:
@@ -929,10 +969,14 @@ async def hold_heads(keys: Sequence[tuple[str, str, str]]) -> int:
 
 
 async def held_sources() -> list[dict[str, Any]]:
-    """(org, namespace, source_uri) of each live head `hold_for_republish` and
-    `hold_heads` hold: a deleted one has no chunks to build again."""
+    """(org, namespace, source_uri, uploaded, original_filename) of each live head
+    `hold_for_republish` and `hold_heads` hold, `uploaded` for a file knowledge.ingest
+    stored: a deleted one has no chunks to build again."""
     rows = await pg.fetch(
-        "SELECT DISTINCT d.org, d.namespace, d.source_uri FROM loom.knowledge_deliveries d "
+        "SELECT DISTINCT d.org, d.namespace, d.source_uri, "
+        "COALESCE(h.row->>'artifact_sha256', '') <> '' AS uploaded, "
+        "COALESCE(h.row->>'original_filename', '') AS original_filename "
+        "FROM loom.knowledge_deliveries d "
         "JOIN loom.knowledge_heads h USING (org, namespace, source_uri) "
         "WHERE d.lease_until = 'infinity' AND d.last_error = $1 AND NOT h.deleted "
         "ORDER BY d.org, d.namespace, d.source_uri",

@@ -73,6 +73,19 @@ _sleep = time.sleep
 _monotonic = time.monotonic
 
 
+def _http_summary(op: str, status: int) -> str:
+    if status == 0:
+        return f"{op}: no usable response — check --base-url and that the server is running."
+    if status == 401:
+        return (
+            f"{op}: HTTP 401 — this server wants a token. Set LOOM_API_KEY or save one to "
+            "~/.loom/token (`loom up` prints one when auth is on)."
+        )
+    if status == 403:
+        return f"{op}: HTTP 403 — the token has no writer role on this namespace."
+    return f"{op}: HTTP {status}"
+
+
 def _explain_http(op: str, status: int, body: dict[str, Any], base_url: str) -> str:
     detail = body.get("detail") or body.get("error") or body.get("message") or ""
     if isinstance(detail, dict):
@@ -83,28 +96,42 @@ def _explain_http(op: str, status: int, body: dict[str, Any], base_url: str) -> 
         # A transport's reason is given only beside an address shown as given.
         reason = detail if shown == base_url else REASON_NOT_SHOWN
         return f"{op}: cannot reach {shown} ({reason}) — is the stack up? `loom up` boots it."
-    if status == 401:
-        return (
-            f"{op}: HTTP 401 — this server wants a token. Set LOOM_API_KEY or save one to "
-            f"~/.loom/token (`loom up` prints one when auth is on). {detail}"
-        )
-    if status == 403:
-        return f"{op}: HTTP 403 — the token has no writer role on this namespace. {detail}"
-    return f"{op}: HTTP {status} {detail}".rstrip()
+    return f"{_http_summary(op, status)} {detail}".rstrip()
 
 
 # ---- token + identity -----------------------------------------------------------
 
 
-def resolve_identity(args: argparse.Namespace, token: str) -> tuple[str, str]:
-    """org + namespace: flags, else the token's claims, else the stock
-    single-user pair `dev/local`."""
+def resolve_identity(args: argparse.Namespace, token: str, base_url: str) -> tuple[str, str, str]:
+    """org, namespace and why there is none: the flags; else with a token its org and the
+    namespace the server names as its default (`GET /v1/me/default-namespace`, never
+    `*`), a `*` or org-less token taking the org the server answers for it whatever
+    namespace the flags name; else the stock single-user pair `dev/local`. The namespace
+    is '' when the token has none, and the third value then says why."""
     claims = jwt_claims(token) if token else {}
-    org = args.org or str(claims.get("org") or "") or "dev"
-    ns_claim = claims.get("namespaces") or []
-    first_ns = str(ns_claim[0]) if isinstance(ns_claim, list) and ns_claim else ""
-    namespace = args.namespace or first_ns or "local"
-    return org, namespace
+    token_org = str(claims.get("org") or "")
+    org = args.org or token_org or "dev"
+    switches = bool(token) and not args.org and token_org in ("", "*")
+    if not token or (args.namespace and not switches):
+        return org, args.namespace or "local", ""
+    route = "GET /v1/me/default-namespace"
+    status, answer = _get_json(f"{base_url}/v1/me/default-namespace", token)
+    answered = str(answer.get("org") or "") if status == 200 else ""
+    if answered and switches:
+        org = answered
+    if status not in (200, 403, 404):
+        # The identity response or transport error can quote the authenticated request.
+        return org, "", _http_summary(route, status)
+    if args.namespace:
+        return org, args.namespace, ""
+    if status != 200:
+        # 404: a server older than the route; 403: a token it does not serve (an end user's).
+        why = "this server does not answer it" if status == 404 else "this token may not ask it"
+        return org, "", f"{route}: {why} — pass --namespace."
+    namespace = str(answer.get("namespace") or "") if answered == org else ""
+    if not namespace:
+        return org, "", "no default namespace for this organization — pass --namespace."
+    return org, namespace, ""
 
 
 # ---- 1. ingest (upload, knowledge.ingest, poll) ----------------------------------
@@ -261,7 +288,9 @@ def _add_demo_flags(p: argparse.ArgumentParser) -> None:
     )
     p.add_argument("--org", default=None, help="Org (default: the token's, else dev).")
     p.add_argument(
-        "--namespace", default=None, help="Namespace (default: the token's first, else local)."
+        "--namespace",
+        default=None,
+        help="Namespace (default: the token's default namespace, else local).",
     )
     p.add_argument(
         "--root",
@@ -296,13 +325,16 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     token, token_from = resolve_token(args.token)
     if refused_for_agent(token_from):
         return 2
-    org, namespace = resolve_identity(args, token)
     base_url = args.base_url.rstrip("/")
 
     status, health = _get_json(f"{base_url}/v1/health", token)
-    if status == 0 or not health:
+    if status != 200 or not health:
         print(f"✗ {_explain_http('GET /v1/health', status, health, base_url)}", file=sys.stderr)
         return 1
+    org, namespace, why = resolve_identity(args, token, base_url)
+    if not namespace:
+        print(f"✗ {why}", file=sys.stderr)
+        return 2
     fake_llm = bool(health.get("fake_llm"))
 
     path = _resolve_file(args)

@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files/1AcmeDocOnboarding01/export",
+    "query": {
+      "mimeType": "text/markdown"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/markdown"
+    },
+    "body": "# Onboarding guide\n\nYour first week, day by day.\n"
+  }
+}

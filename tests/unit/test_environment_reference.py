@@ -192,10 +192,9 @@ def test_the_config_rows_meaning_names_the_commands_whose_server_the_file_never_
 def test_the_sdk_rows_default_is_what_the_sdk_falls_back_to(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    from loom.agent import _credentials
     from loom.credentials import StoredLogin
     from loom.machine import MachineLogin
-    from loom.transport import TOKEN_FILE
+    from loom.transport import TOKEN_FILE, resolve_credential
 
     home = empty_home(monkeypatch, tmp_path)
     monkeypatch.setenv("LOOM_CLIENT_ID", "bot-1")
@@ -204,7 +203,7 @@ def test_the_sdk_rows_default_is_what_the_sdk_falls_back_to(
     saved.write_text("SAVED\n")
     order: list[str] = []
     for _ in range(4):
-        _, key, auth = _credentials(None, None, None)
+        _, key, auth, _ = resolve_credential(None, None, None)
         if isinstance(auth, MachineLogin):
             order.append("LOOM_CLIENT_ID")
             monkeypatch.delenv("LOOM_CLIENT_ID")
@@ -219,3 +218,99 @@ def test_the_sdk_rows_default_is_what_the_sdk_falls_back_to(
     assert len(order) == 3, f"the SDK skipped a source: {order}"
     cell = _row("## SDKs", "LOOM_API_KEY")["Default"]
     assert _named(cell, order) == order, f"{PAGE.name} SDKs LOOM_API_KEY default: {cell}"
+
+
+def test_an_sdk_command_finds_its_server_where_connect_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails when an SDK command (`loom call`, `loom whoami`, `loom worklist`) falls back
+    to its server in another order than the server package's client commands: the
+    session's server, then the config file's `url`, then the default."""
+    from loom import credentials
+
+    home = empty_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(credentials, "CONFIG_FILE", home / ".loom" / "config.json")
+    signed_in, configured = "https://signed-in.example.test", "https://config.example.test"
+    sign_in(home, default=(signed_in, "T1"))
+    config = home / ".loom" / "config.json"
+    config.write_text(json.dumps({"url": configured}))
+    sdk: list[str] = []
+    while True:
+        with credentials.command_order():
+            server = credentials.call_server()
+        assert server == _connect(monkeypatch)[0]
+        sdk.append(server)
+        if server == signed_in:
+            _sessions(home).unlink()
+        elif server == configured:
+            config.unlink()
+        else:
+            break
+    assert sdk == [signed_in, configured, _client.DEFAULT_BASE_URL]
+
+
+def _connect_token(monkeypatch: pytest.MonkeyPatch) -> str:
+    """The token a client command given no flag sends, as a new process resolves it."""
+    monkeypatch.setattr(_client, "_session", None)
+    token, _ = _client.connect(argparse.Namespace(server_url=None, token=None, profile=None))
+    return token
+
+
+def test_an_sdk_command_finds_its_token_where_connect_does(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Fails when an SDK command presents another token than a server package's client
+    command would, at any step of the sources the `loom` CLI table's LOOM_API_KEY row
+    names: the file LOOM_API_KEY_FILE names, read as written and whole, the session, the
+    config file's `token`, then, with that variable unset, `~/.loom/token`."""
+    from loom import credentials
+    from loom.credentials import StoredLogin, access_token, command_order
+    from loom.transport import resolve_credential
+
+    home = empty_home(monkeypatch, tmp_path)
+    monkeypatch.setattr(credentials, "CONFIG_FILE", home / ".loom" / "config.json")
+    monkeypatch.setattr("loom.transport.TOKEN_FILE", home / ".loom" / "token")
+    named = tmp_path / "named.token"
+    named.write_text("NAMED\n")
+    monkeypatch.setenv("LOOM_API_KEY_FILE", str(named))
+    sign_in(home, default=(_client.DEFAULT_BASE_URL, "T1"))
+    config = home / ".loom" / "config.json"
+    config.write_text(json.dumps({"token": "CONFIGURED"}))
+    saved = home / ".loom" / "token"
+    saved.write_text("SAVED\n")
+
+    def sdk_token() -> str:
+        with command_order():
+            _, key, auth, _ = resolve_credential(_client.DEFAULT_BASE_URL, None, None)
+        if isinstance(auth, StoredLogin):
+            return access_token(auth.profile, server=auth.server)
+        return key or ""
+
+    # A path is read as written: `~` is no home directory to either.
+    (home / "tilde.token").write_text("TILDE\n")
+    monkeypatch.setenv("LOOM_API_KEY_FILE", "~/tilde.token")
+    assert sdk_token() == _connect_token(monkeypatch) == "T1"
+    monkeypatch.setenv("LOOM_API_KEY_FILE", str(named))
+    sent: list[str] = []
+    while True:
+        token = sdk_token()
+        assert token == _connect_token(monkeypatch), f"after {sent}"
+        sent.append(token)
+        if token == "NAMED":
+            named.write_text("")
+        elif token == "T1":
+            _sessions(home).unlink()
+        elif token == "CONFIGURED":
+            config.unlink()
+        elif not token and os.environ.get("LOOM_API_KEY_FILE"):
+            monkeypatch.delenv("LOOM_API_KEY_FILE")
+        elif token == "SAVED":
+            saved.unlink()
+        else:
+            break
+    assert sent == ["NAMED", "T1", "CONFIGURED", "", "SAVED", ""]
+    # Outside a command, the library's order reads neither the named file nor the config.
+    named.write_text("NAMED\n")
+    config.write_text(json.dumps({"token": "CONFIGURED"}))
+    monkeypatch.setenv("LOOM_API_KEY_FILE", str(named))
+    assert resolve_credential(_client.DEFAULT_BASE_URL, None, None).key is None

@@ -6,18 +6,21 @@ dedup_list, dedup_resolve, related, lineage, link, assign_category.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
+from server.core.content_tag import CONTENT
 from server.memory.api.models_common import MemoryType, _Identity
 from server.memory.api.models_identity import IdentityEntry, OmitsEmptyIdentity
+from server.memory.api.models_kinds import StatusSet
 from server.memory.api.models_trust import DecisionTrustOptional
 from server.memory.api.models_upstream import NotLive, SettledNote
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 
-class MemoryLineageInput(_Identity):
+class MemoryLineageInput(_Identity, ReplyChars):
     """Assemble the provenance chain for a SHARED memory.
 
     Walks back-pointers loom.shared → loom.audit_log (on promotion_event UUID)
@@ -52,7 +55,7 @@ class _LineageCandidate(BaseModel):
     candidate_id: str
     source_kind: str
     supporter_count: int
-    rationale: str
+    rationale: Annotated[str, CONTENT]
     decided_at: datetime
     decided_by: str
     match_confidence: Literal["exact", "inferred"]
@@ -82,7 +85,7 @@ class MemoryLineageOutput(BaseModel):
     # When it was promoted; for a memory-only row, the row's `created_at`.
     promoted_at: datetime | None = None
     # The promotion's rationale; for a memory-only import, `Imported via <source kind>`.
-    rationale: str = ""
+    rationale: Annotated[str, CONTENT] = ""
     # Direct source pointers when the row came from a conversation/document/import
     # resource rather than a shared-memory promotion.
     source_trace: str = ""
@@ -231,7 +234,7 @@ class MemoryDedupCollapseOutput(BaseModel):
     sample: list[_DedupCollapsePair] = Field(default_factory=list)
 
 
-class MemoryRelatedInput(_Identity):
+class MemoryRelatedInput(_Identity, ReplyChars):
     """Find memories sharing entities with the source memory.
 
     Entity-overlap recall for the indirect-connection case vector similarity
@@ -251,12 +254,12 @@ class MemoryRelatedInput(_Identity):
 class _MemoryRelatedHit(DecisionTrustOptional):
     memory_key: str
     memory_type: MemoryType
-    content_excerpt: str
+    content_excerpt: Annotated[str, CONTENT]
     # The source entities the row shares, each counted once whichever name of its
     # cluster in the namespace's identity the row holds.
     overlap_count: int
     # The stored names the row shares with the source entities' clusters.
-    shared_entities: list[str]
+    shared_entities: Annotated[list[str], CONTENT]
 
 
 class MemoryRelatedOutput(OmitsEmptyIdentity):
@@ -265,7 +268,7 @@ class MemoryRelatedOutput(OmitsEmptyIdentity):
     # match's key was written again, or erased, while the read ran.
     results: list[_MemoryRelatedHit]
     # The entities on the source row; empty when it is missing or has none.
-    source_entities: list[str]
+    source_entities: Annotated[list[str], CONTENT]
     # Reason code when results=[] for a precondition (not an empty result set):
     # "source_not_found" | "source_has_no_entities".
     reason: str = ""
@@ -279,8 +282,12 @@ class MemoryLinkInput(BaseModel):
 
     Unlike co-occurrence-derived loom.entity_edges, this records a relationship
     the text never makes explicit. Symmetric reads — graph-mode search UNIONs
-    operator_edges with entity_edges. Pass tombstone=True to rescind a prior
+    operator_edges with entity_edges. Pass tombstone=True to rescind your prior
     link (row kept for audit; reads filter tombstoned_at IS NULL).
+
+    A key never links to itself: equal ends answer 422 SELF_LINK. Each author (the
+    calling token's subject) holds its own row of an edge, and the edge is served
+    while any author's row is live; a tombstone retracts only the caller's row.
 
     A `depends_on` or `derived_from` edge is watched: when the memory at to_key
     changes after the memory at from_key was written or confirmed, reads of the
@@ -322,7 +329,9 @@ class MemoryLinkInput(BaseModel):
     # The run that asserted the edge (run.begin); joins the edge to its ledger.
     run_id: str = "-"
     weight: float = 1.0  # edge strength; higher = stronger preference at graph-mode rank time
-    tombstone: bool = False  # rescind a prior edge (writes a tombstone row)
+    # Rescind the caller's own row of the edge (writes a tombstone row); another
+    # author's row of it stays live (`other_authors`).
+    tombstone: bool = False
     # Write the live depends_on or derived_from edge (from_key, to_key, relation) again
     # with every stored field and its declaring author and a new write time, which
     # settles its note. The call's label, explanation, evidence, confidence, weight and
@@ -379,6 +388,25 @@ class MemoryLinkOutput(BaseModel):
     repointed_to: str | None = None
     # A re-point kept the edge to to_key, re-affirmed; null otherwise.
     kept_old_edge: KeptOldEdge | None = None
+    # The hypothesis rows whose status this link changed, each with the status it wrote;
+    # left out when none changed.
+    status_set: list[StatusSet] = Field(default_factory=list)
+    # True when the evidence edge was written but not every replica keeps hypothesis status
+    # yet; the next evidence write sets it. Left out when false.
+    status_deferred: bool = False
+    # On a tombstone, how many other authors' live rows still hold the edge, which stays
+    # served while any does; 0 on a link.
+    other_authors: int = 0
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_status(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        # A link that writes no evidence edge answers with neither field.
+        data: dict[str, Any] = handler(self)
+        if not self.status_set:
+            data.pop("status_set", None)
+        if not self.status_deferred:
+            data.pop("status_deferred", None)
+        return data
 
 
 class MemoryAssignCategoryInput(BaseModel):

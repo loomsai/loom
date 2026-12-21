@@ -13,11 +13,15 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+from server.core import pg, pg_registry
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.grant_sql import LIVE_GRANT
+from server.core.naming import WILDCARD_REFUSED, fits_rule, sent_name_refusal
 from server.identity.app import me_callers, me_service_accounts
+from server.identity.app.namespace_autoregister import NewNameRefused, refuse_new_name
 from server.memory.app import served_reads
 from server.observability.store.event_reads import MASKED_EVENTS
+from server.settings import settings
 
 me_router = APIRouter()
 
@@ -31,10 +35,13 @@ async def me_set_default_namespace(
 
     The MCP transport reads `loom.user_state` to resolve the caller's
     default workspace, so the dashboard's selection becomes the default for MCP
-    clients too — single source of truth across surfaces. The name is stored as
-    given: the read (`caller_home._gate_view`) counts it only where the token making
-    the call reaches it by its claims and the caller's grants, never by platform
-    reach, which also covers a grant revoked later.
+    clients too — single source of truth across surfaces. Three names are refused, in
+    this order: one past the bound a call may send (`sent_name_refusal`), before
+    anything is read of it; the name `*`; and a new name of another alphabet than the
+    rule's, as a first write into it is (`namespace_autoregister.refuse_new_name`).
+    Any other name is stored as given: the read (`caller_home._gate_view`) counts it
+    only where the token making the call reaches it by its claims and the caller's
+    grants, never by platform reach, which also covers a grant revoked later.
     """
     import time as _time
 
@@ -48,6 +55,23 @@ async def me_set_default_namespace(
             status_code=422,
             detail={"code": "VALIDATION_FAILED", "message": "namespace required"},
         )
+    if reason := sent_name_refusal("namespace", namespace):
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "VALIDATION_FAILED",
+                "message": f"`namespace`: {reason}",
+                "field": "namespace",
+            },
+        )
+    if namespace == "*":
+        raise HTTPException(
+            status_code=422, detail={"code": "VALIDATION_FAILED", "message": WILDCARD_REFUSED}
+        )
+    try:
+        await _refuse_new_name(request, org, namespace)
+    except NewNameRefused as e:  # a name no first write could start
+        raise HTTPException(status_code=422, detail={"code": e.code, "message": e.message}) from e
 
     now = naive_utc_now_seconds()
     # The row carries every column anything reads. `extraction_paused` is left to its
@@ -68,6 +92,44 @@ async def me_set_default_namespace(
         ],
     )
     return {"subject": subject, "org": org, "default_namespace": namespace}
+
+
+async def _refuse_new_name(request: Request, org: str, namespace: str) -> None:
+    """Raise NewNameRefused for a name of another alphabet than the rule's that is not in
+    use (`refuse_new_name`), and for one the bearer does not reach by its claims and grants
+    (`caller_home.reaches`) before anything is read of it, so the answer does not tell such
+    a token whether the name is in use."""
+    from server.auth.bearer import verify_bearer_header
+    from server.core.ch import get_client
+    from server.identity.app.caller_home import reaches
+
+    if fits_rule(namespace):
+        return
+    auth = await verify_bearer_header(
+        request.headers.get("Authorization"), fallback_org=settings.self_signup_org
+    )
+    if auth is not None and not await reaches(auth, org, namespace):
+        raise NewNameRefused()
+    await refuse_new_name(org, namespace, ch=get_client())
+
+
+@me_router.get("/v1/me/default-namespace")
+async def me_default_namespace(request: Request) -> dict[str, object]:
+    """Where a call from the bearer's token that names no namespace lands, in `org`, the
+    caller's (`caller_org`: the token's own, or for a `*` or org-less token the request
+    host's org, else the sign-up org): the namespace MCP fills into such a call
+    (`caller_home.default_and_readable`, none in an org this cell does not answer for:
+    `caller_home.answers_here`), never `*`. `namespace` is "" when the token has none
+    there; `readable` then lists the namespaces it names and may read, one of which such a
+    call names instead. The CLI asks this before a command that names no namespace."""
+    from server.auth.context import caller_org
+    from server.identity.app.caller_home import answers_here, default_and_readable
+
+    info = await me_callers.require_authed_info(request)
+    org = caller_org(info) or ""
+    here = bool(org) and await answers_here(info, org)
+    namespace, readable = await default_and_readable(info, org) if here else ("", [])
+    return {"org": org, "namespace": namespace, "readable": readable}
 
 
 _SHARING_WRITE_OPS = [
@@ -218,6 +280,13 @@ def _with_served(rows: list[dict[str, Any]], served: dict[str, int] | None) -> l
     ]
 
 
+_PG_MY_GRANTS = f"""
+    SELECT namespace, role, granted_at FROM loom.namespace_grants
+    WHERE org = $1 AND lower(subject) = ANY($2) AND {LIVE_GRANT}
+    ORDER BY granted_at DESC
+"""
+
+
 @me_router.get("/v1/me/sharing-summary")
 async def me_sharing_summary(request: Request) -> dict[str, object]:
     """Aggregate multi-namespace memory sharing into one dashboard payload.
@@ -239,7 +308,14 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
     subs = await me_callers.lowered_aliases(org, subject)
 
     ch = get_client()
-    grant_subq = """
+    params: dict[str, Any] = {"org": org, "subs": subs}
+    if pg.enabled():
+        # The grants live in Postgres: the activity reads below take their namespaces bound.
+        my_grants = await pg.fetch_rows(_PG_MY_GRANTS, org, subs)
+        params["mine"] = sorted({str(r["namespace"]) for r in my_grants})
+        grant_subq = "SELECT arrayJoin({mine:Array(String)})"
+    else:
+        grant_subq = """
         SELECT namespace FROM loom.namespace_grants FINAL
         WHERE org = {org:String}
           AND lower(subject) IN {subs:Array(String)}
@@ -253,8 +329,7 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
     agent_rows = await ch.query_all(
         _sharing_agent_statement(grant_subq),
         params={
-            "org": org,
-            "subs": subs,
+            **params,
             "wops": write_ops,
             "rops": recall_ops,
             "cross": list(_CROSS_NAMESPACE_SCOPES),
@@ -264,7 +339,8 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
 
     # 2. Namespace membership + member counts. Combined in Python rather
     #    than a cross-FINAL SQL JOIN; the dataset is tens of rows per user.
-    my_grants_sql = """
+    if not pg.enabled():
+        my_grants_sql = """
         SELECT namespace, role, granted_at
         FROM loom.namespace_grants FINAL
         WHERE org = {org:String}
@@ -272,17 +348,25 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
           AND {live}
         ORDER BY granted_at DESC
         """.replace("{live}", LIVE_GRANT)
-    my_grants = await ch.query_all(
-        my_grants_sql,
-        params={"org": org, "subs": subs},
-    )
+        my_grants = await ch.query_all(
+            my_grants_sql,
+            params={"org": org, "subs": subs},
+        )
     my_ns_set = [r["namespace"] for r in my_grants]
 
     member_counts: dict[str, int] = {}
     visibilities: dict[str, str] = {}
     if my_ns_set:
-        member_rows = await ch.query_all(
-            """
+        if pg.enabled():
+            member_rows = await pg.fetch_rows(
+                "SELECT namespace, count(DISTINCT subject) AS members FROM loom.namespace_grants"
+                f" WHERE org = $1 AND namespace = ANY($2) AND {LIVE_GRANT} GROUP BY namespace",
+                org,
+                my_ns_set,
+            )
+        else:
+            member_rows = await ch.query_all(
+                """
             SELECT namespace, uniqExact(subject) AS members
             FROM loom.namespace_grants FINAL
             WHERE org = {org:String}
@@ -290,19 +374,27 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
               AND {live}
             GROUP BY namespace
             """.replace("{live}", LIVE_GRANT),
-            params={"org": org, "ns": my_ns_set},
-        )
+                params={"org": org, "ns": my_ns_set},
+            )
         member_counts = {r["namespace"]: int(r["members"]) for r in member_rows}
 
-        vis_rows = await ch.query_all(
-            """
-            SELECT namespace, toString(visibility) AS visibility
-            FROM loom.namespaces FINAL
-            WHERE org = {org:String}
-              AND namespace IN {ns:Array(String)}
-            """,
-            params={"org": org, "ns": my_ns_set},
-        )
+        if pg.enabled():
+            vis_rows = await pg_registry.select(
+                ("namespace", "visibility"),
+                "org = $1 AND namespace = ANY($2::text[])",
+                org,
+                my_ns_set,
+            )
+        else:
+            vis_rows = await ch.query_all(
+                """
+                SELECT namespace, toString(visibility) AS visibility
+                FROM loom.namespaces FINAL
+                WHERE org = {org:String}
+                  AND namespace IN {ns:Array(String)}
+                """,
+                params={"org": org, "ns": my_ns_set},
+            )
         visibilities = {r["namespace"]: r["visibility"] for r in vis_rows}
 
         # 3. Per-namespace activity (writes + recalls last 7d).
@@ -364,6 +456,23 @@ async def me_sharing_summary(request: Request) -> dict[str, object]:
         "agent_namespaces": agent_namespaces_payload,
         "namespaces": namespaces_payload,
     }
+
+
+@me_router.get("/v1/me/aliases")
+async def me_aliases(request: Request) -> dict[str, object]:
+    """The caller's own email aliases, pending and verified, for the dashboard's Settings →
+    Connected accounts, where the person confirms a pending one: a person's own sign-in
+    session only. A bot, a service token, a token a person minted and a delegated or
+    acting-for call get an empty list."""
+    from server.auth import alias_proof, alias_rows
+    from server.identity.app.person_aliases import entry
+
+    info = await me_callers.require_authed_info(request)
+    subject = alias_proof.person_of(info)
+    if not subject:
+        return {"aliases": []}
+    rows = await alias_rows.own(info.org, await me_callers.lowered_aliases(info.org, subject))
+    return {"aliases": [entry(r).model_dump(mode="json") for r in rows]}
 
 
 def attach(app: Any) -> None:

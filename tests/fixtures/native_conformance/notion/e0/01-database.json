@@ -1,0 +1,13 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/databases/2b1e7c40-5a3d-4f6e-9c8b-0000000000d1"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"object\":\"database\",\"id\":\"2b1e7c40-5a3d-4f6e-9c8b-0000000000d1\",\"title\":[{\"type\":\"text\",\"text\":{\"content\":\"Handbook\"},\"plain_text\":\"Handbook\"}],\"in_trash\":false,\"data_sources\":[{\"id\":\"2b1e7c40-5a3d-4f6e-9c8b-0000000000e1\",\"name\":\"Handbook\"}]}"
+  }
+}

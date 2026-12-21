@@ -66,7 +66,7 @@ describe("Ask about this in the document preview", () => {
       reason: null,
       reasonShort: "",
     });
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
     const real = globalThis.fetch;
     vi.stubGlobal(
       "fetch",
@@ -115,7 +115,7 @@ describe("Ask about this in the document preview", () => {
       chip: "document Billing notes",
       line: 'document "notes/billing.md" (title "Billing notes")',
     });
-    expect(screen.getByTestId("assistant-page-chip")).toHaveTextContent("Includes: Library · document Billing notes");
+    expect(screen.getByTestId("assistant-page-chip")).toHaveTextContent("Includes: Documents · document Billing notes");
   });
 
   it("quotes a source URI and a title written by others, quotes and line breaks included", async () => {
@@ -149,7 +149,7 @@ describe("Ask about this in the document preview", () => {
   });
 
   it("is unavailable on a linked collection's document: the answer reads the header's namespace", async () => {
-    history.replaceState(null, "", "/library?collection=col-plans");
+    history.replaceState(null, "", "/documents?collection=col-plans");
     render(<Documents />);
     await settle();
     expect(api.listKnowledge.mock.calls.at(-1)?.[0]).toMatchObject({ namespace: "col-plans" });
@@ -170,7 +170,7 @@ describe("Ask about this in the document preview", () => {
       identity: { org: "acme", namespace: "repo", agent: "loom-ui" },
       myNamespaces: [{ namespace: "repo", role: "viewer", status: "active", kind: "code" } as never],
     });
-    history.replaceState(null, "", "/library?collection=col-plans");
+    history.replaceState(null, "", "/documents?collection=col-plans");
     render(<Documents />);
     await settle();
     fireEvent.click(screen.getByRole("button", { name: "Preview Billing notes" }));
@@ -262,7 +262,7 @@ describe("Ask about this in the document preview", () => {
   });
 
   it("shows a viewer of a collection its writes unavailable, with the role they need", async () => {
-    history.replaceState(null, "", "/library?collection=col-plans");
+    history.replaceState(null, "", "/documents?collection=col-plans");
     render(<Documents />);
     await settle();
     const reason = "Needs writer on Plans. An admin of it can grant that.";
@@ -273,11 +273,9 @@ describe("Ask about this in the document preview", () => {
     expect(screen.queryByRole("dialog", { name: /Add/ })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Preview Billing notes" }));
     await settle();
-    for (const name of ["Edit content", "Re-upload"]) {
-      const control = screen.getByRole("button", { name });
-      expect(control).toHaveAttribute("aria-disabled", "true");
-      expect(control).toHaveAccessibleDescription(reason);
-    }
+    const edit = screen.getByRole("button", { name: "Edit content" });
+    expect(edit).toHaveAttribute("aria-disabled", "true");
+    expect(edit).toHaveAccessibleDescription(reason);
   });
 
   it("shows Ask about this unavailable, with the role it needs, to a role the assistant's route does not admit", async () => {

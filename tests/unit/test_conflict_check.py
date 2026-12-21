@@ -206,6 +206,267 @@ def test_duplicate_step_requires_the_same_content_words() -> None:
     assert not same_content_words("the plan has 1,000 seats", "the plan has 1,500 seats")
 
 
+# Restatements that differ only in number: a noun whose singular ends in "e", one of
+# four letters, one ending in "-ing" or "-y", a verb that agrees with its subject, an
+# acronym's plural and a singular that ends in "s".
+_NUMBER_ONLY = [
+    (
+        "The payments team owns the billing service and answers its pages",
+        "The payments team owns the billing services and answers its pages",
+    ),
+    (
+        "The ingest worker retries the failed job three times before it parks the batch",
+        "The ingest worker retries the failed jobs three times before it parks the batch",
+    ),
+    (
+        "Deploys go out after the weekly release review meeting",
+        "Deploys go out after the weekly release review meetings",
+    ),
+    (
+        "The retention policy applies to every namespace",
+        "The retention policies apply to every namespace",
+    ),
+    (
+        "Every night the integration test runs against a private ClickHouse",
+        "Every night the integration tests run against a private ClickHouse",
+    ),
+    ("The extractor reads the uploaded PDF", "The extractor reads the uploaded PDFs"),
+    ("The tracker syncs the issue status", "The tracker syncs the issue statuses"),
+    ("The worker reads from the event bus", "The worker reads from the event buses"),
+]
+
+
+# Other forms of one word: a verb's tenses (a short base that drops its "e" or turns its
+# "y", one that doubles its last consonant, one whose base ends in "ing", "ed", "ee",
+# "ue" or "ie"), and plurals of words ending in a vowel or "e" after "ch".
+_OTHER_FORMS = [
+    ("The nightly job deletes expired sessions", "The nightly job deleted expired sessions"),
+    ("The importer brings the history in", "The importer is bringing the history in"),
+    ("The pass exceeds its budget", "The pass exceeded its budget"),
+    ("The release manager saves the deploy notes", "The release manager saved the deploy notes"),
+    ("The client tries the primary region first", "The client tried the primary region first"),
+    ("The importer relies on the manifest", "The importer relied on the manifest"),
+    ("The deploy pins the old workers", "The deploy pinned the old workers"),
+    ("The bot commits the generated files", "The bot committed the generated files"),
+    ("The script uses the staging bucket", "The script is using the staging bucket"),
+    ("The owners agree on the schema", "The owners agreed on the schema"),
+    ("The new row supersedes the old one", "The new row superseded the old one"),
+    ("The worker retries the failed job", "The worker retried the failed job"),
+    ("The script creates the bucket", "The script is creating the bucket"),
+    ("The rule applies to every namespace", "The rule applied to every namespace"),
+    ("The dashboard menu lists the reports", "The dashboard menus list the reports"),
+    ("The public api returns JSON", "The public apis return JSON"),
+    ("Clear the cache after each deploy", "Clear the caches after each deploy"),
+    ("The worker embeds each row", "The worker embedded each row"),
+    ("The runbook states the limit", "The runbook stated the limit"),
+    ("The worker ties each row to its source", "The worker tied each row to its source"),
+    ("The scheduler queues each task", "The scheduler queued each task"),
+]
+
+
+@pytest.mark.parametrize(("old", "new"), _NUMBER_ONLY + _OTHER_FORMS)
+def test_forms_of_one_word_are_the_same_content_word(old: str, new: str) -> None:
+    from server.memory.domain.conflicts import same_content_words, templated_substitution
+
+    assert same_content_words(old, new) and same_content_words(new, old)
+    # the same statement with another form of a word has no other fill
+    assert not templated_substitution(old, new)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (
+            "Every night the integration test runs against a private ClickHouse",
+            "The integration test runs against a private ClickHouse every night",
+        ),
+        ("The cache layer uses Redis", "the cache layer uses redis for sessions"),
+        ("Release notes go in the changelog", "The release notes go in the changelog"),
+        ("Deploys wait for the release review", "The deploy waits for the release review"),
+    ],
+)
+def test_a_word_in_another_case_is_the_same_word(old: str, new: str) -> None:
+    from server.memory.domain.conflicts import same_content_words, templated_substitution
+
+    assert same_content_words(old, new) and same_content_words(new, old)
+    assert not templated_substitution(old, new)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Serve the dashboard over http", "Serve the dashboard over https"),
+        ("The new feed loads first", "The news feed loads first"),
+        # a word and the same word plus "e" stay apart unless a cut tail left the shorter
+        ("The worker flushes its state every minute", "The worker flushes its stats every minute"),
+        ("The control plane runs on one node", "The control plans run on one node"),
+        ("The dashboard keeps the theme", "The dashboard keeps them"),
+        ("The crawler keeps each scrape", "The crawler keeps each scrap"),
+        # a doubled consonant never stands for a word ending in "e"
+        ("The crawler scraped the page", "The crawler scrapped the page"),
+        (
+            "Planning jobs run on the control plane",
+            "Planning jobs run on the control node",
+        ),
+        ("The parser reads the local file", "The parser reads the locale file"),
+        # a name that ends in "y", "ie" or "e", and a protocol whose "s" makes another one
+        ("The billing on-call is Katie", "The billing on-call is Katy"),
+        ("The billing on-call is Kelly", "The billing on-call is Kelli"),
+        ("The billing on-call is Simon", "The billing on-call is Simone"),
+        ("The release owner is Justin", "The release owner is Justine"),
+        ("Mail goes out over SMTP", "Mail goes out over SMTPS"),
+    ],
+)
+def test_different_words_stay_apart(old: str, new: str) -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    assert not same_content_words(old, new)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("old", "new"), _NUMBER_ONLY)
+async def test_a_restatement_in_another_number_above_the_duplicate_gate_is_a_duplicate(
+    env: NS, old: str, new: str
+) -> None:
+    env.rows[:] = [_row(_P1, "old_key", old, dist=0.02)]
+    res = await _check(new)
+    assert (res.verdict, res.duplicate_of_id) == ("duplicate", _P1)
+
+
+# A statement and its negation: the negated side holds every content word of the other.
+_NEGATED = [
+    (
+        "The ingest worker supports resumable uploads",
+        "The ingest worker does not support resumable uploads",
+    ),
+    (
+        "The search service caches empty results",
+        "The search service never caches empty results",
+    ),
+    ("The importer skips failed uploads", "The importer doesn't skip failed uploads"),
+    ("The bot merged its own pull requests", "The bot hasn't merged its own pull requests"),
+    ("Deploys wait for a review", "Deploys don\u2019t wait for a review"),
+    ("Deploys need a review", "Deploys need no review"),
+    ("The workers retry uploads", "None of the workers retry uploads"),
+    (
+        "The importer retries uploads and downloads",
+        "The importer retries neither uploads nor downloads",
+    ),
+    ("The importer skips failed uploads", "The importer doesnt skip failed uploads"),
+    ("The build starts on push", "The build wont start on push"),
+    ("Uploads are resumable in Safari", "Uploads are resumable (not in Safari)"),
+    # a negation left only in an aside: the main clauses say the opposite
+    (
+        "The ingest worker does not support resumable uploads",
+        "The ingest worker supports resumable uploads (updated from does not support them)",
+    ),
+    ("Uploads are resumable (not in Safari)", "Uploads are not resumable"),
+    # every form of a negation counts, "just" and "only" after it too
+    ("Agents push to main", "Agents can't just push to main"),
+    ("Agents push to main", "Agents should not just push to main"),
+    ("Agents push to main", "Agents must not just push to main"),
+    ("Agents push to main", "Agents will not just push to main"),
+    ("Agents push to main", "Agents won't just push to main"),
+    ("Uploads are only resumable in Chrome", "Uploads are not only resumable in Chrome"),
+    ("The alert log is read", "The alert log is read by no-one"),
+    ("The worker retries uploads", "The workers don't retry uploads"),
+    # an aside that qualifies the statement is no history
+    ("Uploads resume in Safari", "Uploads resume in Safari (was not tested in Safari)"),
+    # a word that only reads as a negation on both sides does not hide the real one
+    ("The Stop hook captures the transcript", "The Stop hook does not capture the transcript"),
+    ("The tokenizer drops stop words", "The tokenizer no longer drops stop words"),
+    ("The janitor removes stopped containers", "The janitor does not remove stopped containers"),
+    # negations are counted, so a second one beside a look-alike is no restatement
+    ("The lookup returns None", "The lookup does not return None"),
+]
+
+
+@pytest.mark.parametrize(("old", "new"), _NEGATED)
+def test_a_negation_on_one_side_only_is_not_the_same_content(old: str, new: str) -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    assert not same_content_words(old, new) and not same_content_words(new, old)
+
+
+def test_a_restatement_that_adds_a_negated_clause_is_not_the_same_content() -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    # the cautious side: the added clause goes to the conflict check, not hidden as a
+    # duplicate of the shorter statement
+    assert not same_content_words(
+        "PR 1 has a bug in the hash join",
+        "PR 1 has a bug in the hash join; it does not affect the merge join",
+    )
+
+
+@pytest.mark.parametrize("aside", ["(updated from none)", "(updated from does not support them)"])
+def test_the_old_value_an_update_names_is_no_negation(aside: str) -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    plain = "The ingest worker supports resumable uploads"
+    assert same_content_words(plain, f"{plain} {aside}")
+    assert same_content_words(f"{plain} {aside}", plain)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (
+            "The importer stops retrying after three failures",
+            "The importer stopped retrying after three failures",
+        ),
+        ("The worker quits after an hour", "The worker quit after an hour"),
+    ],
+)
+def test_every_form_of_stop_or_quit_is_the_same_negation(old: str, new: str) -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    assert same_content_words(old, new) and same_content_words(new, old)
+
+
+# one negation in other words: every negation word reads as "not"
+_SAME_NEGATION = [
+    ("The importer does not skip failed uploads", "The importer never skips failed uploads"),
+    ("The importer doesn't skip failed uploads", "The importer does not skip failed uploads"),
+]
+
+
+@pytest.mark.parametrize(("old", "new"), _SAME_NEGATION)
+def test_one_negation_in_other_words_is_the_same_content(old: str, new: str) -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    assert same_content_words(old, new) and same_content_words(new, old)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("old", "new"), _SAME_NEGATION)
+async def test_one_negation_in_other_words_above_the_duplicate_gate_is_a_duplicate(
+    env: NS, old: str, new: str
+) -> None:
+    env.rows[:] = [_row(_P1, "old_key", old, dist=0.02)]
+    res = await _check(new)
+    assert (res.verdict, res.duplicate_of_id) == ("duplicate", _P1)
+
+
+def test_a_negation_on_both_sides_is_judged_by_its_words() -> None:
+    from server.memory.domain.conflicts import same_content_words
+
+    assert same_content_words(
+        "The ingest worker does not support resumable uploads",
+        "The ingest worker does not support resumable uploads from the browser",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("old", "new"), _NEGATED)
+async def test_a_negation_above_the_duplicate_gate_is_a_conflict(
+    env: NS, old: str, new: str
+) -> None:
+    env.rows[:] = [_row(_P1, "old_key", old, dist=0.02)]
+    res = await _check(new)
+    assert (res.verdict, [p.memory_id for p in res.peers]) == ("conflict", [_P1])
+
+
 def test_later_valid_peers_needs_both_dates() -> None:
     from server.memory.domain.conflicts import later_valid_peers
 
@@ -255,6 +516,12 @@ async def test_the_check_with_prefetched_config_issues_only_the_peer_statement(m
     ch = _RowsCH([_row(_P1, "old_key", "PR 1 has a bug in the hash join", dist=0.08)])
     monkeypatch.setattr(cf, "get_client", lambda: ch)
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
+
+    async def cached_method(org: str, namespace: str) -> str:
+        return "codes_first"
+
+    # The vector method comes from the org's state, which is cached across writes.
+    monkeypatch.setattr(cf, "_serving_method", cached_method)
     cfg = conflict_rules.WriteConfig(0.85, 0.97, "auto_reinforce", {}, None, "semantic")
     res = await _check("PR 1 is about the merge join", **cfg.check_kwargs())
     assert res.verdict == "conflict"
@@ -279,7 +546,7 @@ async def test_a_failed_prefetch_falls_back_to_per_read(monkeypatch) -> None:
     assert all(v is None for v in cfg.check_kwargs().values())
 
 
-# --- an update retires its predecessor even when the changed value is a number ----
+# --- an update retires its predecessor whatever the changed fill: a number, a None ----
 
 
 @pytest.mark.asyncio
@@ -288,9 +555,14 @@ async def test_a_failed_prefetch_falls_back_to_per_read(monkeypatch) -> None:
     [
         ("The office lease ends in 2025", "The office lease ends in 2027"),
         ("The team standup is at 10:00 on Mondays", "The team standup is at 11:30 on Mondays"),
+        ("The default value of max_retries is None", "The default value of max_retries is 5"),
+        (
+            "Without a config file the default timeout is None",
+            "Without a config file the default timeout is 30",
+        ),
     ],
 )
-async def test_a_changed_number_or_year_is_an_update_under_newest_wins(
+async def test_a_changed_fill_is_an_update_under_newest_wins(
     env: NS, monkeypatch: pytest.MonkeyPatch, old: str, new: str
 ) -> None:
     env.rows[:] = [_row(_P1, "office_lease_end", old, 0.03)]
@@ -354,12 +626,21 @@ async def test_a_peer_erased_from_the_postgres_authority_is_no_peer(
     from server.memory.store import pg_memory
     from server.settings import settings
 
+    asked: list[list[str]] = []
+
     async def _erased(org: str, namespace: str, ids: list[str]) -> set[str]:
+        asked.append(ids)
         return set(ids)
+
+    async def _heads(keys: Any, **k: Any) -> dict[Any, Any]:
+        # The candidates' heads, which stage B reads under this authority.
+        return {i: {**r, "memory_type": "semantic", "tags": []} for i, r in enumerate(env.rows)}
 
     monkeypatch.setattr(settings, "storage_authority", "postgres")
     monkeypatch.setattr(pg_memory, "erased_ids", _erased)
+    monkeypatch.setattr(pg_memory, "heads_by_keys", _heads)
     res = await _check("PR 1 is about the merge join")
+    assert asked == [[_P1]], "the peer reached the erasure check"
     assert res.verdict == "clear" and res.peers == []
 
 

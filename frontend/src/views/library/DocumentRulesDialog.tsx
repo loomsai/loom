@@ -25,7 +25,7 @@ import { invalidateSharedCollections } from "../../lib/collectionPlaces";
 import { collectionsBelow, collectionTitle } from "../../lib/collections";
 import { docsCount, docsText } from "../../lib/docsText";
 import { ApiError } from "../../lib/errors";
-import { asSentence, humanizeError } from "../../lib/errorWords";
+import { humanizeError, refusalLine } from "../../lib/errorWords";
 import { useAbortableEffect, useMounted } from "../../lib/hooks";
 import { needsRole } from "../../lib/namespaceRole";
 import { useStore } from "../../lib/state";
@@ -63,7 +63,7 @@ export function childPatch(rules: DocumentRulesOut, held: DocumentRulesOut | nul
 function refusal(e: unknown): string {
   if (e instanceof ApiError && e.status === 404 && e.code !== "RESOURCE_NOT_FOUND")
     return docsText("ui.review.not_served");
-  return e instanceof ApiError && e.serverMessage ? asSentence(e.serverMessage) : humanizeError(e);
+  return refusalLine(e);
 }
 
 /** Apply's result on one child, and the note it then shows in the list: it was read and
@@ -121,7 +121,7 @@ export function DocumentRulesDialog({
   const [applied, setApplied] = useState<ChildResult[] | null>(null);
   const children = useMemo(() => collectionsBelow(collection.namespace, rows), [collection.namespace, rows]);
   const admin = collection.role === "admin";
-  const lockedReason = admin ? null : needsRole("admin", title);
+  const lockedReason = admin ? null : needsRole("admin", title, whoami);
   const personReason = rulesLockedReason(whoami);
 
   useAbortableEffect(

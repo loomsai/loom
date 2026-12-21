@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -80,6 +81,29 @@ def test_the_jvm_toolchain_in_the_image_has_its_notices(notices: Path) -> None:
     scip_java = _notice_entry(text, "scip-java")
     assert "License: Apache License 2.0" in scip_java
     assert "/opt/loom-jvm/lib/scip-java-0.14.2.jar" in scip_java
+    sbt = _notice_entry(text, "sbt")
+    assert "License: Apache License 2.0" in sbt and "Version: 1.13.2" in sbt
+    assert "/opt/loom-jvm/sbt/" in sbt and "bin/sbtn-*" in sbt
+
+
+@pytest.mark.parametrize("notices", NOTICES, ids=lambda p: str(p.relative_to(ROOT)))
+def test_the_reranker_the_image_carries_has_its_notice(notices: Path) -> None:
+    """The image's `local-models` stage fetches each reranker it carries; a new one needs
+    an entry of its own."""
+    from server.settings.catalog import DEFAULT_LOCAL_RERANK_MODEL, LOCAL_RERANK_MODELS
+
+    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    # the image carries the default, whatever it is named
+    assert re.findall(r"local_models fetch-reranker ([\w-]+)", dockerfile) == [
+        DEFAULT_LOCAL_RERANK_MODEL
+    ]
+    entry = _notice_entry(
+        notices.read_text(encoding="utf-8"), "Jina Reranker v1 Tiny English reranking model"
+    )
+    assert "Files: /app/models/rerank/jina-v1-tiny/<revision>/ in the server image" in entry
+    assert LOCAL_RERANK_MODELS["jina-v1-tiny"] in entry  # the repository fastembed fetches
+    assert "License: Apache License 2.0" in entry
+    assert "server/embedding/local_models.py" in entry
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="needs node")

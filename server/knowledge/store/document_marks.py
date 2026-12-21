@@ -355,6 +355,126 @@ async def open_key_versions(
     return {tuple(str(r[c]) for c in OPEN_KEY[1:]): int(r["version"]) for r in rows}
 
 
+async def decision_episodes(
+    org: str,
+    docs: Sequence[tuple[str, str]],
+    *,
+    needles: Sequence[str] = (),
+    ch: _CHClient | None = None,
+) -> dict[tuple[str, str], list[MarkRow]]:
+    """(namespace, source_uri) -> every `decision` episode of each of `docs`, with
+    `needles` only those whose `parts` hold one (as `pages_naming` takes them): point
+    ranges of the episodes' key prefix (org, namespace, source_uri, cause), the documents
+    bound a slice at a time. No cap: a settle scrubs every episode naming a decision that
+    holds no row, and only the rare pages of an erasure or a purge are read."""
+    wanted = sorted(set(docs))
+    params: dict[str, Any] = {"org": org, "docs": wanted}
+    named = ""
+    if needles:
+        params["needles"] = list(needles)
+        named = " AND arrayExists(n -> position(parts, n) > 0, {needles:Array(String)})"
+    rows = await query_all_sliced(
+        ch or _default_client(),
+        f"SELECT * FROM {EPISODES} FINAL WHERE org = {{org:String}}"
+        " AND (namespace, source_uri) IN {docs:Array(Tuple(String, String))}"
+        f" AND cause = 'decision'{named}",
+        params,
+        "docs",
+    )
+    out: dict[tuple[str, str], list[MarkRow]] = defaultdict(list)
+    for r in rows:
+        out[(str(r["namespace"]), str(r["source_uri"]))].append(cast(MarkRow, r))
+    return dict(out)
+
+
+async def decision_open_rows(
+    org: str, docs: Sequence[tuple[str, str]], *, ch: _CHClient | None = None
+) -> list[OpenMarkRow]:
+    """Every `decision` row of the open table for `docs`, a tombstoned one included (a
+    mark closed within TOMBSTONE_DAYS keeps its parts there until the purge), the
+    documents bound a slice at a time. `cause` is the last sort-key column, so the read is
+    point ranges of the document prefix filtered by cause."""
+    wanted = sorted(set(docs))
+    rows = await query_all_sliced(
+        ch or _default_client(),
+        f"SELECT * FROM {OPEN} FINAL WHERE org = {{org:String}}"
+        " AND (namespace, source_uri) IN {docs:Array(Tuple(String, String))}"
+        " AND cause = 'decision' LIMIT {limit:UInt32}",
+        {"org": org, "docs": wanted, "limit": _OPEN_PER_DOCUMENT * len(wanted)},
+        "docs",
+    )
+    return [cast(OpenMarkRow, r) for r in rows]
+
+
+# The documents whose `decision` rows of one mark table hold one of the needles in their
+# parts. `org` and `cause` are sort-key columns of both tables, so the PREWHERE skips the
+# org's other marks.
+_PAGES_NAMING_SQL = """
+SELECT DISTINCT namespace, source_uri FROM {table}
+PREWHERE org = {{org:String}} AND cause = 'decision'
+WHERE arrayExists(n -> position(parts, n) > 0, {{needles:Array(String)}})
+LIMIT {{limit:UInt32}}"""
+
+
+async def pages_naming(
+    org: str,
+    needles: Sequence[str],
+    *,
+    limit: int,
+    ch: _CHClient | None = None,
+) -> list[tuple[str, str]]:
+    """(namespace, source_uri) of every document with a `decision` row in either mark
+    table, any version, whose `parts` holds one of `needles` (each the quoted string
+    `marks.encode_parts` writes for an address, so `ns/decision:ab` never matches
+    `ns/decision:abc`), sorted, at most `limit`. No FINAL: an older version only adds a
+    page the settle then finds clean."""
+    if not needles:
+        return []
+    client = ch or _default_client()
+    params = {"org": org, "needles": list(needles), "limit": limit}
+    found: set[tuple[str, str]] = set()
+    for table in (OPEN, EPISODES):
+        rows = await client.query_all(_PAGES_NAMING_SQL.format(table=table), params)
+        found |= {(str(r["namespace"]), str(r["source_uri"])) for r in rows}
+    return sorted(found)[:limit]
+
+
+class MarkParts(NamedTuple):
+    """The parts of one mark row's newest version, with its document."""
+
+    namespace: str
+    source_uri: str
+    parts: str
+
+
+# The newest version of every `decision` row of one mark table outside the namespaces
+# {ns}, open or closed, whose parts hold one of the needles. FINAL with an explicit
+# PREWHERE on two sort-key columns, which every version of a row shares; the parts test
+# reads the version FINAL keeps.
+_ROWS_NAMING_SQL = """
+SELECT namespace, source_uri, parts FROM {table} FINAL
+PREWHERE org = {{org:String}} AND cause = 'decision'
+WHERE NOT (namespace IN {{ns:Array(String)}})
+  AND arrayExists(n -> position(parts, n) > 0, {{needles:Array(String)}})"""
+
+
+async def decision_rows_naming(
+    org: str, needles: Sequence[str], *, outside: Sequence[str], ch: _CHClient | None = None
+) -> list[MarkParts]:
+    """(namespace, source_uri, parts) of the newest version of every `decision` row of
+    either mark table, open or closed, outside the namespaces `outside`, whose `parts`
+    holds one of `needles`."""
+    if not needles:
+        return []
+    client = ch or _default_client()
+    params = {"org": org, "needles": list(needles), "ns": list(outside)}
+    out: list[MarkParts] = []
+    for table in (OPEN, EPISODES):
+        rows = await client.query_all(_ROWS_NAMING_SQL.format(table=table), params)
+        out += [MarkParts(str(r["namespace"]), str(r["source_uri"]), str(r["parts"])) for r in rows]
+    return out
+
+
 class OpenRead(NamedTuple):
     """An open mark as a read serves it: the mark, and the flags its row stores (the worst
     open part, whether it demotes its section, whether it sorts after the others)."""

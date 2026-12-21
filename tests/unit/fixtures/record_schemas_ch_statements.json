@@ -1,0 +1,1226 @@
+{
+ "schema_by_name": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "ticket",
+    "ns": "team",
+    "org": "acme"
+   }
+  ]
+ ],
+ "schema_fields": [
+  [
+   "query_all",
+   "\n        SELECT field_name, field_type, required, identity, enum_values, constraints,\n               description\n        FROM loom.memory_schema_fields FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND schema_id = {schema_id:UUID}\n          AND tombstoned_at IS NULL\n        ORDER BY field_name\n        ",
+   "",
+   {
+    "ns": "team",
+    "org": "acme",
+    "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70"
+   }
+  ]
+ ],
+ "register": [
+  [
+   "insert",
+   "",
+   "loom.memory_schemas",
+   {},
+   [
+    {
+     "created_at": "2026-01-02T03:04:05",
+     "created_by": "ana",
+     "description": "a ticket",
+     "name": "ticket",
+     "namespace": "team",
+     "org": "acme",
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "status": "active",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schema_fields",
+   {},
+   [
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "what it is",
+     "enum_values": [],
+     "field_name": "title",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme",
+     "required": true,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "",
+     "enum_values": [
+      "open",
+      "done"
+     ],
+     "field_name": "state",
+     "field_type": "string",
+     "identity": true,
+     "namespace": "team",
+     "org": "acme",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{\"max_value\":10.0,\"min_value\":0.0}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "",
+     "enum_values": [],
+     "field_name": "score",
+     "field_type": "number",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ]
+ ],
+ "propose_free": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "ticket",
+    "ns": "team",
+    "org": "acme"
+   }
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schemas",
+   {},
+   [
+    {
+     "created_at": "2026-01-02T03:04:05",
+     "created_by": "ana",
+     "description": "a ticket",
+     "name": "ticket",
+     "namespace": "team",
+     "org": "acme",
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "status": "proposed",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schema_fields",
+   {},
+   [
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "what it is",
+     "enum_values": [],
+     "field_name": "title",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme",
+     "required": true,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "",
+     "enum_values": [
+      "open",
+      "done"
+     ],
+     "field_name": "state",
+     "field_type": "string",
+     "identity": true,
+     "namespace": "team",
+     "org": "acme",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{\"max_value\":10.0,\"min_value\":0.0}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "",
+     "enum_values": [],
+     "field_name": "score",
+     "field_type": "number",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ]
+ ],
+ "propose_over_active": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "ticket",
+    "ns": "team",
+    "org": "acme"
+   }
+  ]
+ ],
+ "approve": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "ticket",
+    "ns": "team",
+    "org": "acme"
+   }
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schemas",
+   {},
+   [
+    {
+     "created_at": "2026-01-02T03:04:05",
+     "created_by": "bo",
+     "description": "a ticket",
+     "name": "ticket",
+     "namespace": "team",
+     "org": "acme",
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "status": "active",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ]
+ ],
+ "approve_missing": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "ticket",
+    "ns": "team",
+    "org": "acme"
+   }
+  ]
+ ],
+ "add_fields": [
+  [
+   "insert",
+   "",
+   "loom.memory_schema_fields",
+   {},
+   [
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "who",
+     "enum_values": [],
+     "field_name": "owner",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ]
+ ],
+ "list_active": [
+  [
+   "query_all",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND tombstoned_at IS NULL\n          AND status = 'active'\n        ORDER BY name\n        LIMIT {lim:UInt32}\n        ",
+   "",
+   {
+    "lim": 100,
+    "ns": "team",
+    "org": "acme"
+   }
+  ],
+  [
+   "query_all",
+   "\n        SELECT field_name, field_type, required, identity, enum_values, constraints,\n               description\n        FROM loom.memory_schema_fields FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND schema_id = {schema_id:UUID}\n          AND tombstoned_at IS NULL\n        ORDER BY field_name\n        ",
+   "",
+   {
+    "ns": "team",
+    "org": "acme",
+    "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70"
+   }
+  ],
+  [
+   "query_all",
+   "\n        SELECT field_name, field_type, required, identity, enum_values, constraints,\n               description\n        FROM loom.memory_schema_fields FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND schema_id = {schema_id:UUID}\n          AND tombstoned_at IS NULL\n        ORDER BY field_name\n        ",
+   "",
+   {
+    "ns": "team",
+    "org": "acme",
+    "schema_id": "0b7e4a1c-3d2f-4e5a-8b9c-1d2e3f4a5b6c"
+   }
+  ]
+ ],
+ "list_with_proposed": [
+  [
+   "query_all",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND tombstoned_at IS NULL\n          \n        ORDER BY name\n        LIMIT {lim:UInt32}\n        ",
+   "",
+   {
+    "lim": 5,
+    "ns": "team",
+    "org": "acme"
+   }
+  ],
+  [
+   "query_all",
+   "\n        SELECT field_name, field_type, required, identity, enum_values, constraints,\n               description\n        FROM loom.memory_schema_fields FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND schema_id = {schema_id:UUID}\n          AND tombstoned_at IS NULL\n        ORDER BY field_name\n        ",
+   "",
+   {
+    "ns": "team",
+    "org": "acme",
+    "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70"
+   }
+  ]
+ ],
+ "kind_first_use": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "decision",
+    "ns": "team",
+    "org": "acme-first"
+   }
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schemas",
+   {},
+   [
+    {
+     "created_at": "2026-01-02T03:04:05",
+     "created_by": "loom:decision",
+     "description": "Built-in: a decision as a first-class record.",
+     "name": "decision",
+     "namespace": "team",
+     "org": "acme-first",
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "status": "active",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schema_fields",
+   {},
+   [
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Decision class, e.g. vendor_selection, deploy, triage.",
+     "enum_values": [],
+     "field_name": "category",
+     "field_type": "string",
+     "identity": true,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": true,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "What was being decided, as the deciding agent framed it.",
+     "enum_values": [],
+     "field_name": "scenario",
+     "field_type": "string",
+     "identity": true,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": true,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Why this outcome \u2014 the rationale as stated at decision time.",
+     "enum_values": [],
+     "field_name": "reasoning",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": true,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The verdict: what was chosen or done.",
+     "enum_values": [],
+     "field_name": "outcome",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": true,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Options considered and not chosen, newline-separated.",
+     "enum_values": [],
+     "field_name": "alternatives",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Decider's confidence in the outcome, 0..1.",
+     "enum_values": [],
+     "field_name": "confidence",
+     "field_type": "number",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Agent or person who decided.",
+     "enum_values": [],
+     "field_name": "decision_maker",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The run (run.begin) in which the decision was made.",
+     "enum_values": [],
+     "field_name": "run_id",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "What actually happened, written later by decision.outcome.",
+     "enum_values": [],
+     "field_name": "realized_outcome",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Whether the realized outcome matched the intent.",
+     "enum_values": [],
+     "field_name": "success",
+     "field_type": "boolean",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the answer came: dashboard, cli, in_session, mcp, agent_http or http.",
+     "enum_values": [],
+     "field_name": "answered_via",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The person the question was for, human:\u2026; empty when for anyone.",
+     "enum_values": [],
+     "field_name": "addressed_to",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The question task this decision answers.",
+     "enum_values": [],
+     "field_name": "question_id",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the decision maker is known: stated, field, asserted, reviewed, self.",
+     "enum_values": [
+      "stated",
+      "field",
+      "asserted",
+      "reviewed",
+      "self"
+     ],
+     "field_name": "decision_maker_basis",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The decision maker as JSON {name, keys, group}.",
+     "enum_values": [],
+     "field_name": "decision_maker_ref",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Who carries the decision out.",
+     "enum_values": [],
+     "field_name": "owner",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the owner is known: stated, field, asserted or reviewed.",
+     "enum_values": [
+      "stated",
+      "field",
+      "asserted",
+      "reviewed"
+     ],
+     "field_name": "owner_basis",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The owner as JSON {name, keys, group}.",
+     "enum_values": [],
+     "field_name": "owner_ref",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "When it is due, an ISO date, as quoted.",
+     "enum_values": [],
+     "field_name": "due",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the due date is known: stated, field, asserted or reviewed.",
+     "enum_values": [
+      "stated",
+      "field",
+      "asserted",
+      "reviewed"
+     ],
+     "field_name": "due_basis",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The due date as its source words it.",
+     "enum_values": [],
+     "field_name": "due_text",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Empty for a decision of the whole namespace; else the narrower scope's id.",
+     "enum_values": [],
+     "field_name": "scope",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The address of the item a decision of a narrower scope came from.",
+     "enum_values": [],
+     "field_name": "origin_item",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "A version a person stood behind whose only source was removed for privacy.",
+     "enum_values": [],
+     "field_name": "source_gone",
+     "field_type": "boolean",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The lineage addresses a re-derived version was restated from.",
+     "enum_values": [],
+     "field_name": "rederived_from",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "An earlier version whose people fields an erasure emptied.",
+     "enum_values": [],
+     "field_name": "scrubbed",
+     "field_type": "boolean",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The key's revision when this record became current.",
+     "enum_values": [],
+     "field_name": "revision",
+     "field_type": "integer",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-first",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ]
+ ],
+ "kind_missing_fields": [
+  [
+   "query_one",
+   "\n        SELECT toString(schema_id) AS schema_id, name, description, status\n        FROM loom.memory_schemas FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND name = {name:String}\n          AND tombstoned_at IS NULL\n        LIMIT 1\n        ",
+   "",
+   {
+    "name": "decision",
+    "ns": "team",
+    "org": "acme-old"
+   }
+  ],
+  [
+   "query_all",
+   "\n        SELECT field_name, field_type, required, identity, enum_values, constraints,\n               description\n        FROM loom.memory_schema_fields FINAL\n        WHERE org = {org:String}\n          AND namespace = {ns:String}\n          AND schema_id = {schema_id:UUID}\n          AND tombstoned_at IS NULL\n        ORDER BY field_name\n        ",
+   "",
+   {
+    "ns": "team",
+    "org": "acme-old",
+    "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70"
+   }
+  ],
+  [
+   "insert",
+   "",
+   "loom.memory_schema_fields",
+   {},
+   [
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Options considered and not chosen, newline-separated.",
+     "enum_values": [],
+     "field_name": "alternatives",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Decider's confidence in the outcome, 0..1.",
+     "enum_values": [],
+     "field_name": "confidence",
+     "field_type": "number",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Agent or person who decided.",
+     "enum_values": [],
+     "field_name": "decision_maker",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The run (run.begin) in which the decision was made.",
+     "enum_values": [],
+     "field_name": "run_id",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "What actually happened, written later by decision.outcome.",
+     "enum_values": [],
+     "field_name": "realized_outcome",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Whether the realized outcome matched the intent.",
+     "enum_values": [],
+     "field_name": "success",
+     "field_type": "boolean",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the answer came: dashboard, cli, in_session, mcp, agent_http or http.",
+     "enum_values": [],
+     "field_name": "answered_via",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The person the question was for, human:\u2026; empty when for anyone.",
+     "enum_values": [],
+     "field_name": "addressed_to",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The question task this decision answers.",
+     "enum_values": [],
+     "field_name": "question_id",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the decision maker is known: stated, field, asserted, reviewed, self.",
+     "enum_values": [
+      "stated",
+      "field",
+      "asserted",
+      "reviewed",
+      "self"
+     ],
+     "field_name": "decision_maker_basis",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The decision maker as JSON {name, keys, group}.",
+     "enum_values": [],
+     "field_name": "decision_maker_ref",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Who carries the decision out.",
+     "enum_values": [],
+     "field_name": "owner",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the owner is known: stated, field, asserted or reviewed.",
+     "enum_values": [
+      "stated",
+      "field",
+      "asserted",
+      "reviewed"
+     ],
+     "field_name": "owner_basis",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The owner as JSON {name, keys, group}.",
+     "enum_values": [],
+     "field_name": "owner_ref",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "When it is due, an ISO date, as quoted.",
+     "enum_values": [],
+     "field_name": "due",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "How the due date is known: stated, field, asserted or reviewed.",
+     "enum_values": [
+      "stated",
+      "field",
+      "asserted",
+      "reviewed"
+     ],
+     "field_name": "due_basis",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The due date as its source words it.",
+     "enum_values": [],
+     "field_name": "due_text",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "Empty for a decision of the whole namespace; else the narrower scope's id.",
+     "enum_values": [],
+     "field_name": "scope",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The address of the item a decision of a narrower scope came from.",
+     "enum_values": [],
+     "field_name": "origin_item",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "A version a person stood behind whose only source was removed for privacy.",
+     "enum_values": [],
+     "field_name": "source_gone",
+     "field_type": "boolean",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The lineage addresses a re-derived version was restated from.",
+     "enum_values": [],
+     "field_name": "rederived_from",
+     "field_type": "string",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "An earlier version whose people fields an erasure emptied.",
+     "enum_values": [],
+     "field_name": "scrubbed",
+     "field_type": "boolean",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    },
+    {
+     "constraints": "{}",
+     "created_at": "2026-01-02T03:04:05",
+     "description": "The key's revision when this record became current.",
+     "enum_values": [],
+     "field_name": "revision",
+     "field_type": "integer",
+     "identity": false,
+     "namespace": "team",
+     "org": "acme-old",
+     "required": false,
+     "schema_id": "6f1c9a52-0d7e-4c8b-9a3e-2b1d4c5e6f70",
+     "tombstoned_at": null,
+     "version": 7
+    }
+   ]
+  ]
+ ],
+ "export_left_behind": [
+  [
+   "query_all",
+   "SELECT org, namespace, repo, git_remote FROM loom.code_repos FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND active",
+   "",
+   {
+    "keys": [
+     "acme/team",
+     "acme/"
+    ],
+    "orgs": [
+     "acme"
+    ],
+    "sync": "worker:knowledge-source-sync"
+   }
+  ],
+  [
+   "query_all",
+   "SELECT org, namespace, name, kind FROM loom.knowledge_sources FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND active AND NOT pending_delete",
+   "",
+   {
+    "keys": [
+     "acme/team",
+     "acme/"
+    ],
+    "orgs": [
+     "acme"
+    ],
+    "sync": "worker:knowledge-source-sync"
+   }
+  ],
+  [
+   "query_all",
+   "SELECT * FROM (SELECT 'conversations' AS kind, org, namespace, count() AS n FROM loom.conversations WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'session_briefs' AS kind, org, namespace, count() AS n FROM loom.session_briefs FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'tasks' AS kind, org, namespace, count() AS n FROM loom.tasks FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND is_deleted = 0 GROUP BY org, namespace UNION ALL SELECT 'shared' AS kind, org, namespace, count() AS n FROM loom.shared FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'memory_records' AS kind, org, namespace, count() AS n FROM loom.memory_records FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'memory_evidence' AS kind, org, namespace, count() AS n FROM loom.memory_evidence WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'working_memory' AS kind, org, namespace, count() AS n FROM loom.working_memory FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'memory_links' AS kind, org, namespace, count() AS n FROM loom.operator_edges FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'memory_categories' AS kind, org, namespace, count() AS n FROM loom.memory_categories FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'entity_types' AS kind, org, namespace, count() AS n FROM loom.entity_type_rows FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND (memory_id, content_sha256) IN (SELECT memory_id, content_sha256 FROM loom.memory FINAL WHERE (org, namespace, agent, user_id, session_id, memory_key) IN (SELECT org, namespace, agent, user_id, session_id, memory_key FROM loom.entity_type_rows WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)}) AND tombstoned_at IS NULL AND status IN ('active', 'duplicate', 'conflicted') AND (expires_at IS NULL OR expires_at > now()) AND sensitivity != 'high') GROUP BY org, namespace UNION ALL SELECT 'documents_of_end_users' AS kind, org, namespace, count() AS n FROM loom.documents FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND superseded_at IS NULL AND user_id != '-' GROUP BY org, namespace UNION ALL SELECT 'documents_of_sources' AS kind, org, namespace, count() AS n FROM loom.documents FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND superseded_at IS NULL AND user_id = '-' AND actor = {sync:String} AND JSONExtractString(metadata, 'source_kind') != 'recording' AND hasAny(arrayMap(t -> concat(org, '/', namespace, '/', t), tags), (SELECT groupArray(concat(org, '/', namespace, '/source:', name)) FROM loom.knowledge_sources FINAL WHERE org IN {orgs:Array(String)} AND (active OR pending_delete))) GROUP BY org, namespace UNION ALL SELECT 'extraction_policies' AS kind, org, namespace, count() AS n FROM loom.extraction_policies FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND deleted = 0 GROUP BY org, namespace UNION ALL SELECT 'conflict_allowlist' AS kind, org, namespace, count() AS n FROM loom.conflict_allowlist FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'namespace_ontology' AS kind, org, namespace, count() AS n FROM loom.namespace_ontology FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND true GROUP BY org, namespace UNION ALL SELECT 'ontology_code_refs' AS kind, org, namespace, count() AS n FROM loom.ontology_code_refs FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'profile_schemas' AS kind, org, namespace, count() AS n FROM loom.profile_schemas FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'memory_webhooks' AS kind, org, namespace, count() AS n FROM loom.memory_webhooks FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND is_deleted = 0 GROUP BY org, namespace UNION ALL SELECT 'categories' AS kind, org, namespace, count() AS n FROM loom.categories FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL GROUP BY org, namespace UNION ALL SELECT 'memory_schemas' AS kind, org, namespace, count() AS n FROM loom.memory_schemas FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND tombstoned_at IS NULL AND status != 'tombstoned' GROUP BY org, namespace UNION ALL SELECT 'dataset_approvals' AS kind, org, namespace, count() AS n FROM loom.datasets FINAL WHERE org IN {orgs:Array(String)} AND concat(org, '/', namespace) IN {keys:Array(String)} AND approved_at IS NOT NULL GROUP BY org, namespace) ORDER BY kind, org, namespace",
+   "",
+   {
+    "keys": [
+     "acme/team",
+     "acme/"
+    ],
+    "orgs": [
+     "acme"
+    ],
+    "sync": "worker:knowledge-source-sync"
+   }
+  ]
+ ]
+}

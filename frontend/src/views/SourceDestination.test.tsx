@@ -216,7 +216,7 @@ function open(
     />,
   );
 }
-/** The dialog as a person's own Library opens it: no opening place, nothing picked. */
+/** The dialog as a person's own My files opens it: no opening place, nothing picked. */
 async function openOwn(list: ListState = { rows: ROWS }) {
   render(<Harness list={list} opened={null} own={OWN} admin={false} />);
   // The form shows once the own place's source list said this deployment adds sources.
@@ -247,7 +247,7 @@ const grantReads = (namespace: string) =>
   api.listGrants.mock.calls.filter(([id]) => (id as { namespace: string }).namespace === namespace).length;
 const sourceReads = (namespace: string) =>
   vi.mocked(listKnowledgeSources).mock.calls.filter(([id]) => id.namespace === namespace).length;
-const stays = (title: string) => [`${title} stays in the Library, with no source.`, "info"];
+const stays = (title: string) => [`${title} stays in Documents, with no source.`, "info"];
 /** How many times the notice that `title` stays was said. */
 const staysSaid = (title: string) =>
   vi.mocked(toast).mock.calls.filter(([text, tone]) => text === stays(title)[0] && tone === "info").length;
@@ -340,7 +340,7 @@ describe("the add-source dialog's destination", () => {
     const review = screen.getByText(/Access checked for 1 item/).closest('[role="status"]') as HTMLElement;
     expect([...review.querySelectorAll("p")].map((p) => p.textContent)).toEqual([
       "Destination: Research",
-      "Who can see it: You and bob · 2 people here",
+      "Who can see it: You and bob · 2 people granted here",
       "Account: reader@example.com",
       "Access checked for 1 item. This check does not import documents.",
       "Of the people who can see Research:",
@@ -350,7 +350,7 @@ describe("the add-source dialog's destination", () => {
     expect(await axeViolations(document.body)).toEqual([]);
     await userEvent.click(addButton());
     await waitFor(() =>
-      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-research", title: "Research" }, true),
+      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-research", title: "Research" }, true, true),
     );
     expect(sentTo()).toEqual([
       ["col-research", true],
@@ -447,7 +447,7 @@ describe("the add-source dialog's destination", () => {
     await check();
     await userEvent.click(addButton());
     await waitFor(() =>
-      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-notes", title: "Notes" }, true),
+      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-notes", title: "Notes" }, true, true),
     );
   });
 
@@ -484,7 +484,9 @@ describe("the add-source dialog's destination", () => {
 
   it("a list cut short says so and keeps the opening place", async () => {
     open({ list: { rows: [TEAM, RESEARCH], truncated: true } });
-    expect(screen.getByText("Not every collection is listed: there are more than the Library reads.")).toBeVisible();
+    expect(
+      screen.getByText("Not every collection is listed: there are more than the Documents page reads."),
+    ).toBeVisible();
     expect(select()).toHaveTextContent("Team library");
     await userEvent.click(select());
     await waitFor(() => expect(items().map((i) => i.textContent)).toEqual(["Team library", "Research"]));
@@ -512,7 +514,7 @@ describe("the add-source dialog's destination", () => {
     for (const name of ["Shared credential", RECORDING]) {
       const radio = screen.getByRole("radio", { name });
       expect(radio).toBeDisabled();
-      expect(reasonOf(radio)).toBe(needsRole("admin", "Research"));
+      expect(reasonOf(radio)).toBe(needsRole("admin", "Research", null));
     }
     expect(screen.getByLabelText(/^Name/)).toHaveValue("selected");
     // Back where the person is an admin the option returns, with nothing typed in it.
@@ -552,7 +554,7 @@ describe("the add-source dialog's destination", () => {
     open();
     await pick("Research");
     await waitFor(() => expect(workerChoice()).toBeDisabled());
-    expect(reasonOf(workerChoice())).toBe(needsRole("admin", "Research"));
+    expect(reasonOf(workerChoice())).toBe(needsRole("admin", "Research", null));
     expect(screen.queryByLabelText("Worker subject")).toBeNull();
     // Where the person is an admin the choice says what it is.
     await pick("Team library");
@@ -810,7 +812,9 @@ describe("the add-source dialog's destination", () => {
     await fill();
     await check();
     await userEvent.click(addButton());
-    await waitFor(() => expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "docs", title: "docs" }, true));
+    await waitFor(() =>
+      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "docs", title: "docs" }, true, true),
+    );
     expect(sentTo()).toEqual([
       ["docs", true],
       ["docs", false],
@@ -819,7 +823,7 @@ describe("the add-source dialog's destination", () => {
   });
 });
 
-describe("the add-source dialog from a person's own Library", () => {
+describe("the add-source dialog from a person's own My files", () => {
   it("opens with nothing picked and Check off, after one read of the own place's source list", async () => {
     await openOwn();
     expect(sourceReads(OWN)).toBe(1);
@@ -897,7 +901,7 @@ describe("the add-source dialog from a person's own Library", () => {
     expect(addButton()).toBeEnabled();
     await userEvent.click(addButton());
     await waitFor(() =>
-      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-team", title: "Team library" }, true),
+      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-team", title: "Team library" }, true, true),
     );
     expect(toast).not.toHaveBeenCalled();
   });
@@ -958,7 +962,7 @@ describe("the add-source dialog from a person's own Library", () => {
     expect(screen.getByRole("radio", { name: "Shared credential" })).toBeEnabled();
     await userEvent.click(addButton());
     await waitFor(() =>
-      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-plans", title: "Plans" }, true),
+      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-plans", title: "Plans" }, true, true),
     );
     expect(sentTo()).toEqual([
       ["col-plans", true],
@@ -1083,7 +1087,7 @@ describe("the add-source dialog from a person's own Library", () => {
     await check();
     await userEvent.click(addButton());
     await waitFor(() =>
-      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-plans", title: "Plans" }, true),
+      expect(onAdded).toHaveBeenCalledWith("selected", { namespace: "col-plans", title: "Plans" }, true, true),
     );
     expect(screen.queryByText(/changed since the check/)).toBeNull();
   });
@@ -1205,13 +1209,13 @@ describe("the add-source dialog from a person's own Library", () => {
     // The server answers with the collection the title names there: found, not made.
     await create("research", { namespace: "col-research", parent: "", created: false, title: "Research" });
     expect(select()).toHaveTextContent("Research");
-    await waitFor(() => expect(described()).toHaveTextContent("You and bob · 2 people here"));
+    await waitFor(() => expect(described()).toHaveTextContent("You and bob · 2 people granted here"));
     expect(described()).not.toHaveTextContent("Only you");
     // The list's row decides the role: a writer there, the person is offered no shared credential.
     expect(screen.getByRole("radio", { name: "Shared credential" })).toBeDisabled();
     // The dialog made nothing, so nothing is said to stay.
     await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(onOpenChange).toHaveBeenCalledWith(false);
-    expect(toast).not.toHaveBeenCalledWith(expect.stringContaining("stays in the Library"), "info");
+    expect(toast).not.toHaveBeenCalledWith(expect.stringContaining("stays in Documents"), "info");
   });
 });

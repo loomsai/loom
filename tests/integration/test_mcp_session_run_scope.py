@@ -36,6 +36,7 @@ from typing import Any
 import httpx
 import pytest
 
+from tests.integration import _knowledge_reports
 from tests.integration._eventually import eventually
 from tests.integration._resources import unique_org
 from tests.unit.test_run_reads_statement_sql import statement_for_a_run_opened_over_mcp
@@ -389,7 +390,7 @@ async def test_a_pinned_tokens_document_read_naming_another_user_is_filed_under_
             c, reader, session, "knowledge.get", namespace=ns, source_uri=URI, user_id="user-other"
         )
     assert document["found"]
-    label = session_run_id(org, subject, session)
+    label = session_run_id(org, subject, session, USER)
 
     async def receipts() -> list[tuple[Any, ...]]:
         return list(
@@ -645,11 +646,7 @@ async def test_a_report_in_another_namespace_is_filed_without_the_sessions_run(
         parameters={"org": org},
     ).result_rows
     assert runs == [("home", label)]
-    reports = ch_client.query(
-        "SELECT namespace, run_id, evidence FROM loom.knowledge_reports FINAL"
-        " WHERE org = {org:String} ORDER BY namespace",
-        parameters={"org": org},
-    ).result_rows
+    reports = await _knowledge_reports.held(ch_client, org, "namespace, run_id, evidence")
     assert [(ns, run, list(refs)) for ns, run, refs in reports] == [
         ("home", label, []),
         ("team", "", []),
@@ -679,8 +676,5 @@ async def test_a_report_that_is_a_sessions_first_call_holds_the_sessions_run(
             first = await _report(c, token, session, "home", f"no runbook for {session}")
             assert first["isError"] is False, first
 
-    held = ch_client.query(
-        "SELECT run_id FROM loom.knowledge_reports FINAL WHERE org = {org:String} ORDER BY run_id",
-        parameters={"org": org},
-    ).result_rows
+    held = await _knowledge_reports.held(ch_client, org, "run_id")
     assert held == sorted((session_run_id(org, subject, s),) for s in sessions)

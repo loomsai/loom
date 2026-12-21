@@ -412,12 +412,14 @@ export function parseArgs(argv) {
 
 // --- shared steps ---------------------------------------------------------------------
 
-/** {root, scope}: the checkout and its scope; Stop(2) without a remote. */
+/** {root, scope}: the checkout and its scope; Stop(2) without a remote that names a repository. */
 function checkout() {
   const root = gitToplevel(process.cwd());
   if (!root) throw stop(2, "Loom: run this inside a git checkout.");
   const scope = resolveScope(process.cwd());
-  if (!scope.repo) throw stop(2, "Loom: this checkout has no git remote; Loom files rules per repository.");
+  if (!scope.repo) {
+    throw stop(2, "Loom: this checkout has no git remote that names a repository; Loom files rules per repository.");
+  }
   return { root, scope };
 }
 

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from server.core.sql_literal import sql_string
+from server.insights.domain.analysis import inherit_settings
 
 # What a grant that names no view gives a new SQL user.
 EARLIER_VIEWS: tuple[str, ...] = (
@@ -35,6 +36,9 @@ PROFILE = "loom_sql_surface"
 PROFILE_VIEWS = "loom_sql_surface_views"
 PROFILES: tuple[str, ...] = (PROFILE, PROFILE_VIEWS)
 ALL = "*"
+# The SQL user Loom itself logs in as to check the views under the Postgres authority
+# (server/insights/app/sql_surface_pg.py), a deployment's id after it.
+PROBE_PREFIX = "loom_sql_surface_probe_"
 # Names go into the SQL between backticks.
 _USER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 
@@ -57,7 +61,7 @@ def user_name_problem(name: str, reserved: set[str]) -> str:
     """Why `name` cannot be a SQL user of the surface, or ''."""
     if not _USER_NAME.match(name):
         return "a user name is a letter followed by up to 63 letters, digits or underscores"
-    if name in reserved:
+    if name in reserved or name.startswith(PROBE_PREFIX):
         return f"{name} is one of Loom's own ClickHouse users"
     return ""
 
@@ -253,10 +257,12 @@ class Caps:
     max_concurrent: int
 
 
-def profile_sql(caps: Caps) -> list[str]:
-    """The two profiles a SQL user of the surface may carry, with the same settings."""
+def profile_sql(caps: Caps, inherit: str = "") -> list[str]:
+    """The two profiles a SQL user of the surface may carry, with the same settings: the
+    operator's profile `inherit` ('' for none) first, so the pins and caps win over it."""
     settings = ", ".join(
         [
+            *inherit_settings(inherit),
             *PINNED,
             f"max_execution_time = {caps.max_execution_s:g}",
             f"max_rows_to_read = {caps.max_rows_to_read}",

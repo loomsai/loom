@@ -74,6 +74,12 @@ class AccountClient:
         grants, never by platform reach."""
         return await self._post("/v1/me/set-default-namespace", {"namespace": namespace})
 
+    async def default_namespace(self) -> dict[str, Any]:
+        """Where a call from this token that names no namespace lands, as MCP fills it in:
+        `namespace` in `org`, the token's own, never `*`. `namespace` is "" when the token
+        has none, and `readable` then lists the namespaces it names and may read."""
+        return await self._get("/v1/me/default-namespace")
+
     async def sharing_summary(self) -> dict[str, Any]:
         """Seven days of who wrote and recalled what, across your namespaces."""
         return await self._get("/v1/me/sharing-summary")

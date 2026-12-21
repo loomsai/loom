@@ -2,11 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "../api/knowledgeSources";
 import * as toasts from "../components/Toast";
 import { ApiError } from "./errors";
-import { exclusionErrorWords, sendExclusion } from "./sourceExclusion";
+import { exclusionErrorWords, probeDocumentRule, sendExclusion } from "./sourceExclusion";
 
 vi.mock("../api/knowledgeSources", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/knowledgeSources")>()),
   excludeFromSource: vi.fn(),
+  setSourceRules: vi.fn(),
 }));
 
 const EXCLUDED = "Nothing was excluded.";
@@ -122,7 +123,7 @@ describe("sending a change", () => {
   let toastErrorLine: ReturnType<typeof vi.spyOn>;
   beforeEach(() => {
     vi.mocked(api.excludeFromSource).mockReset();
-    toast = vi.spyOn(toasts, "toast").mockImplementation(() => {});
+    toast = vi.spyOn(toasts, "toast").mockImplementation(() => 0);
     toastErrorLine = vi.spyOn(toasts, "toastErrorLine").mockImplementation(() => {});
   });
   afterEach(() => vi.restoreAllMocks());
@@ -132,11 +133,11 @@ describe("sending a change", () => {
   it("sending toasts once and says whether the server took it", async () => {
     vi.mocked(api.excludeFromSource).mockResolvedValue({ name: "notes", excluded: 1, retired: [DOC.source_uri] });
     expect(await sendExclusion(ID, "notes", DOC, "exclude")).toBe(true);
-    expect(api.excludeFromSource).toHaveBeenLastCalledWith(ID, "notes", { add: ["drive/a.md"] });
+    expect(api.excludeFromSource).toHaveBeenLastCalledWith(ID, "notes", { add: ["drive/a.md"] }, null);
     expect(toast.mock.calls).toEqual([["Excluded Runbook. It left search.", "ok"]]);
 
     expect(await sendExclusion(ID, "notes", DOC, "let-in")).toBe(true);
-    expect(api.excludeFromSource).toHaveBeenLastCalledWith(ID, "notes", { remove: ["drive/a.md"] });
+    expect(api.excludeFromSource).toHaveBeenLastCalledWith(ID, "notes", { remove: ["drive/a.md"] }, null);
     expect(toast.mock.calls[1]).toEqual(["Runbook is let back in. A full sync of notes was requested.", "ok"]);
     expect(toast).toHaveBeenCalledTimes(2);
     expect(toastErrorLine).not.toHaveBeenCalled();
@@ -148,6 +149,26 @@ describe("sending a change", () => {
       ["The exclusion list is full. Let a document back in first. Nothing was excluded.", full],
     ]);
     expect(toast).toHaveBeenCalledTimes(2);
+  });
+
+  // Fails when an exclusion a server a release behind took without its reason and requester
+  // (it names them in `ignored_args`) is toasted as though they were recorded.
+  it("says when the server that answered recorded no reason or requester", async () => {
+    const asked = { reason: "legal" as const, requester: "ada@example.com" };
+    vi.mocked(api.excludeFromSource).mockResolvedValue({
+      name: "notes",
+      excluded: 1,
+      retired: [DOC.source_uri],
+      ignored_args: ["reason", "requester"],
+    });
+    expect(await sendExclusion(ID, "notes", DOC, "exclude", asked)).toBe(true);
+    expect(api.excludeFromSource).toHaveBeenLastCalledWith(ID, "notes", { add: ["drive/a.md"] }, asked);
+    expect(toast.mock.calls).toEqual([
+      [
+        "Excluded Runbook. It left search. The server that answered is a release behind and did not record the reason or requester.",
+        "ok",
+      ],
+    ]);
   });
 
   // Fails when a legal hold's refusal of an exclusion reads as a generic failure, loses the
@@ -165,5 +186,54 @@ describe("sending a change", () => {
       "Loom couldn't check legal holds, so nothing was saved. Try again in a minute.",
     );
     expect(toastErrorLine).not.toHaveBeenCalled();
+  });
+});
+
+describe("the document rule's dry run", () => {
+  const ID = { org: "acme", namespace: "legal" };
+  const DOC = { source_uri: "zoom/board", title: "Board prep" };
+  afterEach(() => vi.mocked(api.setSourceRules).mockReset());
+
+  // Fails when the dry run is not the document rule with the title as its note, or writes.
+  it("dry-runs the document rule with the title as its note, cut to what the server takes", async () => {
+    const answer = { name: "board-calls", changed: false } as api.SetRulesResult;
+    vi.mocked(api.setSourceRules).mockResolvedValue(answer);
+    expect(await probeDocumentRule(ID, "board-calls", DOC)).toEqual({ probe: answer, probeError: "" });
+    expect(api.setSourceRules).toHaveBeenLastCalledWith(ID, "board-calls", {
+      add: [{ kind: "document", value: { address: "zoom/board" }, note: "Board prep" }],
+      dry_run: true,
+    });
+    await probeDocumentRule(ID, "board-calls", { ...DOC, title: "x".repeat(250) });
+    expect(vi.mocked(api.setSourceRules).mock.lastCall![2].add![0]!.note).toHaveLength(200);
+  });
+
+  // Fails when a source that takes no rule from this caller opens the dialog, or a refusal
+  // that leaves the restorable exclusion is dropped instead of worded.
+  it("answers null where only the restorable exclusion applies, and words any other refusal", async () => {
+    for (const err of [
+      refusal(422, "BAD_CONFIG", { reason: "not_governable" }),
+      refusal(422, "BAD_CONFIG", { reason: "kind_not_ready" }),
+      refusal(403, "AUTH_INSUFFICIENT"),
+      refusal(404),
+    ]) {
+      vi.mocked(api.setSourceRules).mockRejectedValueOnce(err);
+      expect(await probeDocumentRule(ID, "board-calls", DOC)).toBeNull();
+    }
+    vi.mocked(api.setSourceRules).mockRejectedValueOnce(refusal(503, "HOLDS_UNREADABLE"));
+    expect(await probeDocumentRule(ID, "board-calls", DOC)).toEqual({
+      probe: null,
+      probeError: "Loom couldn't read this namespace's legal holds. Try again in a minute.",
+    });
+    vi.mocked(api.setSourceRules).mockRejectedValueOnce(
+      refusal(
+        422,
+        "BAD_CONFIG",
+        { reason: "not_a_copy" },
+        "add[0]: 'zoom/board' is no live copy of source 'board-calls'.",
+      ),
+    );
+    expect((await probeDocumentRule(ID, "board-calls", DOC))?.probeError).toBe(
+      "add[0]: 'zoom/board' is no live copy of source 'board-calls'.",
+    );
   });
 });

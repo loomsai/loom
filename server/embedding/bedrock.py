@@ -1,4 +1,9 @@
-"""Cohere Embed v4 over native Bedrock: query and document vectors stay distinct."""
+"""Cohere Embed v4 over native Bedrock: query and document vectors stay distinct.
+
+Inputs are counted with cl100k, which is not the model's own tokenizer, so the size
+guard keeps `COUNT_SHARE` of the stated limit. The guard is the only refusal: the Bedrock
+client keeps none of the provider's words in its error, so no answer reads as a length
+answer."""
 
 from __future__ import annotations
 
@@ -14,6 +19,7 @@ from server.embedding._provider import (
     check_size,
     count_tokens,
     filled,
+    fit_query,
     split_cached,
     store,
     vector,
@@ -24,6 +30,7 @@ from server.observability.provider_health import recording
 from server.settings import settings
 
 _BATCH_LIMIT = 96  # not a setting: Cohere Embed v4 protocol maximum texts per request
+_MAX_INPUT_TOKENS = 128_000  # not a setting: Cohere Embed v4's stated context length
 # not a setting: Cohere's 20 MB protocol cap is below InvokeModel's 25,000,000-byte cap.
 _MAX_REQUEST_BYTES = 20_000_000
 _WIDTHS = frozenset({256, 512, 1024, 1536})
@@ -100,7 +107,12 @@ def _vectors(data: dict[str, Any], count: int, width: int) -> list[list[float]]:
 class BedrockEmbedder:
     # The module that reports this client's usage (usage meter).
     usage_reporter: ClassVar[str] = "server.embedding.bedrock"
-    max_input_tokens: ClassVar[int] = 128000
+    # Not a setting: the share of the stated limit Loom keeps, since the model's own
+    # tokenizer can count more tokens than cl100k for the same text.
+    COUNT_SHARE: ClassVar[float] = 0.8
+    # The most tokens one input may hold by Loom's count; a longer one is refused before
+    # the call.
+    max_input_tokens: ClassVar[int] = int(_MAX_INPUT_TOKENS * COUNT_SHARE)
 
     def __init__(self, *, model: str, dim: int) -> None:
         if dim not in _WIDTHS:
@@ -109,10 +121,13 @@ class BedrockEmbedder:
         self._model_id = bedrock.model_id(model)
         self._cache_model = f"bedrock:{self._model_id}:{dim}"
 
+    def count_tokens(self, text: str) -> int:
+        return count_tokens(text)
+
     async def _fetch(self, texts: list[str], purpose: str) -> tuple[list[list[float]], int | None]:
         who = await customer.require()
         for text in texts:
-            check_size(text, self.max_input_tokens, self.model_name)
+            check_size(text, self.max_input_tokens, self.model_name, count=self.count_tokens)
         body = _body(texts, purpose, self.dim)
         if len(texts) > _BATCH_LIMIT or len(body) > _MAX_REQUEST_BYTES:
             raise EmbedderInputTooLarge("Cohere request exceeds the item or serialized byte limit")
@@ -128,8 +143,8 @@ class BedrockEmbedder:
                 payload,
                 who,
                 request_timeout_s=settings.llm_request_timeout_s,
-                attempts=settings.embedding_retry_attempts,
-                max_wait_s=settings.embedding_retry_max_wait_s,
+                total_s=settings.embedding_retry_total_s,
+                upstream="bedrock",
             )
             billed = _billed_tokens(self.model_name, data)
             return _vectors(data["body"], len(texts), self.dim), billed
@@ -143,6 +158,7 @@ class BedrockEmbedder:
         return vectors[0]
 
     async def embed(self, text: str) -> list[float]:
+        text = fit_query(self, text)
         billed: int | None = None
 
         async def fetch(query: str) -> list[float]:
@@ -156,7 +172,7 @@ class BedrockEmbedder:
             span.record_usage(
                 billed_tokens=billed or 0,
                 usage_known=billed is not None,
-                cached_tokens=count_tokens(text) if hit else 0,
+                cached_tokens=self.count_tokens(text) if hit else 0,
                 cache_hits=int(hit),
                 cache_misses=int(not hit),
                 called_provider=not hit,
@@ -166,7 +182,7 @@ class BedrockEmbedder:
     async def embed_many(self, texts: list[str]) -> list[list[float]]:
         await customer.require()
         for text in texts:
-            check_size(text, self.max_input_tokens, self.model_name)
+            check_size(text, self.max_input_tokens, self.model_name, count=self.count_tokens)
         with embedding_span(provider="bedrock", model=self.model_name) as span:
             results, misses, hits = split_cached(self._cache_model, texts)
             billed: int | None = 0
@@ -178,7 +194,7 @@ class BedrockEmbedder:
             span.record_usage(
                 billed_tokens=billed or 0,
                 usage_known=billed is not None,
-                cached_tokens=sum(count_tokens(text) for text in hits),
+                cached_tokens=sum(self.count_tokens(text) for text in hits),
                 cache_hits=len(hits),
                 cache_misses=len(misses),
                 batch_size=len(texts),

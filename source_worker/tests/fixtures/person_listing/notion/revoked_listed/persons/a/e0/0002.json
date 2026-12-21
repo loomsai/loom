@@ -1,0 +1,24 @@
+{
+  "request": {
+    "method": "POST",
+    "path": "/v1/search",
+    "query": {},
+    "body": {
+      "filter": {
+        "property": "object",
+        "value": "data_source"
+      },
+      "page_size": 100
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "list",
+      "results": [],
+      "next_cursor": null,
+      "has_more": false,
+      "request_id": "bb971b03-821a-5a66-b4a8-960cf977c945"
+    }
+  }
+}

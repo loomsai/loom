@@ -12,10 +12,14 @@ Loom gives agents memory, source material, and records of prior work in a namesp
 
 - [Write and revise memory](memory/writing.md)
   Save facts, import records, and review conflicts.
+- [Link and kind suggestions](memory/link-suggestions.md)
+  Accept or reject the links and kinds Loom suggests for what a coding session saved.
 - [Retrieve context](unified-search.md)
   Search across memory, profile data, documents, and past conversations.
 - [Search and cite documents](knowledge.md)
   Ingest files and document sources, then retrieve cited passages.
+- [Live queries](live-queries.md)
+  Read current rows from another ClickHouse through operations a namespace admin approved.
 - [Living documents](living-documents.md)
   See which document sections may be stale after the code they describe changed, and where to fix them.
 - [Index repositories](code-index/overview.md)
@@ -31,12 +35,14 @@ Loom gives agents memory, source material, and records of prior work in a namesp
 - [Plans and handoffs](plans-and-handoffs.md) show where a plan, a progress note and a handoff go.
 - [Tracker](tracker/overview.md) connects issues, pull requests, and CI history.
 - [Entity graph](entity-graph.md) relates entities from namespace data.
+- [Team vocabulary](team-vocabulary.md) gives a namespace's terms usage notes, code refs and aliases.
 
 ## Govern use
 
 - [Namespaces and sharing](namespaces-and-sharing.md) explains what readers and writers can access.
 - [History and provenance](memory/history-and-provenance.md) shows who wrote a memory and how it changed.
 - [Past-time reads](memory/past-time-reads.md) answer what a key held at an earlier time, with what the answer covers.
+- [Provenance, assumption invalidation, and conflicts](../architecture/provenance-and-conflicts.md) maps non-code invalidation, dependency chains, branch freshness, and multi-agent conflict handling.
 - [Retention and erasure](memory/retention-and-erasure.md) covers expiry and scoped deletion.
 - [Regression suites](regression-suites.md) keep the cases a change to selected memory keys must not break, for administrators only.
 - [Audit](observability/audit.md), [cost and usage](observability/cost-and-usage.md), and [telemetry](observability/telemetry.md) show what the server did and what model calls cost.

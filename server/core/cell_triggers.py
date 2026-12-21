@@ -36,8 +36,9 @@ TENANCY_FUNCTION = "loom.tenancy_refuse_unmarked"
 TENANCY_TRIGGER = "tenancy_record"
 CELL_FIRST_TRIGGERS = ("cell_first_immutable", "cell_first_no_truncate")
 # Org-keyed tables the org triggers skip: the cell's own tenancy rows (`tenancy_record`
-# guards them instead), the idempotency rows keyed by the caller's token org (a platform
-# admin's replay row for its home org is not refused), and the org registry's replica,
+# guards them instead), the idempotency rows, filed under the org a call acted in, which
+# is its caller's token org where the call acts in none (a platform admin's replay row
+# for its home org is not refused), and the org registry's replica,
 # copied from the router directory, which also holds orgs this cell no longer serves.
 # Outside the guard is not outside the first attach: its org scan
 # (`server/cli/cell_scan.py`) reads every table with an `org` column, the registry's

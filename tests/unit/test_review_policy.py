@@ -952,7 +952,8 @@ def test_a_covered_batch_lands_as_proposals_but_for_a_duplicate() -> None:
 
 def test_a_covered_batch_holds_a_substitution_as_a_conflict_mark() -> None:
     """Fails when a proposal keeps a substitution that would retire the fact it
-    replaces, or does not record that fact as the row it contradicts."""
+    replaces, does not record that fact as the row it contradicts, or leaves its key out
+    of `conflicted`."""
     from types import SimpleNamespace
 
     from server.memory.app.bulk_verdicts import BulkVerdictPlan, stamp_proposals
@@ -963,9 +964,11 @@ def test_a_covered_batch_holds_a_substitution_as_a_conflict_mark() -> None:
     plan.memory_rows = [row]
     plan.add_refine(row, "a", [fact])
     plan.conflict_marks = [("new-0", ["fact-0"])]
+    plan.conflicted = ["z"]
     assert stamp_proposals(plan) == {"a": [fact]}
     assert plan.refines == []
     assert plan.conflict_marks == [("new-0", ["fact-0"]), ("new-1", ["fact-1"])]
+    assert plan.conflicted == ["z", "a"]
 
 
 class _NoRead:

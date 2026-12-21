@@ -13,9 +13,15 @@ in outage mode, a tenth of the rows once a second, until a pass lands. Before th
 pass the process reads each sent table's partition key once (`pg_publish.read_partitions`).
 Each check also counts the slots with a live row and reads `synchronous_standby_names`,
 for the gauges (`loom.pg.publish_lane_unheld_s`, `loom.pg.sync_standbys_dropped`), and logs
-an error when the standbys a commit waits for are dropped; publishing goes on. On a stop,
-each lane ends its pass and the process deletes its slot and presence rows.
-storage-authority.md, "Delivery".
+an error when the standbys a commit waits for are dropped; publishing goes on.
+
+Each check also tries to take the lease of every registered security mirror's sender,
+`mirror_sender/<table>` (`server.core.pg_mirrors`): one sender per table in the cell, since
+two quorum inserts into one replicated table refuse each other. Its holder sends the table
+in a task of its own beside the lanes, so a send waiting on its quorum never delays memory
+publication; it passes again at once while due rows remain, and goes to the same outage
+pacing as a lane. On a stop, each lane and sender ends its pass and the process deletes
+its slot, sender and presence rows. storage-authority.md, "Delivery".
 """
 
 from __future__ import annotations
@@ -25,8 +31,11 @@ import contextvars
 import logging
 import math
 import time
+from collections.abc import Coroutine
+from dataclasses import dataclass
+from typing import Any
 
-from server.core import leases, pg, pg_profile
+from server.core import leases, pg, pg_mirrors, pg_profile
 from server.core.ch import set_query_tag
 from server.core.error_summary import error_summary
 from server.memory.app import pg_delivery
@@ -55,6 +64,15 @@ MIN_PAUSE_S = 0.05
 STOP_WAIT_S = 5.0
 
 
+@dataclass
+class _Sender:
+    """A mirror table's sender in this process: its lease, and how long its last pass
+    took (for `loom.pg.mirror_pass_s`)."""
+
+    lease: leases.Lease
+    pass_s: float = 0.0
+
+
 class Lanes:
     """This process's presence row, the lane slots it holds and a task for each lane."""
 
@@ -62,6 +80,8 @@ class Lanes:
         self.holder = holder or leases.default_holder()
         self.presence: leases.Lease | None = None
         self.slots: dict[int, leases.Lease] = {}
+        # The mirror tables this process sends.
+        self.senders: dict[str, _Sender] = {}
         self.tasks: set[asyncio.Task[None]] = set()
         # The task running `run`.
         self.runner: asyncio.Task[None] | None = None
@@ -114,13 +134,34 @@ class Lanes:
             taken = await leases.take(f"{SLOT}{i}", ttl_s=TTL_S, renew=True, holder=self.holder)
             if taken is not None:
                 self._start(i, taken)
+        await self._take_senders()
         await self._check(lanes)
+
+    async def _take_senders(self) -> None:
+        """Give up a sender lease lost, and try to take each mirror table's that no
+        process holds."""
+        for table, sender in list(self.senders.items()):
+            if sender.lease.lost:
+                del self.senders[table]
+                pg_mirrors.drop_sender_reading(table)
+                await sender.lease.release()
+        for table in pg_mirrors.tables():
+            if table in self.senders:
+                continue
+            name = pg_mirrors.SENDER + table
+            taken = await leases.take(name, ttl_s=TTL_S, renew=True, holder=self.holder)
+            if taken is not None:
+                sender = self.senders[table] = _Sender(taken)
+                self._spawn(self._sender(table, sender), f"mirror-sender-{table}")
 
     def _start(self, i: int, slot: leases.Lease) -> None:
         self.slots[i] = slot
+        self._spawn(self._lane(i, slot), f"pg-lane-{i}")
+
+    def _spawn(self, work: Coroutine[Any, Any, None], name: str) -> None:
         # A context of its own: no caller's query tag or budget is charged for its passes.
         task = asyncio.get_running_loop().create_task(
-            self._lane(i, slot), name=f"pg-lane-{i}", context=contextvars.Context()
+            work, name=name, context=contextvars.Context()
         )
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -139,6 +180,19 @@ class Lanes:
                 outage = await _pass(i, outage)
             interval = max(MIN_PAUSE_S, settings.pg_publish_interval_ms / 1000)
             pause = OUTAGE_PAUSE_S if outage else interval
+            await asyncio.sleep(max(0.0, pause - (time.monotonic() - began)))
+
+    async def _sender(self, table: str, sender: _Sender) -> None:
+        set_query_tag(TAG)
+        outage = False
+        while not self.stopping and self.senders.get(table) is sender:
+            began = time.monotonic()
+            more = False
+            if sender.lease.held:
+                outage, more = await _send_pass(table, outage, sender.lease)
+                sender.pass_s = time.monotonic() - began
+            interval = max(MIN_PAUSE_S, settings.pg_publish_interval_ms / 1000)
+            pause = OUTAGE_PAUSE_S if outage else 0.0 if more else interval
             await asyncio.sleep(max(0.0, pause - (time.monotonic() - began)))
 
     async def _check(self, lanes: int) -> None:
@@ -164,6 +218,9 @@ class Lanes:
         unheld_s = 0.0 if self.unheld_since is None else now - self.unheld_since
         dropped = not named and settings.pg_durability == "synchronous"
         pg_pipeline.set_lane_check(pg_pipeline.LaneCheck(unheld_s, dropped))
+        for table, sender in self.senders.items():
+            reading = pg_mirrors.SenderReading(await pg_mirrors.backlog(table), sender.pass_s)
+            pg_mirrors.set_sender_reading(table, reading)
 
     async def stop(self, timeout_s: float = STOP_WAIT_S) -> None:
         """End each lane's pass, the sends alone with them, within `timeout_s`, then
@@ -179,8 +236,15 @@ class Lanes:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
         await pg_delivery.drain_alone(max(0.0, until - time.monotonic()))
-        held = [*self.slots.values(), *([self.presence] if self.presence else [])]
+        held = [
+            *self.slots.values(),
+            *(sender.lease for sender in self.senders.values()),
+            *([self.presence] if self.presence else []),
+        ]
+        for table in self.senders:
+            pg_mirrors.drop_sender_reading(table)
         self.slots.clear()
+        self.senders.clear()
         await asyncio.gather(*(leases.release_shielded(lease) for lease in held))
 
 
@@ -206,7 +270,41 @@ async def _pass(i: int, outage: bool) -> bool:
     return outage
 
 
+async def _send_pass(table: str, outage: bool, lease: leases.Lease) -> tuple[bool, bool]:
+    """One pass of `table`'s mirror sender; returns whether it is in outage mode after it,
+    as a lane's `_pass` judges, and whether it landed a full batch, so more may be due."""
+    try:
+        done = await pg_mirrors.send_pass(table, outage=outage, held=lambda: lease.held)
+    except Exception as e:  # noqa: BLE001 — the sender goes on; the next pass tries again
+        log.warning("pg_lanes: mirror sender of %s failed: %s", table, error_summary(e))
+        return outage, False
+    if done.landed:
+        return False, done.claimed >= settings.pg_delivery_batch_rows
+    if done.unanswered and not outage:
+        log.warning("pg_lanes: mirror sender of %s landed nothing and got no answer", table)
+        return True, False
+    return outage, False
+
+
 _lanes: Lanes | None = None
+
+
+async def run_senders() -> None:
+    """Hold and run the security mirrors' senders, with no lane slot and no presence row,
+    until cancelled: the process that stands for a deployment's worker process beside web
+    processes that run no background work (dev/ci_mirror_sender.py), so a registry write
+    lands while those processes leave memory deliveries alone."""
+    lanes = Lanes()
+    set_query_tag(TAG)
+    try:
+        while True:
+            try:
+                await lanes._take_senders()
+            except Exception as e:  # noqa: BLE001 — the next check tries again
+                log.warning("pg_lanes: senders not checked: %s", error_summary(e))
+            await asyncio.sleep(CHECK_S)
+    finally:
+        await lanes.stop()
 
 
 def start() -> asyncio.Task[None] | None:

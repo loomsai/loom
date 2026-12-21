@@ -323,8 +323,9 @@ def _bm25_hybrid_rank_score(
     overlap) alpha-blended with cosine, plus its token-or-neighbour WHERE."""
     # IDF-weighted Okapi BM25 fused with cosine. The precursor above
     # populated bm25_idfs / bm25_avgdl from the term-freq MVs; a cold
-    # namespace falls back to a token-overlap fraction. The hasAnyTokens
-    # predicate below activates the text index when it exists.
+    # namespace falls back to a token-overlap fraction. The excerpt columns
+    # are text-indexed, but the neighbour disjunct ORed into the hasAnyTokens
+    # predicate keeps those indexes from pruning a granule.
     from server.memory.domain.lemmatize import (
         lemma_tokens,
         lemmagen_lemma_tokens,
@@ -417,7 +418,8 @@ def _fact_mode_rank_score(
     mode-specific WHERE predicate). Sets `t.rank_score_expr`."""
     if q.search_mode == "lexical":
         # Match rows where any token appears in content OR key. The lc/stem/
-        # lemma legs use hasAnyTokens (no text index; the key prefix prunes); the key leg
+        # lemma legs use hasAnyTokens on text-indexed columns, but the OR with the key
+        # legs keeps those indexes from pruning (the key prefix prunes); the key leg
         # uses positionCaseInsensitive (short, ngrambf-indexed). Stem + lemma
         # legs catch morphological variants the raw lc leg misses.
         where.append(
@@ -506,16 +508,17 @@ def _fact_mode_rank_score(
             params["query_anchor"] = q.query_anchor_iso
             params["anchor_window"] = int(q.anchor_window_days)
             # Require the row's date in the window; undated rows can't answer
-            # a dated query, so they're filtered out.
+            # a dated query, so they're filtered out. The legs join WHERE
+            # entries with AND, so the OR stays inside one parenthesised term.
             where.append(
-                "(e.temporal_anchor IS NOT NULL AND "
+                "((e.temporal_anchor IS NOT NULL AND "
                 "abs(dateDiff('day', e.temporal_anchor, "
                 "parseDateTimeBestEffortOrNull({query_anchor:String}))) "
                 "<= {anchor_window:UInt32}) "
                 "OR (e.valid_at IS NOT NULL AND "
                 "abs(dateDiff('day', e.valid_at, "
                 "parseDateTimeBestEffortOrNull({query_anchor:String}))) "
-                "<= {anchor_window:UInt32})"
+                "<= {anchor_window:UInt32}))"
             )
             # Rank within the window by cosine + entity + chronological +
             # temporal-anchor, so ordering/diff questions surface the

@@ -14,7 +14,6 @@ from pydantic import ValidationError
 from server.core.past_time import (
     CLOCK_MARGIN_S,
     KIND_LEVELS,
-    Coverage,
     Gap,
     Instants,
     KindCoverage,
@@ -25,6 +24,7 @@ from server.core.past_time import (
     settle_seconds,
     summary_sentence,
 )
+from server.core.read_envelope import Coverage
 
 K = datetime(2026, 3, 4, 10, 0, 0, tzinfo=UTC)
 V = datetime(2026, 1, 7, 0, 0, 0, tzinfo=UTC)

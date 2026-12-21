@@ -582,6 +582,8 @@ async def test_erasure_by_older_build_found_by_reverify(
             actor="itest",
             requested_at=recorded,
             attempts=1,
+            reference="",
+            detail="",
         ),
         status="completed",
         steps_completed=[*known, "verify.residue"],

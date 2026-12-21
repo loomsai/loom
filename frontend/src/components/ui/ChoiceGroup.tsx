@@ -6,6 +6,10 @@ export interface ChoiceOption<V extends string> {
   label: string;
   hint?: string;
   disabled?: boolean;
+  /** Why the option cannot be picked now: it stays focusable, `aria-disabled` and
+   *  described by this reason in place of its hint (the disabled-with-a-reason pattern),
+   *  and picking it changes nothing. */
+  unavailable?: string;
 }
 
 export interface ChoiceGroupProps<V extends string> {
@@ -40,7 +44,7 @@ export function ChoiceGroup<V extends string>({
       value={value}
       onValueChange={(v) => {
         const next = options.find((o) => o.value === v);
-        if (next) onChange(next.value);
+        if (next && !next.unavailable) onChange(next.value);
       }}
       disabled={disabled}
       inline={inline}
@@ -60,15 +64,18 @@ export function ChoiceGroup<V extends string>({
 function Choice<V extends string>({ option }: { option: ChoiceOption<V> }) {
   const ref = useRef<HTMLDivElement>(null);
   const hintId = useId();
-  const { hint } = option;
+  const { unavailable } = option;
+  const hint = unavailable || option.hint;
   // Click UI's Item spreads extra props onto its wrapper, not the radio, so the
-  // description is set on the radio itself.
+  // description and the unavailable state are set on the radio itself.
   useEffect(() => {
     const radio = ref.current?.querySelector('[role="radio"]');
     if (!radio) return;
     if (hint) radio.setAttribute("aria-describedby", hintId);
     else radio.removeAttribute("aria-describedby");
-  }, [hint, hintId]);
+    if (unavailable) radio.setAttribute("aria-disabled", "true");
+    else radio.removeAttribute("aria-disabled");
+  }, [hint, hintId, unavailable]);
   return (
     <div ref={ref}>
       <RadioGroup.Item value={option.value} label={option.label} disabled={option.disabled} />

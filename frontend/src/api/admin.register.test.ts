@@ -29,6 +29,16 @@ describe("registerNamespace", () => {
     expect("coverage_sweep" in sent()).toBe(false);
   });
 
+  it("sends tags when set, the empty list included, and omits them when not", async () => {
+    // Omitted tags keep the stored ones: a create dialog that names none clears none.
+    await registerNamespace(id, { owner_email: "owner@example.com", tags: [] });
+    expect(sent()["tags"]).toEqual([]);
+    post.mockClear();
+
+    await registerNamespace(id, { owner_email: "owner@example.com" });
+    expect("tags" in sent()).toBe(false);
+  });
+
   it("sends the proposal policy when set and omits it when not", async () => {
     const policy = { mode: "auto", min_passes: 3, max_fails: 1, reject_after_fails: 4 } as const;
     await registerNamespace(id, { owner_email: "owner@example.com", proposal_policy: policy });

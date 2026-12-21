@@ -37,7 +37,7 @@ HELD_METERS = (HELD_PG, HELD_CH, HELD_BUCKET)
 # no org wrote to in the hour. Its `ch.cpu_us` row is written every hour, even at 0, and
 # its `held.ch_bytes` row every day: each marks its hour or day as rolled up.
 UNATTRIBUTED = "-"
-# Not an org, as `server.llm.customer.NOT_AN_ORG` names them (this package's domain imports
+# Not an org, as `server.llm.identity.NAMES_NONE` names them (this package's domain imports
 # no platform package).
 NO_ORG = ("", "-", "*")
 

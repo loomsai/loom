@@ -1487,24 +1487,28 @@ _ROUND_NAMESPACES, _ROUND_WITHHELD = 2000, 200
 _ROUND_START_SECONDS = 5
 
 
-def _stamp_reads(ch_client: Any, org: str, since: datetime) -> dict[tuple[str, str], int]:
+def _stamp_reads(ch_client: Any, org: str, since: datetime) -> dict[tuple[str, bool, str], int]:
     """The statements of the stamp read (query tag `knowledge.copy_stamps`) that named
-    the org since `since`, counted by the table read and the namespace named."""
+    the org since `since`, counted by the table read, whether it is the read of the
+    switches still retiring copies, and the namespace named."""
     ch_client.command("SYSTEM FLUSH LOGS query_log")
     rows = ch_client.query(
-        "SELECT tables[1] AS read, extract(query, {named:String}) AS namespace, count() AS n "
+        "SELECT tables[1] AS read, position(query, 'startsWith(state_key') > 0 AS switches, "
+        "extract(query, {named:String}) AS namespace, count() AS n "
         "FROM system.query_log "
         "WHERE type = 'QueryFinish' AND is_initial_query "
         "AND event_time >= {since:DateTime} "
         "AND startsWith(log_comment, 'knowledge.copy_stamps') "
-        "AND position(query, {org:String}) > 0 GROUP BY read, namespace",
+        "AND position(query, {org:String}) > 0 GROUP BY read, switches, namespace",
         parameters={
             "named": "(round-\\d{4})",
             "org": org,
             "since": since.replace(tzinfo=None, microsecond=0),
         },
     ).result_rows
-    return {(str(read), str(namespace)): int(n) for read, namespace, n in rows}
+    return {
+        (str(read), bool(switches), str(namespace)): int(n) for read, switches, namespace, n in rows
+    }
 
 
 @pytest.mark.slow
@@ -1518,12 +1522,12 @@ async def test_a_round_over_2000_namespaces_reads_each_namespaces_stamps_once(
     """2,000 namespaces that named an inbox, each with one assigned source, 200 of them
     withheld. A pass stops starting namespaces at its budget and the next continues
     after its cursor. Fails when, over one round, a namespace is derived twice or not
-    at all, its stamps are read by more than one registry statement and one state
-    statement, or another number of tasks than 200 carries the key. Then eight passes
-    at once over the 200 namespaces, the stamp read failing for the first: fails when
-    that pass posts or cancels a task (stamps read as no withheld source cancel the
-    week's task as `nothing waits`), or a namespace ends with another number of tasks
-    of the week than one."""
+    at all, its stamps are read by more than one registry statement, one state
+    statement and one statement of the switches, or another number of tasks than 200
+    carries the key. Then eight passes at once over the 200 namespaces, the stamp read
+    failing for the first: fails when that pass posts or cancels a task (stamps read as
+    no withheld source cancel the week's task as `nothing waits`), or a namespace ends
+    with another number of tasks of the week than one."""
     org = worker_source_org(api.org)
     names = [f"round-{i:04d}" for i in range(_ROUND_NAMESPACES)]
     withheld = names[:: _ROUND_NAMESPACES // _ROUND_WITHHELD]
@@ -1582,8 +1586,12 @@ async def test_a_round_over_2000_namespaces_reads_each_namespaces_stamps_once(
     assert derived == dict.fromkeys(names, 1)
     reads = _stamp_reads(ch_client, org, since)
     assert reads == {
-        (table, name): 1
-        for table in (sources_store.TABLE, sources_store.STATE_TABLE)
+        (table, switches, name): 1
+        for table, switches in (
+            (sources_store.TABLE, False),
+            (sources_store.STATE_TABLE, False),
+            (sources_store.STATE_TABLE, True),
+        )
         for name in names
     }, sorted(reads.items())[:5]
     carrying = ch_client.query(

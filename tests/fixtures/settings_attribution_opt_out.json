@@ -1,0 +1,4 @@
+{
+  "attribution_opt_out_add": ["p@example.com"],
+  "dry_run": true
+}

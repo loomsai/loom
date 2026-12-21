@@ -18,12 +18,13 @@ from server.knowledge.app import conversations as conversations_app
 from server.knowledge.domain.session_reach import Reach
 from server.memory import store as memory_repo
 from server.memory.api.models_lifecycle import MemoryEvidenceInput, MemoryEvidenceOutput
-from server.memory.app import evidence_turns
+from server.memory.app import evidence_reads, evidence_turns
 from server.memory.app import ops as _memory_ops
 from server.memory.app.evidence_reads import evidence_scope, handle_memory_evidence
 from server.observability import degradations
 from server.observability.budget_shape import current_budget_shape, note_budget_shape
 from server.operations.registry import ALL_OPERATIONS
+from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl
 from tests.unit.session_reach_fakes import everyone, mine_only
 
 
@@ -473,3 +474,25 @@ async def test_long_turn_ids_are_bound_in_slices(monkeypatch: pytest.MonkeyPatch
     assert len(bound) > 1
     assert all(ch_params.fits(call["tids"]) and ch_params.fits(call["mids"]) for call in bound)
     assert sorted(m for call in bound for m in call["mids"]) == sorted([*ids, "x"])
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+async def test_the_key_read_serves_a_newer_conflicted_row_over_an_older_active_one() -> None:
+    """Under `*` axes three identities hold `k`: an older `active` row, a newer
+    `conflicted` one and the newest, `superseded`. Fails when the read prefers `active`
+    to `conflicted`, which is served as well, or serves the retired row."""
+    rows = ", ".join(
+        f"('o', 'n', '{agent}', '-', '-', '00000000-0000-0000-0000-00000000000{n}', 'k', "
+        f"'semantic', 'text {n}', '{status}', {n}, '2026-01-0{n} 00:00:00')"
+        for n, agent, status in ((1, "a", "active"), (2, "b", "conflicted"), (3, "c", "superseded"))
+    )
+    ch = LocalCH(
+        ddl("memory"),
+        "INSERT INTO loom.memory (org, namespace, agent, user_id, session_id, memory_id, "
+        f"memory_key, memory_type, value, status, version, created_at) VALUES {rows}",
+    )
+    asked = MemoryEvidenceInput(
+        org="o", namespace="n", agent="*", user_id="*", session_id="*", memory_key="k"
+    )
+    hit = await evidence_reads._key_head(ch, asked, WHOLE_NAMESPACE)
+    assert hit is not None and hit["agent"] == "b"

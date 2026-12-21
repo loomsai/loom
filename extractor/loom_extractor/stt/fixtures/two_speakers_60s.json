@@ -1,0 +1,748 @@
+{
+  "turns": [
+    {
+      "speaker": "Speaker 1",
+      "start": 0.5,
+      "end": 6.22,
+      "text": "The North Wind and the Sun were disputing which was the stronger, when a traveller came along wrapped in a warm cloak.",
+      "words": [
+        {
+          "text": "The",
+          "start": 0.5
+        },
+        {
+          "text": "North",
+          "start": 0.7
+        },
+        {
+          "text": "Wind",
+          "start": 0.99
+        },
+        {
+          "text": "and",
+          "start": 1.23
+        },
+        {
+          "text": "the",
+          "start": 1.43
+        },
+        {
+          "text": "Sun",
+          "start": 1.62
+        },
+        {
+          "text": "were",
+          "start": 1.82
+        },
+        {
+          "text": "disputing",
+          "start": 2.06
+        },
+        {
+          "text": "which",
+          "start": 2.55
+        },
+        {
+          "text": "was",
+          "start": 2.85
+        },
+        {
+          "text": "the",
+          "start": 3.04
+        },
+        {
+          "text": "stronger,",
+          "start": 3.24
+        },
+        {
+          "text": "when",
+          "start": 3.68
+        },
+        {
+          "text": "a",
+          "start": 3.92
+        },
+        {
+          "text": "traveller",
+          "start": 4.02
+        },
+        {
+          "text": "came",
+          "start": 4.51
+        },
+        {
+          "text": "along",
+          "start": 4.75
+        },
+        {
+          "text": "wrapped",
+          "start": 5.05
+        },
+        {
+          "text": "in",
+          "start": 5.44
+        },
+        {
+          "text": "a",
+          "start": 5.59
+        },
+        {
+          "text": "warm",
+          "start": 5.68
+        },
+        {
+          "text": "cloak.",
+          "start": 5.93
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 2",
+      "start": 6.92,
+      "end": 13.97,
+      "text": "They agreed that the one who first succeeded in making the traveller take his cloak off should be considered stronger than the other.",
+      "words": [
+        {
+          "text": "They",
+          "start": 6.92
+        },
+        {
+          "text": "agreed",
+          "start": 7.19
+        },
+        {
+          "text": "that",
+          "start": 7.56
+        },
+        {
+          "text": "the",
+          "start": 7.82
+        },
+        {
+          "text": "one",
+          "start": 8.03
+        },
+        {
+          "text": "who",
+          "start": 8.25
+        },
+        {
+          "text": "first",
+          "start": 8.46
+        },
+        {
+          "text": "succeeded",
+          "start": 8.77
+        },
+        {
+          "text": "in",
+          "start": 9.3
+        },
+        {
+          "text": "making",
+          "start": 9.46
+        },
+        {
+          "text": "the",
+          "start": 9.83
+        },
+        {
+          "text": "traveller",
+          "start": 10.05
+        },
+        {
+          "text": "take",
+          "start": 10.58
+        },
+        {
+          "text": "his",
+          "start": 10.84
+        },
+        {
+          "text": "cloak",
+          "start": 11.05
+        },
+        {
+          "text": "off",
+          "start": 11.37
+        },
+        {
+          "text": "should",
+          "start": 11.58
+        },
+        {
+          "text": "be",
+          "start": 11.95
+        },
+        {
+          "text": "considered",
+          "start": 12.11
+        },
+        {
+          "text": "stronger",
+          "start": 12.7
+        },
+        {
+          "text": "than",
+          "start": 13.17
+        },
+        {
+          "text": "the",
+          "start": 13.44
+        },
+        {
+          "text": "other.",
+          "start": 13.65
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 1",
+      "start": 14.67,
+      "end": 20.84,
+      "text": "Then the North Wind blew as hard as he could, but the more he blew the more closely did the traveller fold his cloak around him.",
+      "words": [
+        {
+          "text": "Then",
+          "start": 14.67
+        },
+        {
+          "text": "the",
+          "start": 14.91
+        },
+        {
+          "text": "North",
+          "start": 15.1
+        },
+        {
+          "text": "Wind",
+          "start": 15.4
+        },
+        {
+          "text": "blew",
+          "start": 15.64
+        },
+        {
+          "text": "as",
+          "start": 15.88
+        },
+        {
+          "text": "hard",
+          "start": 16.03
+        },
+        {
+          "text": "as",
+          "start": 16.27
+        },
+        {
+          "text": "he",
+          "start": 16.42
+        },
+        {
+          "text": "could,",
+          "start": 16.56
+        },
+        {
+          "text": "but",
+          "start": 16.85
+        },
+        {
+          "text": "the",
+          "start": 17.05
+        },
+        {
+          "text": "more",
+          "start": 17.24
+        },
+        {
+          "text": "he",
+          "start": 17.48
+        },
+        {
+          "text": "blew",
+          "start": 17.63
+        },
+        {
+          "text": "the",
+          "start": 17.87
+        },
+        {
+          "text": "more",
+          "start": 18.07
+        },
+        {
+          "text": "closely",
+          "start": 18.31
+        },
+        {
+          "text": "did",
+          "start": 18.7
+        },
+        {
+          "text": "the",
+          "start": 18.89
+        },
+        {
+          "text": "traveller",
+          "start": 19.09
+        },
+        {
+          "text": "fold",
+          "start": 19.57
+        },
+        {
+          "text": "his",
+          "start": 19.82
+        },
+        {
+          "text": "cloak",
+          "start": 20.01
+        },
+        {
+          "text": "around",
+          "start": 20.3
+        },
+        {
+          "text": "him.",
+          "start": 20.64
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 2",
+      "start": 21.54,
+      "end": 28.47,
+      "text": "And at last the North Wind gave up the attempt. Then the Sun shone out warmly, and immediately the traveller took off his cloak.",
+      "words": [
+        {
+          "text": "And",
+          "start": 21.54
+        },
+        {
+          "text": "at",
+          "start": 21.74
+        },
+        {
+          "text": "last",
+          "start": 21.89
+        },
+        {
+          "text": "the",
+          "start": 22.14
+        },
+        {
+          "text": "North",
+          "start": 22.35
+        },
+        {
+          "text": "Wind",
+          "start": 22.65
+        },
+        {
+          "text": "gave",
+          "start": 22.9
+        },
+        {
+          "text": "up",
+          "start": 23.16
+        },
+        {
+          "text": "the",
+          "start": 23.31
+        },
+        {
+          "text": "attempt.",
+          "start": 23.51
+        },
+        {
+          "text": "Then",
+          "start": 24.21
+        },
+        {
+          "text": "the",
+          "start": 24.48
+        },
+        {
+          "text": "Sun",
+          "start": 24.7
+        },
+        {
+          "text": "shone",
+          "start": 24.91
+        },
+        {
+          "text": "out",
+          "start": 25.24
+        },
+        {
+          "text": "warmly,",
+          "start": 25.45
+        },
+        {
+          "text": "and",
+          "start": 25.83
+        },
+        {
+          "text": "immediately",
+          "start": 26.04
+        },
+        {
+          "text": "the",
+          "start": 26.69
+        },
+        {
+          "text": "traveller",
+          "start": 26.9
+        },
+        {
+          "text": "took",
+          "start": 27.44
+        },
+        {
+          "text": "off",
+          "start": 27.71
+        },
+        {
+          "text": "his",
+          "start": 27.93
+        },
+        {
+          "text": "cloak.",
+          "start": 28.14
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 1",
+      "start": 29.17,
+      "end": 33.69,
+      "text": "And so the North Wind was obliged to confess that the Sun was the stronger of the two.",
+      "words": [
+        {
+          "text": "And",
+          "start": 29.17
+        },
+        {
+          "text": "so",
+          "start": 29.38
+        },
+        {
+          "text": "the",
+          "start": 29.53
+        },
+        {
+          "text": "North",
+          "start": 29.74
+        },
+        {
+          "text": "Wind",
+          "start": 30.06
+        },
+        {
+          "text": "was",
+          "start": 30.32
+        },
+        {
+          "text": "obliged",
+          "start": 30.53
+        },
+        {
+          "text": "to",
+          "start": 30.95
+        },
+        {
+          "text": "confess",
+          "start": 31.11
+        },
+        {
+          "text": "that",
+          "start": 31.53
+        },
+        {
+          "text": "the",
+          "start": 31.79
+        },
+        {
+          "text": "Sun",
+          "start": 32.0
+        },
+        {
+          "text": "was",
+          "start": 32.21
+        },
+        {
+          "text": "the",
+          "start": 32.42
+        },
+        {
+          "text": "stronger",
+          "start": 32.63
+        },
+        {
+          "text": "of",
+          "start": 33.11
+        },
+        {
+          "text": "the",
+          "start": 33.27
+        },
+        {
+          "text": "two.",
+          "start": 33.48
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 2",
+      "start": 34.39,
+      "end": 39.29,
+      "text": "An ant passed by, bearing along with great toil an ear of corn he was taking to the nest.",
+      "words": [
+        {
+          "text": "An",
+          "start": 34.39
+        },
+        {
+          "text": "ant",
+          "start": 34.55
+        },
+        {
+          "text": "passed",
+          "start": 34.78
+        },
+        {
+          "text": "by,",
+          "start": 35.17
+        },
+        {
+          "text": "bearing",
+          "start": 35.33
+        },
+        {
+          "text": "along",
+          "start": 35.78
+        },
+        {
+          "text": "with",
+          "start": 36.12
+        },
+        {
+          "text": "great",
+          "start": 36.39
+        },
+        {
+          "text": "toil",
+          "start": 36.73
+        },
+        {
+          "text": "an",
+          "start": 37.01
+        },
+        {
+          "text": "ear",
+          "start": 37.17
+        },
+        {
+          "text": "of",
+          "start": 37.4
+        },
+        {
+          "text": "corn",
+          "start": 37.57
+        },
+        {
+          "text": "he",
+          "start": 37.84
+        },
+        {
+          "text": "was",
+          "start": 38.01
+        },
+        {
+          "text": "taking",
+          "start": 38.23
+        },
+        {
+          "text": "to",
+          "start": 38.63
+        },
+        {
+          "text": "the",
+          "start": 38.79
+        },
+        {
+          "text": "nest.",
+          "start": 39.02
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 1",
+      "start": 39.99,
+      "end": 44.37,
+      "text": "Why not come and chat with me, said the grasshopper, instead of toiling and moiling in that way?",
+      "words": [
+        {
+          "text": "Why",
+          "start": 39.99
+        },
+        {
+          "text": "not",
+          "start": 40.18
+        },
+        {
+          "text": "come",
+          "start": 40.37
+        },
+        {
+          "text": "and",
+          "start": 40.6
+        },
+        {
+          "text": "chat",
+          "start": 40.79
+        },
+        {
+          "text": "with",
+          "start": 41.02
+        },
+        {
+          "text": "me,",
+          "start": 41.25
+        },
+        {
+          "text": "said",
+          "start": 41.39
+        },
+        {
+          "text": "the",
+          "start": 41.62
+        },
+        {
+          "text": "grasshopper,",
+          "start": 41.81
+        },
+        {
+          "text": "instead",
+          "start": 42.37
+        },
+        {
+          "text": "of",
+          "start": 42.74
+        },
+        {
+          "text": "toiling",
+          "start": 42.88
+        },
+        {
+          "text": "and",
+          "start": 43.25
+        },
+        {
+          "text": "moiling",
+          "start": 43.44
+        },
+        {
+          "text": "in",
+          "start": 43.81
+        },
+        {
+          "text": "that",
+          "start": 43.95
+        },
+        {
+          "text": "way?",
+          "start": 44.18
+        }
+      ]
+    },
+    {
+      "speaker": "Speaker 2",
+      "start": 45.07,
+      "end": 50.14,
+      "text": "I am helping to lay up food for the winter, said the ant, and recommend you to do the same.",
+      "words": [
+        {
+          "text": "I",
+          "start": 45.07
+        },
+        {
+          "text": "am",
+          "start": 45.18
+        },
+        {
+          "text": "helping",
+          "start": 45.35
+        },
+        {
+          "text": "to",
+          "start": 45.81
+        },
+        {
+          "text": "lay",
+          "start": 45.98
+        },
+        {
+          "text": "up",
+          "start": 46.21
+        },
+        {
+          "text": "food",
+          "start": 46.38
+        },
+        {
+          "text": "for",
+          "start": 46.66
+        },
+        {
+          "text": "the",
+          "start": 46.89
+        },
+        {
+          "text": "winter,",
+          "start": 47.12
+        },
+        {
+          "text": "said",
+          "start": 47.52
+        },
+        {
+          "text": "the",
+          "start": 47.8
+        },
+        {
+          "text": "ant,",
+          "start": 48.03
+        },
+        {
+          "text": "and",
+          "start": 48.26
+        },
+        {
+          "text": "recommend",
+          "start": 48.49
+        },
+        {
+          "text": "you",
+          "start": 49.06
+        },
+        {
+          "text": "to",
+          "start": 49.29
+        },
+        {
+          "text": "do",
+          "start": 49.46
+        },
+        {
+          "text": "the",
+          "start": 49.63
+        },
+        {
+          "text": "same.",
+          "start": 49.86
+        }
+      ]
+    }
+  ]
+}

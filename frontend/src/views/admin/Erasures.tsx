@@ -14,13 +14,15 @@ import {
   type ErasureListRow,
   type ErasureScope,
   type ErasureStatus,
+  type MemoriesWrittenLeft,
   type SourceWithoutReader,
   type WaitingOnHold,
 } from "../../api";
-import { useIdentity, useStore } from "../../lib/state";
+import { useIdentity, useStore, type SpeakerErasureStart } from "../../lib/state";
 import { collectionTitleOf, useSharedCollections } from "../../lib/collectionPlaces";
 import { kindLabel } from "../../lib/knowledgeSources";
-import { hasAdminClaim, hasOrgAdminClaim, hasWriterClaim } from "../../lib/role";
+import { hasAdminClaim, hasOrgAdminClaim } from "../../lib/role";
+import { hasWriterClaim } from "../../lib/namespaceUpdate";
 import { NO_NAMESPACE_PICKED, needsRole, useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { ACCESS_LOADING, roleGap, rolesUnseen } from "../../lib/callReason";
 import { useAbortableEffect } from "../../lib/hooks";
@@ -46,16 +48,34 @@ import {
   fieldError,
 } from "../../components/ui";
 import { saveJson } from "../../lib/download";
+import { isRecord } from "../../lib/guards";
 import { holdBadge, leftBehindLabel, waitsOn } from "../../lib/erasureHolds";
 import { holdLink } from "../../lib/legalHolds";
-import { SpeakerErasure } from "./SpeakerErasure";
+import { FindByEmail } from "./FindByEmail";
+import { SpeakerErasure, type SpeakerStart } from "./SpeakerErasure";
+import { SpeakerSuppressions, WORDS_KEPT_OUT_ID } from "./SpeakerSuppressions";
+import { useOpReason } from "../../lib/useOpReason";
+import { speakerCountsText, speakerScopeNamespaces, speakerScopeText } from "../../api/speakerErasure";
+import { actorText } from "./auditGroups";
 
 const ERASURE_STATE: Record<string, BadgeState> = { completed: "success", failed: "danger" };
 
 type ScopeKind = ErasureScope["scope_type"];
 /** A scope the Erase dialog offers: one the saga erases, or the preview of one person's
- *  words in meetings and chats, which opens its page. */
+ *  words and items across sources, which opens its page. */
 type Choice = ScopeKind | "speaker";
+
+/** The speaker page's start that a removal request's Start a speaker preview left for this
+ *  namespace; null for none, or for one left for another namespace. */
+function fromRequest(start: SpeakerErasureStart | null, namespace: string): SpeakerStart | null {
+  if (!start || start.namespace !== namespace) return null;
+  return {
+    namespaces: [start.namespace],
+    email: start.emails.join(", "),
+    requester: start.requester,
+    reportId: start.reportId,
+  };
+}
 
 /**
  * The erasure sagas of the org, and the controls to start one or export a scope's data.
@@ -78,7 +98,21 @@ export function ErasuresPanel() {
   const [reload, setReload] = useState(0);
   const [dialog, setDialog] = useState<"request" | "export" | null>(null);
   const [details, setDetails] = useState<string | null>(null);
-  const [speaker, setSpeaker] = useState(false);
+  // The speaker page in place of the table, with what it starts with: a removal request's
+  // Start a speaker preview opens it at once, taken from the store once.
+  const [speaker, setSpeaker] = useState<SpeakerStart | null>(() =>
+    fromRequest(useStore.getState().speakerErasureStart, identity.namespace),
+  );
+  useEffect(() => {
+    if (useStore.getState().speakerErasureStart) useStore.getState().setSpeakerErasureStart(null);
+  }, []);
+  // The user id an org admin's Erase opens with, offered after a speaker erasure: the
+  // dialog then offers that one scope.
+  const [userPrefill, setUserPrefill] = useState<string | null>(null);
+  // The email whose speaker erasures the table lists; '' lists every erasure.
+  const [personEmail, setPersonEmail] = useState("");
+  // Namespace admins see the words speaker erasures keep out, under the table.
+  const keptOutShown = useOpReason("erasure.suppressions_list", identity.namespace) === null && !!identity.namespace;
 
   const orgWide: ScopeKind[] = hasOrgAdminClaim(whoami) ? ["user_id"] : [];
   // With no namespace picked there is no namespace to name: only the org-wide scope is left.
@@ -86,18 +120,22 @@ export function ErasuresPanel() {
   const eraseHere: ScopeKind[] = role === "admin" && hasWriterClaim(whoami) ? here : [];
   const eraseScopes: ScopeKind[] = [...eraseHere, ...orgWide];
   const eraseChoices: Choice[] = [...eraseScopes, ...(eraseHere.length || orgWide.length ? ["speaker" as const] : [])];
-  const exportScopes: ScopeKind[] = [...(hasAdminClaim(whoami) ? here : []), ...orgWide];
+  // A namespace export needs an admin claim and admin here, which a flat admin claim always
+  // is; the gate caps a delegated token's claim at its creator's grant (`roleOnNamespace`).
+  const exportScopes: ScopeKind[] = [...(hasAdminClaim(whoami) && role === "admin" ? here : []), ...orgWide];
   // Both stay in view for whoever reaches no scope, with what the token or the role lacks:
-  // export gates on the token's flat claim alone, erasure on admin here and a writer claim.
-  // Before whoami is read neither is known, and export never turns on a namespace role.
+  // export gates on an admin claim and admin here, erasure on admin here and a writer claim.
+  // Before whoami is read neither is known.
   const exportReason =
     exportScopes.length > 0
       ? null
       : !whoami
         ? ACCESS_LOADING
-        : hasAdminClaim(whoami)
-          ? NO_NAMESPACE_PICKED
-          : "Exporting data needs a token with an admin claim.";
+        : !hasAdminClaim(whoami)
+          ? "Exporting data needs a token with an admin claim."
+          : !identity.namespace
+            ? NO_NAMESPACE_PICKED
+            : (roleGap(roleRead, whoami, identity.namespace) ?? needsRole("admin", identity.namespace, whoami, role));
   // erasure.request names no namespace to the transport, which refuses a token scoped per
   // namespace outright (`_check_scoped_without_target`): its line is the flat claim's, never
   // the server-decides one roleGap gives such a token.
@@ -112,7 +150,7 @@ export function ErasuresPanel() {
     const gap = roleGap(roleRead, whoami, ns);
     if (gap) return gap;
     if (role === "admin") return writerClaim;
-    if (hasWriterClaim(whoami)) return needsRole("admin", ns);
+    if (hasWriterClaim(whoami)) return needsRole("admin", ns, whoami, role);
     return `Erasing data needs admin on ${ns} and a token with a writer claim or above.`;
   };
   const eraseReason = eraseNeeds();
@@ -129,7 +167,7 @@ export function ErasuresPanel() {
     (signal, live) => {
       setError(null);
       setRows(null);
-      listErasures({ org: identity.org }, { limit: 100, signal })
+      listErasures({ org: identity.org }, { limit: 100, personEmail, signal })
         .then((r) => {
           if (live()) setRows(r.rows || []);
         })
@@ -137,7 +175,7 @@ export function ErasuresPanel() {
           if (live()) setError(e);
         });
     },
-    [identity.org, reload],
+    [identity.org, reload, personEmail],
   );
 
   const actions = (
@@ -155,11 +193,54 @@ export function ErasuresPanel() {
     </div>
   );
 
-  if (speaker) return <SpeakerErasure onBack={() => setSpeaker(false)} />;
+  // The Details link to the panel: the dialog closes, then the panel's heading takes the focus.
+  const showWordsKeptOut = () => {
+    setDetails(null);
+    window.setTimeout(() => {
+      const heading = document.getElementById(WORDS_KEPT_OUT_ID);
+      heading?.scrollIntoView?.({ block: "start" });
+      heading?.focus();
+    }, 0);
+  };
+
+  const openSpeaker = eraseChoices.includes("speaker")
+    ? (start: SpeakerStart) => {
+        setDetails(null);
+        setSpeaker(start);
+      }
+    : undefined;
+
+  if (speaker)
+    return (
+      <SpeakerErasure
+        start={speaker}
+        onAlsoUser={
+          orgWide.length
+            ? (userId) => {
+                setUserPrefill(userId);
+                setDialog("request");
+              }
+            : undefined
+        }
+        onBack={(started) => {
+          setSpeaker(null);
+          if (started) setReload((n) => n + 1);
+        }}
+      />
+    );
 
   let body: React.ReactNode;
   if (error) {
     body = <ListState kind="error" things="erasures" error={error} onRetry={() => setReload((n) => n + 1)} />;
+  } else if (rows !== null && rows.length === 0 && personEmail) {
+    body = (
+      <ListState
+        kind="empty"
+        icon="trash"
+        title="No speaker erasure of this email"
+        description="No erasure you can read names this person's email."
+      />
+    );
   } else if (rows !== null && rows.length === 0) {
     body = (
       <ListState
@@ -176,26 +257,92 @@ export function ErasuresPanel() {
   return (
     <>
       {actions}
+      {eraseChoices.includes("speaker") && (
+        <FindByEmail value={personEmail} onFind={setPersonEmail} clearLabel="Show every erasure" />
+      )}
       {body}
+      <SpeakerSuppressions onErasure={setDetails} />
       {dialog && (
         <ScopeDialog
           mode={dialog}
-          scopes={dialog === "request" ? eraseChoices : exportScopes}
+          scopes={dialog === "export" ? exportScopes : userPrefill !== null ? ["user_id"] : eraseChoices}
+          userId={userPrefill ?? ""}
           onSpeaker={() => {
             setDialog(null);
-            setSpeaker(true);
+            setSpeaker({});
           }}
           onRunning={(r) => {
             running.current = r;
           }}
           onClose={(changed) => {
             setDialog(null);
+            setUserPrefill(null);
             if (changed) setReload((n) => n + 1);
           }}
         />
       )}
-      {details && <ErasureDetails erasureId={details} onClose={() => setDetails(null)} />}
+      {details && (
+        <ErasureDetails
+          erasureId={details}
+          onSpeaker={openSpeaker}
+          wordsKeptOut={keptOutShown ? { namespace: identity.namespace, show: showWordsKeptOut } : undefined}
+          onClose={() => setDetails(null)}
+        />
+      )}
     </>
+  );
+}
+
+/** The JSON object a scope value holds, or null. */
+function scopeObject(scopeValue: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(scopeValue);
+    return isRecord(parsed) ? parsed : Array.isArray(parsed) ? { namespaces: parsed } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A `namespace_list` scope's names and whether it erases from external systems too: a JSON
+ *  array of names, or `{"namespaces": [...], "external": bool}`, external unless false. */
+function namespaceList(scopeValue: string): { names: string[]; external: boolean } {
+  const scope = scopeObject(scopeValue);
+  const names = Array.isArray(scope?.namespaces) ? scope.namespaces : [];
+  return { names: names.filter((n): n is string => typeof n === "string"), external: scope?.external !== false };
+}
+
+/** An erasure's scope in words: "namespace team-x", "user id dana", "3 namespaces: a, b, c",
+ *  "session s-1 in team-x". A list names its first three namespaces unless `all`. */
+function scopeWords(scopeType: string, scopeValue: string, all = false): string {
+  if (scopeType === "speaker") return `a speaker, ${speakerScopeText(scopeValue)}`;
+  if (scopeType === "user_id") return `user id ${scopeValue}`;
+  if (scopeType === "namespace") return `namespace ${scopeValue}`;
+  if (scopeType === "namespace_list") {
+    const { names } = namespaceList(scopeValue);
+    const shown = all ? names : names.slice(0, 3);
+    const more = names.length - shown.length;
+    return `${names.length === 1 ? "1 namespace" : `${names.length} namespaces`}: ${shown.join(", ")}${more ? ` and ${more} more` : ""}`;
+  }
+  const session = scopeType === "session" ? scopeObject(scopeValue) : null;
+  if (typeof session?.session_id === "string" && typeof session.namespace === "string")
+    return `session ${session.session_id} in ${session.namespace}`;
+  return `${scopeType} ${scopeValue}`;
+}
+
+/** A scope as the table and the details name it: a speaker scope by how many identifiers
+ *  name the person (the record holds only their hashes), any other in words (`scopeWords`). */
+function ScopeCell({ scopeType, scopeValue, all = false }: { scopeType: string; scopeValue: string; all?: boolean }) {
+  if (scopeType === "speaker") return <span className="text-sm">Speaker · {speakerScopeText(scopeValue)}</span>;
+  const words = scopeWords(scopeType, scopeValue, all);
+  return (
+    <span className="flex flex-col text-sm wrap-anywhere">
+      <span>{words.charAt(0).toUpperCase() + words.slice(1)}</span>
+      {scopeType === "namespace_list" && (
+        <span className="text-xs text-text-muted">
+          {namespaceList(scopeValue).external ? "External systems erased too" : "External systems left out"}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -208,6 +355,7 @@ function ErasuresTable({ rows, onDetails }: { rows: ErasureListRow[] | null; onD
       size="sm"
       headers={[
         { label: "Scope" },
+        { label: "Reference" },
         { label: "Requester" },
         { label: "Status" },
         { label: "Steps", width: "80px" },
@@ -220,16 +368,19 @@ function ErasuresTable({ rows, onDetails }: { rows: ErasureListRow[] | null; onD
         items: [
           {
             label: (
-              <span className="font-mono text-xs">
-                <span className="text-text-muted">{r.scope_type}=</span>
-                {r.scope_value}
+              <span className="flex flex-col">
+                <ScopeCell scopeType={r.scope_type} scopeValue={r.scope_value} />
+                {r.scope_type === "speaker" && <span className="text-xs text-text-muted">{speakerCountsText(r)}</span>}
               </span>
             ),
+            overflowMode: "wrap",
           },
-          { label: <NameBadge name={r.requester} /> },
+          { label: r.reference ? <span className="text-sm">{r.reference}</span> : "—" },
+          { label: <NameBadge name={actorText(r.requester)} /> },
           {
             label: (
-              <span className="inline-flex items-center gap-2">
+              // The badges wrap in a narrow column, so none is cut off.
+              <span className="inline-flex flex-wrap items-center gap-2">
                 <Badge text={r.status} state={ERASURE_STATE[r.status] ?? "neutral"} size="sm" />
                 <HoldBadge waiting={r.waiting_on_holds} />
                 {r.reversals_count > 0 && (
@@ -241,6 +392,7 @@ function ErasuresTable({ rows, onDetails }: { rows: ErasureListRow[] | null; onD
                 )}
               </span>
             ),
+            overflowMode: "wrap",
           },
           { label: <span className="tabular">{r.steps_completed_count}</span> },
           { label: <ListTime time={r.requested_at} quiet /> },
@@ -250,7 +402,7 @@ function ErasuresTable({ rows, onDetails }: { rows: ErasureListRow[] | null; onD
               <Button
                 type="empty"
                 htmlType="button"
-                aria-label={`Details of the erasure of ${r.scope_type}=${r.scope_value} requested ${listTime(r.requested_at)}`}
+                aria-label={`Details of the erasure of ${scopeWords(r.scope_type, r.scope_value)} requested ${listTime(r.requested_at)}`}
                 onClick={() => onDetails(r.erasure_id)}
               >
                 Details
@@ -269,8 +421,8 @@ const STILL_RUNNING = "The erasure may still be running; it shows below as in pr
 
 const SCOPE_LABEL: Record<Choice, string> = {
   namespace: "This namespace",
-  user_id: "One user, across the org",
-  speaker: "Preview a person's words in meetings and chats",
+  user_id: "One user id, across the org",
+  speaker: "A person's words and items across sources",
 };
 
 // What each scope of the Erase dialog does.
@@ -278,21 +430,42 @@ const ERASE_WORDS: Record<Choice, string> = {
   namespace:
     "Removes every memory, document, conversation and event Loom holds for the scope, then checks that none is left.",
   user_id:
-    "Removes every memory, document and agent conversation Loom holds for this user, then checks that none is left. Does not remove what this person said in meetings or Slack threads.",
-  speaker: "Lists where this person's words are and what an erasure would change. Nothing is changed.",
+    "Removes every memory, document and agent conversation filed under this user id, the end user an agent or app named when it wrote them, in every namespace, then checks that none is left. What a person wrote with their own account is filed under another user id and stays: only an erasure of its namespace removes it. Their words in meetings and Slack threads stay too: 'A person's words and items across sources' removes those.",
+  speaker:
+    "Removes one person's turns and messages from meeting transcripts, Slack threads and issue threads, and the decisions that quote them. The preview also lists the accounts matched, their change-history rows and the mirrors that keep copies; this erasure leaves those. Does not remove their memories, documents or agent conversations: 'One user id, across the org' removes what is filed under their user id, and only an erasure of its namespace removes what they wrote with their own account.",
 };
+
+const UNCOUNTED = "Couldn't count the memories this person wrote under their own account";
+
+/** For a user erasure, the memories the person wrote under their own account, which its
+ *  scope (the rows filed under the user id) does not reach; null when there are none or
+ *  the server does not count them. */
+function writtenLeftText(
+  who: string,
+  left: MemoriesWrittenLeft[] | null | undefined,
+  truncated: boolean | undefined,
+): string | null {
+  if (!left?.length) return null;
+  const total = left.reduce((n, m) => n + m.memories, 0);
+  const where = left.map((m) => `${m.namespace} ${m.memories.toLocaleString()}`).join(", ");
+  const noun = total === 1 ? "memory" : "memories";
+  return `${total.toLocaleString()} ${noun} ${who} wrote under their own account, filed under another user id, usually '-' (${where}${truncated ? ", and more namespaces" : ""}); a namespace erasure removes them`;
+}
 
 /** The erase and export dialogs: the same scope choice, then either the saga (after a
  *  confirmation) or the export, saved as a JSON file. */
 function ScopeDialog({
   mode,
   scopes,
+  userId: initialUserId = "",
   onSpeaker,
   onRunning,
   onClose,
 }: {
   mode: "request" | "export";
   scopes: Choice[];
+  /** The user id the dialog opens with. */
+  userId?: string;
   /** The speaker preview was chosen: the panel opens its page. */
   onSpeaker: () => void;
   /** Whether a request is running: the panel's gate keeps a running dialog open. */
@@ -308,7 +481,7 @@ function ScopeDialog({
   // empties while the dialog is open (Back) leaves the org-wide one.
   const [sent, setSent] = useState<ErasureScope | null>(null);
   const busy = sent !== null;
-  const [userId, setUserId] = useState("");
+  const [userId, setUserId] = useState(initialUserId);
   const [error, setError] = useState<string | null>(null);
   // Closed by the gate, the dialog dismisses its open confirm, so nothing is sent below it.
   const gone = useRef<AbortController | null>(null);
@@ -329,7 +502,8 @@ function ScopeDialog({
   const userError = kind === "user_id" && userId !== "" && ["-", "*"].includes(user) ? "Name one user" : null;
   // A refusal that lands once the gate has a reason leaves the dialog open with no scope offered.
   const ready = !busy && scopes.includes(kind) && scope.scope_value !== "" && !userError;
-  const target = kind === "namespace" ? `namespace ${scope.scope_value}` : `user ${scope.scope_value} across the org`;
+  const target =
+    kind === "namespace" ? `namespace ${scope.scope_value}` : `user id ${scope.scope_value} across the org`;
   const erase = mode === "request";
   const choosing = scopes.length > 1 && scopes.includes(kind);
 
@@ -338,8 +512,11 @@ function ScopeDialog({
     if (!ready) return;
     if (erase) {
       const ok = await confirmAction({
-        title: `Erase everything for ${target}?`,
-        message: "Every row is deleted, in every table and external backend. Nothing can be restored.",
+        title: kind === "namespace" ? `Erase everything for ${target}?` : `Erase everything filed under ${target}?`,
+        message:
+          kind === "namespace"
+            ? "Every row is deleted, in every table and external backend. Nothing can be restored."
+            : "Every row filed under this user id is deleted, in every table and external backend. What people wrote under their own accounts stays. Nothing can be restored.",
         confirmLabel: "Erase",
         danger: true,
         signal: gone.current?.signal,
@@ -353,8 +530,12 @@ function ScopeDialog({
     try {
       if (erase) {
         const r = await requestErasure(identity.org, scope, requester, signal);
+        const left = writtenLeftText(scope.scope_value, r.memories_written_left, r.memories_written_left_truncated);
         if (r.status === "in_progress") toast(STILL_RUNNING, "info");
         else if (r.status === "failed") toast(`Erasure failed: ${r.failure_reason}`, "error");
+        else if (left) toast(`Erasure ${r.status}. Not erased: ${left}.`, "info");
+        else if (kind === "user_id" && r.memories_written_left === null)
+          toast(`Erasure ${r.status}. ${UNCOUNTED}: open its details in a moment.`, "info");
         else toast(`Erasure ${r.status}`, "ok");
         onClose(true);
       } else {
@@ -462,8 +643,22 @@ function truncatedSections(data: ErasureExport): string[] {
   return SECTIONS.filter((s) => data[s].truncated).map((s) => s.replaceAll("_", " "));
 }
 
-/** One saga's state from erasure.status: where it stands and what the final census found. */
-function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: () => void }) {
+/** One saga's state from erasure.status: where it stands and what the final census found.
+ *  `onSpeaker`, given to whoever may preview a person's words, opens that page from a
+ *  speaker erasure's name-only matches and from a completed user erasure;
+ *  `wordsKeptOut`, given to whoever sees the Words kept out panel, goes to that panel
+ *  from a speaker erasure whose scope holds the panel's namespace. */
+function ErasureDetails({
+  erasureId,
+  onSpeaker,
+  wordsKeptOut,
+  onClose,
+}: {
+  erasureId: string;
+  onSpeaker?: (start: SpeakerStart) => void;
+  wordsKeptOut?: { namespace: string; show: () => void };
+  onClose: () => void;
+}) {
   const [status, setStatus] = useState<ErasureStatus | null>(null);
   const [error, setError] = useState<unknown>(null);
   useAbortableEffect(
@@ -483,10 +678,9 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
       {status?.found && (
         <MetaList>
           <MetaRow label="Scope">
-            <span className="font-mono text-xs">
-              {status.scope_type}={status.scope_value}
-            </span>
+            <ScopeCell scopeType={status.scope_type ?? ""} scopeValue={status.scope_value ?? ""} all />
           </MetaRow>
+          {status.reference && <MetaRow label="Reference">{status.reference}</MetaRow>}
           <MetaRow label="Status">
             <span className="inline-flex items-center gap-2">
               <Badge
@@ -497,7 +691,7 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
               <HoldBadge waiting={status.waiting_on_holds} />
             </span>
           </MetaRow>
-          <MetaRow label="Requester">{status.requester && <NameBadge name={status.requester} />}</MetaRow>
+          <MetaRow label="Requester">{status.requester && <NameBadge name={actorText(status.requester)} />}</MetaRow>
           {status.requested_at && (
             <MetaRow label="Requested">
               <ListTime time={status.requested_at} />
@@ -514,6 +708,16 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
             </MetaRow>
           )}
           {status.failure_reason && <MetaRow label="Failure">{status.failure_reason}</MetaRow>}
+          {status.scope_type === "speaker" && <SpeakerCounts status={status} onSpeaker={onSpeaker} />}
+          {status.scope_type === "speaker" &&
+            wordsKeptOut &&
+            speakerScopeNamespaces(status.scope_value ?? "").includes(wordsKeptOut.namespace) && (
+              <MetaRow label="Later syncs">
+                <Link component="button" type="button" size="sm" onClick={wordsKeptOut.show}>
+                  Words kept out
+                </Link>
+              </MetaRow>
+            )}
           <MetaRow label={leftBehindLabel(status.holds_partial)}>
             {!status.verified_at ? (
               status.status === "in_progress" ? (
@@ -522,7 +726,12 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
                 "Counts unavailable"
               )
             ) : residue.length === 0 ? (
-              <HeldLeft waiting={status.waiting_on_holds ?? []} onClose={onClose} />
+              <HeldLeft
+                // A user erasure's census covers only what is filed under the user id.
+                nothing={status.scope_type === "user_id" ? "Nothing filed under this user id" : "Nothing"}
+                waiting={status.waiting_on_holds ?? []}
+                onClose={onClose}
+              />
             ) : (
               residue.map(([table, n]) => (
                 <div key={table} className="font-mono text-xs">
@@ -531,15 +740,89 @@ function ErasureDetails({ erasureId, onClose }: { erasureId: string; onClose: ()
               ))
             )}
           </MetaRow>
+          <WrittenLeft status={status} />
         </MetaList>
       )}
       {status?.found && <UnreadSources status={status} />}
       <ModalFooter>
+        {status?.found && status.scope_type === "user_id" && status.status === "completed" && onSpeaker && (
+          <Button type="secondary" htmlType="button" onClick={() => onSpeaker(userSpeakerStart(status.scope_value))}>
+            Also erase their words and items across sources…
+          </Button>
+        )}
         <Button type="secondary" htmlType="button" onClick={onClose}>
           Close
         </Button>
       </ModalFooter>
     </Modal>
+  );
+}
+
+/** A user erasure's "Not erased" row: the memories the person wrote under their own
+ *  account. Nothing for another scope, none, or a server a release behind. */
+function WrittenLeft({ status }: { status: ErasureStatus }) {
+  const left = status.memories_written_left;
+  if (status.scope_type !== "user_id" || left === undefined || left?.length === 0) return null;
+  const text = writtenLeftText(status.scope_value ?? "", left, status.memories_written_left_truncated);
+  return <MetaRow label="Not erased">{text ?? `${UNCOUNTED}. Open the details again in a moment.`}</MetaRow>;
+}
+
+/** The speaker page a user erasure opens: its email filled in when the user id is one. */
+function userSpeakerStart(userId: string | null | undefined): SpeakerStart {
+  return userId?.includes("@") ? { email: userId } : {};
+}
+
+/** What a speaker erasure did, from its record's counts. Preview again reopens the page
+ *  with the erasure's namespaces; the identifiers are typed again, since the record holds
+ *  only their hashes. Anyone but an org admin previews the namespace they are on, so they
+ *  are told to switch to the erasure's namespace first. */
+function SpeakerCounts({ status, onSpeaker }: { status: ErasureStatus; onSpeaker?: (start: SpeakerStart) => void }) {
+  const identity = useIdentity();
+  const orgAdmin = hasOrgAdminClaim(useStore((s) => s.whoami));
+  const namespaces = speakerScopeNamespaces(status.scope_value ?? "");
+  const elsewhere = !orgAdmin && !(namespaces.length === 1 && namespaces[0] === identity.namespace);
+  const n = (v: number | null | undefined) => v ?? 0;
+  const counts = [
+    `${n(status.documents_rewritten).toLocaleString()} documents rewritten`,
+    `${n(status.turns_removed).toLocaleString()} turns removed`,
+    `${n(status.titles_rewritten).toLocaleString()} titles rewritten`,
+    `${n(status.decisions_purged).toLocaleString()} decisions deleted`,
+  ].join(" · ");
+  const outside = n(status.decisions_outside_scope);
+  return (
+    <>
+      <MetaRow label="Erased">{counts}</MetaRow>
+      <MetaRow label="Titles kept">{n(status.titles_kept).toLocaleString()}</MetaRow>
+      {n(status.deleted_documents_purged) > 0 && (
+        <MetaRow label="Deleted documents purged">{n(status.deleted_documents_purged).toLocaleString()}</MetaRow>
+      )}
+      <MetaRow label="Found after the preview">{n(status.found_after_preview).toLocaleString()}</MetaRow>
+      {n(status.name_only_not_erased) > 0 && (
+        <MetaRow label="Not erased (name only)">
+          {n(status.name_only_not_erased).toLocaleString()} ·{" "}
+          {!onSpeaker ? (
+            "Preview again by name to include them"
+          ) : elsewhere ? (
+            namespaces.length === 1 ? (
+              `Switch to ${namespaces[0]} to preview again`
+            ) : (
+              "An org admin can preview these namespaces again"
+            )
+          ) : (
+            <Link component="button" type="button" size="sm" onClick={() => onSpeaker({ namespaces })}>
+              Preview again
+            </Link>
+          )}
+        </MetaRow>
+      )}
+      {outside > 0 && (
+        <MetaRow label="Out of reach">
+          {outside.toLocaleString()} {outside === 1 ? "decision that quotes" : "decisions that quote"} this person{" "}
+          {outside === 1 ? "is" : "are"} in namespaces this erasure could not reach; an org admin's erasure deletes{" "}
+          {outside === 1 ? "it" : "them"}
+        </MetaRow>
+      )}
+    </>
   );
 }
 
@@ -556,12 +839,12 @@ function HoldBadge({ waiting }: { waiting: WaitingOnHold[] | undefined }) {
 }
 
 /** Nothing left behind, less the documents legal holds keep: each hold a link to it. */
-function HeldLeft({ waiting, onClose }: { waiting: WaitingOnHold[]; onClose: () => void }) {
+function HeldLeft({ nothing, waiting, onClose }: { nothing: string; waiting: WaitingOnHold[]; onClose: () => void }) {
   const navigate = useStore((s) => s.navigate);
-  if (waiting.length === 0) return <>Nothing</>;
+  if (waiting.length === 0) return <>{nothing}</>;
   return (
     <>
-      Nothing outside legal holds
+      {nothing} outside legal holds
       {waiting.map((w) => {
         const holdId = w.hold_id;
         return (

@@ -90,26 +90,34 @@ afterEach(() => {
 
 describe("the corrections of an opened report", () => {
   // Fails when the read names no report or another limit, when a row is not the link to
-  // its correction in this namespace, when the link's name is the id alone, when a row does
-  // not say where the correction stands, or when the rows are reordered.
+  // its correction in this namespace, when a link is named by its id or by a state word
+  // alone, when a later attempt is not in the link's name, or when the rows are reordered.
   it("lists the corrections opened on the report, each a link to it", async () => {
     vi.mocked(listCorrections).mockResolvedValue({
       items: [
-        correction({ correction_id: COR_2, state: "closed", result: "awaiting_review", plan_state: "awaiting_review" }),
+        correction({
+          correction_id: COR_2,
+          state: "closed",
+          result: "awaiting_review",
+          plan_state: "awaiting_review",
+          attempt: 2,
+        }),
         correction(),
       ],
       next_cursor: "",
     });
     const { container } = render(<Section reportId={REPORT} />);
-    const link = await screen.findByRole("link", { name: `Open correction ${COR}` });
+    const link = await screen.findByRole("link", { name: "Correction · Open" });
     expect(asks()).toEqual([[SCOPE, { report_id: REPORT }, 20]]);
     expect(vi.mocked(listCorrections).mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
-    expect(link).toHaveTextContent(COR);
     expect(target(link)).toEqual(["/admin/review_queue", { tab: "corrections", correction: COR, namespace: "team" }]);
     const rows = screen.getAllByRole("listitem");
-    expect(rows.map((row) => within(row).getByRole("link").textContent)).toEqual([COR_2, COR]);
-    expect(rows[0]).toHaveTextContent("Plan ready, Awaiting review");
-    expect(rows[1]).toHaveTextContent("Open");
+    expect(rows.map((row) => within(row).getByRole("link").textContent)).toEqual([
+      "Correction · Plan ready, Awaiting review, attempt 2",
+      "Correction · Open",
+    ]);
+    expect(target(within(rows[0]).getByRole("link"))[1]).toMatchObject({ correction: COR_2 });
+    expect(screen.queryByText(/cor-/)).toBeNull();
     expect(new Date(rows[1].querySelector("time")?.dateTime ?? "").toISOString()).toBe("2026-11-03T11:00:00.000Z");
     // A whole list says nothing of a cut.
     expect(screen.queryByRole("link", { name: "List all" })).toBeNull();
@@ -144,7 +152,7 @@ describe("the corrections of an opened report", () => {
     expect(screen.queryByText(NONE_OF_MINE)).toBeNull();
     await userEvent.click(within(alert).getByRole("button", { name: "Retry" }));
     expect(screen.getByRole("heading", { name: "Corrections" })).toHaveFocus();
-    expect(await screen.findByRole("link", { name: `Open correction ${COR}` })).toBeVisible();
+    expect(await screen.findByRole("link", { name: "Correction · Open" })).toBeVisible();
     expect(screen.queryByRole("alert")).toBeNull();
     expect(listCorrections).toHaveBeenCalledTimes(2);
     expect(screen.getByRole("heading", { name: "Corrections" })).toHaveFocus();
@@ -178,7 +186,7 @@ describe("the corrections of an opened report", () => {
   it("says when the list is cut and links the rest", async () => {
     vi.mocked(listCorrections).mockResolvedValue({
       items: Array.from({ length: 20 }, (_, i) =>
-        correction({ correction_id: `cor-0123456789abcdef0123-${String(i).padStart(2, "0")}` }),
+        correction({ correction_id: `cor-0123456789abcdef0123-${String(i + 1).padStart(2, "0")}`, attempt: i + 1 }),
       ),
       next_cursor: "more",
     });
@@ -186,7 +194,40 @@ describe("the corrections of an opened report", () => {
     const all = await screen.findByRole("link", { name: "List all" });
     expect(screen.getByText("Showing the newest 20")).toBeVisible();
     expect(target(all)).toEqual(["/admin/review_queue", { tab: "corrections", for_report: REPORT, namespace: "team" }]);
-    expect(screen.getAllByRole("link", { name: /^Open correction / })).toHaveLength(20);
+    expect(screen.getAllByRole("link", { name: /^Correction · Open/ })).toHaveLength(20);
+  });
+
+  // Fails when two links to different corrections read the same: two cancelled first
+  // attempts, of two openers, are told apart by the heads of their ids.
+  it("names no two links the same", async () => {
+    vi.mocked(listCorrections).mockResolvedValue({
+      items: [
+        correction({ correction_id: "cor-1111111111aaaaaaaaaa-01", state: "cancelled" }),
+        correction({ correction_id: "cor-2222222222aaaaaaaaaa-01", state: "cancelled" }),
+        correction(),
+      ],
+      next_cursor: "",
+    });
+    render(<Section reportId={REPORT} />);
+    await screen.findByRole("link", { name: "Correction · Open" });
+    expect(screen.getAllByRole("link").map((link) => link.textContent)).toEqual([
+      "Correction · Cancelled · cor-11111111",
+      "Correction · Cancelled · cor-22222222",
+      "Correction · Open",
+    ]);
+  });
+
+  // Fails when a page that holds none of the report's corrections and still goes on reads as
+  // a report with none, or offers no way to the rest.
+  it("links the rest when the stretch read holds none of the report's corrections", async () => {
+    vi.mocked(listCorrections).mockResolvedValue({ items: [], next_cursor: "more" });
+    const { container } = render(<Section reportId={REPORT} />);
+    const all = await screen.findByRole("link", { name: "List all" });
+    expect(screen.getByText("None among the newest corrections")).toBeVisible();
+    expect(target(all)).toEqual(["/admin/review_queue", { tab: "corrections", for_report: REPORT, namespace: "team" }]);
+    expect(screen.queryByText(NONE)).toBeNull();
+    expect(screen.queryByRole("list")).toBeNull();
+    expect(await axeViolations(container)).toEqual([]);
   });
 
   // Fails when an answer for the report the dialog left is drawn under the one it is on,
@@ -200,14 +241,14 @@ describe("the corrections of an opened report", () => {
     await waitFor(() => expect(listCorrections).toHaveBeenCalledTimes(2));
     // The first report's answer lands after the dialog moved on.
     await act(async () => reads[REPORT].settle({ items: [correction()] }));
-    expect(screen.queryByText(COR)).toBeNull();
-    await act(async () => reads[OTHER].settle({ items: [correction({ correction_id: COR_2 })] }));
-    expect(await screen.findByRole("link", { name: `Open correction ${COR_2}` })).toBeVisible();
-    expect(screen.queryByText(COR)).toBeNull();
+    expect(screen.queryByRole("link", { name: "Correction · Open" })).toBeNull();
+    await act(async () => reads[OTHER].settle({ items: [correction({ correction_id: COR_2, state: "cancelled" })] }));
+    expect(await screen.findByRole("link", { name: "Correction · Cancelled" })).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Correction · Open" })).toBeNull();
     // Back on the first report its read starts again: the other's rows are gone at once.
     reads[REPORT] = pending();
     view.rerender(<Section reportId={REPORT} />);
-    expect(screen.queryByText(COR_2)).toBeNull();
+    expect(screen.queryByRole("link", { name: "Correction · Cancelled" })).toBeNull();
     expect(screen.queryByText(NONE)).toBeNull();
     await waitFor(() =>
       expect(asks().map(([, ask]) => ask)).toEqual([

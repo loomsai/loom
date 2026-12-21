@@ -120,14 +120,39 @@ describe("ReplacesDialog", () => {
     expect(alert.closest("li")).toHaveTextContent("adr/8.md");
   });
 
+  it("adds past ten documents and shows the server's refusal of a list past its setting, with no axe violation", async () => {
+    const message =
+      "Not written: replaces names 11 documents; a write may replace at most 10 (setting knowledge_replaces_max).";
+    vi.mocked(listKnowledge).mockResolvedValue({ rows: [], next_cursor: null });
+    vi.mocked(updateKnowledgeMetadata).mockRejectedValue(
+      new ApiError({
+        status: 422,
+        code: "VALIDATION_FAILED",
+        message,
+        detail: { reason: "replaces_limit", count: 11, limit: 10 },
+      }),
+    );
+    const { baseElement } = open(Array.from({ length: 10 }, (_, i) => target({ source_uri: `adr/${i}.md` })));
+    await userEvent.type(screen.getByLabelText("Document address"), "adr/10.md{Enter}");
+    expect(screen.getAllByRole("button", { name: /^Remove / })).toHaveLength(11);
+    await save();
+    expect(updateKnowledgeMetadata).toHaveBeenCalledWith(PLACE, URI, {
+      replaces: Array.from({ length: 11 }, (_, i) => `adr/${i}.md`),
+      expected_revision: 4,
+    });
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(await axeViolations(baseElement)).toEqual([]);
+  });
+
   it("says when the server did not apply the list", async () => {
     vi.mocked(updateKnowledgeMetadata).mockResolvedValue({ ...SAVED, ignored_args: ["replaces"] });
     const onSaved = vi.fn();
     open([target()], { onSaved });
     await save();
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "This server does not support replaces; nothing was changed.",
+    expect(await screen.findByRole("status")).toHaveTextContent(
+      "Not applied by this server: Documents this one replaces. Try again after the upgrade.",
     );
+    expect(screen.queryByRole("alert")).toBeNull();
     expect(onSaved).not.toHaveBeenCalled();
   });
 

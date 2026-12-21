@@ -5,7 +5,7 @@ and the serializer helpers that keep a disclosure off the wire until it fired.
 from __future__ import annotations
 
 import re
-from typing import Any, Literal, Self
+from typing import Annotated, Any, Literal, Self
 
 from pydantic import (
     BaseModel,
@@ -17,6 +17,7 @@ from pydantic import (
 )
 
 from server.code.domain.lesson import CodeLesson
+from server.core.content_tag import CONTENT
 from server.core.naming import present
 from server.operations.base import MCP_HIDDEN
 
@@ -131,7 +132,7 @@ class CodeDecisionRef(BaseModel):
     namespace: str
     kind: Literal["decision", "constraint"] = "decision"
     # The row as `memory.for_file` prints it (at most 300 characters).
-    line: str = Field(default="", max_length=300)
+    line: Annotated[str, CONTENT] = Field(default="", max_length=300)
     via: Literal["path", "run"] = "path"
     # The run that recorded it; '' for a path-linked row.
     run_id: str = ""

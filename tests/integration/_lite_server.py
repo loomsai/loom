@@ -284,7 +284,7 @@ class ChdbHttpShim:
 
     @staticmethod
     def _external_tables(conn: Any, params: dict[str, str], files: dict[str, bytes]) -> None:
-        """External data as Lite takes it (`AsyncChdbClient._command_with`): a temporary
+        """External data as Lite takes it (`AsyncChdbClient._with_tables`): a temporary
         table of each file's name on this request's connection."""
         for name, data in files.items():
             structure = params.get(f"{name}_structure")

@@ -1,6 +1,8 @@
 """Absolute links that published files carry (registry listing, plugin manifests, package
 metadata and READMEs, the citation, the chart, the issue templates) resolve to files, folders
-and site headings in this repository; the doc-link check follows only relative links."""
+and site headings in this repository; the doc-link check follows only relative links. The
+Claude Code plugin's README, which a plugin directory serves alone, is also held to the
+size a listing's preview renders and to tables whose rows have their header's cells."""
 
 from __future__ import annotations
 
@@ -8,6 +10,7 @@ import json
 import re
 from pathlib import Path
 
+from tests.unit._docs_tables import cells
 from tests.unit.markdown_links import FENCE, HEADING, site_ids
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,6 +18,8 @@ CLAUDE = ROOT / "integrations" / "claude-code-plugin"
 CODEX = ROOT / "integrations" / "codex-plugin"
 
 SITE = "https://loom.clickhouse.com/docs/"
+# The largest README a plugin directory renders in a listing's preview, in bytes.
+README_PREVIEW_BYTES = 262_144
 
 
 def _site_anchors(page: Path) -> set[str]:
@@ -100,3 +105,35 @@ def test_plugin_readme_and_docs_page_name_the_same_local_commands() -> None:
     readme = (CLAUDE / "README.md").read_text()
     page = (ROOT / "docs/features/integrations/claude-code.md").read_text()
     assert paragraph(readme) == paragraph(page)
+
+
+def test_the_plugin_readme_fits_the_listing_preview() -> None:
+    """The plugin README is no larger than a plugin directory renders in a listing's
+    preview: the directory's validator (its command is in the `integrations/` row of
+    `loom-pre-push`) reports a larger one as not rendered, and the listing then shows no
+    README. The tables under "What it wires" and "Environment" are written compact, one
+    space around each cell, between the formatter's range markers; padded to their widest
+    cell they alone take the file past the bound."""
+    size = len((CLAUDE / "README.md").read_bytes())
+    assert size <= README_PREVIEW_BYTES, f"README.md is {size} bytes"
+
+
+def test_every_row_of_the_plugin_readme_tables_has_its_headers_cells() -> None:
+    """Every row of a table in the plugin README has as many cells as the table's header.
+    Where a table is rendered, the cells a row has past its header's count are dropped, so
+    the text after a stray `|` is not shown; a `|` inside a cell is written `\\|`, in a
+    code span too."""
+    uneven: list[tuple[str, int, int]] = []
+    header: list[str] = []
+    tables = 0
+    for line in FENCE.sub("", (CLAUDE / "README.md").read_text()).splitlines():
+        if not line.startswith("|"):
+            header = []
+            continue
+        row = cells(line)
+        if not header:
+            header, tables = row, tables + 1
+        elif len(row) != len(header):
+            uneven.append((" | ".join(row[:2])[:80], len(row), len(header)))
+    assert tables, "the plugin README no longer has a table"
+    assert uneven == [], f"rows whose cells are not their header's: {uneven}"

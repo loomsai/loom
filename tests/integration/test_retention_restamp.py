@@ -3,9 +3,10 @@ sets the stamps of rows written before stamping, the clause that reads the stamp
 deletes a namespace's expired rows and keeps the others, a lengthening is held until its
 restamp, and the restamp writes the new value onto the rows written before the change.
 
-The test switches only the retention modules to the Postgres mode (`pg.enabled`); every
-statement it sends goes to ClickHouse. A retention pass sets the TTL of every table it
-plans, `loom.conversations` among them, and each is removed again at the end. Every row belongs to a fresh org (`unique_org`), purged at session end.
+It runs under the Postgres authority, where the retention path reads each namespace's
+values from the registry's head. A retention pass sets the TTL of every table it plans,
+`loom.conversations` among them, and each is removed again at the end. Every row belongs to a
+fresh org (`unique_org`), purged at session end.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from server.core import pg
 from server.core.datetimes import naive_utc_now
 from server.core.retention_stamps import EPOCH
 from server.erasure.store import retention_backfill as backfill_store
@@ -25,7 +27,7 @@ from server.erasure.workers import retention_backfill, retention_restamp
 from server.settings import settings
 from server.storage import retention_overrides, retention_state
 from server.storage.retention_state import RETENTION, TableState
-from tests.integration._resources import unique_org
+from tests.integration._resources import register_rows, unique_org
 
 pytestmark = pytest.mark.destructive
 
@@ -34,10 +36,8 @@ TABLE = "loom.conversations"
 
 @pytest.fixture
 async def ch(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
-    from server.core import pg
     from server.core.ch import get_client
 
-    monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(retention_state, "eligibility_delay_s", lambda: 0)
     c = get_client()
     await c.connect()
@@ -58,20 +58,16 @@ async def _remove_ttls(ch: Any) -> None:
 
 async def _directory(ch: Any, org: str, namespace: str, days: int, **times: Any) -> None:
     at = naive_utc_now() - timedelta(minutes=10)
-    await ch.execute(
-        "INSERT INTO loom.namespaces (org, namespace, owner_email, retention_days,"
-        " retention_changed_at, retention_lengthened_at, updated_at)"
-        " VALUES ({org:String}, {ns:String}, 'a@example.com', {d:UInt16},"
-        " {changed:DateTime64(3)}, {lengthened:DateTime64(3)}, now64(3))",
-        params={
-            "org": org,
-            "ns": namespace,
-            "d": days,
-            "changed": times.get("changed", at),
-            "lengthened": times.get("lengthened", EPOCH),
-        },
-        settings={"async_insert": 0},
-    )
+    row = {
+        "org": org,
+        "namespace": namespace,
+        "owner_email": "a@example.com",
+        "retention_days": days,
+        "retention_changed_at": times.get("changed", at),
+        "retention_lengthened_at": times.get("lengthened", EPOCH),
+        "updated_at": naive_utc_now(),
+    }
+    await register_rows(ch, [row])
 
 
 async def _old_turns(ch: Any, org: str, namespace: str, stamp: int) -> None:
@@ -125,6 +121,7 @@ async def _install_and_merge(ch: Any) -> str:
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(not pg.enabled(), reason="the Postgres authority's registry head")
 async def test_the_backfilled_clause_deletes_by_stamp_and_holds_a_lengthening(ch: Any) -> None:
     org = unique_org("restamp")
     await _directory(ch, org, "short", 1)
@@ -160,6 +157,7 @@ async def test_the_backfilled_clause_deletes_by_stamp_and_holds_a_lengthening(ch
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(pg.enabled(), reason="a ClickHouse-only deployment")
 async def test_a_clickhouse_only_deployment_keeps_the_clause_that_names_each_namespace() -> None:
     from server.core.ch import get_client
 

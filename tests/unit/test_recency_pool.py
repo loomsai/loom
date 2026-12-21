@@ -172,7 +172,22 @@ async def test_recency_backfill_adds_newest_rows_in_scope_only_when_tagged(monke
         )
         is pool
     )
+    # excluded tags alone scope no subject → untouched
+    assert (
+        await _recency_backfill(
+            ch2, _q(exclude_tags=["wip"], recency_intent=True, recency_pool_weight=0.3), pool
+        )
+        is pool
+    )
     assert ch2.query_all_calls == []
+    # beside a hard tag they narrow the newest rows too
+    ch3 = StubCH()
+    ch3.query_all_returns.append([])
+    q = _q(tags=["t"], exclude_tags=["wip"], recency_intent=True, recency_pool_weight=0.3)
+    await _recency_backfill(ch3, q, pool)
+    sql, params = ch3.query_all_calls[0]
+    assert "NOT hasAny(e.tags, {exclude_tags:Array(String)})" in sql
+    assert params["tags"] == ["t"] and params["exclude_tags"] == ["wip"]
 
 
 def test_geometric_decay_gives_the_newest_run_a_decisive_lead() -> None:

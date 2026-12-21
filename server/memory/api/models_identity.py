@@ -5,9 +5,11 @@ cluster the read matched (`server.memory.app.identity`)."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
+
+from server.core.content_tag import CONTENT
 
 
 class IdentityDecisionRef(BaseModel):
@@ -29,12 +31,12 @@ class IdentityEntry(BaseModel):
     # The name the cluster is shown under: the name a person's newest `same` kept, else
     # the head of its star with the highest summed graph degree; when that name is
     # hidden, the visible member of highest graph degree.
-    display_name: str
+    display_name: Annotated[str, CONTENT]
     # The stored names the read matched for it, at most 10: the asked name first, then
     # the display name, then by graph degree (the co-occurrence count Loom keeps per
     # name), then the clusters of the asked name's other spellings. A name a person
     # joined to the cluster counts before any row holds it.
-    members_used: list[str] = Field(default_factory=list)
+    members_used: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # How many stored names the read matched for it.
     members_total: int = 0
     # True when a person marked the asked name not an entity: the read matched nothing

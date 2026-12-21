@@ -23,6 +23,7 @@ from server.core.ch import get_client
 from server.memory.app import decision_purge
 from server.memory.domain.lineage import EXTRACTOR_AGENT
 from tests.integration import _lineage as lineage
+from tests.integration._held_insert import HeldInsert
 from tests.integration._resources import unique_org
 
 pytestmark = pytest.mark.asyncio
@@ -166,6 +167,67 @@ async def test_a_purged_decision_leaves_postgres_and_its_id_stays_as_evidence(or
     assert (await _pg_left(org, [kept_id]))["heads"] == 1
 
 
+@pytest.mark.skipif(not pg.enabled(), reason="the Postgres authority's content delivery rows")
+async def test_a_vector_send_held_over_a_purged_key_leaves_no_vector(org: str) -> None:
+    """A search document of a decision no delivery owes, held inside its insert when the
+    purge starts, holds a content delivery row and none of the refusal stripes the purge's
+    forget fence takes. The purge deletes what the send landed before it confirms the
+    key."""
+    from server.memory.store import inserts, pg_memory, refusals
+    from server.memory.store.rows import search_document_row
+
+    ns = "decisions"
+    await lineage.add(org, ns, URI)
+    gone = sorted(await lineage.mine(org, ns, URI))[0]
+    gone_id = (await lineage.rows(org, ns))[gone]["memory_id"]
+    key = (org, ns, EXTRACTOR_AGENT, "-", "-", gone)
+    head = (await pg_memory.heads_by_keys([key]))[key]
+    mined = await get_client().query_one(
+        "SELECT embedding_model, embedding FROM loom.memory_embeddings FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND memory_key = {key:String}",
+        {"org": org, "ns": ns, "key": gone},
+    )
+    assert mined
+    excerpt = f"an excerpt only the held send carries {gone_id}"
+    document = search_document_row(
+        head,
+        embedding_model=mined["embedding_model"],
+        embedding=list(mined["embedding"]),
+        key_embedding=[],
+        key_text="",
+        excerpt=excerpt,
+    )
+    forget = refusals.forget_fence([document])
+    stripes = [*forget.names, *(n for group in forget.slots for n in group.slots)]
+    held = HeldInsert(get_client(), "loom.memory_embeddings")
+    sending = asyncio.create_task(inserts.insert_embedding_rows([document], ch=held))
+    purging: asyncio.Task[list[int]] | None = None
+    try:
+        await asyncio.wait_for(held.entered.wait(), timeout=30)
+        async with pg.connection() as conn:
+            rows = "SELECT count(*) FROM loom.content_deliveries WHERE org = $1"
+            assert await conn.fetchval(rows, org) == 1
+            taken = "SELECT count(*) FROM loom.leases WHERE name = ANY($1::text[])"
+            assert await conn.fetchval(taken, stripes) == 0
+        purging = asyncio.create_task(_purge(org, ns, gone))
+        await asyncio.sleep(1)
+        held.release.set()
+        assert len(await asyncio.wait_for(sending, timeout=30)) == 1
+        answers = await asyncio.wait_for(purging, timeout=60)
+    finally:
+        held.release.set()
+        await asyncio.gather(sending, *([purging] if purging else []), return_exceptions=True)
+    assert answers[-1] == 1
+    assert await _ids_left(org, ns, gone, [gone_id]) == {}
+    where = "org = {org:String} AND content_excerpt = {excerpt:String}"
+    assert await _count("loom.memory_embeddings", where, {"org": org, "excerpt": excerpt}) == 0
+    async with pg.connection() as conn:
+        assert (
+            await conn.fetchval("SELECT count(*) FROM loom.content_deliveries WHERE org = $1", org)
+            == 0
+        )
+
+
 async def _purge_both_incarnations(org: str) -> tuple[list[str], list[int]]:
     """A key deleted and written again holds two memory ids; the purge reads both from
     the history and deletes the ClickHouse rows of both. Answers the two ids and the
@@ -247,7 +309,7 @@ async def _mark(org: str, ids: list[str]) -> list[int]:
     from server.memory.store import pg_memory
 
     revisions = await pg.fetch(
-        "SELECT namespace, seq FROM loom.memory_revisions WHERE org = $1"
+        "SELECT namespace, seq, committed_at FROM loom.memory_journal WHERE org = $1"
         " AND memory_id = ANY($2::uuid[])",
         org,
         [UUID(i) for i in ids],
@@ -258,6 +320,7 @@ async def _mark(org: str, ids: list[str]) -> list[int]:
         [org] * n,
         [r["namespace"] for r in revisions],
         [r["seq"] for r in revisions],
+        [r["committed_at"] for r in revisions],
         [pg_memory.MEMORY_ROW] * n,
         [""] * n,
     )
@@ -265,9 +328,9 @@ async def _mark(org: str, ids: list[str]) -> list[int]:
 
 
 async def _pg_left(org: str, ids: list[str], marked: Sequence[int] = ()) -> dict[str, int]:
-    """Under the Postgres authority: heads, revisions and content keys of the ids, the
-    `marked` unconfirmed markers left (`_mark`), and how many of the ids the purge kept as
-    evidence."""
+    """Under the Postgres authority: heads, revisions (journal rows) and content keys of the
+    ids, the `marked` unconfirmed markers left (`_mark`), and how many of the ids the purge
+    kept as evidence."""
     async with pg.connection() as conn:
         out = {
             "heads": await conn.fetchval(
@@ -277,8 +340,8 @@ async def _pg_left(org: str, ids: list[str], marked: Sequence[int] = ()) -> dict
                 [UUID(i) for i in ids],
             ),
             "revisions": await conn.fetchval(
-                "SELECT count(*) FROM loom.memory_revisions WHERE org = $1"
-                " AND memory_id = ANY($2::uuid[])",
+                "SELECT count(*) FROM loom.memory_journal"
+                " WHERE org = $1 AND memory_id = ANY($2::uuid[])",
                 org,
                 [UUID(i) for i in ids],
             ),

@@ -1,6 +1,6 @@
 [package]
 name = "clickhouse-loom"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Rust SDK for ClickHouse Loom, a self-hosted service for shared long-term AI agent memory, document search and code indexing."
@@ -34,7 +34,7 @@ sse-core = { version = "0.2", default-features = false, features = ["std", "stre
 futures-core = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["arbitrary_precision"] }
+serde_json = { version = "1", features = ["arbitrary_precision", "float_roundtrip"] }
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }
 derive_more = { version = "2", features = ["display"] }

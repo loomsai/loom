@@ -214,6 +214,8 @@ class Artifact:
     attrs: dict[str, Any] = field(default_factory=dict)
     # A tabular source's values, beside the blocks its rows are searched by.
     tables: tuple[Table, ...] = ()
+    # A transcribed recording's turns, in Loom's transcript upload form; it has no blocks.
+    transcript: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -229,6 +231,8 @@ class Artifact:
         }
         if self.tables:
             out["tables"] = [t.to_dict() for t in self.tables]
+        if self.transcript is not None:
+            out["transcript"] = self.transcript
         return out
 
     def to_json(self) -> bytes:

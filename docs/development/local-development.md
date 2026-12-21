@@ -57,7 +57,7 @@ pip install -e ".[dev,code]"
 
 ## A local ClickHouse
 
-Any ClickHouse 26.4 or later works ([ClickHouse requirements](../operations/deployment.md#clickhouse-requirements)); `loom ch-setup` prepares one Loom did not start. For a schema dump that matches CI, use the bundled config (the `loom_reader` user, the NLP flags, the Lemmagen3 dictionary and an embedded Keeper) through one of:
+Any ClickHouse 26.8.66.20 or later works ([ClickHouse requirements](../operations/deployment.md#clickhouse-requirements)); `loom ch-setup` prepares one Loom did not start. For a schema dump that matches CI, use the bundled config (the `loom_reader` user, the NLP flags, the Lemmagen3 dictionary and an embedded Keeper) through one of:
 
 ```bash
 # 1. the CI container: same image and config CI uses, on 8123 / 9000

@@ -95,13 +95,15 @@ def _peer(**kw: Any) -> ConflictPeer:
     return ConflictPeer(**base)
 
 
-def _existing_row(evidence_count: int = 1, reinforcement_count: int = 1) -> MemoryRow:
+def _existing_row(
+    evidence_count: int = 1, reinforcement_count: int = 1, user_id: str = "-"
+) -> MemoryRow:
     return MemoryRow(
         memory_id=_PEER_ID,
         org="test",
         namespace="personal",
         agent="cursor",
-        user_id="-",
+        user_id=user_id,
         session_id="-",
         memory_key="deploy_day",
         memory_type="semantic",
@@ -285,6 +287,8 @@ async def test_a_conflict_write_carries_verdict_peers_and_the_update_hint(monkey
     assert tables == ["loom.memory", "loom.memory_embeddings"]
     assert len(calls.marked) == 1 and len(calls.audit) == 1
     assert out.conflict_verdict == "conflict" and out.noop is False and out.dry_run is False
+    # The mark flagged the inserted row after the insert: the answer says so.
+    assert out.status == "conflicted"
     assert out.version > 0
     assert [p.memory_key for p in out.peers] == ["deploy_day"]
     assert (
@@ -306,16 +310,67 @@ async def test_a_refused_substitution_answers_conflict_with_only_the_peers_left_
         ConflictResult(verdict="refines", peers=[retired, kept], refined_peers=[retired, kept]),
     )
 
-    async def _refuse_one(*, refused: list[str], **_: Any) -> int:
+    async def _refuse_one(
+        *, refused: list[str], flagged: set[str], new_memory_id: str, **_: Any
+    ) -> int:
         refused.append(kept_id)
+        flagged.add(new_memory_id)
         return 1
 
     monkeypatch.setattr(cf, "apply_refines", _refuse_one)
     out = await write_mod.handle_memory_set(_input())
-    assert out.conflict_verdict == "conflict"
+    assert out.conflict_verdict == "conflict" and out.status == "conflicted"
     assert [p.memory_id for p in out.peers] == [kept_id]
     assert "memory.update(memory_key='deploy_day_ops'" in out.next
     assert "'deploy_day'" not in out.next, "the retired row is not offered for an update"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_substitution_whose_flag_did_not_land_answers_the_written_status(
+    monkeypatch,
+) -> None:
+    """The kept peer outranks the new row, but its flag raised or found the new row
+    replaced: nothing flagged the row. Fails when the write answers `conflicted`."""
+    kept = _peer(similarity=0.9)
+    _wire(monkeypatch, ConflictResult(verdict="refines", peers=[kept], refined_peers=[kept]))
+
+    async def _refuse_unflagged(*, refused: list[str], **_: Any) -> int:
+        refused.append(kept.memory_id)
+        return 0
+
+    monkeypatch.setattr(cf, "apply_refines", _refuse_unflagged)
+    out = await write_mod.handle_memory_set(_input())
+    assert (out.conflict_verdict, out.status) == ("conflict", "active")
+
+
+@pytest.mark.asyncio
+async def test_a_refused_same_key_retirement_answers_the_status_its_row_holds(
+    monkeypatch,
+) -> None:
+    """The inline check skips the write's own key (`clear`), and an older row of the key
+    outranks it: the same-key supersession flags the new row. Fails when the write
+    answers `active`, or a proposal answers anything but `proposed`."""
+    _, calls = _wire(monkeypatch, ConflictResult(verdict="clear", peers=[]))
+
+    async def _refused(*, new_rows: list[dict[str, Any]], flagged: set[str], **_: Any) -> int:
+        calls.superseded.append(new_rows)
+        flagged |= {str(r["memory_id"]) for r in new_rows}
+        return 0
+
+    monkeypatch.setattr("server.memory.app.key_supersession.supersede_same_key_rows", _refused)
+    out = await write_mod.handle_memory_set(_input())
+    assert (out.conflict_verdict, out.status) == ("clear", "conflicted")
+    proposal = await write_mod.handle_memory_set(_input(memory_key="other_day", proposed=True))
+    assert proposal.status == "proposed"
+
+
+@pytest.mark.asyncio
+async def test_a_proposal_with_a_conflict_verdict_answers_proposed(monkeypatch) -> None:
+    """The mark lands and flags its peers; the proposal keeps its status. Fails when it
+    answers `conflicted`."""
+    _wire(monkeypatch, ConflictResult(verdict="conflict", peers=[_peer()]))
+    out = await write_mod.handle_memory_set(_input(proposed=True))
+    assert out.status == "proposed"
 
 
 @pytest.mark.asyncio
@@ -326,6 +381,7 @@ async def test_a_clear_write_has_an_empty_next_and_no_peers(monkeypatch) -> None
     assert (
         out.conflict_verdict == "clear" and out.peers == [] and out.next == "" and out.noop is False
     )
+    assert out.status == "active"
 
 
 @pytest.mark.asyncio
@@ -355,7 +411,47 @@ async def test_a_merge_is_a_noop_with_an_evidence_event(monkeypatch) -> None:
     assert calls.usage[0]["memory_id"] == _PEER_ID
     assert out.noop is True and out.conflict_verdict == "merge" and out.memory_id == _PEER_ID
     assert out.peers[0].memory_key == "deploy_day"
-    assert out.next == "", "a first merge carries no hint"
+    # The call named release_day, which holds no row: the answer names the key that does.
+    assert out.merged_into_key == "deploy_day" and out.status == ""
+    assert out.next == (
+        "verdict=merge: nothing was stored under this key. Loom already holds this fact as "
+        "'deploy_day', so read or revise it there (memory.get(memory_key='deploy_day'))."
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_merge_into_another_users_row_names_that_user(monkeypatch) -> None:
+    """A namespace-wide token writes with no user and merges into a row filed under
+    `alice`. Fails when the call it names reads the key under the caller's user, which
+    misses, or a repeated merge says twice that loom holds the fact."""
+    _wire(
+        monkeypatch,
+        ConflictResult(
+            verdict="merge", peers=[_peer(similarity=0.99)], existing_memory_id=_PEER_ID
+        ),
+        existing_by_id=_existing_row(evidence_count=3, user_id="alice"),
+    )
+    out = await write_mod.handle_memory_set(_input())
+    assert "memory.get(memory_key='deploy_day', user_id='alice')" in out.next
+    assert "memory.set(memory_key='deploy_day', user_id='alice', value=..., pinned=true)" in (
+        out.next
+    )
+    assert out.next.count("already holds this fact") == 1, out.next
+
+
+@pytest.mark.asyncio
+async def test_a_merge_into_a_row_outside_the_read_scope_names_no_key(monkeypatch) -> None:
+    """Fails when `next` or `merged_into_key` names the key of a row the caller may not
+    read."""
+    _wire(
+        monkeypatch,
+        ConflictResult(verdict="merge", peers=[], existing_memory_id=_PEER_ID),
+        existing_by_id=_existing_row(),
+    )
+    monkeypatch.setattr(set_commit, "_peer_in_read_scope", lambda _row: False)
+    out = await write_mod.handle_memory_set(_input())
+    assert (out.noop, out.memory_id, out.merged_into_key) == (True, "", "")
+    assert "deploy_day" not in out.next
 
 
 @pytest.mark.asyncio
@@ -460,6 +556,9 @@ def test_next_hint_is_empty_on_the_common_cases() -> None:
     both = set_next_hint("merge", [peer], repeated_merge=True, relations_unlinked=True)
     assert both.startswith(unlinked) and "pinned=true" in both
     assert both.count("verdict=merge") == 1
+    elsewhere = set_next_hint("merge", [peer], merged_into_key="k")
+    assert "Loom already holds this fact as 'k'" in elsewhere
+    assert "memory.get(memory_key='k')" in elsewhere
 
 
 def test_the_noop_lands_on_the_agent_events_row() -> None:

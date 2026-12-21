@@ -8,6 +8,7 @@ import { Switch } from "@clickhouse/click-ui/Switch";
 import { Table } from "@clickhouse/click-ui/Table";
 import { TextAreaField } from "@clickhouse/click-ui/TextAreaField";
 import {
+  ApiError,
   decideProposals,
   getMemoryById,
   getNamespace,
@@ -20,8 +21,14 @@ import {
   type ReplacedMemory,
   type Scope,
 } from "../../api";
-import { type CuratorRequest, curatorStatus, type OpinionOnProposal, opinionsByProposal } from "../../api/curator";
-import { setViewParam, urlParam, useIdentity, useStore } from "../../lib/state";
+import {
+  type CuratorRequest,
+  type CuratorStatus,
+  curatorStatus,
+  type OpinionOnProposal,
+  opinionsByProposal,
+} from "../../api/curator";
+import { reviewDecided, setViewParam, urlParam, useIdentity, useStore } from "../../lib/state";
 import { useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { callReason, roleReason } from "../../lib/callReason";
 import { useAbortableEffect } from "../../lib/hooks";
@@ -31,7 +38,10 @@ import { useLastPageFocus } from "../../lib/useLastPageFocus";
 import { actorKind } from "../../lib/tasks";
 import { actorName } from "../../lib/grantSubject";
 import { CITATIONS_NOT_FOUND, citationsMissed } from "../../lib/citationReasons";
-import { toast, toastError } from "../../components/Toast";
+import { toast, toastError, toastErrorLine, toastWithId, type ToastAction } from "../../components/Toast";
+import { errorLine } from "../../lib/errorWords";
+import { isLostConnection, writeWarning } from "../../lib/errors";
+import { refusedField } from "../../lib/notApplied";
 import { AgentBadge, NameBadge } from "../../components/AgentBadge";
 import { CopyButton } from "../../components/CopyButton";
 import { Alert } from "../../components/ui/Alert";
@@ -49,7 +59,7 @@ import { ProposalChecks, requiredHold } from "../../components/SuiteChecksPanel"
 import type { SuiteResults } from "../../api/suiteResults";
 import { ChecksCell, checksUnread, hasChecksColumn, withChecksHeader } from "./ProposalChecksCell";
 import { ProposalCitations, ReviewCitations, readCitations, type CitationRead } from "./ProposalCitations";
-import { OPINIONS_MAX, OPINIONS_OVER, ProposalOpinionsRequest } from "./ProposalOpinionsRequest";
+import { OPINIONS_MAX, OPINIONS_OVER, opinionsGate, ProposalOpinionsRequest } from "./ProposalOpinionsRequest";
 import { counted, ProposalOpinionsState } from "./ProposalOpinionsState";
 import { ProposalSameText } from "./ProposalSameText";
 import { ProposalSourceRow } from "./ProposalSource";
@@ -81,8 +91,95 @@ const HASH_NOT_LISTED =
 
 // The server keeps at most this much of a rejection's reason.
 const REASON_MAX = 512;
-// The dashboard offers no reopen; the server's reopen decision brings a rejected fact back.
-const NO_UNDO = "This tab cannot undo a rejection: an API call puts a rejected fact back in the queue.";
+/** What a reopen of the rejected `keys` answered: how many came back, and why each other
+ *  did not, in the words of its code; `rejected` is the panel's word for a rejection. After
+ *  an Undo that failed in a way that may have written (`wrote`), a key already waiting
+ *  (`not_rejected` on a proposed row) is one that Undo brought back; otherwise it is a
+ *  proposal written since, whose text the reviewer has not seen. */
+function reopenedLine(
+  keys: string[],
+  r: { decided: number; results: ProposalDecision[] },
+  rejected: string,
+  wrote: boolean,
+) {
+  const undecided = r.results.filter((one) => !one.decided);
+  const left = undecided.filter((one) => !(wrote && one.code === "not_rejected" && one.status === "proposed"));
+  const back = r.decided + undecided.length - left.length;
+  const why = left.slice(0, 3).map((one) => {
+    const said =
+      one.code === "changed"
+        ? "The rejected text has changed since, so there is nothing to bring back"
+        : (codeWords(one.code, rejected) ?? (one.reason || "not reopened"));
+    return `${one.memory_key}: ${said.replace(/\.$/, "")}`;
+  });
+  if (left.length > 3) why.push(`and ${left.length - 3} more`);
+  const notReopened = why.length > 0 ? `Not reopened: ${why.join("; ")}.` : "Not reopened.";
+  const all = back === keys.length;
+  if (back === 0) return { line: notReopened, all };
+  const head = all
+    ? keys.length === 1
+      ? "Back in the queue"
+      : `Back in the queue: ${back}`
+    : `Back in the queue: ${back} of ${keys.length}`;
+  return { line: all ? head : `${head}. ${notReopened}`, all };
+}
+
+/** Why a reopen failed, and what follows: a server a release behind refuses `reopen` as a
+ *  value its `decision` does not take, which no later Undo changes (`unavailable`); a
+ *  failure the server marks retryable, a 429, 502, 503 or 504, an answer that could not be
+ *  read, a sign-in in another tab, a lost connection or a timeout may pass, so the Undo is
+ *  offered again (`retry`); any other is an error. */
+function reopenFailure(e: unknown): { line: string; kind: "unavailable" | "retry" | "error" } {
+  if (refusedField(e, ["decision"]))
+    return { line: "Not reopened: this deployment does not undo a rejection yet.", kind: "unavailable" };
+  const name = typeof e === "object" && e !== null && "name" in e ? String(e.name) : "";
+  const retry =
+    e instanceof ApiError
+      ? e.detail.retryable === true ||
+        [429, 502, 503, 504].includes(e.status) ||
+        e.code === "ANSWER_UNREADABLE" ||
+        e.code === "SIGNED_IN_ELSEWHERE"
+      : name === "TimeoutError" || isLostConnection(e instanceof Error ? e.message : String(e));
+  return { line: `Undo failed: ${errorLine(e)}`, kind: retry ? "retry" : "error" };
+}
+
+/** The toast's Undo of a rejection: each key waits again at the hash it was rejected with
+ *  (`reopen`), and `after` follows the answer, so the list is read again. A failure that
+ *  may pass comes back with its Undo, as a delete's does, saying whether an Undo so far
+ *  may have written (`wrote`). */
+function undoRejection(
+  scope: Scope,
+  hashes: Record<string, string>,
+  rejected: string,
+  after: () => void,
+  wrote = false,
+): ToastAction {
+  const keys = Object.keys(hashes);
+  return {
+    label: "Undo",
+    run: () => {
+      decideProposals(scope, keys, "reopen", hashes)
+        .then((r) => {
+          const said = reopenedLine(keys, r, rejected, wrote);
+          toast(said.line, said.all ? "ok" : "info");
+        })
+        .catch((e) => {
+          const failed = reopenFailure(e);
+          if (failed.kind === "error") toastErrorLine(failed.line, e);
+          else
+            toastWithId(
+              failed.line,
+              "info",
+              e,
+              failed.kind === "retry"
+                ? { action: undoRejection(scope, hashes, rejected, after, wrote || writeWarning(e) !== "") }
+                : {},
+            );
+        })
+        .finally(after);
+    },
+  };
+}
 
 /** The most proposals one acceptance takes: each is read and shown whole before it is sent. */
 const ACCEPT_MAX = 20;
@@ -227,7 +324,8 @@ function flaggedTotal(proposal: MemoryProposal): number {
  *  reads the page after the rows listed. A caller who can decide ticks rows and rejects or
  *  accepts them in one batch, from a plan that shows what is sent. The Mine switch lists only
  *  the session memories waiting for the caller's review, which it keeps or drops; it is on
- *  when the panel opens where the namespace is the caller's own, and for a writer elsewhere. */
+ *  when the panel opens where the namespace is the caller's own, so the list opens on what
+ *  the Review queue's count holds. */
 export function ProposalsPanel() {
   const identity = useIdentity();
   const scope = { org: identity.org, namespace: identity.namespace };
@@ -268,22 +366,35 @@ export function ProposalsPanel() {
   // Whether the namespace is the caller's own (namespace.get `own`): null until the one
   // read the panel makes when it opens answers. A failed read counts as not own.
   const [own, setOwn] = useState<boolean | null>(null);
+  // Whether the namespace requires independent review, so a reviewer's own proposal waits
+  // for another administrator: true until the read answers, after a failed read, and from
+  // a server that answers no `review_policy` (every proposal waited for another there). A
+  // namespace with no record holds no rule.
+  const [independent, setIndependent] = useState(true);
   useAbortableEffect(
     (signal, live) => {
       getNamespace(scope, { signal })
-        .then((info) => live() && setOwn(info?.own === true))
+        .then((info) => {
+          if (!live()) return;
+          setOwn(info?.own === true);
+          setIndependent(info !== null && info.review_policy !== "off");
+        })
         .catch(() => live() && setOwn(false));
     },
     [identity.org, identity.namespace],
   );
+  // The reviewer the hint on a proposal of their own names: nobody where they accept it.
+  const reviewer = independent ? subject : "";
 
   // The Mine switch is offered where the namespace is the caller's own, whatever the role,
-  // and to a writer elsewhere, and it is on until the person turns it off. Null until the
-  // role and `own` are read: the list waits for it, so it is read once.
+  // and to a writer elsewhere. It is on where the namespace is the caller's own until the
+  // person turns it off; elsewhere the list opens on every proposal, as the tab's count
+  // holds them. Null until the role and `own` are read: the list waits for it, so it is
+  // read once.
   const offersMine = own === null || roleRead.loading ? null : own || roleRead.role === "writer";
   // The person's choice, kept while the panel is open; null until they flip the switch.
   const [mineChoice, setMineChoice] = useState<boolean | null>(null);
-  const mine = offersMine === null ? null : offersMine && (mineChoice ?? true);
+  const mine = offersMine === null ? null : offersMine && (mineChoice ?? own === true);
   // A server a release behind ignored `mine`: the switch went off. The next flip clears it.
   const [mineIgnored, setMineIgnored] = useState(false);
   const words = DECISION_WORDS[mine ? "mine" : "all"];
@@ -364,6 +475,11 @@ export function ProposalsPanel() {
   // failed, or once every row listed was read again after it. Counting up `opinionsRead`
   // makes the reads again.
   const [request, setRequest] = useState<{ row: CuratorRequest | null; failure: unknown }>(NO_REQUEST);
+  // What the curator needs and the namespace's mode, which the same read answers: a request
+  // for opinions is unavailable while a prerequisite of it does not hold (`opinionsGate`).
+  // Until a read answers, a request is offered and the dialog's plan says what does not
+  // hold; a read that fails keeps what the last answer said.
+  const [prerequisites, setPrerequisites] = useState<Pick<CuratorStatus, "setup" | "mode" | "degraded"> | null>(null);
   const [opinionsRead, setOpinionsRead] = useState(0);
   // The opinion reads that failed so far: a pass takes the failure off the line only when
   // none failed while it was out, the read after Load more included.
@@ -406,7 +522,10 @@ export function ProposalsPanel() {
         if (signal.aborted) return null;
         land(opinionsByProposal(r));
         const row = r.opinions?.request ?? null;
-        if (leads) setRequest((held) => ({ ...held, row }));
+        if (leads) {
+          setRequest((held) => ({ ...held, row }));
+          setPrerequisites({ setup: r.setup, mode: r.mode, degraded: r.degraded });
+        }
         return row?.state === "queued" || row?.state === "running" ? "open" : "ended";
       })
       .catch((failure: unknown) => {
@@ -475,6 +594,7 @@ export function ProposalsPanel() {
     (signal) => {
       if (!readsOpinions || !firstPage?.length) {
         setRequest(NO_REQUEST);
+        setPrerequisites(null);
         shownRead.current.clear();
         return void setOpinions(new Map());
       }
@@ -602,13 +722,13 @@ export function ProposalsPanel() {
       // A row decided from its review leaves a selection that held it.
       if (r.decided > 0) selection.drop([review.proposal.memory_id]);
       // The sidebar reads its counts again now, not at its next minute.
-      useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 }));
+      reviewDecided();
       if (r.decided === 0)
         // Not a proposal any more (rejected by the policy, or decided by someone else first),
         // or not one this caller decides here: the words of a code this build knows, else
         // the server's sentence.
         toast(
-          `Not decided: ${UNDECIDED.get(result?.code ?? "") ?? (result?.reason || "it is no longer a proposal")}`,
+          `Not decided: ${codeWords(result?.code, words.reject.done) ?? (result?.reason || "it is no longer a proposal")}`,
           "info",
         );
       else {
@@ -622,7 +742,14 @@ export function ProposalsPanel() {
           const said = result?.status === "conflicted" ? `${accepted}; ${conflicts}.` : `${accepted}.`;
           toast(`${said} ${missed}`, "info", { stays: true });
         } else if (result?.status === "conflicted") toast(`${words.accept.done}; ${conflicts}`, "ok");
-        else toast(words[decision].done, "ok");
+        else if (decision === "reject")
+          toast(words.reject.done, "ok", {
+            action: undoRejection(scope, read, words.reject.done, () => {
+              reviewDecided();
+              setReload((n) => n + 1);
+            }),
+          });
+        else toast(words.accept.done, "ok");
       }
     } catch (e) {
       toastError("Decision failed", e);
@@ -668,7 +795,8 @@ export function ProposalsPanel() {
   const [batchNo, setBatchNo] = useState(0);
   // The selected rows a request for the model's opinions was opened on, in the list's order.
   const [asking, setAsking] = useState<string[] | null>(null);
-  const askReason = callReason("curator.opinions_request", roleRead, whoami, identity.namespace);
+  const askReason =
+    callReason("curator.opinions_request", roleRead, whoami, identity.namespace) ?? opinionsGate(prerequisites);
   // A decision takes one pending row per key and call, so a batch holds one row per key.
   // Escape clears the selection only while no dialog is over the list.
   const selection = useRowSelection(batchable, {
@@ -733,7 +861,7 @@ export function ProposalsPanel() {
   const batchAnswered = (decided: string[]) => {
     // Decided rows leave the selection at once; the rows left pending stay selected.
     selection.drop(decided);
-    useStore.setState((s) => ({ reviewDecisions: s.reviewDecisions + 1 }));
+    reviewDecided();
     setReading(true);
     setReload((n) => n + 1);
   };
@@ -778,7 +906,7 @@ export function ProposalsPanel() {
           <>
             <ProposalFacts
               proposal={review.proposal}
-              reader={writerKeeps(review.proposal, own === true) ? "" : subject}
+              reader={writerKeeps(review.proposal, own === true) ? "" : reviewer}
               opinion={opinions.get(review.proposal.memory_id)}
               citations={review.citations}
               // The read by key opens that proposal's review, or says why it opens none.
@@ -821,7 +949,7 @@ export function ProposalsPanel() {
             aria-describedby={reasonHint}
           />
           <p id={reasonHint} className="m-0 mt-1 text-xs text-text-muted">
-            Optional. Kept on the rejected fact. {NO_UNDO}
+            Optional. Kept on the rejected fact.
           </p>
         </div>
         <ModalFooter>
@@ -858,7 +986,7 @@ export function ProposalsPanel() {
         key={batchNo}
         batch={batch}
         scope={scope}
-        reader={subject}
+        reader={reviewer}
         mine={mine === true}
         ownNamespace={own === true}
         keepTip={acceptReason === null && batch?.proposals.some(keepAttests) ? KEEP_ATTESTS : undefined}
@@ -1157,14 +1285,17 @@ function ReplacesLines({
   );
 }
 
-/** Where the text a copy rule's run proposed came from: the source namespace, the rule and
- *  its revision, which the server answers as `<rule_id>@<revision>`. Null unless the answer
- *  names both: the server names a source only with the rule whose run wrote the text. */
-function copySource(proposal: MemoryProposal): string | null {
+/** Where the text a copy rule's run proposed came from: the label and the line naming the
+ *  source namespace, the rule and its revision, which the server answers as
+ *  `<rule_id>@<revision>`. The server names the rule without the namespace to a caller who
+ *  does not read it. Null for an answer that names no rule. */
+function copySource(proposal: MemoryProposal): { label: string; line: string } | null {
   const rule = proposal.copy_rule ?? "";
   const at = rule.lastIndexOf("@");
-  if (!proposal.copied_from || at < 1) return null;
-  return `${proposal.copied_from} by copy rule ${rule.slice(0, at)}, revision ${rule.slice(at + 1)}`;
+  if (at < 1) return null;
+  const by = `copy rule ${rule.slice(0, at)}, revision ${rule.slice(at + 1)}`;
+  if (!proposal.copied_from) return { label: "Copied by", line: `${by}; source withheld` };
+  return { label: "Copied from", line: `${proposal.copied_from} by ${by}` };
 }
 
 /** How a proposal's graded runs went, and which runs they are. An answer that carries
@@ -1237,7 +1368,7 @@ function ProposalFacts({
       <MetaRow label="Key" mono>
         {proposal.memory_key}
       </MetaRow>
-      {source && <MetaRow label="Copied from">{source}</MetaRow>}
+      {source && <MetaRow label={source.label}>{source.line}</MetaRow>}
       <ProposalSourceRow proposal={proposal} />
       <ProposalSameText proposal={proposal} onOpen={onOpen} />
       {actor && (
@@ -1335,18 +1466,26 @@ const UNDECIDED = new Map([
   ["hash_required", "Not decided: the request named no text."],
   ["changed", "Changed since you read it. Read it again."],
   ["ambiguous", "Several proposals of this key hold the same text."],
-  ["not_independent", "You proposed this. Another administrator accepts it."],
+  [
+    "not_independent",
+    "You proposed this, and this namespace requires independent review. Another administrator accepts it.",
+  ],
   ["proposer_unknown", "No proposer is recorded, so it cannot be accepted. Reject it and propose it again."],
   ["value_refused", "An earlier deletion refuses this text. Delete the proposal."],
   ["checks_required", "A required suite's checks are not satisfied for this text."],
   ["not_writer", "Only its writer decides this here; an administrator decides the rest."],
-  ["not_rejected", "Not dropped, so there is nothing to bring back."],
 ]);
+
+/** The words of `code`, with `not_rejected` in `rejected`, the panel's word for a rejection. */
+function codeWords(code: string | undefined, rejected: string): string | undefined {
+  if (code === "not_rejected") return `Not ${rejected.toLowerCase()}, so there is nothing to bring back.`;
+  return UNDECIDED.get(code ?? "");
+}
 
 /** Why `proposal` was left undecided: the words of its result's code, or the server's
  *  sentence for a code this build does not know and for a server a release behind, which
  *  sends none. */
-function undecidedWords(result: ProposalDecision | undefined, proposal: MemoryProposal): string {
+function undecidedWords(result: ProposalDecision | undefined, proposal: MemoryProposal, rejected: string): string {
   // The result names the key's newest row. Only when that is this proposal's own row did
   // someone decide it before this call reached it: another row holds the key once the
   // proposal is gone.
@@ -1354,7 +1493,7 @@ function undecidedWords(result: ProposalDecision | undefined, proposal: MemoryPr
     if (result.status === "active" || result.status === "conflicted") return "Already accepted.";
     if (result.status === "rejected") return "Already rejected.";
   }
-  return UNDECIDED.get(result?.code ?? "") ?? (result?.reason || "Not decided.");
+  return codeWords(result?.code, rejected) ?? (result?.reason || "Not decided.");
 }
 
 /** What a batch's answer left: how many of the proposals sent were decided, each one left
@@ -1363,6 +1502,8 @@ function undecidedWords(result: ProposalDecision | undefined, proposal: MemoryPr
 interface BatchResult {
   decided: number;
   sent: number;
+  /** Of a rejection, the hash each rejected key was rejected with: what its Undo sends. */
+  rejected: Record<string, string>;
   undecided: { key: string; why: string }[];
   missed: { key: string; said: string }[];
 }
@@ -1418,6 +1559,7 @@ function BatchDialog({
   // The plan this dialog was mounted with: it is drawn until the dialog has closed.
   const [plan] = useState(batch);
   const accept = plan?.decision === "accept";
+  const rejectedWord = DECISION_WORDS[mine ? "mine" : "all"].reject.done;
   const proposals = plan?.proposals ?? [];
   const [reads, setReads] = useState<Record<string, Read>>({});
   const [reason, setReason] = useState("");
@@ -1483,9 +1625,13 @@ function BatchDialog({
       setResult({
         decided: decided.length,
         sent: sending.length,
+        rejected:
+          plan.decision === "reject"
+            ? Object.fromEntries(decided.map((p) => [p.memory_key, hashes[p.memory_key]]))
+            : {},
         undecided: sending
           .filter((p) => !byKey.get(p.memory_key)?.decided)
-          .map((p) => ({ key: p.memory_key, why: undecidedWords(byKey.get(p.memory_key), p) })),
+          .map((p) => ({ key: p.memory_key, why: undecidedWords(byKey.get(p.memory_key), p, rejectedWord) })),
         missed:
           plan.decision === "accept"
             ? decided
@@ -1502,6 +1648,38 @@ function BatchDialog({
     }
   };
 
+  // The rejection's Undo, in the result: what it answered, and whether it is offered again.
+  // `wrote`: an Undo so far failed in a way that may have written (`reopenedLine`).
+  const [undo, setUndo] = useState({ busy: false, line: "", again: true, wrote: false });
+  const undoRejected = async () => {
+    if (!result || undo.busy) return;
+    const keys = Object.keys(result.rejected);
+    setUndo((last) => ({ ...last, busy: true }));
+    try {
+      const r = await decideProposals(scope, keys, "reopen", result.rejected);
+      setUndo((last) => ({
+        ...last,
+        busy: false,
+        line: reopenedLine(keys, r, rejectedWord, last.wrote).line,
+        again: false,
+      }));
+    } catch (e) {
+      const failed = reopenFailure(e);
+      setUndo((last) => ({
+        busy: false,
+        line: failed.line,
+        again: failed.kind === "retry",
+        wrote: last.wrote || writeWarning(e) !== "",
+      }));
+    }
+    // The list is read again.
+    onAnswered([]);
+  };
+  // Once the Undo answers and is not offered again, the focus it held goes to Close.
+  useEffect(() => {
+    if (undo.line && !undo.again) close.current?.focus();
+  }, [undo.line, undo.again]);
+
   // The plan's buttons leave with the plan: Close takes the focus they held.
   useEffect(() => {
     if (result) close.current?.focus();
@@ -1511,7 +1689,9 @@ function BatchDialog({
   return (
     <Modal
       open={batch !== null}
-      onOpenChange={(open) => !open && !busy && onClose()}
+      // Escape, an outside click and the header's close wait for the call that runs, so its
+      // answer is not lost.
+      onOpenChange={(open) => !open && !busy && !undo.busy && onClose()}
       title={`${verb} ${mine ? "memories" : "proposals"}`}
       description={planWords}
       className="w-full max-w-[720px]"
@@ -1557,6 +1737,13 @@ function BatchDialog({
                 </li>
               ))}
             </ul>
+          )}
+          {/* What an Undo answered, under the rejection's own result and beside its button;
+              "Undoing…" while one runs, so a second answer like the first is said again. */}
+          {!accept && (
+            <p role="status" className={`m-0 text-sm ${undo.busy || undo.line ? "mt-3" : ""}`}>
+              {undo.busy ? "Undoing…" : undo.line}
+            </p>
           )}
         </>
       ) : (
@@ -1637,16 +1824,23 @@ function BatchDialog({
               <p id={reasonHint} className="m-0 mt-1 text-xs text-text-muted">
                 Optional. Kept on each rejected fact.
               </p>
-              <p className="m-0 mt-3 text-sm">{NO_UNDO}</p>
             </div>
           )}
         </>
       )}
       <ModalFooter>
         {result ? (
-          <Button ref={close} type="secondary" htmlType="button" onClick={onClose}>
-            Close
-          </Button>
+          <>
+            {/* A rejection is undone here, in the dialog that holds the focus. */}
+            {result.decided > 0 && !accept && undo.again && (
+              <BusyButton type="secondary" htmlType="button" busy={undo.busy} onClick={() => void undoRejected()}>
+                Undo
+              </BusyButton>
+            )}
+            <Button ref={close} type="secondary" htmlType="button" disabled={undo.busy} onClick={onClose}>
+              Close
+            </Button>
+          </>
         ) : (
           <>
             <Button ref={cancel} type="secondary" htmlType="button" disabled={busy} onClick={onClose}>

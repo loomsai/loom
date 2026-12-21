@@ -1,6 +1,7 @@
-"""Decisions as first-class records: key derivation, field shaping, the causal walk and
-the four handlers over stubbed planes. The clickhouse-local tests of the record's
-retirement and the outcome's write are in test_decision_retirement.py."""
+"""Decisions as first-class records: key derivation, field shaping, the record, precedents
+and outcome handlers and the seed decision memory.chain serves, over stubbed planes. The
+clickhouse-local tests of the record's retirement and the outcome's write are in
+test_decision_retirement.py."""
 
 from __future__ import annotations
 
@@ -106,41 +107,11 @@ def test_influenced_is_a_canonical_verb_and_influenced_by_flips() -> None:
     assert canonical_link_relation("influenced_by") == ("influenced", True)
 
 
-@pytest.mark.asyncio
-async def test_walk_chain_follows_direction_and_dedupes() -> None:
-    # a -caused-> d ; b -influenced-> d ; d -caused-> e ; e -caused-> f ; a -caused-> e
-    edges = [
-        ("a", "d", "caused"),
-        ("b", "d", "influenced"),
-        ("d", "e", "caused"),
-        ("e", "f", "caused"),
-        ("a", "e", "caused"),
-    ]
-
-    async def fetch(frontier, direction):
-        if direction == "upstream":
-            return [e for e in edges if e[1] in frontier]
-        return [e for e in edges if e[0] in frontier]
-
-    up = await svc.walk_chain("d", fetch=fetch, direction="upstream", max_hops=3)
-    assert [(n.memory_key, n.hop, n.relation) for n in up] == [
-        ("a", 1, "caused"),
-        ("b", 1, "influenced"),
-    ]
-    down = await svc.walk_chain("d", fetch=fetch, direction="downstream", max_hops=3)
-    assert [(n.memory_key, n.hop) for n in down] == [("e", 1), ("f", 2)]
-    both = await svc.walk_chain("d", fetch=fetch, direction="both", max_hops=1)
-    assert {n.memory_key for n in both} == {"a", "b", "e"}
-    capped = await svc.walk_chain("d", fetch=fetch, direction="downstream", max_hops=3, max_nodes=1)
-    assert len(capped) == 1
-
-
 class _CH:
     def __init__(self) -> None:
         self.records: dict[str, dict[str, Any]] = {}
         self.blocked: list[str] = []  # blacklisted phrases
         self.identities: dict[str, tuple[str, str, str]] = {}
-        self.edges: list[tuple[str, str, str]] = []
         self.run_used: list[str] = []
         self.queries: list[str] = []
         # keys whose writer's live row is tagged decision:proposed
@@ -149,6 +120,8 @@ class _CH:
         self.superseded: set[str] = set()
         # keys whose writer's live row was deleted after the record
         self.deleted: set[str] = set()
+        # keys whose writer's live row was deleted before the record write, which retires it
+        self.retired: set[str] = set()
         # when each key's decision took effect, as its record's valid_at; absent = unset
         self.valid_at: dict[str, datetime] = {}
         # what resting_documents answers for any keys
@@ -174,18 +147,6 @@ class _CH:
                 for k, v in self.records.items()
                 if k in (params or {}).get("keys", [])
             ]
-        if "FROM loom.operator_edges" in sql and "keys" in (params or {}):
-            # The chain fetch: walking upstream, a causal edge is matched on its to_key and
-            # a dependency edge on its from_key; downstream the other way round. The causal
-            # side's SELECT comes first.
-            p = params or {}
-            upward = sql.index("to_key IN") < sql.index("from_key IN")
-            keys, rests = set(p["keys"]), set(p["rests"])
-            return [
-                {"from_key": a, "to_key": b, "relation": r}
-                for a, b, r in self.edges
-                if (a if (r in rests) == upward else b) in keys and r in {*p["causal"], *rests}
-            ]
         return []
 
     async def query_one(self, sql, params=None):
@@ -196,7 +157,12 @@ class _CH:
             key = (params or {}).get("key")
             if key not in self.records:
                 return None
-            return {"rid": "rec-1", "mid": None, "record_json": json.dumps(self.records[key])}
+            return {
+                "rid": "rec-1",
+                "mid": None,
+                "record_json": json.dumps(self.records[key]),
+                "created_at": datetime(2026, 1, 1),
+            }
         live_rows = "FROM loom.memory FINAL" in sql and "memory_type = {schema:String}" in sql
         if live_rows and (params or {}).get("schema") == "decision":
             (key,) = (params or {})["keys"]
@@ -232,15 +198,16 @@ def env(monkeypatch):
     async def fake_schema_by_name(org, ns, name):
         return {"status": "active", "schema_id": "sid"} if calls["schema"] else None
 
-    async def fake_schema_fields(org, ns, schema_id):
+    async def fake_schema_fields(org, ns, schema):
         return [{"field_name": f.name} for f in calls["schema"][-1].fields]
 
     async def fake_register(inp):
         calls["schema"].append(inp)
         return SimpleNamespace(schema_id="sid")
 
-    async def fake_record_write(inp):
+    async def fake_record_write(inp, *, retire_unless_live=False, raise_pending=True):
         calls["record"].append(inp)
+        calls.setdefault("flags", []).append((retire_unless_live, raise_pending))
         ch.identities[inp.memory_key] = (inp.agent, inp.user_id, inp.session_id)
         if inp.valid_at is None:
             ch.valid_at.pop(inp.memory_key, None)
@@ -249,7 +216,8 @@ def env(monkeypatch):
         ch.records[inp.memory_key] = {
             k: (v.value if hasattr(v, "value") else v.get("value")) for k, v in inp.fields.items()
         }
-        return SimpleNamespace(record_id="rec-1")
+        # Under Postgres the write retires the record when the writer's row is gone.
+        return SimpleNamespace(record_id="rec-1", _retired=inp.memory_key in ch.retired)
 
     async def fake_set(inp):
         calls["set"].append(inp)
@@ -263,7 +231,6 @@ def env(monkeypatch):
 
     async def fake_link(inp):
         calls["link"].append(inp)
-        ch.edges.append((inp.from_key, inp.to_key, inp.relation))
         return SimpleNamespace(linked=True)
 
     async def fake_search(inp):
@@ -275,7 +242,7 @@ def env(monkeypatch):
         return SimpleNamespace(results=hits, embedding_model="fake")
 
     async def fake_tombstone(*_a, **_k):
-        return None
+        calls.setdefault("tombstone", []).append(_a)
 
     async def fake_get_by_key(identity, memory_key, **kw):
         # The writer's live row: the last memory.set under the key.
@@ -341,7 +308,7 @@ def env(monkeypatch):
     monkeypatch.setattr(hrec, "_schema_by_name", fake_schema_by_name)
     monkeypatch.setattr(hrec, "_schema_fields", fake_schema_fields)
     monkeypatch.setattr(hrec, "handle_memory_schema_register", fake_register)
-    monkeypatch.setattr(hrec, "handle_memory_record_write", fake_record_write)
+    monkeypatch.setattr(hrec, "write_record", fake_record_write)
     monkeypatch.setattr(write_mod, "handle_memory_set", fake_set)
     monkeypatch.setattr("server.memory.app.write.handle_memory_set", write_mod.handle_memory_set)
     monkeypatch.setattr(mops, "handle_memory_link", fake_link)
@@ -403,6 +370,198 @@ def test_record_writes_schema_once_record_memory_and_edges(env) -> None:
     # second write for the same scenario: schema not re-registered, prior reported
     again = asyncio.run(h.handle_decision_record(record_input(outcome="hotfix forward")))
     assert again.superseded_prior is True and len(calls["schema"]) == 1
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_the_record_retires_where_the_writers_row_is_gone(env, monkeypatch, postgres) -> None:
+    """The record write retires the record when the writer's row was deleted before it:
+    under Postgres in its own transaction (`retire_unless_live`), with no ClickHouse
+    tombstone after it; in ClickHouse by the tombstone statement after the write."""
+    from types import SimpleNamespace
+
+    ch, calls, h = env
+    monkeypatch.setattr(h, "pg", SimpleNamespace(enabled=lambda: postgres))
+    asyncio.run(h.handle_decision_record(record_input()))
+    assert calls["flags"] == [(True, False)]
+    assert len(calls.get("tombstone", [])) == (0 if postgres else 1)
+
+
+def _publication_pending(monkeypatch, h, heads: dict[str, Any]) -> list[Any]:
+    """Under Postgres: memory.set stores the row, then answers its publication pending, as
+    for a 'high' row the lanes have not published by its lease's end, and the head of a
+    writer's key reads `heads` (by key, its row as dumped). Returns the keys the head read
+    asked."""
+    from server.core import pg_lease
+    from server.memory.app import write as write_mod
+
+    stored = write_mod.handle_memory_set
+
+    async def pending_set(inp):
+        await stored(inp)
+        raise pg_lease.PublicationPending()
+
+    asked: list[Any] = []
+
+    async def rows_by_identity(idents):
+        asked.extend(idents)
+        return {
+            ident: SimpleNamespace(model_dump=lambda key=ident[5]: dict(heads[key]))
+            for ident in idents
+            if ident[5] in heads
+        }
+
+    monkeypatch.setattr(h, "pg", SimpleNamespace(enabled=lambda: True))
+    monkeypatch.setattr(write_mod, "handle_memory_set", pending_set)
+    monkeypatch.setattr(h, "memory_rows_by_identity_keys", rows_by_identity)
+    return asked
+
+
+def test_under_postgres_a_pending_row_is_recorded_linked_and_supersedes(env, monkeypatch) -> None:
+    """Fails when memory.set's PublicationPending skips the record, the edges or the
+    supersede, or the call answers anything but the pending naming its key and record once
+    they are written: the row is committed, and the supersede retires behind it as Postgres
+    holds it."""
+    from server.core import pg_lease
+    from server.memory.app.decision_supersede import SupersedeResult
+
+    ch, calls, h = env
+    key = svc.decision_key("Deploy", "Roll back or hotfix the 26.5 image?")
+    old = svc.decision_key("Deploy", "Ship on Fridays?")
+    held = {"memory_id": "held-row", "status": "active"}
+    asked = _publication_pending(monkeypatch, h, {key: held})
+    behind: list[Any] = []
+
+    async def supersede_keys(supersession, *, new_key, new_row, follows):
+        behind.append((list(supersession.supersedes), new_key, dict(new_row)))
+        return SupersedeResult([old], [])
+
+    monkeypatch.setattr(h, "supersede_keys", supersede_keys)
+    monkeypatch.setattr(h, "follow_beside_response", lambda **kw: None)
+    with pytest.raises(pg_lease.PublicationPending) as pending:
+        asyncio.run(h.handle_decision_record(record_input(supersedes=[old])))
+    assert pending.value.code == "PUBLICATION_PENDING" and pending.value.extra["committed"]
+    assert (pending.value.extra["memory_key"], pending.value.extra["record_id"]) == (key, "rec-1")
+    assert [r.memory_key for r in calls["record"]] == [key]
+    assert calls["flags"] == [(True, False)] and "tombstone" not in calls
+    assert [ln.relation for ln in calls["link"]] == ["caused", "influenced"]
+    assert asked == [("o", "n", "claude", "-", "-", key)]
+    assert behind == [([old], key, held)]
+    assert calls["resting"] == []  # read only for an answer
+
+
+def test_under_postgres_a_pending_row_deleted_since_refuses_once_recorded(env, monkeypatch) -> None:
+    """Fails when a pending row deleted before its head is read skips its record (which the
+    record write retires), links and supersedes behind no row, or answers anything but a
+    409: a pending would tell its caller that the decision stands."""
+    from fastapi import HTTPException
+
+    ch, calls, h = env
+    _publication_pending(monkeypatch, h, {})
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(h.handle_decision_record(record_input(supersedes=["decision:" + "a" * 32])))
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "PRECONDITION_FAILED"
+    assert refused.value.detail["message"].endswith("send the call again")
+    assert len(calls["record"]) == 1 and calls["flags"] == [(True, False)]
+    assert calls["link"] == []
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_under_postgres_a_row_deleted_before_its_record_refuses_pending_or_not(
+    env, monkeypatch, pending
+) -> None:
+    """Fails when a decision whose row was deleted before its record write, which retires
+    the record it wrote, links, supersedes or answers anything but the 409 of a pending row
+    found gone: a 200 would let question.answer close its question on a deleted decision.
+    The pending row's head, were it read, is the key's row written again since; the
+    retirement refuses before that read."""
+    from fastapi import HTTPException
+
+    from server.memory.app.decision_supersede import SupersedeResult
+
+    ch, calls, h = env
+    key = svc.decision_key("Deploy", "Roll back or hotfix the 26.5 image?")
+    asked: list[Any] = []
+    if pending:
+        again = {"memory_id": "written-again", "status": "active"}
+        asked = _publication_pending(monkeypatch, h, {key: again})
+    else:
+        monkeypatch.setattr(h, "pg", SimpleNamespace(enabled=lambda: True))
+    ch.retired.add(key)
+    superseded: list[Any] = []
+
+    async def supersede_keys(supersession, **kw):
+        superseded.append(supersession)
+        return SupersedeResult([], [])
+
+    monkeypatch.setattr(h, "supersede_keys", supersede_keys)
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(h.handle_decision_record(record_input(supersedes=["decision:" + "a" * 32])))
+    assert refused.value.status_code == 409
+    assert refused.value.detail == {
+        "code": "PRECONDITION_FAILED",
+        "message": f"decision {key!r} was deleted while this call recorded it, and its record "
+        "was retired; send the call again",
+    }
+    assert len(calls["record"]) == 1 and calls["flags"] == [(True, False)]
+    assert calls["link"] == [] and superseded == [] and "tombstone" not in calls
+    assert asked == []
+
+
+def test_under_postgres_an_outcome_whose_row_is_pending_is_recorded_and_credited(
+    env, monkeypatch
+) -> None:
+    """Fails when memory.set's PublicationPending skips the outcome's record or the run's
+    credit, or the call answers anything else once they are written."""
+    from server.core import pg_lease
+    from server.memory.api.models_decision import DecisionOutcomeInput
+
+    ch, calls, h = env
+    d = asyncio.run(h.handle_decision_record(record_input()))
+    _publication_pending(monkeypatch, h, {d.memory_key: {"memory_id": "held-row"}})
+    ch.run_used = ["ci:flaky-runner"]
+    outcome = DecisionOutcomeInput(
+        org="o",
+        namespace="n",
+        memory_key=d.memory_key,
+        realized_outcome="rollback took 90s; no user impact",
+        success=True,
+    )
+    with pytest.raises(pg_lease.PublicationPending) as pending:
+        asyncio.run(h.handle_decision_outcome(outcome))
+    assert pending.value.extra["memory_key"] == d.memory_key
+    rec = calls["record"][-1]
+    assert len(calls["record"]) == 2 and rec.fields["success"].value is True
+    assert [c.memory_keys for c in calls["outcome_run"]] == [["ci:flaky-runner"]]
+
+
+def test_under_postgres_an_outcome_whose_pending_row_was_deleted_answers_404(
+    env, monkeypatch
+) -> None:
+    """Fails when an outcome whose pending row was deleted before its head was read answers
+    anything but the 404 of a decision gone, as for a delete memory.set's fence sees, or
+    credits the run: its record, written, was retired."""
+    from server.core.errors import NotFoundError
+    from server.memory.api.models_decision import DecisionOutcomeInput
+
+    ch, calls, h = env
+    d = asyncio.run(h.handle_decision_record(record_input()))
+    _publication_pending(monkeypatch, h, {})
+    read = h.get_by_key
+
+    async def deleted_by_the_write(identity, memory_key, **kw):
+        # The row reads live until the outcome's write, which the delete overtakes.
+        return None if len(calls["set"]) > 1 else await read(identity, memory_key, **kw)
+
+    monkeypatch.setattr(h, "get_by_key", deleted_by_the_write)
+    ch.run_used = ["ci:flaky-runner"]
+    outcome = DecisionOutcomeInput(
+        org="o", namespace="n", memory_key=d.memory_key, realized_outcome="x", success=True
+    )
+    with pytest.raises(NotFoundError) as gone:
+        asyncio.run(h.handle_decision_outcome(outcome))
+    assert str(gone.value).startswith(f"no active decision {d.memory_key!r}")
+    assert len(calls["record"]) == 2 and calls["outcome_run"] == []
 
 
 def test_a_scenario_without_latin_letters_records_under_its_own_key(env) -> None:
@@ -479,52 +638,6 @@ def test_a_decision_served_in_two_sessions_is_one_precedent(env, monkeypatch) ->
     )
     assert [p.similarity for p in out.precedents] == [pytest.approx(0.9)]
     assert asked == [30]  # ten precedents at three rows each
-
-
-def test_chain_walks_authored_edges_and_attaches_decisions(env) -> None:
-    from server.memory.api.models_decision import DecisionChainInput
-
-    ch, calls, h = env
-    d = asyncio.run(h.handle_decision_record(record_input()))
-    ch.edges.append((d.memory_key, "incident:2026-09-11", "caused"))
-    out = asyncio.run(
-        h.handle_decision_chain(
-            DecisionChainInput(
-                org="o", namespace="n", memory_key=d.memory_key, direction="both", max_hops=2
-            )
-        )
-    )
-    assert out.seed_decision is not None and out.seed_decision.outcome == "rollback"
-    got = {(n.memory_key, n.direction, n.relation) for n in out.nodes}
-    assert got == {
-        ("ci:flaky-runner", "upstream", "caused"),
-        ("policy:no-friday-deploys", "upstream", "influenced"),
-        ("incident:2026-09-11", "downstream", "caused"),
-    }
-    assert all(n.decision is None for n in out.nodes)  # none of those are decisions
-
-
-def test_chain_walks_a_dependency_from_the_key_that_rests_on_it(env) -> None:
-    from server.memory.api.models_decision import DecisionChainInput
-
-    ch, _, h = env
-    # seed depends_on base; plan derived_from seed; seed caused incident
-    ch.edges += [
-        ("seed", "base", "depends_on"),
-        ("plan", "seed", "derived_from"),
-        ("seed", "incident", "caused"),
-    ]
-
-    def walk(direction: str) -> set[tuple[str, str]]:
-        out = asyncio.run(
-            h.handle_decision_chain(
-                DecisionChainInput(org="o", namespace="n", memory_key="seed", direction=direction)
-            )
-        )
-        return {(n.memory_key, n.relation) for n in out.nodes}
-
-    assert walk("upstream") == {("base", "depends_on")}
-    assert walk("downstream") == {("plan", "derived_from"), ("incident", "caused")}
 
 
 def test_outcome_revises_the_record_and_credits_the_run(env) -> None:
@@ -902,13 +1015,57 @@ def test_ops_registered_and_search_accepts_decision_type() -> None:
     from server.operations.registry import OPERATIONS_BY_NAME
     from server.operations.toolsets import _MCP_HIDDEN_OPS
 
-    for name in ("decision.record", "decision.precedents", "decision.chain", "decision.outcome"):
+    for name in ("decision.record", "decision.precedents", "decision.outcome"):
         assert name in OPERATIONS_BY_NAME and name not in _MCP_HIDDEN_OPS
     assert OPERATIONS_BY_NAME["decision.record"].required_role == Role.WRITER
     assert (
         MemorySearchInput(org="o", namespace="n", query="q", memory_type="decision").memory_type
         == "decision"
     )
+
+
+def test_record_checks_its_depends_on_edges_as_relation_pairs(env, monkeypatch) -> None:
+    import server.memory.app.ops as mops
+    from server.memory.app import upstream_settle
+
+    _, _, h = env
+    seen: list[tuple[list[tuple[str, str]], str]] = []
+
+    async def check_edges(org, writer, wanted, statement, *, op):
+        seen.append((list(wanted), op))
+        return upstream_settle.DependsOnCheck()
+
+    async def linked(*rows):
+        return None
+
+    monkeypatch.setattr(upstream_settle, "check_edges", check_edges)
+    monkeypatch.setattr(mops, "link_edge", linked)
+    asyncio.run(h.handle_decision_record(record_input(depends_on=["fact:a", "fact:b"])))
+    assert seen == [([("fact:a", "depends_on"), ("fact:b", "depends_on")], "decision.record")]
+
+
+def test_a_failed_depends_on_edge_answers_the_decisions_refusal(env, monkeypatch) -> None:
+    import server.memory.app.ops as mops
+    from server.core.errors import DependsOnNotLinkedError
+    from server.memory.app import upstream_settle
+
+    _, _, h = env
+
+    async def check_edges(*_a, **_k):
+        return upstream_settle.DependsOnCheck()
+
+    async def refused(*rows):
+        raise TimeoutError("ClickHouse did not answer")
+
+    monkeypatch.setattr(upstream_settle, "check_edges", check_edges)
+    monkeypatch.setattr(mops, "link_edge", refused)
+    with pytest.raises(DependsOnNotLinkedError) as e:
+        asyncio.run(h.handle_decision_record(record_input(depends_on=["fact:a"])))
+    assert e.value.status_code == 503
+    assert (
+        e.value.message.startswith("decision ") and "call decision.record again" in e.value.message
+    )
+    assert e.value.extra["depends_on_failed"] == ["fact:a"]
 
 
 def test_a_failing_closing_check_still_records_the_decision(env, monkeypatch) -> None:
@@ -931,7 +1088,6 @@ def test_decision_ops_do_not_honour_a_read_scope() -> None:
     for name in (
         "decision.record",
         "decision.precedents",
-        "decision.chain",
         "decision.outcome",
         "decision.pr_block",
     ):
@@ -962,7 +1118,7 @@ def test_record_passes_files_source_and_class_to_the_memory_row(env) -> None:
                 files=files,
                 source_resource_id=source,
                 source_class="derived",
-                tags=["team:db", "decision:owner:db", "decision:category:legacy"],
+                tags=["team:db", "decision:area:db", "decision:category:legacy"],
             )
         )
     )
@@ -988,7 +1144,7 @@ def test_record_passes_files_source_and_class_to_the_memory_row(env) -> None:
     assert after.source_resource_id == source and after.source_class == "derived"
     # The caller's tags stay beside the rebuilt `decision` ones, each once, including a
     # caller tag that happens to start with `decision:`.
-    assert {"team:db", "decision:owner:db", "decision:outcome-known"} <= set(after.tags)
+    assert {"team:db", "decision:area:db", "decision:outcome-known"} <= set(after.tags)
     assert "decision:category:legacy" in after.tags
     assert after.tags.count("decision") == 1
 
@@ -1416,7 +1572,7 @@ def test_a_refused_decision_is_counted_as_blacklisted(monkeypatch, env) -> None:
 
     ch, _, h = env
     counted: list[str] = []
-    monkeypatch.setattr(h, "count_write", counted.append)
+    monkeypatch.setattr(kind_records, "count_write", counted.append)
     ch.blocked = ["do-not-store-this-phrase"]
     with pytest.raises(HTTPException):
         asyncio.run(h.handle_decision_record(record_input(reasoning="do-not-store-this-phrase")))
@@ -1458,7 +1614,7 @@ def test_a_failed_blacklist_read_is_counted_as_an_error(monkeypatch, env) -> Non
 
     _, calls, h = env
     counted: list[str] = []
-    monkeypatch.setattr(h, "count_write", counted.append)
+    monkeypatch.setattr(kind_records, "count_write", counted.append)
 
     async def unreadable(*, org, namespace, value, policy=None):
         raise RuntimeError("ClickHouse is down")
@@ -1467,6 +1623,33 @@ def test_a_failed_blacklist_read_is_counted_as_an_error(monkeypatch, env) -> Non
     with pytest.raises(RuntimeError):
         asyncio.run(h.handle_decision_record(record_input()))
     assert counted == ["error"] and calls["record"] == []
+
+
+@pytest.mark.parametrize("postgres", [True, False])
+def test_the_whole_decision_check_runs_at_the_policy_captured_under_postgres(
+    monkeypatch, env, postgres
+) -> None:
+    """The check over every field runs at the policy captured before it, as memory.set's
+    does: under Postgres its generations, so it reads no watermark; under ClickHouse-only
+    the empty policy `capture_policy` returns, which keeps the timed watermark check."""
+    import server.memory.app.blacklist_guard as blacklist
+
+    _, _, h = env
+    generations = {("o", "n"): 7}
+    checked: list[Any] = []
+
+    async def capture(org):
+        return generations
+
+    async def find_match(*, org, namespace, value, policy=None):
+        checked.append(policy)
+        return None
+
+    if postgres:
+        monkeypatch.setattr(blacklist, "capture_policy", capture)
+    monkeypatch.setattr(blacklist, "find_match", find_match)
+    asyncio.run(h.handle_decision_record(record_input()))
+    assert checked == [generations if postgres else {}]
 
 
 def test_files_come_from_the_stored_alternatives_only() -> None:
@@ -1511,8 +1694,8 @@ def test_a_decision_stays_proposed_until_its_outcome_or_a_decided_record(env) ->
     assert not any(t.strip().lower() == PROPOSED_TAG for t in mem.tags)
 
 
-def test_precedents_and_chain_say_which_decisions_are_proposed(env) -> None:
-    from server.memory.api.models_decision import DecisionChainInput, DecisionPrecedentsInput
+def test_precedents_and_the_seed_decision_say_which_decisions_are_proposed(env) -> None:
+    from server.memory.api.models_decision import DecisionPrecedentsInput
 
     ch, calls, h = env
     made = asyncio.run(h.handle_decision_record(record_input()))
@@ -1526,15 +1709,9 @@ def test_precedents_and_chain_say_which_decisions_are_proposed(env) -> None:
     )
     stages = {p.memory_key: p.stage for p in out.precedents}
     assert stages == {made.memory_key: "decided", plan.memory_key: "proposed"}
-    chain = asyncio.run(
-        h.handle_decision_chain(
-            DecisionChainInput(
-                org="o", namespace="n", memory_key=plan.memory_key, direction="upstream"
-            )
-        )
-    )
-    assert chain.seed_decision is not None and chain.seed_decision.stage == "proposed"
-    assert [n.decision.stage for n in chain.nodes if n.decision] == ["decided"]
+    for key, stage in ((plan.memory_key, "proposed"), (made.memory_key, "decided")):
+        seed = asyncio.run(h.seed_decision("o", "n", key))
+        assert seed is not None and seed.stage == stage
     # A row still tagged proposed (an older server's outcome left the tag) whose outcome is
     # recorded reads as decided: it was acted on.
     ch.records[plan.memory_key]["realized_outcome"] = "shipped"
@@ -1594,26 +1771,17 @@ def test_precedents_read_trust_for_the_served_rows_alone(env, monkeypatch) -> No
     assert read == [[keys[1]]]
 
 
-def test_a_chain_node_whose_writer_row_is_gone_keeps_its_place(env) -> None:
-    from server.memory.api.models_decision import DecisionChainInput
-
+def test_a_seed_decision_whose_writer_row_is_gone_names_no_row(env) -> None:
     ch, _calls, h = env
     seed = asyncio.run(h.handle_decision_record(record_input()))
     other = asyncio.run(
         h.handle_decision_record(record_input(scenario="Pin or float the runner image?"))
     )
-    ch.edges.append((seed.memory_key, other.memory_key, "caused"))
     ch.deleted.add(other.memory_key)
-    out = asyncio.run(
-        h.handle_decision_chain(
-            DecisionChainInput(org="o", namespace="n", memory_key=seed.memory_key)
-        )
-    )
-    assert out.seed_decision is not None
-    assert out.seed_decision.memory_id == f"id-{seed.memory_key}"
-    (node,) = [n for n in out.nodes if n.memory_key == other.memory_key]
-    assert node.decision is not None and node.decision.memory_id == ""
-    assert node.decision.origin == "recorded"
+    live = asyncio.run(h.seed_decision("o", "n", seed.memory_key))
+    assert live is not None and live.memory_id == f"id-{seed.memory_key}"
+    gone = asyncio.run(h.seed_decision("o", "n", other.memory_key))
+    assert gone is not None and (gone.memory_id, gone.origin) == ("", "recorded")
 
 
 def test_an_outcome_keeps_when_a_decision_took_effect(env) -> None:
@@ -1645,8 +1813,8 @@ def test_an_outcome_keeps_when_a_decision_took_effect(env) -> None:
 def test_a_decision_is_made_when_it_took_effect_else_when_it_was_recorded(env) -> None:
     """`made_at` is the record's valid_at when its writer stated one (a mined meeting
     decision: when its outcome was said), else when the record was written, on
-    precedents and chain alike."""
-    from server.memory.api.models_decision import DecisionChainInput, DecisionPrecedentsInput
+    precedents and a chain's seed alike."""
+    from server.memory.api.models_decision import DecisionPrecedentsInput
 
     ch, _calls, h = env
     said = datetime(2026, 11, 3, 14, 12)
@@ -1660,32 +1828,23 @@ def test_a_decision_is_made_when_it_took_effect_else_when_it_was_recorded(env) -
     )
     made = {p.memory_key: p.made_at for p in out.precedents}
     assert made == {stated: said.isoformat(), unstated: written}
-    ch.edges.append((stated, unstated, "caused"))
-    chain = asyncio.run(
-        h.handle_decision_chain(DecisionChainInput(org="o", namespace="n", memory_key=stated))
-    )
-    assert chain.seed_decision is not None and chain.seed_decision.made_at == said.isoformat()
-    (node,) = [n for n in chain.nodes if n.memory_key == unstated]
-    assert node.decision is not None and node.decision.made_at == written
+    for key, at in ((stated, said.isoformat()), (unstated, written)):
+        seed = asyncio.run(h.seed_decision("o", "n", key))
+        assert seed is not None and seed.made_at == at
 
 
-def test_a_mined_chain_node_whose_writer_row_is_gone_reads_its_edges_origin(
-    env, monkeypatch
-) -> None:
+def test_a_mined_decision_whose_writer_row_is_gone_reads_its_edges_origin(env, monkeypatch) -> None:
     """A record the extractor wrote, its row gone: never `recorded`, but the origin its
     key's edges name, else `document`."""
-    from server.memory.api.models_decision import DecisionChainInput
     from server.memory.app import decision_trust
     from server.memory.domain.lineage import EXTRACTOR_AGENT
 
     ch, _calls, h = env
-    seed = asyncio.run(h.handle_decision_record(record_input()))
     mined = asyncio.run(
         h.handle_decision_record(
             record_input(agent=EXTRACTOR_AGENT, user_id="-", session_id="-", scenario="Ship day?")
         )
     )
-    ch.edges.append((seed.memory_key, mined.memory_key, "caused"))
     ch.deleted.add(mined.memory_key)
     served_edges: list[Any] = []
 
@@ -1695,47 +1854,28 @@ def test_a_mined_chain_node_whose_writer_row_is_gone_reads_its_edges_origin(
     monkeypatch.setattr(decision_trust.decision_sources, "edges_of_decisions", edges)
 
     def node_origin() -> str:
-        out = asyncio.run(
-            h.handle_decision_chain(
-                DecisionChainInput(org="o", namespace="n", memory_key=seed.memory_key)
-            )
-        )
-        (node,) = [n for n in out.nodes if n.memory_key == mined.memory_key]
-        assert node.decision is not None and node.decision.memory_id == ""
-        return node.decision.origin
+        row = asyncio.run(h.seed_decision("o", "n", mined.memory_key))
+        assert row is not None and row.memory_id == ""
+        return row.origin
 
     assert node_origin() == "document"
     served_edges.append(SimpleNamespace(origin="meeting", state="refused", memory_id="id-old"))
     assert node_origin() == "meeting"
 
 
-def test_a_writer_row_outside_the_read_scope_is_not_named(env, monkeypatch) -> None:
-    """Under a read scope bounded to one user, a record another user wrote serves no row
-    id, hash or version of theirs: a chain node keeps its place without them, and is no
-    precedent."""
+def test_a_seed_decision_outside_the_read_scope_is_not_served(env, monkeypatch) -> None:
+    """Under a read scope bounded to one user, the seed decision serves the caller's own
+    record with its row, and none for a record another user wrote."""
     from server.identity.domain.read_scope import ReadFilters
-    from server.memory.api.models_decision import DecisionChainInput
 
-    ch, _calls, h = env
-    seed = asyncio.run(h.handle_decision_record(record_input(user_id="u1")))
+    _ch, _calls, h = env
+    mine = asyncio.run(h.handle_decision_record(record_input(user_id="u1")))
     theirs = asyncio.run(
         h.handle_decision_record(record_input(user_id="u2", scenario="Pin the runner image?"))
     )
-    ch.edges.append((seed.memory_key, theirs.memory_key, "caused"))
     scope = ReadFilters("own_user", "u1", None)
     monkeypatch.setattr(h, "request_scope", lambda: scope)
     monkeypatch.setattr(kind_records, "request_scope", lambda: scope)  # the writers' read
-    out = asyncio.run(
-        h.handle_decision_chain(
-            DecisionChainInput(org="o", namespace="n", memory_key=seed.memory_key)
-        )
-    )
-    assert out.seed_decision is not None
-    assert out.seed_decision.memory_id == f"id-{seed.memory_key}"
-    (node,) = [n for n in out.nodes if n.memory_key == theirs.memory_key]
-    assert node.decision is not None
-    assert (node.decision.memory_id, node.decision.content_sha256, node.decision.version) == (
-        "",
-        "",
-        0,
-    )
+    seed = asyncio.run(h.seed_decision("o", "n", mine.memory_key))
+    assert seed is not None and seed.memory_id == f"id-{mine.memory_key}"
+    assert asyncio.run(h.seed_decision("o", "n", theirs.memory_key)) is None

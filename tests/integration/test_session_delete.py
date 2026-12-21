@@ -196,7 +196,7 @@ async def test_a_session_two_writers_wrote_needs_an_admin(
 
     refused = _delete(team, "ana", shared)
     assert refused.status_code == 403, refused.text[:400]
-    assert f"an admin of {team['ns']} can delete it" in refused.text
+    assert f"an admin of '{team['ns']}' can delete it" in refused.text
     assert "ben" not in refused.text  # it names no other writer
     assert _rows_left(ch_client, team, shared)["conversations"] == 2
 

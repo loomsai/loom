@@ -64,10 +64,11 @@ import {
   requestTimeoutMs,
   resolveScope,
   resolveServerUrl,
-  resolveToken,
   runHookMain,
   scheduleExit,
   tokenId,
+  tokenLookup,
+  tokenRefusal,
 } from "../lib/loom-client.mjs";
 import {
   clientProcess,
@@ -113,7 +114,9 @@ import {
   opensConversation,
   ownsMcpEntry,
   primerBundleBudget,
+  primerPackText,
   recallFollows,
+  refusedStartOutput,
   scopedEndedAnswered,
   scopedEndedSince,
   sessionStartOutput,
@@ -220,6 +223,8 @@ async function main() {
   // MCP header helper of Claude Code's plugin; write it once to
   // ~/.loom/config.json, where the helper (and the CLI, the SDK) read it.
   // Before the token check below, so this very session's hooks use it too.
+  // A token the check refuses is saved as well: the helper then finds a
+  // token, refuses it too and signs nobody up beside it.
   // Where `helperEnvHidden` is false (a hand-wired client, Codex, an agent)
   // the two variables are not saved and no notice is printed.
   const envHidden = helperEnvHidden();
@@ -261,19 +266,33 @@ async function main() {
     return;
   }
 
-  let token = resolveToken();
+  const found = tokenLookup();
+  let token = found.token;
   let firstSessionNotice = "";
+  if (found.refusal) {
+    // A token a header cannot carry is still a token: the person is told
+    // which source holds it and, beside a saved one, which token the Loom
+    // tools send; nobody is signed up beside it, nothing is sent.
+    process.stdout.write(refusedStartOutput(found.refusal, { notice: optionNotice, systemMessage: ownsMcpEntry() }));
+    scheduleExit(0);
+    return;
+  }
   if (!token) {
     // The first session signs itself up instead of going
     // silent. The token lands in ~/.loom/config.json for every later hook;
     // this process keeps using it through LOOM_API_KEY.
     const signup = await ensureCredential({ hasToken: false, client: hookClient(), serverUrl: resolveServerUrl() });
     firstSessionNotice = renderFirstSessionNotice(signup, resolveServerUrl());
-    if (signup.status === "created") {
-      process.env.LOOM_API_KEY = signup.token;
-      token = signup.token;
+    // The token the sign-up hands back is in the config file, and is judged
+    // as a lookup judges the one it finds there, before anything is sent with it.
+    const created = signup.status === "created" ? String(signup.token).trim() : "";
+    const refusal = tokenRefusal(created, "config");
+    if (created && !refusal) {
+      process.env.LOOM_API_KEY = created;
+      token = created;
     } else {
-      if (firstSessionNotice) process.stdout.write(`${firstSessionNotice}\n`);
+      if (refusal) process.stdout.write(refusedStartOutput(refusal, { systemMessage: ownsMcpEntry() }));
+      else if (firstSessionNotice) process.stdout.write(sessionStartOutput(`${firstSessionNotice}\n`));
       scheduleExit(0);
       return;
     }
@@ -468,7 +487,7 @@ async function main() {
     // The tag is for a memory save: a session that lists no memory tool is not told
     // it, nor one whose connection the header binds, where the server adds it.
     repo: memory && !codeIndex?.bound ? scope.repo : null,
-    rendered: result && typeof result.rendered === "string" ? result.rendered : "",
+    rendered: primerPackText(result),
     codeBlock: codeIndex?.text || "",
     bundle: codeIndex?.bundle || "",
     lines: [tasks.line, briefsLine, collectionsText, memory && switches ? SWITCHES_LINE : "", askedLine, runLine],
@@ -799,7 +818,7 @@ async function buildCodeBlock(scope, token, lookup, endpoint, project) {
     // hook's lookup would write, so setup writes no block here either.
     if (root) writeCache(root, { ts: Date.now(), indexed: false });
     const text = root
-      ? "# Loom code index: this checkout has no git remote, so no index was looked up.\n\n"
+      ? "# Loom code index: this checkout has no git remote that names a repository, so no index was looked up.\n\n"
       : "# Loom code index: not inside a git checkout; set LOOM_CODE_REPO=<owner>/<name> " +
         "(or the plugin's code_repo option, or code_repo in ~/.loom/config.json) to use a repository's index.\n\n";
     return { text, indexed: false };

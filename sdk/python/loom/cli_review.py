@@ -29,8 +29,10 @@ printed by `show` and in `--json` only. When more rows wait, the last line is th
 command for the next page.
 
 `show` reads the decision with memory.get_by_id and prints it, its origin, the quote with
-its speaker, offset and UTC time, its check flags, its confirmation and the full
-content_sha256. `--save FILE` writes {memory_id, namespace, content_sha256}.
+its speaker, offset and UTC time, its confirmation, one `Check …` line for each word of a
+meeting decision no person checked yet (where to listen in which recording file, as the
+server serves it), and the full content_sha256. `--save FILE` writes {memory_id,
+namespace, content_sha256}.
 `--history` adds the review records, oldest first: who confirmed, corrected, marked it
 wrong or withdrew, when, and for a correction the text before and after it. A reject's
 reason and a reviewer's note are printed to writers of the namespace only. When the
@@ -93,7 +95,7 @@ if TYPE_CHECKING:
 OP = "memory.get_by_id"
 REVIEW = "decision.review"
 # Read for a correction's current fields, which memory.get_by_id does not serve.
-CHAIN = "decision.chain"
+CHAIN = "memory.chain"
 QUEUE = "decision.review_queue"
 # The actions that send a review; those naming the text they review take its hash.
 REVIEWS = ("confirm", "correct", "reject", "withdraw")
@@ -426,18 +428,53 @@ def _item_text(item: object) -> str:
 
 
 def flags_text(flags: object) -> str:
-    """`check flags: 18(number) Russia(name, may be Rusk)` for the open flags; `check
-    flags: none` without one."""
+    """`check flags: 18(number) Russia(name, may be Rusk)` for the open flags, one entry
+    per text as `check_lines` groups them; `check flags: none` without one."""
     words = []
-    for f in flags if isinstance(flags, list) else ():
-        if not isinstance(f, Mapping) or f.get("reviewed"):
-            continue
-        category = str(f.get("category") or "")
-        about = "term" if category == "term_near" else category
-        if f.get("suggestion"):
-            about += f", may be {f['suggestion']}"
-        words.append(f"{f.get('text') or ''}({about})")
+    for group in open_flags(flags):
+        lead = _lead(group)
+        about = FLAG_WORDS.get(str(lead.get("category") or ""), "the word").removeprefix("the ")
+        if near := _suggestion(group):
+            about += f", may be {near}"
+        words.append(f"{_one_line(str(lead.get('text') or ''))}({about})")
     return "check flags: " + (" ".join(words) if words else "none")
+
+
+def open_flags(flags: object) -> list[list[Mapping[str, Any]]]:
+    """The flags no person reviewed, grouped by their text (whitespace and case aside), in
+    the order the server serves them."""
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for f in flags if isinstance(flags, list) else ():
+        if isinstance(f, Mapping) and not f.get("reviewed"):
+            groups.setdefault(_one_line(str(f.get("text") or "")).casefold(), []).append(f)
+    return list(groups.values())
+
+
+def check_lines(flags: object) -> list[str]:
+    """One line per text of the open flags, as agent text prints it: "Check the number 18
+    at 0:05 into recording 2 of 2", ", it may be Rusk" when a flag on the text is close to
+    a glossary term; the place in the recording is the first flag's served offset_text."""
+    out = []
+    for group in open_flags(flags):
+        lead = _lead(group)
+        line = f"Check {FLAG_WORDS.get(str(lead.get('category') or ''), 'the word')} "
+        line += _one_line(str(lead.get("text") or ""))
+        if at := str(group[0].get("offset_text") or ""):
+            line += f" at {at}"
+        if near := _suggestion(group):
+            line += f", it may be {near}"
+        out.append(line)
+    return out
+
+
+def _lead(group: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """The flag that names a text's category: the first that is not a near-term flag."""
+    return next((f for f in group if f.get("category") != "term_near"), group[0])
+
+
+def _suggestion(group: Sequence[Mapping[str, Any]]) -> str:
+    near = next((f.get("suggestion") for f in group if f.get("category") == "term_near"), "")
+    return _one_line(str(near or ""))
 
 
 def _field(value: object) -> str:
@@ -671,10 +708,10 @@ async def _asked(args: argparse.Namespace, base_url: str | None, body: dict[str,
 
 async def _current_fields(agent: Agent, answer: Mapping[str, Any]) -> Mapping[str, Any] | None:
     """The decision's outcome, reasoning and alternatives as its record holds them (the
-    decision.chain seed); None when they could not be read."""
+    memory.chain seed); None when they could not be read."""
     body = {"namespace": answer.get("namespace"), "memory_key": answer.get("memory_key")}
     try:
-        chain = await agent.call(CHAIN, {**body, "direction": "upstream", "max_hops": 1})
+        chain = await agent.call(CHAIN, {**body, "direction": "why", "depth": 1})
     except LoomError:
         return None
     seed = chain.get("seed_decision")
@@ -725,15 +762,21 @@ async def _sent(args: argparse.Namespace, agent: Agent, body: dict[str, Any]) ->
     if args.json:
         print(json.dumps(dict(answer), indent=2, default=str))
     else:
-        print(line(review_text(args.action, answer, namespace=args.namespace)))
+        text = review_text(
+            args.action, answer, namespace=args.namespace, session=session_words(args)
+        )
+        print(line(text))
     print_notes(dict(answer))
     return 0
 
 
-def review_text(action: str, answer: Mapping[str, Any], *, namespace: str = "") -> str:
+def review_text(
+    action: str, answer: Mapping[str, Any], *, namespace: str = "", session: Sequence[str]
+) -> str:
     """What a sent review did, in words: who the confirm or correction is recorded under
     and the check flags it marked as checked, that the decision was marked wrong and how
-    to withdraw the mark, that it was reopened, or that the confirmation was withdrawn."""
+    to withdraw the mark (a command with the run's `session` options), that it was
+    reopened, or that the confirmation was withdrawn."""
     if action == "withdraw":
         if answer.get("reopened"):
             return REOPENED_AS_ADMIN if answer.get("as_admin") else REOPENED_TEXT
@@ -741,8 +784,8 @@ def review_text(action: str, answer: Mapping[str, Any], *, namespace: str = "") 
     if action == "reject":
         mid = str(answer.get("memory_id") or "")
         ns = namespace or str(answer.get("namespace") or "")
-        undo = f"loom review withdraw {mid} --namespace {ns} --apply"
-        return f"Marked as wrong. Withdraw the mark with: {undo}"
+        words = ["loom", "review", "withdraw", mid, *option("--namespace", ns), "--apply"]
+        return f"Marked as wrong. Withdraw the mark with: {printed_command(words, session)}"
     actor = str(answer.get("actor") or "")
     if actor.startswith("process:"):
         return f"Checked by {actor_text(actor)}."
@@ -772,8 +815,7 @@ def render_show(answer: Mapping[str, Any], *, history: bool = False) -> list[str
         out.extend(_quote_lines(quote))
     if answer.get("source_gone"):
         out.append("Its source was removed: the quote can no longer be checked.")
-    for flag in answer.get("check_flags") or ():
-        out.append(_flag_line(flag, quote if isinstance(quote, Mapping) else None))
+    out.extend(check_lines(answer.get("check_flags")))
     if sha := answer.get("content_sha256"):
         out.append(f"content_sha256 {sha}")
     if history:
@@ -848,21 +890,6 @@ def _quote_lines(quote: Mapping[str, Any]) -> list[str]:
         start = " (opens at the start)" if quote.get("link_kind") == "recording" else ""
         out.append(f"Open: {link}{start}")
     return out
-
-
-def _flag_line(flag: Mapping[str, Any], quote: Mapping[str, Any] | None) -> str:
-    """A check flag: the word to check and, when its time is the outcome quote's, where
-    in the recording, as the quote's offset is served."""
-    category = str(flag.get("category") or "")
-    text = f"Check {FLAG_WORDS.get(category, 'the word')} {flag.get('text') or ''}"
-    if category == "term_near" and flag.get("suggestion"):
-        text += f" (close to {flag['suggestion']})"
-    at = flag.get("offset_ms")
-    if quote and at is not None and at == quote.get("offset_start_ms") and quote.get("offset_text"):
-        text += f" at {quote['offset_text']}"
-    elif said := _utc(flag.get("said_at")):
-        text += f", said {said}"
-    return text
 
 
 def history_lines(reviews: Sequence[Mapping[str, Any]]) -> list[str]:

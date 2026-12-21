@@ -2,7 +2,7 @@
 // prints for why a document was or will be deleted, what a release or a removal lets go,
 // and the copy of a delete, move or edit a hold refused, with the way to the hold.
 import { useCallback, useRef, useState } from "react";
-import { listLegalHolds, type LegalHold, type Placement, type WouldRun } from "../api/legalHolds";
+import { listLegalHolds, type HoldTargetKind, type LegalHold, type Placement, type WouldRun } from "../api/legalHolds";
 import type { ToastAction } from "../components/Toast";
 import { ApiError } from "./errors";
 import { useAbortableEffect, useMounted } from "./hooks";
@@ -32,7 +32,7 @@ export function forgetPlacements(): void {
 
 /**
  * Whether a namespace admin can place a hold here, and `ask`, which reads it: the
- * session's first `listLegalHolds` answer for the namespace (the Legal holds page's, the
+ * session's first `listLegalHolds` answer for the namespace (Holds and erasures', the
  * Library's read of its held rows' holds, or one read the first time an admin opens a
  * document or source menu). Read again by the next `ask` while "rolling_out". Null until
  * known, for anyone else, and when the read fails, so a menu never offers what it cannot
@@ -124,6 +124,26 @@ export function useHoldFacts(org: string, namespaces: readonly string[]): Readon
   return facts;
 }
 
+/** A target kind in the dashboard's words. */
+export const TARGET_KIND_LABEL: Record<HoldTargetKind, string> = {
+  source: "Source",
+  repository: "Repository documents",
+  document: "Document",
+};
+
+/** What a mirrored source target covers: the hold keeps its copies in the namespace's
+ *  mirror, which no count of the hold reaches. `loom holds` says the same. */
+export const MIRROR_KEPT = "Copies in the mirror are kept (not counted)";
+
+/** Per source kind, the credential modes in which the sync writes a mirrored source into
+ *  the namespace's mirror, as the server's `mirror_synced` reads them; a hold may name
+ *  such a source. Kept equal to the server by tests/unit/test_hold_cause_words.py. */
+export const MIRROR_SYNCED_MODES: Record<string, readonly string[]> = {
+  gdrive: ["shared", "connected", "crawl"],
+  linear: ["connected"],
+  notion: ["connected"],
+};
+
 // The server's `hold_causes` literals and the SDK's, kept equal by
 // tests/unit/test_hold_cause_words.py, which parses these literals.
 export const CAUSE_WORDS: Record<string, string> = {
@@ -133,6 +153,10 @@ export const CAUSE_WORDS: Record<string, string> = {
   channel_change: "channel changed",
   optout: "opted out",
   erasure: "erased",
+  attribution_opt_out: "attribution opt-out",
+  held_purge: "held value purged",
+  credential_revoked: "credential revoked",
+  source_removed: "source removed",
   source_retired: "source retired",
   store_retired: "gone from {store}",
   copy_expired: "copy expired",
@@ -151,6 +175,10 @@ export const CAUSE_BY: Record<string, string> = {
   channel_change: "after a Slack channel change",
   optout: "by the opt-out reaction",
   erasure: "by an erasure",
+  attribution_opt_out: "for the attribution opt-out",
+  held_purge: "by the purge of a held value",
+  credential_revoked: "after its credential was revoked",
+  source_removed: "with its source",
 };
 /** The causes whose released documents stay restorable for 89 days. */
 export const RESTORE_WINDOW_CAUSES: readonly string[] = ["source_retired", "store_retired"];

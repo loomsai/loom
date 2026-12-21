@@ -1392,6 +1392,7 @@ def test_directory_users_are_signed_up_users_else_contact_addresses() -> None:
     assert users[90, "expired.example"] == (50, 1)
 
 
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 def test_directory_attributes_reports_that_do_not_say_whether_auth_is_required() -> None:
     """A build from before `auth_required` reports NULL; its reported domain still names it.
     An installation that says auth is off stays in the unassigned row."""
@@ -1441,6 +1442,7 @@ def test_directory_attributes_reports_that_do_not_say_whether_auth_is_required()
         assert (range_days, "open.example") not in domains
 
 
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 def test_reapplying_the_warehouse_replaces_the_unassigned_snapshot_rule() -> None:
     """A warehouse built with the earlier rule (a NULL auth snapshot is unassigned) takes the
     current one when `warehouse.sql` is applied again, so a legacy snapshot is attributed."""

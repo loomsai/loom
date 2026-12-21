@@ -3,8 +3,9 @@
 `REPORTS` names each report with the arguments it is called with, `CLOCK_FIELDS` the
 fields of its answer that hold a clock reading, `UNSTABLE` the counters that move with
 no write to the namespace, and `answered` reads a report until it answers 200, waiting
-out the two refusals an authority that is behind or away answers. `sets_ledgered` waits
-for the event ledger to hold the writes the audit's summary counts.
+out the two refusals an authority that is behind or away answers, and the grant map's
+refusal of grants it could not read from it. `sets_ledgered` waits for the event ledger
+to hold the writes the audit's summary counts.
 """
 
 from __future__ import annotations
@@ -73,7 +74,10 @@ def refusal(r: httpx.Response) -> str:
     """The code of a 503 that is sent again; fails on any other status or code."""
     detail = r.json().get("detail") if r.status_code == 503 else None
     code = detail.get("code") if isinstance(detail, dict) else None
-    assert code in RETRYABLE, (r.status_code, r.text[:500])
+    # The caller's grants are read from the authority too, and the grant map refuses an
+    # unread one with its own retryable code (`grant_cache._load`).
+    grants = code == "BACKEND_UNAVAILABLE" and detail.get("operation") == "grant_map"
+    assert code in RETRYABLE or grants, (r.status_code, r.text[:500])
     return str(code)
 
 

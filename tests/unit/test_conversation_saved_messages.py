@@ -226,6 +226,73 @@ async def test_save_refuses_a_turn_it_must_not_claim(
     assert store.embeddings == []
 
 
+@pytest.mark.parametrize("postgres", [True, False])
+@pytest.mark.asyncio
+async def test_a_tombstone_still_in_its_head_refuses_the_save_under_postgres(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Under the Postgres authority a compaction's tombstone whose publication has not
+    landed is in its head alone, and the projection still reads the turn live: the save's
+    read of the message takes the head's tombstone, so its own check refuses it as deleted.
+    ClickHouse-only reads no head."""
+    from server.core import pg
+    from server.knowledge.app import conversations
+    from server.knowledge.store import pg_conversation_states as states
+    from tests.unit.test_conversation_live_reads import Recorder
+
+    asked: list[Any] = []
+    head = states.Head(
+        org="o",
+        namespace="n",
+        thread_id="c-1",
+        agent="client",
+        msg_id="m-1",
+        user_id="-",
+        is_saved=False,
+        saved_at=None,
+        tombstoned_at=_TS,
+        summary_msg_id="s1",
+        released=False,
+        released_by=None,
+        released_ts=None,
+        ts=_TS,
+        version=1,
+    )
+
+    async def read_by_keys(keys: Any, **_kw: object) -> dict[Any, states.Head]:
+        asked.extend(keys)
+        return {(head.org, head.namespace, head.key): head}
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    monkeypatch.setattr(states, "read_by_keys", read_by_keys)
+    row = {
+        "n": 1,
+        "role": "user",
+        "content": "hello",
+        "last_user_id": "-",
+        "run_id": "",
+        "writer": "w",
+        "last_ts": _TS,
+        "last_saved_at": None,
+        "owners": ["-"],
+        "tombstoned": False,
+        "unsaved": 1,
+    }
+    ch = Recorder({"count() AS n": [row]})
+    from server.knowledge.store import conversations as conversation_repo
+
+    stored = await conversation_repo.message_state(
+        "o", "n", "client", "c-1", "m-1", user_id="u-1", ch=ch
+    )
+
+    assert stored is not None
+    if postgres:
+        assert asked == [("o", "n", ("c-1", "client", "m-1"))]
+        assert conversations._save_refusal(stored, "u-1") == "deleted"
+    else:
+        assert asked == [] and conversations._save_refusal(stored, "u-1") is None
+
+
 @pytest.mark.asyncio
 async def test_a_save_that_loses_the_claim_leaves_the_embedding_alone(
     monkeypatch: pytest.MonkeyPatch,

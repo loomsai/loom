@@ -8,12 +8,18 @@ its content (`content_sha256`):
 - NULL: nothing owed; the write had no peer near enough.
 - `OWED_MARK` (1970-01-01 00:00:01): the resolver owes this write a judgement.
 - `JUDGED_MARK` (1970-01-01 00:00:02): the resolver judged this write.
+- `RELEASED_MARK` (1970-01-01 00:00:03): the resolver released the pairs of an event
+  distilled from a run, which it never judges; a pair it could not release (a pinned
+  row's) stays for a person, and the row is not read again. A row the recheck read as an
+  event whose memory row is not one, or is gone, is stamped so too, unjudged.
 - the epoch itself (00:00:00): a judgement an older build deferred and lost; owed.
 - any real time: a verdict an older build stamped; owed only while the row is
   `conflicted` (the re-check of flags this build did not raise).
 
-An older build reads only the epoch as its own pending mark (`toUnixTimestamp(...)
-= 0`), so neither of this build's marks enters its sweep or its `pending` read.
+A build older than these marks reads only the epoch as its own pending mark
+(`toUnixTimestamp(...) = 0`), so none of them enters its sweep or its `pending` read.
+The previous build's recheck reads `RELEASED_MARK` as a verdict time (rolling-upgrades
+rule 406).
 """
 
 from __future__ import annotations
@@ -24,19 +30,23 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
 
+from server.core import pg_registry
 from server.core.naming import SENTINEL, is_anonymous_user, session_spellings
 from server.core.repo_base import _CHClient, _default_client
 from server.memory.domain import fact_scope, memory_stage
+from server.memory.domain.transcript_rows import (
+    EVENT_SOURCE_TRACE,
+    EVENT_TAG,
+    FROM_OBSERVATION_TAG,
+)
 from server.memory.store.embeddings import live_embedding_rows_for_key, reemit_rows
 
 # Aware: a naive datetime encodes as host time, which east of UTC is before 1970.
 OWED_MARK = datetime(1970, 1, 1, 0, 0, 1, tzinfo=UTC)
 JUDGED_MARK = datetime(1970, 1, 1, 0, 0, 2, tzinfo=UTC)
+RELEASED_MARK = datetime(1970, 1, 1, 0, 0, 3, tzinfo=UTC)
 # An older build's lost mark is owed once its own settle had this long to land.
 LEGACY_MARK_GRACE_SECONDS = 60  # not a setting: an older build's settle timing
-
-_QUEUE_COLUMNS = """org, namespace, agent, user_id, session_id, memory_key, memory_type,
-               embedding_model, embedding, version, content_sha256, status"""
 
 # Live, private, embedded rows; the minmax index on conflict_checked_at prunes the rest.
 _LIVE_VECTOR = """tombstoned_at IS NULL
@@ -75,8 +85,27 @@ _OWED = f"""conflict_checked_at < toDateTime(2, 'UTC')
           AND {_LIVE_VECTOR}
           AND {_NOT_SKIPPED}"""
 
+# An event `observe_extract` distilled from a run, on its memory row (only the distiller
+# writes the trace, `memory_stage.is_distilled_event`) and on its vector row, which holds
+# no trace: the distiller's two tags and the class its trace implies.
+_DISTILLED_EVENT_ROW = f"startsWith(source_trace, '{EVENT_SOURCE_TRACE}')"
+_DISTILLED_EVENT_VECTOR = (
+    f"(source_class = 'observed' AND has(tags, '{EVENT_TAG}')"
+    f" AND has(tags, '{FROM_OBSERVATION_TAG}'))"
+)
+
+# `event_arm`: the row was read by the recheck's arm for judged events (`_UNJUDGED`).
+_QUEUE_COLUMNS = f"""org, namespace, agent, user_id, session_id, memory_key, memory_type,
+               embedding_model, embedding, version, content_sha256, status,
+               toUnixTimestamp(conflict_checked_at) = 2 AND {_DISTILLED_EVENT_VECTOR}
+                 AS event_arm"""
+
+# A conflicted event an older build judged is read again: it disputes nothing, so the
+# resolver releases its pairs (`resolve_row`) and stamps it `RELEASED_MARK`, which neither
+# arm reads, instead of leaving a judged pair on the review queue.
 _UNJUDGED = f"""status = 'conflicted'
-          AND (conflict_checked_at IS NULL OR conflict_checked_at > toDateTime(2, 'UTC'))
+          AND (conflict_checked_at IS NULL OR conflict_checked_at > toDateTime(3, 'UTC')
+               OR (toUnixTimestamp(conflict_checked_at) = 2 AND {_DISTILLED_EVENT_VECTOR}))
           AND {_LIVE_VECTOR}
           AND {_NOT_SKIPPED}"""
 
@@ -132,10 +161,13 @@ async def queued_namespaces(
     `conflicted` rows, the queue would read: the pairs the worker checks against their
     cost caps. A superset (any version counts): an extra pair is only checked."""
     ch = ch or _default_client()
-    sql = _queued_pairs(_OWED)
-    if recheck:
-        sql += f" UNION DISTINCT {_queued_pairs(_UNJUDGED)}"
-    rows = await ch.query_all(sql, {"capped": [], "max_age": int(max_age_days)})
+    params: dict[str, Any] = {"capped": [], "max_age": int(max_age_days)}
+    with pg_registry.skipping() as registry:  # an org owing a registry delivery waits
+        left_out = await registry.term(params)
+        sql = _queued_pairs(_OWED + left_out)
+        if recheck:
+            sql += f" UNION DISTINCT {_queued_pairs(_UNJUDGED + left_out)}"
+        rows = await ch.query_all(sql, params)
     return [(str(r["org"]), str(r["namespace"])) for r in rows]
 
 
@@ -153,7 +185,7 @@ async def owed_rows(
     cap a busy namespace may never drain, and its latest writes are the ones a read
     needs judged. None of a namespace in `capped`, none older than `max_age_days`."""
     ch = ch or _default_client()
-    params = {
+    params: dict[str, Any] = {
         "lim": int(limit),
         "capped": _capped(capped),
         "seed": int(seed),
@@ -161,7 +193,9 @@ async def owed_rows(
     }
     if held:
         params["held"] = list(held)
-    return await ch.query_all(_in_turns(_OWED, newest_first=True, held=bool(held)), params)
+    with pg_registry.skipping() as registry:  # an org owing a registry delivery waits
+        where = _OWED + await registry.term(params)
+        return await ch.query_all(_in_turns(where, newest_first=True, held=bool(held)), params)
 
 
 async def unjudged_conflicted_rows(
@@ -173,13 +207,15 @@ async def unjudged_conflicted_rows(
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """`conflicted` rows no resolver has judged (flags raised by cosine alone, or by an
-    older build's judge), in turns across namespaces as `owed_rows`; none of a namespace
-    in `capped`."""
+    older build's judge), and conflicted distilled events an older build judged, in turns
+    across namespaces as `owed_rows`; none of a namespace in `capped`."""
     ch = ch or _default_client()
-    params = {"lim": int(limit), "capped": _capped(capped), "seed": int(seed)}
+    params: dict[str, Any] = {"lim": int(limit), "capped": _capped(capped), "seed": int(seed)}
     if held:
         params["held"] = list(held)
-    return await ch.query_all(_in_turns(_UNJUDGED, held=bool(held)), params)
+    with pg_registry.skipping() as registry:  # an org owing a registry delivery waits
+        where = _UNJUDGED + await registry.term(params)
+        return await ch.query_all(_in_turns(where, held=bool(held)), params)
 
 
 async def under_erasure(org: str, *, ch: _CHClient | None = None) -> bool:
@@ -192,6 +228,16 @@ async def under_erasure(org: str, *, ch: _CHClient | None = None) -> bool:
         {"org": org},
     )
     return bool(rows and int(rows[0]["n"]))
+
+
+async def erasing_orgs(*, ch: _CHClient | None = None) -> list[str]:
+    """The orgs `under_erasure` finds erasing, read once for a pass that leaves them out."""
+    ch = ch or _default_client()
+    rows = await ch.query_all(
+        f"SELECT DISTINCT org FROM ({ERASING_ORGS_SQL}) SETTINGS select_sequential_consistency = 1",
+        {},
+    )
+    return sorted(str(r["org"]) for r in rows)
 
 
 def _same_write(row: Mapping[str, Any], judged: Mapping[str, Any]) -> bool:
@@ -209,10 +255,15 @@ def _owed(row: Mapping[str, Any]) -> bool:
 
 
 async def stamp_judged(
-    judged: Mapping[str, Any], *, keep_owed: bool = False, ch: _CHClient | None = None
+    judged: Mapping[str, Any],
+    *,
+    keep_owed: bool = False,
+    mark: datetime = JUDGED_MARK,
+    ch: _CHClient | None = None,
 ) -> int:
-    """Stamp the judged write's vector rows `JUDGED_MARK` (`judged`: a queue row); with
-    `keep_owed`, a row still owed its own turn keeps its mark. Nothing under erasure."""
+    """Stamp the judged write's vector rows `mark` (`JUDGED_MARK`, or `RELEASED_MARK` for a
+    released event; `judged`: a queue row); with `keep_owed`, a row still owed its own
+    turn keeps its mark. Nothing under erasure."""
     ch = ch or _default_client()
     if await under_erasure(str(judged["org"]), ch=ch):
         return 0
@@ -228,7 +279,7 @@ async def stamp_judged(
     own = [r for r in rows if str(r.get("scope")) == "private" and _same_write(r, judged)]
     if keep_owed:
         own = [r for r in own if not _owed(r)]
-    return await reemit_rows(own, {"conflict_checked_at": JUDGED_MARK}, ch=ch)
+    return await reemit_rows(own, {"conflict_checked_at": mark}, ch=ch)
 
 
 # The row's subject's live vectors of its type and its embedding model, its own left out:
@@ -236,7 +287,8 @@ async def stamp_judged(
 # later is applied here, before a LIMIT, so closer rows of another type, expired or
 # superseded ones cannot take every place. Sensitivity needs no predicate: a
 # write labelled 'high' retires the vectors of the version it replaces.
-_LIVE_VECTORS = """
+_LIVE_VECTORS = (
+    """
         SELECT agent, user_id, session_id, memory_key,
                cosineDistance(embedding, {emb:Array(Float32)}) AS dist
         FROM loom.memory_embeddings FINAL
@@ -251,7 +303,10 @@ _LIVE_VECTORS = """
           AND (expires_at IS NULL OR expires_at > now())
           AND (valid_to IS NULL OR valid_to > now())
           AND embedding_model = {model:String}
-          AND embedding_dim = {dim:UInt16} AND embedding.size0 = {dim:UInt16}"""
+          AND embedding_dim = {dim:UInt16} AND embedding.size0 = {dim:UInt16}
+          AND NOT """
+    + _DISTILLED_EVENT_VECTOR
+)
 
 
 def _nearest_sql(limit: int) -> str:
@@ -275,7 +330,8 @@ def _nearest_sql(limit: int) -> str:
 
 # The candidates' rows, joined by the full identity (a key alone repeats across sessions),
 # within the row's subject like every read of the cluster. A pinned row is no peer: no
-# verdict may change it, so judging it is a paid call for nothing. `undecided` is the row's
+# verdict may change it, so judging it is a paid call for nothing, and neither is an event
+# distilled from a run, which disputes nothing. `undecided` is the row's
 # stage (`memory_stage`), read from the columns by their table; `scope_tags` what its scope
 # key is read from (`cluster_peers(scope_id=)`).
 _PEER_ROWS_SQL = (
@@ -298,6 +354,9 @@ _PEER_ROWS_SQL = (
           AND memory_type = {mt:String}
           AND tombstoned_at IS NULL
           AND NOT pinned
+          AND NOT """
+    + _DISTILLED_EVENT_ROW
+    + """
           AND status IN ('active', 'conflicted')
           AND sensitivity != 'high'
           AND (expires_at IS NULL OR expires_at > now())
@@ -461,6 +520,22 @@ _DEAD_FLAGS_SQL = """
         SETTINGS select_sequential_consistency = 1
         """
 
+# The live distilled events among the ids the head of an identity flags.
+_EVENT_FLAGS_SQL = f"""
+        WITH flags AS (
+            SELECT arrayJoin(conflict_with) AS id FROM loom.memory FINAL
+            WHERE org = {{org:String}} AND namespace = {{ns:String}} AND agent = {{a:String}}
+              AND user_id = {{u:String}} AND session_id = {{s:String}}
+              AND memory_key = {{k:String}})
+        SELECT toString(memory_id) AS id FROM loom.memory FINAL
+        PREWHERE org = {{org:String}} AND namespace = {{ns:String}}
+        WHERE memory_id IN (SELECT id FROM flags)
+          AND tombstoned_at IS NULL
+          AND status IN ('active', 'conflicted')
+          AND {_DISTILLED_EVENT_ROW}
+        SETTINGS select_sequential_consistency = 1
+        """
+
 
 async def dead_flags(
     org: str, namespace: str, identity: tuple[str, str, str, str], *, ch: _CHClient | None = None
@@ -471,6 +546,19 @@ async def dead_flags(
     a, u, s, k = identity
     rows = await ch.query_all(
         _DEAD_FLAGS_SQL, {"org": org, "ns": namespace, "a": a, "u": u, "s": s, "k": k}
+    )
+    return [str(r["id"]) for r in rows]
+
+
+async def event_flags(
+    org: str, namespace: str, identity: tuple[str, str, str, str], *, ch: _CHClient | None = None
+) -> list[str]:
+    """The ids the head of `identity` flags whose row is a live event distilled from a run,
+    read strongly: such a pair is released, never judged."""
+    ch = ch or _default_client()
+    a, u, s, k = identity
+    rows = await ch.query_all(
+        _EVENT_FLAGS_SQL, {"org": org, "ns": namespace, "a": a, "u": u, "s": s, "k": k}
     )
     return [str(r["id"]) for r in rows]
 
@@ -651,11 +739,14 @@ __all__ = [
     "ERASING_ORGS_SQL",
     "JUDGED_MARK",
     "OWED_MARK",
+    "RELEASED_MARK",
     "Asserted",
     "Undo",
     "asserted_versions",
     "cluster_peers",
     "dead_flags",
+    "erasing_orgs",
+    "event_flags",
     "key_identity",
     "owed_rows",
     "protected_ids",

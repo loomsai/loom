@@ -3,7 +3,10 @@ promoted from the key whose value is that text, and their search rows."""
 
 from __future__ import annotations
 
+import contextlib
 import json
+from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,11 +18,11 @@ from server.core import namespace_write_marks
 from server.core.hashing import sha256_value
 from server.memory.app import curation
 from server.memory.domain.promotion_source import promotion_source
-from server.memory.domain.redaction_lineage import REDACTED_VALUE
+from server.memory.domain.redaction_lineage import REDACTED_VALUE, Version
 from server.memory.store import redaction
 from server.memory.store.history import HistoryTarget
 from server.memory.store.redaction import SharedCopy
-from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, SHARED, VECTOR, KeptCH
+from tests.unit.clickhouse_local import CLICKHOUSE, EMBEDDINGS, SHARED, VECTOR, KeptCH, ddl
 
 SECRET = {"note": "the vault code is 4417"}
 SOURCE = promotion_source("acme", "shop", "a", "-", "-", "k")
@@ -102,6 +105,10 @@ async def test_no_copy_rewrites_nothing(
     assert calls["scrubbed"] == [] and calls["bumps"] == []
 
 
+# The tables a scrub writes, and the memory index state its purge request writes.
+TABLES = (*SHARED, *EMBEDDINGS, ddl("memory_vector_state"))
+
+
 def _shared(key: str, version: int, value: str, source: str = SOURCE, demoted: bool = False) -> str:
     gone = "now()" if demoted else "NULL"
     return (
@@ -151,8 +158,7 @@ async def test_another_sources_copy_of_the_key_keeps_its_row(
     other = promotion_source("acme", "shop", "b", "-", "-", "k")
     ch = KeptCH(
         tmp_path,
-        *SHARED,
-        *EMBEDDINGS,
+        *TABLES,
         _shared("k", 1, secret),
         _vector("k", 1, stub=True),  # a failed inline embed
         _vector("k", 2),  # ... the worker's vector above it
@@ -192,8 +198,7 @@ async def test_an_older_shared_row_of_the_key_does_not_resurface(
     other = promotion_source("acme", "shop", "b", "-", "-", "k")
     ch = KeptCH(
         tmp_path,
-        *SHARED,
-        *EMBEDDINGS,
+        *TABLES,
         _shared("k", 1, json.dumps({"note": "older text"}), source=other),
         _vector("k", 1),
         _shared("k", 5, json.dumps(SECRET)),
@@ -213,8 +218,7 @@ async def test_a_copy_followed_by_its_own_demote_loses_every_row(
     secret = json.dumps(SECRET)
     ch = KeptCH(
         tmp_path,
-        *SHARED,
-        *EMBEDDINGS,
+        *TABLES,
         _shared("k", 1, secret),
         _vector("k", 1, stub=True),
         _vector("k", 2),
@@ -235,8 +239,7 @@ async def test_a_copy_merged_away_under_a_later_promotion_is_scrubbed_in_the_his
     other = promotion_source("acme", "shop", "b", "-", "-", "k")
     ch = KeptCH(
         tmp_path,
-        *SHARED,
-        *EMBEDDINGS,
+        *TABLES,
         _shared("k", 1, json.dumps(SECRET)),
         _shared("k", 5, json.dumps({"note": "later text"}), source=other),
         "OPTIMIZE TABLE loom.shared FINAL",
@@ -269,3 +272,87 @@ async def test_a_key_whose_copies_are_all_scrubbed_gets_no_mutation(
     monkeypatch.setattr(ch, "execute", recording)
     assert await _run(ch, monkeypatch) == {"k"}
     assert issued == []
+
+
+# -- under the Postgres authority: the shared heads -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "live_sha, scrubbed",
+    [("sha-of-v8", "sha-of-v7"), ("sha-of-v7", "")],
+    ids=["a later version is live", "the redacted text is still live"],
+)
+async def test_a_redaction_scrubs_the_head_holding_its_copy_and_republishes_every_copy(
+    monkeypatch: pytest.MonkeyPatch, live_sha: str, scrubbed: str
+) -> None:
+    """In the redaction's transaction, after its scrub of the memory's jobs (which a job
+    carrying a copy is indexed under): the head whose row is the redacted version's copy
+    is scrubbed, unless the key's live head still holds that text, as ClickHouse's scrub
+    spares it then, and every head the key's entry names gets a job."""
+    from server.memory.store import pg_memory, pg_shared
+
+    calls: list[tuple[Any, ...]] = []
+
+    async def redact(conn: Any, org: str, entry: str, sha: str, value: str) -> int:
+        calls.append((conn, org, entry, sha, value))
+        return 1
+
+    monkeypatch.setattr(pg_shared, "redact", redact)
+    key = ("acme", "shop", "a", "-", "-", "k")
+    versions = [Version(7, "sha-of-v7"), Version(8, "sha-of-v8")]
+    await pg_memory._redact_shared("conn", key, versions, 7, live_sha)
+    assert calls == [("conn", "acme", SOURCE, scrubbed, REDACTED_VALUE)]
+
+
+async def test_a_redacted_version_only_clickhouse_holds_scrubs_its_shared_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A version older than the journal's horizon is only in `delivered`, ClickHouse's
+    versions: the shared heads' scrub still gets its text's hash, so the job built from the
+    head does not publish the redacted text over ClickHouse's scrub."""
+    from server.core import jobs, pg
+    from server.memory.store import pg_memory, pg_shared
+
+    class Conn:
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            return []  # no head, and the journal holds no version of the key
+
+        async def execute(self, sql: str, *args: Any) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def transaction() -> AsyncIterator[Conn]:
+        yield Conn()
+
+    async def scrub_memory(*_: Any) -> list[float]:
+        return []
+
+    shared: list[tuple[str, str, str]] = []
+
+    async def redact(conn: Any, org: str, entry: str, sha: str, value: str) -> int:
+        shared.append((org, entry, sha))
+        return 1
+
+    monkeypatch.setattr(pg, "transaction", transaction)
+    monkeypatch.setattr(jobs, "scrub_memory", scrub_memory)
+    monkeypatch.setattr(pg_shared, "redact", redact)
+    await pg_memory.redact(
+        ("acme", "shop", "a", "-", "-", "k"),
+        "33333333-3333-3333-3333-333333333333",
+        7,
+        when=datetime(2026, 1, 1, tzinfo=UTC),
+        reason_blob="r",
+        head=None,
+        delivered=[Version(7, "sha-of-v7"), Version(8, "sha-of-v8")],
+        profiles=[],
+    )
+    assert shared == [("acme", SOURCE, "sha-of-v7")]
+
+
+def test_the_redaction_scrubs_the_memorys_jobs_before_it_reaches_the_shared_heads() -> None:
+    import inspect
+
+    from server.memory.store import pg_memory
+
+    source = inspect.getsource(pg_memory.redact)
+    assert source.index("jobs.scrub_memory(") < source.index("_redact_shared(")

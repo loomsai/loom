@@ -144,6 +144,7 @@ from bench.extraction_eval import _norm
 from server.memory.domain import fact_scope, memory_stage, served_label
 from server.memory.domain.decision_schema import CONSTRAINT_TAG
 from server.memory.domain.extracted_facts import _source_role_tags
+from server.observability.cost_accumulator import is_priced_for, turn_cost_usd
 
 BENCH_DIR = Path(__file__).resolve().parent
 FIXTURE = BENCH_DIR / "fixtures" / "capture_precision.json"
@@ -213,7 +214,6 @@ CORRECTION_THRESHOLDS = (
     "key_share_min",
     "user_correction_grouping_min",
 )
-PRICES = ("input", "cached_input", "output")
 # A case id is part of its namespace names (server/core/naming.py).
 CASE_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 
@@ -277,6 +277,10 @@ MSG_PREFLIGHT_FAILED = (
 MSG_NO_TOKENS = (
     "capture-precision: the preflight capture used no LLM tokens, so the extractor did not "
     "run. Check the server's LLM key and extraction settings."
+)
+MSG_UNPRICED = (
+    "capture-precision: {model} has no price in server/observability/cost_accumulator.py, so "
+    "--max-usd cannot cap the run. Add it there, then run again."
 )
 
 Post = Callable[[str, dict[str, Any]], Awaitable[Any]]
@@ -348,7 +352,6 @@ class Case:
 class Fixture:
     thresholds: Mapping[str, float]
     must_pass: frozenset[str]
-    usd_per_mtok: Mapping[str, float]
     min_window_chars: int
     cases: tuple[Case, ...]
 
@@ -476,9 +479,6 @@ def _case_problems(raw: Mapping[str, Any], min_chars: int) -> list[str]:
 def _header_problems(raw: Mapping[str, Any], item_ids: list[str], corrections: bool) -> list[str]:
     named = (*THRESHOLDS, *(CORRECTION_THRESHOLDS if corrections else ()))
     problems = [f"threshold {k} missing" for k in named if k not in raw.get("thresholds", {})]
-    problems += [
-        f"usd_per_mtok.{k} missing" for k in PRICES if k not in raw.get("usd_per_mtok", {})
-    ]
     problems += [f"duplicate item id {i}" for i, n in Counter(item_ids).items() if n > 1]
     problems += [
         f"must_pass names unknown item {i}" for i in raw.get("must_pass", []) if i not in item_ids
@@ -524,7 +524,6 @@ def load_fixture(path: Path) -> Fixture:
     return Fixture(
         thresholds=raw["thresholds"],
         must_pass=frozenset(raw.get("must_pass", ())),
-        usd_per_mtok=raw["usd_per_mtok"],
         min_window_chars=min_chars,
         cases=cases,
     )
@@ -1468,10 +1467,11 @@ def _si(n: int) -> str:
 
 @dataclass
 class CostMeter:
-    """What the run has spent, and whether one more capture fits under --max-usd."""
+    """What the run has spent, and whether one more capture fits under --max-usd. A reply is
+    priced from the server's price table under the model it names, else under `model`."""
 
     max_usd: float
-    usd_per_mtok: Mapping[str, float]
+    model: str
     spent_usd: float = 0.0
     answered: int = 0  # replies priced, the preflight's included
     done: int = 0  # case captures answered
@@ -1481,10 +1481,14 @@ class CostMeter:
     cached_tokens_in: int = 0
     tokens_out: int = 0
 
-    def price(self, tokens_in: int, cached: int, tokens_out: int) -> float:
-        p = self.usd_per_mtok
-        fresh = max(tokens_in - cached, 0)  # cached_tokens_in is a part of tokens_in
-        return (fresh * p["input"] + cached * p["cached_input"] + tokens_out * p["output"]) / 1e6
+    @staticmethod
+    def price(model: str, tokens_in: int, cached: int, tokens_out: int) -> float:
+        return turn_cost_usd(
+            model,
+            input_tokens=max(tokens_in - cached, 0),  # cached_tokens_in is a part of tokens_in
+            output_tokens=tokens_out,
+            cache_read_tokens=cached,
+        )
 
     def mean_usd(self) -> float:
         return self.spent_usd / self.answered if self.answered else 0.0
@@ -1507,7 +1511,9 @@ class CostMeter:
             self.tokens_in += tokens_in
             self.cached_tokens_in += cached
             self.tokens_out += tokens_out
-            usd = self.price(tokens_in, cached, tokens_out)
+            usd = self.price(
+                str(reply.get("llm_model") or self.model), tokens_in, cached, tokens_out
+            )
         self.spent_usd += usd
         self.answered += 1
         self.done += case_capture
@@ -1909,6 +1915,9 @@ async def run_live(
     async with httpx.AsyncClient(transport=transport) as client:
         health = await _health(client, url)
         settings = check_server(url, health, read_settings)
+        model = str(health.get("llm_model") or "")
+        if not is_priced_for(model, embedding=False):
+            raise SetupError(MSG_UNPRICED.format(model=model))
         post = _make_post(client, url, args.token)
         preflight_scope = {
             "org": args.org,
@@ -1918,7 +1927,7 @@ async def run_live(
         plan, preflight_body = plan_run(
             fixture, args.org, args.repeats, preflight_scope, build_bodies
         )
-        meter = CostMeter(args.max_usd, fixture.usd_per_mtok)
+        meter = CostMeter(args.max_usd, model)
         run = LiveRun(
             post=post,
             meter=meter,
@@ -1933,6 +1942,11 @@ async def run_live(
             preflight = await preflight_capture(
                 post, url, args.org, preflight_scope, preflight_body
             )
+            # The extraction may run on a model of its own: one the table cannot price would
+            # count at $0 against the cap.
+            extraction = str(preflight.get("llm_model") or "")
+            if extraction and not is_priced_for(extraction, embedding=False):
+                raise SetupError(MSG_UNPRICED.format(model=extraction))
             meter.record(preflight, case_capture=False)
             runs = [
                 run.run_case(case, r, plan.scopes[(case.id, r)], plan.bodies[(case.id, r)])

@@ -1,6 +1,6 @@
 /**
  * The repository card's Check documents: one knowledge.inspect of the trunk code namespace
- * on click and none on render, the count it found, and Open in Library on that namespace's
+ * on click and none on render, the count it found, and Open in Documents on that namespace's
  * Checks.
  */
 import { cleanup, fireEvent, render, screen } from "../test/rtl";
@@ -67,7 +67,7 @@ describe("RepoDocumentChecks", () => {
     render(<RepoDocumentChecks org="acme" namespace="code-widgets" />);
     fireEvent.click(screen.getByRole("button", { name: "Check documents" }));
     expect(await screen.findByText(/^1 check finding in repository documents/)).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Open in Library" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open in Documents" }));
     expect(setIdentity).toHaveBeenCalledWith({ org: "acme", namespace: "code-widgets", agent: "me" });
     expect(toast).toHaveBeenCalledWith("Switched to code-widgets", "info");
     expect(navigate).toHaveBeenCalledWith("knowledge", { query: { checks: "1" } });

@@ -20,7 +20,8 @@ from server.identity.app.request_scope import request_narrowed
 from server.identity.domain.read_scope import effective_read_scope, resolve_read_filters
 from server.memory.api.models_crud import MemorySetInput
 from server.memory.api.models_profile import (
-    ProfileSchemaInput,
+    ProfileSchemaClearInput,
+    ProfileSchemaGetInput,
     ProfileSchemaOutput,
     ProfileSchemaSetInput,
     ProfileStructuredInput,
@@ -54,7 +55,7 @@ async def handle_profile_schema_set(input: ProfileSchemaSetInput) -> ProfileSche
     return _output(row)
 
 
-async def handle_profile_schema_get(input: ProfileSchemaInput) -> ProfileSchemaOutput:
+async def handle_profile_schema_get(input: ProfileSchemaGetInput) -> ProfileSchemaOutput:
     """The namespace's profile schema, its hash, and who set it when. A token
     narrowed to one user reads the schema but not the subject that set it."""
     with own_write_reads():  # an admin reads right after setting it, on any replica
@@ -67,7 +68,7 @@ async def handle_profile_schema_get(input: ProfileSchemaInput) -> ProfileSchemaO
     return out
 
 
-async def handle_profile_schema_clear(input: ProfileSchemaInput) -> ProfileSchemaOutput:
+async def handle_profile_schema_clear(input: ProfileSchemaClearInput) -> ProfileSchemaOutput:
     """Clear the schema: no profile is built or rebuilt for the namespace, and
     reads answer `no_schema`. The profiles already built stay, as memory rows
     their users' erasure removes. Answers the schema it cleared (`found` true), or

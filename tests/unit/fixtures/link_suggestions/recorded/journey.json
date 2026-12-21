@@ -1,0 +1,83 @@
+{
+  "about": "The ledger journey: an assumption, the load test that refutes it, and the decision resting on it.",
+  "synthetic": true,
+  "negative": false,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "f5aba737d674da072ccaf0c39c76ee6602c4deffb96d62d4f6b9f786e7f47366",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "ledger_latency_assumption",
+      "value": "We agreed the ledger move assumes p99 latency stays under 25 ms.",
+      "tags": [
+        "source_role:user"
+      ]
+    },
+    {
+      "label": "N2",
+      "key": "ledger_load_test",
+      "value": "The load test of the ledger move measured p99 latency at 80 ms.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:ledger-final",
+      "value": "Move the export onto the ledger as the final record.",
+      "kind": "decision",
+      "status": "decided"
+    }
+  ],
+  "reply": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "hypothesis",
+        "status": "open",
+        "reason": "An assumption the team has not tested yet."
+      }
+    ],
+    "links": [
+      {
+        "from": "N2",
+        "to": "N1",
+        "quote": "measured p99 latency at 80 ms",
+        "reason": "The measured latency is above the assumed bound.",
+        "relation": "refutes"
+      },
+      {
+        "from": "S1",
+        "to": "N1",
+        "quote": "assumes p99 latency stays under 25 ms",
+        "reason": "The ledger decision rests on the latency assumption.",
+        "relation": "depends_on"
+      }
+    ]
+  },
+  "gold": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "hypothesis",
+        "status": "open"
+      }
+    ],
+    "links": [
+      {
+        "from": "N2",
+        "to": "N1",
+        "relation": "refutes"
+      },
+      {
+        "from": "S1",
+        "to": "N1",
+        "relation": "depends_on"
+      }
+    ]
+  }
+}

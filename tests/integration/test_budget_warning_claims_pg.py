@@ -1,7 +1,7 @@
 """The budget warning claim statements against Postgres, on a database of the test's
 own (LOOM_PG_DSN): of concurrent claims of one warning one wins, a released claim can be
 taken again, and a claim deletes its org's claims from before the previous day
-(server/tasks/store/budget_notifications.py)."""
+(server/tasks/store/inbox_notices.py)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import pytest
 
 from server.core import pg
 from server.settings import settings
-from server.tasks.store import budget_notifications as store
+from server.tasks.store import inbox_notices as store
 from tests.integration._pg_database import own_database
 
 pytestmark = pytest.mark.asyncio

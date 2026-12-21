@@ -83,14 +83,14 @@ class Scanned:
 
 def build(pattern: str, mode: Mode, ignore_case: bool) -> GrepMatcher:
     """The matcher of a request; ValidationError (422, reason `bad_pattern`) naming what RE2
-    refused, or a literal holding a line break."""
+    refused, with its `refused` and `position`, or a literal holding a line break."""
     if mode == "literal" and ("\n" in pattern or "\r" in pattern):
         raise ValidationError(LINE_BREAK, reason="bad_pattern")
     source = re2.escape(pattern) if mode == "literal" else pattern
     try:
         rx = compile_caller_regex(source, case_sensitive=not ignore_case, match_only=True)
     except ValidationError as e:
-        raise ValidationError(e.message, reason="bad_pattern") from None
+        raise ValidationError(e.message, reason="bad_pattern", **e.extra) from None
     if mode == "literal" and not ignore_case:
         return GrepMatcher(
             rx,

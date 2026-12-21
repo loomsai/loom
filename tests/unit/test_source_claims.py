@@ -12,6 +12,7 @@ import pytest
 
 from server.core import leases
 from server.core.errors import BackendUnavailableError, OverloadedError
+from server.erasure.domain.scopes import ERASED
 from server.knowledge.app import source_claims
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store.documents import DocumentRow
@@ -201,6 +202,57 @@ async def test_heads_under_claim_reads_text_only_when_moved(
     rows_read.clear()
     same = await source_claims.heads_under_claim("o", "n", {"a": stored["a"]})
     assert same.moved == frozenset() and same.rows == {"a": stored["a"]} and rows_read == []
+
+
+async def test_heads_under_claim_reads_a_source_that_names_a_person_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a source whose row, as read before the claim, names a person is not
+    read whole again under it (a user erasure writes `<erased>` over the name in place,
+    at the same version, so the write would store the name it read), when a rewrite in
+    place counts as a moved head (its caller would plan again), when a source that names
+    no person is read whole, or when a source read whole at another version than the one
+    the write read is not moved."""
+    ana = "human:ana@example.com"
+    read = {
+        "protected": _row("protected", 5, protected_by=ana),
+        "published": _row("published", 5, published_by=ana),
+        "reviewed": _row("reviewed", 5, hidden_visible_by=ana),
+        "plain": _row("plain", 5, title="as read"),
+        "erased": _row("erased", 5, protected_by=ERASED, title="as read"),
+        "written": _row("written", 5, protected_by=ana),
+        "gone": _row("gone", 5, protected_by=ana),
+    }
+    stored = {
+        "protected": _row("protected", 5, protected_by=ERASED),
+        "published": _row("published", 5, published_by=ERASED),
+        "reviewed": _row("reviewed", 5, hidden_visible_by=ERASED),
+        "plain": _row("plain", 5),
+        "erased": _row("erased", 5, protected_by=ERASED),
+        # An older build's write, which takes no claim, landed between the two reads.
+        "written": _row("written", 6),
+    }
+    rows_read: list[list[str]] = []
+
+    async def document_heads(org: str, ns: str, uris: list[str], **kw: Any) -> Any:
+        return {u: documents_repo.DocumentHead(5, "", "-", 0) for u in uris}
+
+    async def get_many_by_uris(org: str, ns: str, uris: list[str], **kw: Any) -> Any:
+        assert kw == {"include_superseded": True, "own_write": True}
+        rows_read.append(uris)
+        return [stored[u] for u in uris if u in stored]
+
+    monkeypatch.setattr(documents_repo, "document_heads", document_heads)
+    monkeypatch.setattr(documents_repo, "get_many_by_uris", get_many_by_uris)
+    heads = await source_claims.heads_under_claim("o", "n", read)
+    named = ["protected", "published", "reviewed", "written", "gone"]
+    assert rows_read == [named]
+    assert heads.rows == {
+        **{u: stored.get(u) for u in named},
+        "plain": read["plain"],
+        "erased": read["erased"],
+    }
+    assert heads.moved == {"written", "gone"}
 
 
 async def test_held_keys_reads_the_task_holds(monkeypatch: pytest.MonkeyPatch) -> None:

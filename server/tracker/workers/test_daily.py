@@ -68,13 +68,17 @@ def _source(org: str, ns: str) -> Any:
 
 
 def _namespaces() -> list[tuple[str, str]]:
-    """(org, namespace) of every configured tracker namespace that serves the
-    public repository — the only ones with a checks history."""
+    """(org, namespace) of every configured tracker namespace whose source has a
+    credential and that serves the public repository — the only ones with a checks
+    history."""
+    from server.tracker.domain import sources
     from server.tracker.domain.namespaces import configured_namespaces
     from server.tracker.store.source import checks_config
 
     out: list[tuple[str, str]] = []
-    for cfg in configured_namespaces().values():
+    for cfg in configured_namespaces():
+        if not sources.credential_configured(cfg.source):
+            continue
         frm, repo = checks_config(cfg.org, cfg.namespace)
         if frm and (not repo or repo in cfg.repos):
             out.append((cfg.org, cfg.namespace))
@@ -112,17 +116,17 @@ async def run_pass() -> TrackerTestDailyResult:
 
 async def _run(result: TrackerTestDailyResult) -> None:
     from server.settings import settings
-    from server.tracker.domain import sources
 
-    if not sources.credential_configured():
-        result.stopped = "qa credential not configured"
+    namespaces = _namespaces()
+    if not namespaces:
+        result.stopped = "no tracker credential configured for a checks history"
         return
     repo = _repo()
     now = datetime.now(UTC).replace(tzinfo=None)
     refused = await org_registry.work_refused()
     if refused is None:  # a shut cell gate: nothing may be taken
         return
-    for org, ns in _namespaces():
+    for org, ns in namespaces:
         if not org_registry.takes_work(org, refused):
             continue  # its org is not active on this cell
         result.namespaces += 1

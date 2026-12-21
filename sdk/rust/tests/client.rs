@@ -75,6 +75,12 @@ mod knowledge_files;
 #[path = "session_protection/mod.rs"]
 mod session_protection;
 
+#[path = "model_tools/mod.rs"]
+mod model_tools;
+
+#[path = "read_parity/mod.rs"]
+mod read_parity;
+
 #[cfg(feature = "blocking")]
 #[path = "blocking_cases/mod.rs"]
 mod blocking_cases;
@@ -1003,8 +1009,32 @@ async fn client_raises_when_coverage_missing() {
         failure.error
     );
 
-    let answer =
-        json!({"found": false, "verdict": "no_recorded_assertion", "coverage": {"complete": true}});
+    // search.query answers a coverage block on every request; with no clock it is today's.
+    let present = json!({
+        "results": [],
+        "coverage": {"complete": true, "summary": "Searched memory."}
+    });
+    let server = Server::new(vec![response(200, &present, "")]);
+    let failure = server
+        .client()
+        .call::<Value>(
+            "search.query",
+            &json!({"query": "q", "as_of": "2030-01-01T00:00:00Z"}),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(failure.error, Error::PastTimeNotAnswered { .. }),
+        "{}",
+        failure.error
+    );
+
+    let answer = json!({
+        "found": false,
+        "verdict": "no_recorded_assertion",
+        "coverage": {"clock": "record", "complete": true}
+    });
     let server = Server::new(vec![response(200, &answer, "")]);
     let asked = json!({"memory_key": "key", "version": 7});
     let served = server
@@ -1013,6 +1043,90 @@ async fn client_raises_when_coverage_missing() {
         .await
         .unwrap();
     assert_eq!(served.data, answer);
+}
+
+#[tokio::test]
+async fn an_older_server_that_dropped_a_sent_field_is_not_applied() {
+    use clickhouse_loom::CallOptions;
+    // A server a release behind names a field it does not know in `ignored_args`.
+    let page = json!({"rows": [], "ignored_args": ["person_email"]});
+    let server = Server::new(vec![response(200, &page, "")]);
+    let asked = json!({"person_email": "ada@example.com"});
+    let failure = server
+        .client()
+        .call::<Value>("erasure.list", &asked, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failure.metadata.as_ref().unwrap().ignored_args,
+        ["person_email"]
+    );
+    assert_eq!(failure.error.category(), ErrorCategory::Dependency);
+    assert!(failure.error.retryable());
+    assert_eq!(
+        failure.error.to_string(),
+        "erasure.list: this server does not support person_email; it answered without it"
+    );
+    let Error::NotApplied {
+        op, fields, stored, ..
+    } = failure.error
+    else {
+        panic!("{}", failure.error);
+    };
+    assert_eq!(
+        (op.as_str(), fields, stored),
+        ("erasure.list", vec!["person_email".to_owned()], false)
+    );
+    server.request().await;
+
+    // It stores a guarded delete unguarded and answers no `outcome`.
+    let deleted =
+        json!({"deleted": true, "chunks_tombstoned": 1, "ignored_args": ["expected_revision"]});
+    let server = Server::new(vec![response(200, &deleted, "")]);
+    let asked = json!({"source_uri": "https://example.com/a", "expected_revision": 6});
+    let failure = server
+        .client()
+        .call::<Value>("knowledge.delete", &asked, CallOptions::default())
+        .await
+        .unwrap_err();
+    assert!(!failure.error.retryable());
+    let Error::NotApplied { fields, stored, .. } = failure.error else {
+        panic!("{}", failure.error);
+    };
+    assert_eq!(
+        (fields, stored),
+        (vec!["expected_revision".to_owned()], true)
+    );
+}
+
+#[tokio::test]
+async fn an_applied_answer_and_an_unsent_ignored_field_are_returned() {
+    use clickhouse_loom::CallOptions;
+    for (op, asked, answer) in [
+        (
+            "erasure.list",
+            json!({"person_email": "ada@example.com"}),
+            json!({"rows": []}),
+        ),
+        (
+            "erasure.list",
+            json!({"status": "done"}),
+            json!({"rows": [], "ignored_args": ["person_email"]}),
+        ),
+        (
+            "knowledge.delete",
+            json!({"source_uri": "https://example.com/a", "expected_revision": 6}),
+            json!({"deleted": true, "chunks_tombstoned": 1, "outcome": "deleted", "revision": 7}),
+        ),
+    ] {
+        let server = Server::new(vec![response(200, &answer, "")]);
+        let served = server
+            .client()
+            .call::<Value>(op, &asked, CallOptions::default())
+            .await
+            .unwrap_or_else(|failure| panic!("{op} {asked}: {failure}"));
+        assert_eq!(served.data, answer);
+    }
 }
 
 #[tokio::test]
@@ -1068,6 +1182,74 @@ async fn base_path_is_preserved_and_redirects_are_not_followed() {
         server.request().await.line,
         "POST /proxy/loom/v1/memory.get HTTP/1.1"
     );
+}
+
+#[tokio::test]
+async fn a_redirect_is_named_in_a_fixed_sentence_and_sent_once() {
+    const SENTENCE: &str = "the server answered a redirect, which the client does not follow: \
+                            set base_url to the address it redirects to";
+    // A page, an error body that names a code, a category, a retry and a wait, a
+    // plain detail, and nothing.
+    let bodies = [
+        "moved to https://other.example/x",
+        r#"{"detail":{"message":"word-a","code":"RATE_LIMITED","category":"capacity","retryable":true,"retry_after_s":9}}"#,
+        r#"{"detail":"word-a"}"#,
+        "",
+    ];
+    for status in [301, 302, 303, 307, 308] {
+        for body in bodies {
+            // A second request would be answered 200: a resent write returns no error.
+            let server = Server::new(vec![
+                response(
+                    status,
+                    body,
+                    "Location: https://other.example/x\r\nRetry-After: 7\r\nX-Request-Id: key-1\r\n",
+                ),
+                response(200, "{}", ""),
+            ]);
+            let error = match server.client().set(SetRequest::new("key", "word-b")).await {
+                Err(Error::Api(error)) => error,
+                other => panic!("status {status}, body {body:?}: {other:?}"),
+            };
+            assert_eq!(error.status, status);
+            assert_eq!(error.code, "HTTP_ERROR");
+            assert_eq!(error.message, SENTENCE);
+            assert_eq!(error.category, None);
+            assert_eq!(error.retryable, Some(false));
+            assert_eq!(
+                (error.category(), error.retryable()),
+                (ErrorCategory::Input, false)
+            );
+            assert_eq!(error.retry_after_s, None);
+            assert_eq!(error.retry_after, None);
+            assert_eq!(error.detail, Value::Null);
+            assert_eq!(error.request_id.as_deref(), Some("key-1"));
+            let shown = format!("{error} {error:?}");
+            for part in ["word-a", "moved", "other.example", "RATE_LIMITED"] {
+                assert!(!shown.contains(part), "status {status}: {shown}");
+            }
+            assert_eq!(server.request().await.line, "POST /v1/memory.set HTTP/1.1");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_no_redirect_keeps_its_body() {
+    for status in [300, 400] {
+        let server = Server::new(vec![response(
+            status,
+            r#"{"detail":{"message":"word-a","code":"VALIDATION","retryable":true}}"#,
+            "",
+        )]);
+        let error = match server.client().get("key").await {
+            Err(Error::Api(error)) => error,
+            other => panic!("status {status}: {other:?}"),
+        };
+        assert_eq!(
+            (error.code.as_str(), error.message.as_str(), error.retryable),
+            ("VALIDATION", "word-a", Some(true))
+        );
+    }
 }
 
 #[test]

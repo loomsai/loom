@@ -1,0 +1,5 @@
+{
+  "words": ["service_auth"],
+  "credential_mode": "service",
+  "scopes": ["files:read"]
+}

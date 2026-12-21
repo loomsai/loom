@@ -1,0 +1,7 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads a Slack source of private channels (`SLACK_PRIVATE_MIGRATION` in
+-- server/knowledge/domain/sources.py): its `kind_options.private_channels` and
+-- `kind_options.audience_attested`, and a `slack` row with `access` mirrored.
+-- knowledge.source.add writes such a source only once every live process runs this
+-- version (`machines.fleet_at`): an older build would rewrite the row without its kind
+-- options, and its sync would check the token against the public scope set.

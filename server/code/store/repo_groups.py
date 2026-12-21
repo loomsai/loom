@@ -12,6 +12,7 @@ import dataclasses
 from typing import Any
 
 from server.code.domain.repo_groups import MAX_GROUPS_PER_ORG, GroupRecord
+from server.core import governance_journal
 from server.core.repo_base import _CHClient, _default_client
 
 GROUP_COLS = "org, repo_group, members, description, created_at, updated_at, is_deleted, version"
@@ -72,8 +73,12 @@ async def write_group(rec: GroupRecord, *, base_version: int, ch: _CHClient | No
         "is_deleted": int(rec.is_deleted),
     }
     token = f"code.repo_group:{rec.org}:{rec.repo_group}:{base_version}"
-    await ch.insert(
+    await governance_journal.governed_write(
         "loom.code_repo_groups",
         [row],
-        settings={**_INSERT_SETTINGS, "insert_deduplication_token": token},
+        lambda: ch.insert(
+            "loom.code_repo_groups",
+            [row],
+            settings={**_INSERT_SETTINGS, "insert_deduplication_token": token},
+        ),
     )

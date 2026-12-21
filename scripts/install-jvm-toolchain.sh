@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Installs the JVM compiler tier's toolchain into one prefix: the JDK, Maven and the
-# scip-java release jar at the versions scripts/code-toolchains/jvm-toolchain.env pins,
+# Installs the JVM compiler tier's toolchain into one prefix: the JDK, Maven, the
+# scip-java release jar and sbt at the versions scripts/code-toolchains/jvm-toolchain.env pins,
 # each download checked against its checksum there. The image's jvm-builder stage runs
 # it; on a source install, run it once on the host that runs the JVM harness.
 #
@@ -15,6 +15,9 @@
 # file, the OS, the arch or the prefix refused. A failed download or checksum leaves an
 # existing prefix as it was.
 set -euo pipefail
+# What it installs is readable, and its programs runnable, by the user that runs the
+# harness, whatever the caller's umask (027 on a hardened host).
+umask 022
 
 usage() {
   echo "usage: install-jvm-toolchain.sh [--prefix DIR] [--arch amd64|arm64] [--pins FILE]" >&2
@@ -49,7 +52,8 @@ done
 # shellcheck source=code-toolchains/jvm-toolchain.env
 source "$pins"
 for pin in JDK_VERSION JDK_URL_X64 JDK_SHA256_X64 JDK_URL_AARCH64 JDK_SHA256_AARCH64 \
-  MAVEN_VERSION MAVEN_URL MAVEN_SHA512 SCIP_JAVA_VERSION SCIP_JAVA_URL SCIP_JAVA_SHA256; do
+  MAVEN_VERSION MAVEN_URL MAVEN_SHA512 SCIP_JAVA_VERSION SCIP_JAVA_URL SCIP_JAVA_SHA256 \
+  SBT_VERSION SBT_URL SBT_SHA256; do
   [[ -n ${!pin:-} ]] || refuse "$pins sets no $pin"
 done
 
@@ -62,7 +66,7 @@ if [[ -z $arch ]]; then
 fi
 
 [[ $(uname -s) == Linux ]] || refuse "Linux only, as the pinned JDK builds are; for an upload" \
-  "run on macOS, install JDK 21 and Maven 3.9 or newer with your package manager, and the" \
+  "run on macOS, install JDK 21, Maven 3.9 or newer and sbt with your package manager, and the" \
   "scip-java jar by hand (code-index-operations.md, \"JVM toolchain\")"
 case $arch in
   amd64) jdk_url=$JDK_URL_X64 jdk_sha256=$JDK_SHA256_X64 ;;
@@ -103,6 +107,7 @@ fetch() {
 fetch temurin-jdk "$jdk_url" "$downloads/jdk.tar.gz" sha256sum "$jdk_sha256"
 fetch apache-maven "$MAVEN_URL" "$downloads/maven.tar.gz" sha512sum "$MAVEN_SHA512"
 fetch scip-java "$SCIP_JAVA_URL" "$downloads/scip-java.jar" sha256sum "$SCIP_JAVA_SHA256"
+fetch sbt "$SBT_URL" "$downloads/sbt.tgz" sha256sum "$SBT_SHA256"
 # Any failure from here exits 1, not the step's own status (tar's fatal status is 2, the
 # refusal code); the exit trap still removes the stage.
 trap 'echo "install-jvm-toolchain: installing into $prefix failed" >&2; exit 1' ERR
@@ -110,8 +115,8 @@ trap 'echo "install-jvm-toolchain: installing into $prefix failed" >&2; exit 1' 
 # Staged beside the prefix, on its filesystem, so the last step is a rename.
 mkdir -p -- "$(dirname -- "$prefix")"
 stage=$(mktemp -d -- "$prefix.new.XXXXXX")
-chmod 0755 "$stage"
-mkdir "$stage/jdk" "$stage/maven" "$stage/lib" "$stage/bin"
+chmod 0755 "$stage" # mktemp -d makes it 0700, whatever the umask
+mkdir "$stage/jdk" "$stage/maven" "$stage/lib" "$stage/bin" "$stage/sbt"
 tar -xzf "$downloads/jdk.tar.gz" -C "$stage/jdk" --strip-components=1 --no-same-owner
 # What no build reads: jlink's modules, the JDK's sources, man pages and demos. legal/
 # stays: it carries the JDK's licence notices.
@@ -123,6 +128,11 @@ for tool in java javac jar; do
   ln -s "../jdk/bin/$tool" "$stage/bin/$tool"
 done
 ln -s ../maven/bin/mvn "$stage/bin/mvn"
+# sbt's launcher script and jar; the native thin clients (sbtn-*) are left out, since the
+# tier starts sbt with -batch and never through a client
+tar -xzf "$downloads/sbt.tgz" -C "$stage/sbt" --strip-components=1 --no-same-owner
+rm -f -- "$stage"/sbt/bin/sbtn-*
+ln -s ../sbt/bin/sbt "$stage/bin/sbt"
 # The release asset is a jar behind a shell preamble, which `java -jar` reads.
 cat >"$stage/bin/scip-java" <<EOF
 #!/bin/sh
@@ -131,7 +141,7 @@ here=\$(dirname "\$(readlink -f "\$0")")
 exec "\$here/java" \${SCIP_JAVA_OPTS:-} -jar "\$here/../lib/$jar" "\$@"
 EOF
 chmod 0755 "$stage/bin/scip-java"
-installed="JDK $JDK_VERSION, Maven $MAVEN_VERSION, scip-java $SCIP_JAVA_VERSION"
+installed="JDK $JDK_VERSION, Maven $MAVEN_VERSION, scip-java $SCIP_JAVA_VERSION, sbt $SBT_VERSION"
 echo "$installed" >"$stage/$marker"
 
 rm -rf -- "$prefix"

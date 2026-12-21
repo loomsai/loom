@@ -44,8 +44,10 @@ vi.mock("../api", async (importOriginal) => ({
 
 const ABSENT = "Copy rules are not available on this deployment yet.";
 const DESCRIPTION =
-  "A copy rule proposes memories from another namespace to this one's reviewers. It approves nothing and gives nobody access to the source. To limit what agents may write here, use a guardrail policy.";
+  "A copy rule proposes each new memory it selects in another namespace to team for review: nothing lands until a reviewer approves it, and nobody gets access to the source. To write one memory's live copy here now, use Copy live to namespace… on the memory. To limit what agents may write here, use a guardrail policy.";
 const UNREADABLE = "This server cannot read what this rule selects.";
+const WITHHELD = "withheld";
+const SOURCE_UNNAMED = "This rule's source is not named to you, so you can't change the rule.";
 const OLGA = "olga@example.com";
 const PAVEL = "pavel@example.com";
 
@@ -406,6 +408,22 @@ describe("CopyRules", () => {
     expect(vi.mocked(setCopyRule)).not.toHaveBeenCalled();
   });
 
+  // Fails if a source the server withheld reads as a blank cell, or if its owner can
+  // switch or revise the rule: a save would send the blank source back and be refused.
+  it("a rule whose source is withheld reads withheld and cannot be changed", async () => {
+    vi.mocked(listCopyRules).mockResolvedValue({ rules: [{ ...RUNBOOKS, from_namespace: "" }] });
+    const user = userEvent.setup();
+    page();
+    const row = await rowOf("runbooks");
+    expect(within(row).getByText(WITHHELD)).toBeInTheDocument();
+    expect(within(row).queryByRole("switch")).toBeNull();
+    expect(within(row).getByText("On")).toBeInTheDocument();
+    const { revise } = await menuOf(user, "runbooks");
+    expect(revise).toHaveAttribute("aria-disabled", "true");
+    expect(revise).toHaveAccessibleDescription(SOURCE_UNNAMED);
+    expect(vi.mocked(setCopyRule)).not.toHaveBeenCalled();
+  });
+
   // Fails if the page does not know the served-to condition: the rule would read as one
   // this server cannot read, and its owner would lose its switch and Revise.
   it("a rule with served_to reads in words and keeps its switch", async () => {
@@ -491,7 +509,7 @@ describe("CopyRules", () => {
 });
 
 // The Schedule column: the owner's switch and its consent in the preview, what every viewer
-// reads of a rule's schedule, its last unattended run and its due time, and what the page
+// reads of a rule's schedule, its last run and its due time, and what the page
 // says when the deployment makes no scheduled run.
 
 const DAILY = { every_hours: 24, revision: 3, consented_at: "2026-03-05T10:00:00", live: true };
@@ -552,7 +570,7 @@ const scheduleLines = async (name = "runbooks") =>
       .querySelectorAll("p"),
   ].map((p) => (p.textContent ?? "").replace(/ \([^)]*UTC\)/, ""));
 
-const HINT = "Runs propose; someone other than you accepts";
+const HINT = "Runs propose; an administrator accepts";
 
 describe("CopyRules: schedule", () => {
   beforeEach(() => {
@@ -678,7 +696,13 @@ describe("CopyRules: schedule", () => {
       next_due: null,
     });
     const idle: CopyRule = { ...RUNBOOKS, rule_id: "idle", enabled: false };
-    const hourly = { ...paused, rule_id: "hourly", owner: PAVEL, schedule: { ...DAILY, every_hours: 6, live: false } };
+    const hourly = {
+      ...paused,
+      rule_id: "hourly",
+      owner: PAVEL,
+      schedule: { ...DAILY, every_hours: 6, live: false },
+      last_run: lastRun({ trigger: "manual" }),
+    };
     vi.mocked(listCopyRules).mockResolvedValue({ rules: [hourly, idle, paused] });
     const { container } = page();
     const toggle = await scheduleSwitch();
@@ -696,8 +720,12 @@ describe("CopyRules: schedule", () => {
     expect(off).not.toBeChecked();
     expect(off).toBeDisabled();
     expect(await scheduleLines("idle")).toEqual(["Enable the rule to schedule it.", HINT]);
-    // Another person's paused rule reads the same in words.
-    expect((await scheduleLines("hourly"))[0]).toBe("Runs every 6 hours; paused");
+    // Another person's paused rule reads the same in words, and its owner's own run says so.
+    expect(await scheduleLines("hourly")).toEqual([
+      "Runs every 6 hours; paused",
+      `Last run by hand ${listTime(AGO())}: proposed 3`,
+      "Undecided: 7",
+    ]);
     expect(vi.mocked(setCopyRule)).not.toHaveBeenCalled();
     expect(await axeViolations(container)).toEqual([]);
   });
@@ -878,7 +906,7 @@ describe("CopyRules: schedule", () => {
       [
         403,
         "AUTH_INSUFFICIENT",
-        "a scheduled run reads with its owner's grants: olga@example.com needs a viewer grant",
+        "a scheduled run reads with the grants of its owner: 'olga@example.com' needs a viewer grant",
         { reason: "owner_lost_access" },
       ],
       [422, "VALIDATION_FAILED", "a scheduled run never reads a restricted namespace", { reason: "restricted" }],

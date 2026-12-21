@@ -636,15 +636,22 @@ function inTmp(fn) {
 
 test("holdPromptRecords: the records a prompt gave whole are held by the main thread", () => {
   inTmp(() => {
-    holdPromptRecords("s1", [], 1_000);
+    holdPromptRecords("s1", [], { now: 1_000 });
     assert.deepEqual(readSessionState(FILE_CONTEXT_STATE, "s1"), {}, "nothing given, nothing written");
-    holdPromptRecords("s1", ["memory:lessons/scope/kind/id", "decision:code-x/d1", "procedure:me/p1", 7], 1_000);
+    holdPromptRecords("s1", ["memory:lessons/scope/kind/id", "decision:code-x/d1", "procedure:me/p1", 7], {
+      now: 1_000,
+    });
     const state = readSessionState(FILE_CONTEXT_STATE, "s1");
     assert.deepEqual(state, { held: { "lessons/scope/kind/id": 1_000 } });
     assert.equal(holdsRecord(state, seenKey(undefined, recordId("lessons", "scope/kind/id")), 2_000, Infinity), true);
     // A citation that also names the record's source is no row's id.
-    holdPromptRecords("s1", ["memory:lessons/doc#docs/a.md"], 2_000);
+    holdPromptRecords("s1", ["memory:lessons/doc#docs/a.md"], { now: 2_000 });
     assert.equal(holdsRecord(readSessionState(FILE_CONTEXT_STATE, "s1"), "lessons/doc", 3_000, Infinity), false);
+    // A subagent's are held under its id: the main thread still gets the record at its file.
+    holdPromptRecords("s1", ["memory:lessons/sub"], { agentId: "a1", now: 3_000 });
+    const held = readSessionState(FILE_CONTEXT_STATE, "s1");
+    assert.equal(holdsRecord(held, seenKey("a1", "lessons/sub"), 4_000, Infinity), true);
+    assert.equal(holdsRecord(held, "lessons/sub", 4_000, Infinity), false);
   });
 });
 

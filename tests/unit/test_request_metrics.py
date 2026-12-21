@@ -180,7 +180,7 @@ def test_refusals_before_dispatch_tick_as_their_rows_do(reader: Any, emitter: _E
         error_code="UNKNOWN_ARGUMENT",
         request_id="r",
     )
-    row = routes._Row(eve, "acme", "shop")
+    row = routes._Row(eve, "acme", "shop", "rid-1")
     row.write(None)
     assert len(emitter.rows) == 3
     assert sorted(

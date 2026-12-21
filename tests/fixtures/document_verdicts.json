@@ -445,6 +445,273 @@
       ]
     },
     {
+      "name": "rewritten, older messages removed for retention",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "worker:knowledge-source-sync",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "retention",
+            "pass_id": "p_9f2c41d07a3e",
+            "turns": 4,
+            "participants": 0,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "Older messages were removed from it by its source's retention on {when}, pass p_9f2c41d07a3e.",
+      "timeline": [
+        {
+          "label": "Older messages removed for retention",
+          "actor": "worker:knowledge-source-sync",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "rewritten, names removed for the attribution opt-out",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "process:attribution-opt-out",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "attribution_opt_out",
+            "pass_id": "oo_4b7e19c2d05a",
+            "turns": 3,
+            "participants": 1,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "People on the attribution opt-out list were renamed Participant in it on {when}; their words stay.",
+      "timeline": [
+        {
+          "label": "Names removed for the attribution opt-out",
+          "actor": "attribution-opt-out (process)",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "rewritten for the attribution opt-out, a participant who never spoke",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "process:attribution-opt-out",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "attribution_opt_out",
+            "pass_id": "oo_4b7e19c2d05a",
+            "turns": 0,
+            "participants": 1,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "People on the attribution opt-out list were removed from its participant list on {when}.",
+      "timeline": [
+        {
+          "label": "Names removed for the attribution opt-out",
+          "actor": "attribution-opt-out (process)",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "an attribution opt-out's rewrite, then its purge of the older versions",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:30Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "process:attribution-opt-out",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "attribution_opt_out",
+            "pass_id": "oo_4b7e19c2d05a",
+            "older_versions": true,
+            "mechanism": "attribution_opt_out"
+          }
+        },
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "process:attribution-opt-out",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "attribution_opt_out",
+            "pass_id": "oo_4b7e19c2d05a",
+            "turns": 3,
+            "participants": 1,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "Older versions of it were deleted for good for the attribution opt-out on {when}, pass oo_4b7e19c2d05a.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "attribution-opt-out (process)",
+          "cause": "attribution opt-out",
+          "item_type": "",
+          "item_time": ""
+        },
+        {
+          "label": "Names removed for the attribution opt-out",
+          "actor": "attribution-opt-out (process)",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "an attribution opt-out's purge of the older versions, a row without older_versions",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:30Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "process:attribution-opt-out",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "attribution_opt_out",
+            "pass_id": "oo_4b7e19c2d05a",
+            "mechanism": "attribution_opt_out"
+          }
+        }
+      ],
+      "sentence": "Older versions of it were deleted for good for the attribution opt-out on {when}, pass oo_4b7e19c2d05a.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "attribution-opt-out (process)",
+          "cause": "attribution opt-out",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "a held value's purge of the older versions",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:30Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "human:ana@acme.com",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "held_purge",
+            "pass_id": "0123456789abcdef01234567",
+            "older_versions": true,
+            "mechanism": "held_purge"
+          }
+        }
+      ],
+      "sentence": "Older versions of it were deleted for good by the purge of a held value on {when}, pass 0123456789abcdef01234567.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "ana@acme.com",
+          "cause": "held value purged",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "a speaker erasure's rewrite, then its purge of the older versions",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:30Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "worker:erasure",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "erasure",
+            "pass_id": "e_51c2",
+            "older_versions": true,
+            "mechanism": "erasure"
+          }
+        },
+        {
+          "ts": "2026-12-03T14:12:00Z",
+          "event_type": "knowledge.document.rewritten",
+          "actor": "worker:erasure",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "cause": "erasure",
+            "erasure_id": "e_51c2",
+            "turns": 3,
+            "participants": 1,
+            "retitled": false
+          }
+        }
+      ],
+      "sentence": "Older versions of it were deleted for good by an erasure on {when}, pass e_51c2.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "worker:erasure",
+          "cause": "erased",
+          "item_type": "",
+          "item_time": ""
+        },
+        {
+          "label": "Rewritten by a speaker erasure",
+          "actor": "worker:erasure",
+          "cause": "",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
+      "name": "a deleted document's purge by a speaker erasure",
+      "rows": [
+        {
+          "ts": "2026-12-03T14:12:30Z",
+          "event_type": "knowledge.document.purged",
+          "actor": "worker:erasure",
+          "namespace": "legal",
+          "subject": {
+            "address_sha256": "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
+            "purge_cause": "erasure",
+            "pass_id": "e_51c2",
+            "mechanism": "erasure"
+          }
+        }
+      ],
+      "sentence": "Deleted for good by an erasure on {when}, pass e_51c2.",
+      "timeline": [
+        {
+          "label": "Purged",
+          "actor": "worker:erasure",
+          "cause": "erased",
+          "item_type": "",
+          "item_time": ""
+        }
+      ]
+    },
+    {
       "name": "a waiting erasure finished",
       "rows": [
         {
@@ -607,6 +874,7 @@
             "documents": 2,
             "reason": "legal_hold_released",
             "pass_id": "p_3a8b52e61d04",
+            "mechanism": "retention",
             "address_sha256s": [
               "5a751dbdcb7220597c17667c74d095d9746221ee017cdfae104f54f4da3fca8d",
               "c8945dda0f831d06b9f38fea1f24a0f922d9173c922ecb0f2f44693288fc8993"
@@ -829,6 +1097,7 @@
             "org": "acme",
             "namespace": "legal",
             "name": "board-calls",
+            "reason": "other",
             "add": 1,
             "remove": 0,
             "excluded": 3,
@@ -867,6 +1136,7 @@
             "org": "acme",
             "namespace": "legal",
             "name": "board-calls",
+            "reason": "other",
             "add": 0,
             "remove": 1,
             "excluded": 3,
@@ -886,6 +1156,7 @@
             "org": "acme",
             "namespace": "legal",
             "name": "board-calls",
+            "reason": "other",
             "add": 1,
             "remove": 0,
             "excluded": 3,
@@ -930,6 +1201,7 @@
             "org": "acme",
             "namespace": "legal",
             "name": "board-calls",
+            "reason": "other",
             "add": 1,
             "remove": 1,
             "excluded": 3,
@@ -969,6 +1241,7 @@
             "org": "acme",
             "namespace": "legal",
             "name": "board-calls",
+            "reason": "other",
             "add": 1,
             "remove": 1,
             "excluded": 3,
@@ -1174,6 +1447,7 @@
           "documents": 2,
           "reason": "legal_hold_released",
           "pass_id": "p_3a8b52e61d04",
+          "mechanism": "retention",
           "address_sha256s": [
             "088de0da1f3175c51d5aa980e0331bab4eb9acf9aa101d9533c1ee56cd004e7d",
             "c8945dda0f831d06b9f38fea1f24a0f922d9173c922ecb0f2f44693288fc8993"

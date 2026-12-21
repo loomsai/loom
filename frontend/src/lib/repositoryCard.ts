@@ -390,7 +390,7 @@ export function retireMessage(
   r: Pick<CodeRepoSummary, "namespace" | "source">,
   again: "branch" | "repository",
 ): string {
-  const base = `The index ${r.namespace} is retired now: its readers are refused from this moment, the index and the memories and documents Loom stores in its namespace are erased in the background (Audit log → Erasures)${r.source === "registry" ? ", and the mirror goes if no other branch uses it" : ""}. This cannot be undone; adding the ${again} again re-indexes from scratch.`;
+  const base = `The index ${r.namespace} is retired now: its readers are refused from this moment, the index and the memories and documents Loom stores in its namespace are erased in the background (Holds and erasures → Erasures)${r.source === "registry" ? ", and the mirror goes if no other branch uses it" : ""}. This cannot be undone; adding the ${again} again re-indexes from scratch.`;
   return r.source === "registry" ? base : `${base} ${CONFIGURED_NOTE}`;
 }
 
@@ -399,7 +399,7 @@ type RetiredBranch = Pick<CodeRepoSummary, "namespace" | "branch" | "source">;
 /** The confirmation of a repository's retirement: it names every branch's namespace. */
 export function retireAllMessage(repo: string, branches: readonly RetiredBranch[]): string {
   const names = branches.map((b) => `${b.namespace} (${b.branch})`).join(", ");
-  const base = `Every branch of ${repo} you maintain is retired now: ${names}. Their readers are refused from this moment, the index and the memories and documents Loom stores in their namespaces are erased in the background (Audit log → Erasures), and a mirror Loom made goes once no branch uses it. This cannot be undone; adding the repository again re-indexes from scratch.`;
+  const base = `Every branch of ${repo} you maintain is retired now: ${names}. Their readers are refused from this moment, the index and the memories and documents Loom stores in their namespaces are erased in the background (Holds and erasures → Erasures), and a mirror Loom made goes once no branch uses it. This cannot be undone; adding the repository again re-indexes from scratch.`;
   const configured = branches.some((b) => b.source !== "registry");
   return configured
     ? `${base} The deployment config lists some of them: the server may refuse one whose namespace is not the index's own, the rest stay retired, and an operator should remove their entries there.`
@@ -428,6 +428,17 @@ export function retiredBy(out: {
   refused: readonly { namespace: string; retired?: boolean }[];
 }): string[] {
   return [...out.removed, ...out.refused.filter((r) => r.retired)].map((r) => r.namespace);
+}
+
+/** The two steps a repository whose documents are in a collection takes before it can be
+ *  removed (`DOCUMENTS_PLACED`): its removal erases its own namespace alone. */
+export const DOCUMENTS_PLACED_STEPS =
+  "Its documents are in a collection. First turn them off on its Documents panel; remove the repository once the panel no longer says they are leaving.";
+
+/** Whether a removal was refused because the repository's documents are in a collection:
+ *  the thrown error's code, or a `refused` entry's. */
+export function documentsPlaced(e: unknown): boolean {
+  return !!e && typeof e === "object" && (e as { code?: unknown }).code === "DOCUMENTS_PLACED";
 }
 
 /** The toast after a repository's retirement: what was retired, then each branch that was not wholly. */

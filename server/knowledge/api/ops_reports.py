@@ -10,10 +10,16 @@ from server.knowledge.api.models_reports import (
     KnowledgeReportsGetOutput,
     KnowledgeReportsListInput,
     KnowledgeReportsListOutput,
+    KnowledgeReportsRequestRemovalInput,
+    KnowledgeReportsRequestRemovalOutput,
     KnowledgeReportsSubmitInput,
     KnowledgeReportsSubmitOutput,
     KnowledgeReportsUpdateInput,
     KnowledgeReportsUpdateOutput,
+)
+from server.knowledge.app.removal_requests import (
+    handle_knowledge_reports_request_removal,
+    request_audit_subject,
 )
 from server.knowledge.app.reports import (
     handle_knowledge_reports_evidence,
@@ -74,6 +80,23 @@ knowledge_reports_update = Operation(
     audit=True,
 )
 
+
+# Viewer: a participant who reads a meeting or a thread may ask its admins to remove it, or
+# their words in it. The id is derived from the reporter, the target and what is asked, so a
+# retry files one request.
+knowledge_reports_request_removal = Operation(
+    name="knowledge.reports.request_removal",
+    maturity="experimental",
+    input_model=KnowledgeReportsRequestRemovalInput,
+    output_model=KnowledgeReportsRequestRemovalOutput,
+    handler=handle_knowledge_reports_request_removal,
+    idempotent=True,
+    required_role=Role.VIEWER,
+    writes=True,
+    audit=True,
+    audit_subject=request_audit_subject,
+)
+
 knowledge_reports_evidence = Operation(
     name="knowledge.reports.evidence",
     maturity="experimental",
@@ -90,4 +113,5 @@ OPERATIONS = [
     knowledge_reports_list,
     knowledge_reports_update,
     knowledge_reports_evidence,
+    knowledge_reports_request_removal,
 ]

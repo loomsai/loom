@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 import httpx
 
 from server.clients import bedrock
-from server.clients._retry import unavailable_after_retries
+from server.clients._retry import call_budget, unavailable_after_retries
 from server.llm import customer, traits
 from server.llm.client import LLMResult
 from server.llm.json_text import strip_code_fence
@@ -99,9 +99,11 @@ class BedrockLLMClient:
         if system:
             payload["system"] = [{"text": system}]
         with generation_span(provider=self.provider, model=self.model) as span:
+            # One retry budget for both sends: a refused-field resend gets no second one.
             with (
                 unavailable_after_retries(self.provider, self.model),
                 recording("bedrock:messages"),
+                call_budget(settings.llm_retry_total_s),
             ):
                 send = partial(
                     bedrock.call,
@@ -109,8 +111,8 @@ class BedrockLLMClient:
                     payload,
                     who,
                     request_timeout_s=settings.llm_request_timeout_s,
-                    attempts=settings.llm_retry_attempts,
-                    max_wait_s=settings.llm_retry_max_wait_s,
+                    total_s=settings.llm_retry_total_s,
+                    upstream=self.provider,
                     on_attempt=span.note_attempt,
                 )
                 async with asyncio.timeout(settings.llm_request_timeout_s):

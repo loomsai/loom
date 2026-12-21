@@ -136,5 +136,5 @@ def test_a_shared_namespace_is_its_admins(ana: _Person) -> None:
     assert ana.ok(admin, "conversation.set_logging", {"enabled": False}, team)["enabled"] is False
     r = ana.call(ben, "conversation.set_logging", {"enabled": True}, team)
     assert r.status_code == 403, r.text[:300]
-    assert f"only an admin of {team}" in r.text
+    assert f"only an admin of '{team}'" in r.text
     assert ana.ok(ben, "namespace.get", {}, team)["conversation_logging_enabled"] is False

@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { listKnowledgeSources } from "../api/knowledgeSources";
 import { confirmAction } from "../components/ConfirmDialog";
+import { toast } from "../components/Toast";
 import { ApiError } from "../lib/errors";
 import { buildCards } from "../lib/repositoryCard";
 import { useStore } from "../lib/state";
@@ -50,6 +51,10 @@ vi.mock("../api/livingDocs", async (importOriginal) => ({
 vi.mock("../components/ConfirmDialog", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../components/ConfirmDialog")>()),
   confirmAction: vi.fn(async () => true),
+}));
+vi.mock("../components/Toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../components/Toast")>()),
+  toast: vi.fn(),
 }));
 vi.mock("../api/knowledgeSources", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/knowledgeSources")>();
@@ -1455,6 +1460,7 @@ describe("RepositoryCard — Markdown files as documents", () => {
   afterEach(() => {
     vi.mocked(setCodeRepoDocuments).mockReset();
     vi.mocked(confirmAction).mockReset().mockResolvedValue(true);
+    vi.mocked(toast).mockClear();
   });
 
   function mountWith(documents: CodeRepoDocuments | undefined, my_role: "viewer" | "admin" = "admin") {
@@ -1528,20 +1534,26 @@ describe("RepositoryCard — Markdown files as documents", () => {
     expect(await within(section()).findByLabelText("Paths")).toHaveValue("docs/**/*.md\nREADME.md");
     expect(within(section()).getByRole("button", { name: "Save" })).toBeDisabled();
     expect(code.onDocumentsChanged).toHaveBeenCalledOnce();
+    expect(toast).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining("brings its Markdown files over as documents"),
+      "ok",
+    );
     expect(within(section()).getByText("The next ingest pass brings the files over.")).toBeInTheDocument();
     expect(await screen.findByRole("region", { name: "Documents" })).toBeInTheDocument();
   });
 
   // A server that serves the anchor options takes them with the save; one that ignores a
-  // field it was sent says so rather than reading as saved.
+  // field it was sent says so rather than reading as saved: the fields it stored are saved
+  // and the card is told, and the ignored one stays as edited.
   it("saves the anchor options a server serves and says which one it ignored", async () => {
     const user = userEvent.setup();
     const anchored = { ...ON, auto_anchors: true, auto_anchor_exclude: [], body_marks: "demote" as const };
+    // It turned Automatic anchors off and kept the excluded paths it held.
     vi.mocked(setCodeRepoDocuments).mockResolvedValue({
-      ...stored({ auto_anchors: false, auto_anchor_exclude: ["docs/archive/**"], body_marks: "demote" }),
+      ...stored({ auto_anchors: false, auto_anchor_exclude: [], body_marks: "demote" }),
       ignored_args: ["auto_anchor_exclude"],
     });
-    const { section } = mountWith(anchored);
+    const { section, code } = mountWith(anchored);
     const auto = within(section()).getByRole("switch", { name: "Automatic anchors" });
     expect(auto).toBeChecked();
     await user.click(auto);
@@ -1556,9 +1568,14 @@ describe("RepositoryCard — Markdown files as documents", () => {
       auto_anchor_exclude: ["docs/archive/**"],
       body_marks: "demote",
     });
-    expect(await within(section()).findByRole("alert")).toHaveTextContent(
-      "auto_anchor_exclude was not saved: this server does not support it.",
+    expect(await within(section()).findByRole("status")).toHaveTextContent(
+      "Not applied by this server: Excluded paths. Try again after the upgrade.",
     );
+    expect(toast).not.toHaveBeenCalled();
+    expect(code.onDocumentsChanged).toHaveBeenCalledOnce();
+    expect(within(section()).getByRole("switch", { name: "Automatic anchors" })).not.toBeChecked();
+    expect(within(section()).getByLabelText("Excluded paths")).toHaveValue(" docs/archive/** \n");
+    expect(within(section()).getByRole("button", { name: "Save" })).toBeEnabled();
   });
 
   it("sends no anchor option to a server that serves none", async () => {
@@ -1599,7 +1616,7 @@ describe("RepositoryCard — Markdown files as documents", () => {
     ).toBeInTheDocument();
   });
 
-  // `code.repo.set_documents` refuses a repository whose remote names no host, owner and name.
+  // `code.repo.set_documents` refuses a repository whose entry names no host, owner and name.
   it("offers no turn-on for a repository whose files would have no address", () => {
     const { section } = mountWith({ ...OFF, ...SERVED, repo_id: "" });
     expect(within(section()).queryByText(EFFECTS)).toBeNull();
@@ -2020,6 +2037,7 @@ describe("RepositoryCard — sources", () => {
       "Sync now",
       "Push notifications",
       "Rotate credential",
+      "Rate…",
       "Privacy and retention…",
       "Retire",
     ]);

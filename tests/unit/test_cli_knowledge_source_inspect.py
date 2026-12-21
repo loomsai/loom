@@ -139,10 +139,12 @@ def test_inspect_prints_each_section_of_an_assigned_source(
         "max_documents: 2000",
         f"uri_prefix: {PREFIX}",
         "mine_decisions: no",
+        "discover_org_wide: no",
         "access_rule:",
         "  reader_policy: collection_wide",
         "  stores_copy: yes",
         "  later_matches: yes",
+        "  capped: no",
         "sync:",
         "  status: failed",
         "  reason: rate_limited",
@@ -179,6 +181,67 @@ def test_the_decisions_mined_from_the_source_print_as_their_blocks(
     )
     lines = _shown(monkeypatch, capsys, answer)
     assert lines[-5:] == ["cascade:", "  retired: 3", "  kept: 1", "decisions:", "  unfrozen: 5"]
+
+
+def test_an_admin_s_declared_rate_and_budget_print_as_their_blocks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    answer = _plain(
+        rate_budget={"declared_rps": 0.5, "classes": {"users.info": 1.0}},
+        rate={
+            "state": "paused",
+            "declared_rps": 0.5,
+            "rate_rps": 0.5,
+            "paused_until": "2026-03-02T12:01:30+00:00",
+            "rate_limited_24h": 2,
+        },
+    )
+    lines = _shown(monkeypatch, capsys, answer)
+    assert lines[-9:] == [
+        "rate_budget:",
+        "  declared_rps: 0.5",
+        '  classes: {"users.info": 1.0}',
+        "rate:",
+        "  state: paused",
+        "  declared_rps: 0.5",
+        "  rate_rps: 0.5",
+        "  paused_until: 2026-03-02T12:01:30+00:00",
+        "  rate_limited_24h: 2",
+    ]
+
+
+def test_an_admin_s_retirements_print_as_their_block(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Fails when the retirements print as one JSON object, a count is not named by its
+    mechanism and its cause in words, a record of no mechanism is not marked, a digest
+    prints whole, or an answer with no retirement prints none."""
+    at = "2026-12-01T09:30:00+00:00"
+    retirements = {
+        "days": 30,
+        "counts": [
+            {"mechanism": "", "cause": "retention", "count": 1, "last_at": at},
+            {"mechanism": "listing", "cause": "store_retired", "count": 3, "last_at": at},
+        ],
+        "last_listing": {
+            "at": at,
+            "pass_id": "p_1",
+            "listing_count": 40,
+            "listing_digest": "cd" * 32,
+            "profile_digest": "",
+            "retired": 3,
+        },
+    }
+    lines = _shown(monkeypatch, capsys, _plain(retirements=retirements))
+    assert lines[-4:] == [
+        "retirements (30 days):",
+        f"  -\tretention passed\t1\tlast {at}",
+        f"  listing\tgone from Google Drive\t3\tlast {at}",
+        f"last listing: {at}, 40 items listed, digest cdcdcdcd, profile -, 3 retired",
+    ]
+    quiet = _shown(monkeypatch, capsys, _plain(retirements={"days": 30}))
+    assert quiet[-2:] == ["retirements (30 days):", "  none"]
+    assert not any("retirements" in line for line in _shown(monkeypatch, capsys, _plain()))
 
 
 def test_a_list_prints_its_first_50_rows_and_counts_the_rest(
@@ -248,6 +311,7 @@ def test_a_value_that_is_empty_absent_or_zero_prints_no_line(
         "paused: no",
         "access: namespace",
         "mine_decisions: no",
+        "discover_org_wide: no",
     ]
     # The empty `sync` a caller without the source's details is answered holds
     # `silent: false`: it prints no header.
@@ -264,6 +328,7 @@ def test_a_value_that_is_empty_absent_or_zero_prints_no_line(
         "access_rule:",
         "  reader_policy: unavailable",
         "  stores_copy: no",
+        "  capped: no",
     ]
 
     newer = {
@@ -645,6 +710,14 @@ def test_the_documents_bound_is_the_stores() -> None:
     assert inspect_cli.DOCUMENTS_ANSWERED == DOCUMENTS_LIMIT
 
 
+def test_the_confirm_bound_is_the_ops() -> None:
+    """Fails when inspect and update name more channels a run than the op confirms."""
+    from server.cli.knowledge_source import CONFIRM_CHANNELS
+    from server.knowledge.domain.sources import MAX_CONFIRM_CHANNELS
+
+    assert CONFIRM_CHANNELS == MAX_CONFIRM_CHANNELS
+
+
 def test_a_slack_source_prints_its_channels_and_its_window(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -652,19 +725,72 @@ def test_a_slack_source_prints_its_channels_and_its_window(
 
     read_from = "2026-12-13T10:00:00+00:00"
     channels = [
-        KnowledgeSourceChannel(id="C0123ABCD", name="design", read_from=read_from),
         KnowledgeSourceChannel(
-            id="C0123ABCE", name="", status="channel_private", read_from=read_from
+            id="C0123ABCD",
+            name="design",
+            read_from=read_from,
+            read_floor="2016-12-15",
+            oldest_seen="2025-12-13",
+            beyond_api_window=25,
+        ),
+        KnowledgeSourceChannel(
+            id="C0123ABCE",
+            name="",
+            status="channel_private",
+            read_from=read_from,
+            read_floor="2016-12-15",
         ),
     ]
-    lines = _shown(monkeypatch, capsys, _plain(kind="slack", channels=channels, backfill_days=30))
-    assert "backfill_days: 30" in lines
+    entry = _plain(kind="slack", channels=channels, backfill_days=3650, read_floor_days=3650)
+    lines = _shown(monkeypatch, capsys, entry)
+    assert "backfill_days: 3650" in lines and "read_floor_days: 3650" in lines
     at = lines.index("channels: 2")
     assert lines[at + 1 : at + 3] == [
-        f"  C0123ABCD\tdesign\tok\t{read_from}",
-        f"  C0123ABCE\t\tchannel_private\t{read_from}",
+        f"  C0123ABCD\tdesign\tok\t{read_from}\t2016-12-15\t2025-12-13\t25",
+        f"  C0123ABCE\t\tchannel_private\t{read_from}\t2016-12-15",
     ]
     assert not any(line.startswith("channels:") for line in _shown(monkeypatch, capsys, _plain()))
+
+
+def test_a_slack_source_names_its_waiting_channels_and_the_command_that_confirms_them(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shlex
+
+    from server.cli.knowledge_source import CONFIRM_CHANNELS
+    from server.cli.knowledge_source_inspect import SETTLE_UNREAD
+    from server.core.hashing import sha256_text
+    from server.knowledge.api.models_sources import KnowledgeSourceChannel
+    from tests.unit.test_cli_knowledge_source import _command
+
+    since = "2026-12-14T09:00:00+00:00"
+    waiting = [
+        KnowledgeSourceChannel(
+            id=f"C{n:08d}", name=f"eng-{n}", follow="pending_notice", pending_since=since
+        )
+        for n in range(CONFIRM_CHANNELS + 2)
+    ]
+    read = KnowledgeSourceChannel(id="C0000READ", name="eng-api", follow="reading")
+    notice = "Loom now reads the public messages of this channel."
+    entry = _plain(kind="slack", name="notes", channels=[read, *waiting], notice=notice)
+    _answers(monkeypatch, 200, entry)
+    assert _run(INSPECT) == 0
+    err = capsys.readouterr().err.strip().split("\n")
+    assert err[0] == f"#eng-0 (C00000000) waits for its notice since {since}"
+    assert err[CONFIRM_CHANNELS] == "and 2 more" and err[-1] == SETTLE_UNREAD
+    said, _, command = err[-2].partition("Post the notice in each, then run: ")
+    assert said == ""
+    again = _command(shlex.split(command)[1:])
+    assert again.confirm_channel == [f"C{n:08d}" for n in range(CONFIRM_CHANNELS)]
+    assert (again.notice_sha256, again.members_notified) == (sha256_text(notice), True)
+    # Without a notice, no command; nothing waits, no line.
+    _answers(monkeypatch, 200, _plain(kind="slack", name="notes", channels=waiting[:1]))
+    assert _run(INSPECT) == 0
+    err = capsys.readouterr().err.strip().split("\n")
+    assert err[-2] == "Loom could not build the notice. Check again."
+    _answers(monkeypatch, 200, _plain(kind="slack", name="notes", channels=[read]))
+    assert _run(INSPECT) == 0
+    assert "waits for its notice" not in capsys.readouterr().err
 
 
 def test_a_recording_source_without_the_participants_scope_says_which_it_lacks(
@@ -728,3 +854,12 @@ def test_a_meeting_source_prints_its_turn_times_and_each_document_s(
     )
     # A source with no meeting or chat answers {} and prints no block.
     assert "time_precision_counts:" not in _shown(monkeypatch, capsys, _plain())
+
+
+def test_a_slack_source_prints_its_opt_out_reaction(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    shown = _shown(monkeypatch, capsys, _plain(kind="slack", optout_reaction="no_entry_sign"))
+    assert "optout_reaction: no_entry_sign" in shown
+    unset = _shown(monkeypatch, capsys, _plain(kind="slack"))
+    assert not any(line.startswith("optout_reaction") for line in unset)

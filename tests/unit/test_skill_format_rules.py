@@ -142,6 +142,31 @@ def test_hidden_text_is_refused_in_a_file_and_in_what_the_frontmatter_yields() -
     assert [(r.code, r.line) for r in report.refusals] == [("hidden_text", 4)]
 
 
+# The three emoji tag sequences: a black flag, a subdivision code in tag letters, a cancel tag.
+_TAG_FLAGS = [
+    "\U0001f3f4" + "".join(chr(0xE0000 + ord(c)) for c in code) + "\U000e007f"
+    for code in ("gbeng", "gbsct", "gbwls")
+]
+
+
+def test_an_emoji_flag_tag_sequence_is_reported_and_any_other_tag_is_refused() -> None:
+    for flag in _TAG_FLAGS:
+        for files in (_body(f"flag {flag} text"), _front(f'license: "MIT {flag}"\n')):
+            assert _codes(files) == set() and _findings(files) == {"format_character"}, ascii(flag)
+        assert sf.label_fault(flag) == "", ascii(flag)
+    scotland = _TAG_FLAGS[1]
+    for hidden in (
+        "\U000e0041",
+        "\U0001f3f4\U000e0061\U000e0062\U000e0063\U000e007f",  # the tags of no flag
+        "\U0001f3f4\U000e0075\U000e0073\U000e0074\U000e0078\U000e007f",  # a flag not of the three
+        scotland[:-1],  # no cancel tag
+        scotland[1:],  # no black flag
+        scotland + "\U000e0041",  # a tag after the cancel tag
+    ):
+        assert _codes(_body(f"plain {hidden} text")) == {"hidden_text"}, ascii(hidden)
+        assert sf.label_fault(hidden) == "hidden_text", ascii(hidden)
+
+
 def test_a_control_character_that_a_yaml_escape_yields_is_refused() -> None:
     # The file's text holds the escape; the loaded value holds the character.
     for escape in ("\\e[2J", "\\0", "\\a", "\\x9b", "\\uD83D"):

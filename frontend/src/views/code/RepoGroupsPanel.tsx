@@ -52,7 +52,8 @@ export const RepoGroupsPanel = memo(function RepoGroupsPanel({
   /** Opens the page's join dialog for a branch, as a reader or to maintain it. */
   onRequest: (row: CodeRepoSummary, role: JoinRole) => void;
 }) {
-  const delegated = useStore((s) => !!s.whoami?.delegated);
+  const whoami = useStore((s) => s.whoami);
+  const delegated = !!whoami?.delegated;
   const [groups, setGroups] = useState<RepositoryGroup[] | null>(null);
   const [error, setError] = useState<unknown>(null);
   // A read in flight: a re-read keeps the groups on screen, marked busy.
@@ -169,7 +170,7 @@ export const RepoGroupsPanel = memo(function RepoGroupsPanel({
                   key={g.repo_group}
                   g={g}
                   views={memberViews(g, byNs, delegated)}
-                  reason={changeReason(g, byNs)}
+                  reason={changeReason(g, byNs, whoami)}
                   delegated={delegated}
                   onRequest={onRequest}
                   onEdit={() => setEditing({ group: g })}

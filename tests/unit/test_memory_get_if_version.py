@@ -258,3 +258,33 @@ async def test_a_get_by_id_is_held_to_the_audited_budget_only_when_it_audits(
     assert current_budget_shape() == shape
     # the caller that only names the row reads no high value, so nothing is audited
     assert env.audits == (["memory.sensitive_read"] if shape else [])
+
+
+@pytest.mark.asyncio
+async def test_include_shared_says_whether_the_namespace_shares_the_key(
+    env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a read cannot tell a key the namespace shares from one it does not: the
+    drawer then offers Stop sharing on every memory. The copy is keyed as memory.demote
+    keys it, and a demoted one is no share."""
+    from server.core.errors import PastTimeUnsupportedError
+
+    asked: list[tuple[str, str, str]] = []
+    copy: dict[str, Any] | None = None
+
+    async def fetch_shared(org: str, namespace: str, key: str, **kw: Any) -> Any:
+        asked.append((org, namespace, key))
+        return copy
+
+    monkeypatch.setattr(mem, "fetch_shared", fetch_shared)
+    out = await mem.handle_memory_get(_input())
+    assert out.shared is None and "shared" not in out.model_dump() and asked == []
+    assert (await mem.handle_memory_get(_input(include_shared=True))).shared is False
+    copy = {"tombstoned_at": datetime(2026, 9, 13)}
+    assert (await mem.handle_memory_get(_input(include_shared=True))).shared is False
+    copy = {"tombstoned_at": None}
+    out = await mem.handle_memory_get(_input(include_shared=True))
+    assert out.shared is True and out.model_dump()["shared"] is True
+    assert asked == [("o", "ns", "k")] * 3
+    with pytest.raises(PastTimeUnsupportedError, match="include_shared"):
+        await mem.handle_memory_get(_input(include_shared=True, known_as_of=datetime.now(UTC)))

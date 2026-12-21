@@ -41,6 +41,10 @@ class BudgetCH:
         users = {"alice": self.spent + self.marked_spent}
         return spend_rows(("o", "n"), params, policy=policy, ops={"": 10.0}, users=users)
 
+    async def query_one(self, sql: str, params: dict[str, Any]) -> dict[str, Any]:
+        assert "unpriced_calls > 0" in sql, "status reads only its unpriced ops one row at a time"
+        return {"unpriced_ops": 0}
+
 
 @pytest.fixture
 def ch(monkeypatch: pytest.MonkeyPatch) -> BudgetCH:

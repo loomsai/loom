@@ -1,7 +1,7 @@
 import { lazy, Suspense } from "react";
 import { isAuthDisabled } from "../api";
 import { claudePluginEndpoint, pluginInstallLines } from "../lib/clients";
-import { DOCS_MCP_URL } from "../lib/docsLinks";
+import { docsUrl } from "../lib/docsLinks";
 import { Modal } from "./ui/Modal";
 import { ExternalLink, Loading } from "./ui";
 import { CopyButton } from "./CopyButton";
@@ -42,7 +42,7 @@ export function ConnectAgentDialog({ open, onOpenChange }: { open: boolean; onOp
             next step shows how to add it to your agent.
           </p>
           <div className="mt-1 mb-3">
-            <ExternalLink href={DOCS_MCP_URL} size="sm">
+            <ExternalLink href={docsUrl("features/integrations/mcp-clients.md")} size="sm">
               Learn more: connecting an agent
             </ExternalLink>
           </div>

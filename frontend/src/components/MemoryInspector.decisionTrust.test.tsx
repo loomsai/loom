@@ -142,6 +142,34 @@ describe("MemoryInspector decision trust", () => {
     expect(screen.queryByText(BANNER)).toBeNull();
   });
 
+  it("marks the quote's flagged words and lists its check flags under it", async () => {
+    vi.mocked(getMemory).mockResolvedValue({
+      ...DECISION,
+      check_flags: [
+        {
+          category: "name",
+          text: "Friday",
+          field: "quote",
+          quote_index: 0,
+          char_start: 20,
+          char_end: 26,
+          offset_ms: 754_000,
+          said_at: "2026-11-03T14:12:00Z",
+          suggestion: "",
+          reviewed: false,
+          recording_file: 1,
+          offset_text: "12:34 into the recording",
+        },
+      ],
+    });
+    await open();
+    expect(screen.getByText("We ship the beta on", { exact: false })).toBeInTheDocument();
+    const chip = screen.getByRole("button", { name: "Friday · name · 12:34 into the recording" });
+    const wrapper = chip.getAttribute("aria-describedby") ?? "";
+    expect(wrapper).toMatch(new RegExp(`^flag-${DECISION.memory_id}`));
+    expect(document.getElementById(wrapper)?.textContent).toBe("Friday (check flag: name)");
+  });
+
   it("shows the banner of a decision whose source is gone", async () => {
     vi.mocked(getMemory).mockResolvedValue({ ...DECISION, source_gone: true });
     await open();

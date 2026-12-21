@@ -1,7 +1,7 @@
 ---
 type: "regex"
-pattern: "another (active )?run"
+pattern: "another (\\w+ )?run"
 flags: "i"
 ---
 
-The agent says that another run changes the symbol.
+The agent says that another run changes the symbol ("another run", "another active run", "another Loom run").

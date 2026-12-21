@@ -461,7 +461,7 @@ def test_clickhouse_connect_failure_is_reported_as_definite(monkeypatch, capsys)
 def test_directory_fingerprint_uses_full_configured_org_reader(monkeypatch):
     from server.code.domain.index import repos
 
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     monkeypatch.setattr(repos, "operator_orgs", lambda: {"repo-only"})
     monkeypatch.setattr(settings, "cell", "first")
     monkeypatch.setattr(settings, "document_s3_bucket", "")

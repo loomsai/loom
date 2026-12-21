@@ -5,6 +5,7 @@ Verifies:
     messages + agent_events + audit_log; other users excluded.
   - namespace scope returns the namespace's memory + knowledge chunks +
     agent_events + audit_log; other namespaces excluded.
+  - namespace_list scope returns the rows of each namespace it names.
   - empty subject → empty sections, every count 0.
   - tombstoned rows included by default; excluded when include_tombstoned=False.
   - The export itself emits an erasure.exported audit row.
@@ -327,6 +328,36 @@ async def test_export_namespace_isolated_from_other_namespaces(admin_agent) -> N
     keys = {r["memory_key"] for r in archive["memory"]["rows"]}
     assert "in_target" in keys
     assert "in_other" not in keys
+
+
+@pytest.mark.asyncio
+async def test_export_namespace_list_returns_each_named_namespace(admin_agent) -> None:
+    """A namespace list exports the rows of every namespace it names, in either form the
+    erasure takes, and none of a namespace it leaves out."""
+    import json
+
+    from loom import Agent
+
+    names = [f"list-a-{uuid.uuid4().hex[:6]}", f"list-b-{uuid.uuid4().hex[:6]}"]
+    left_out = f"list-c-{uuid.uuid4().hex[:6]}"
+    for ns in (*names, left_out):
+        async with Agent(
+            org="export-test-org",
+            namespace=ns,
+            agent="writer",
+            base_url=admin_agent.transport._base_url,
+        ) as w:
+            await w.memory.set(f"in_{ns}", 1, memory_type="semantic")
+
+    for scope_value in (json.dumps(names), json.dumps({"namespaces": names})):
+        archive = await admin_agent.erasure.export(
+            scope_type="namespace_list", scope_value=scope_value, requester="ops@x.com"
+        )
+        keys = {r["memory_key"] for r in archive["memory"]["rows"]}
+        assert keys == {f"in_{ns}" for ns in names}
+        assert archive["counts"]["memory"] == 2
+        # Events land after a flush; whatever has landed is of the named namespaces.
+        assert {r["namespace"] for r in archive["agent_events"]["rows"]} <= set(names)
 
 
 # ============================================================

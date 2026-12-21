@@ -32,7 +32,7 @@ from server.code.app.repo_scope import (
 )
 from server.code.app.spans import code_span, span_attrs
 from server.code.domain.index.blame_range import landed_pr_of
-from server.code.domain.index.remote import repo_tag
+from server.code.domain.index.remote import entry_tag
 from server.code.domain.index.repos import RegistryUnread, require_registry_read
 from server.code.domain.run_links import (
     SOURCE_CLASS,
@@ -80,8 +80,8 @@ _SESSION_READS = 8
 
 
 def repo_id_of_entry(cfg: Any) -> str:
-    """The repository id of a configured entry, '' when its remote names none."""
-    return repo_tag(cfg.git_remote or cfg.repo).removeprefix("repo:")
+    """The repository id of a configured entry (`entry_tag`), '' when it names none."""
+    return entry_tag(cfg.git_remote, cfg.repo).removeprefix("repo:")
 
 
 # ------------------------------------------------------------------ writes

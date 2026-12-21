@@ -124,6 +124,65 @@ def test_a_refusal_without_a_supported_list_steps_up_one(monkeypatch) -> None:
     assert sent[1]["reasoning_effort"] == "minimal"
 
 
+_MANDATORY = "Reasoning is mandatory for this endpoint and cannot be disabled"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {"message": _MANDATORY},
+        {"message": _MANDATORY, "param": "reasoning_effort"},
+        {"message": "Bad request: reasoning cannot be turned off for gateway-model."},
+    ],
+    ids=["without param", "with param", "other wording"],
+)
+def test_a_gateway_that_requires_reasoning_steps_up_from_none_and_remembers(
+    monkeypatch, error: dict
+) -> None:
+    sent = _complete(
+        "gateway-model",
+        monkeypatch,
+        [_Resp(400, {"error": error}), _Resp(200, _OK), _Resp(200, _OK)],
+        calls=2,
+    )
+    assert [s["reasoning_effort"] for s in sent] == ["none", "minimal", "minimal"]
+
+
+def test_a_required_reasoning_refusal_of_a_pinned_effort_still_raises(monkeypatch) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "llm_openai_reasoning_effort", "low")
+    with pytest.raises(httpx.HTTPStatusError):
+        _complete("gateway-model", monkeypatch, [_Resp(400, {"error": {"message": _MANDATORY}})])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        {
+            "message": "For reasoning models, the last message is required to be a user message",
+            "param": "messages",
+        },
+        {"message": "For reasoning models, the last message is required to be a user message"},
+        {"message": "Reasoning is mandatory for this endpoint", "param": "messages"},
+    ],
+    ids=["messages param", "no param", "mandatory wording on another field"],
+)
+def test_a_400_about_another_field_leaves_the_effort_floor_unchanged(
+    monkeypatch, error: dict
+) -> None:
+    with pytest.raises(httpx.HTTPStatusError):
+        _complete("gateway-model", monkeypatch, [_Resp(400, {"error": error})])
+    assert oa.effort_for("gateway-model") == "none"
+    sent = _complete("gateway-model", monkeypatch, [_Resp(200, _OK)])
+    assert [s["reasoning_effort"] for s in sent] == ["none"]
+
+
+def test_a_400_that_names_a_required_reasoning_field_is_not_a_mandatory_refusal() -> None:
+    body = {"error": {"message": "reasoning_effort is required", "param": "reasoning_effort"}}
+    assert traits.lower_effort(body, "none") is None
+
+
 def test_the_older_cap_name_is_never_dropped(monkeypatch) -> None:
     with pytest.raises(httpx.HTTPStatusError):
         _complete("local-model", monkeypatch, [_Resp(400, _unsupported("max_tokens"))])

@@ -4,6 +4,7 @@ op refuses the caller, and never failing the listing."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -175,6 +176,81 @@ async def test_a_source_that_is_absent_reads_unavailable_with_no_ref(
         ("contrast", ("s-1-bad", "s-1-good"), "readable"),
         ("contrast", (), "unavailable"),
     ]
+
+
+async def test_a_memory_is_readable_where_the_caller_reads_its_namespace_and_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a stated memory of another namespace is served `readable` to a caller
+    who may not read that namespace, or whose key is not live there, when the key is read
+    in the request's namespace, or when a namespace is checked or read more than once for
+    the page instead of once, in one bulk read of its keys."""
+    asked: list[tuple[str, str, str]] = []
+    reads: list[tuple[str, str, list[str], ReadFilters]] = []
+
+    async def _reads(org: str, namespace: str, *, op: str, transport: str) -> bool:
+        assert org == "o"
+        asked.append((namespace, op, transport))
+        return namespace != "secret"
+
+    async def _heads(identity: Any, keys: list[str], *, scope: ReadFilters, **_: Any) -> Any:
+        reads.append((identity.namespace, identity.agent, keys, scope))
+        return [SimpleNamespace(memory_key=k) for k in keys if k != "gone"]
+
+    monkeypatch.setattr(proposal_sources, "reads_named_namespace", _reads)
+    monkeypatch.setattr("server.memory.store.get_many_by_keys", _heads)
+    traces = [
+        "memory:team-a/deploy/window",
+        "memory:team-a/gone",
+        "memory:secret/plan",
+        "memory:team-b/owner",
+        "memory:team-a/deploy/window",
+    ]
+    assert await _read([*traces, "memory:team-a", "memory:/k"], _OWN_USER) == [
+        ("memory", ("team-a/deploy/window",), "readable"),
+        ("memory", (), "unavailable"),
+        ("memory", (), "unavailable"),
+        ("memory", ("team-b/owner",), "readable"),
+        ("memory", ("team-a/deploy/window",), "readable"),
+        ("memory", (), "none"),
+        ("other", (), "none"),
+    ]
+    source = ("memory.proposals", "proposal_source")
+    assert asked == [("team-a", *source), ("secret", *source), ("team-b", *source)]
+    assert reads == [
+        ("team-a", "*", ["deploy/window", "gone"], _OWN_USER),
+        ("team-b", "*", ["owner"], _OWN_USER),
+    ]
+
+
+async def test_a_page_reads_memories_of_at_most_the_citation_checks_namespaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when one page's writers can make the listing check and read any number of
+    namespaces: past the bound, a reference reads `unavailable` and its namespace is
+    neither checked nor read."""
+    from server.knowledge.app.citations import MAX_NAMESPACES
+
+    asked: list[str] = []
+
+    async def _reads(org: str, namespace: str, **_: Any) -> bool:
+        asked.append(namespace)
+        return True
+
+    async def _heads(identity: Any, keys: list[str], **_: Any) -> Any:
+        return [SimpleNamespace(memory_key=k) for k in keys]
+
+    monkeypatch.setattr(proposal_sources, "reads_named_namespace", _reads)
+    monkeypatch.setattr("server.memory.store.get_many_by_keys", _heads)
+    names = [f"ns-{i}" for i in range(MAX_NAMESPACES + 2)]
+    read = await _read([f"memory:{n}/k" for n in [*names, names[0]]])
+    assert [state for _, _, state in read] == [
+        *["readable"] * MAX_NAMESPACES,
+        "unavailable",
+        "unavailable",
+        "readable",
+    ]
+    assert asked == names[:MAX_NAMESPACES]
 
 
 @pytest.mark.parametrize("scope", [_OWN_USER, _OWN_SESSION])

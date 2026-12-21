@@ -5,15 +5,18 @@
  */
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspect } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ASSISTANT_ROUTE } from "./assistant.js";
 import { LoomClient, readEnv } from "./client.js";
-import { AuthError, LoomError, RateLimited } from "./errors.js";
+import { AuthError, BackendUnavailable, LoomError, RateLimited } from "./errors.js";
 import { DEFAULT_RETRY_AFTER_S, parseRetryAfter, retryAfterFrom } from "./retry-after.js";
 import { runtimeIdent } from "./runtime.js";
+import { SessionProtection, SessionProtectionUnavailable } from "./session-protection.js";
 import { Transport } from "./transport.js";
 import { SDK_IDENT, SDK_VERSION } from "./version.js";
 
@@ -74,6 +77,7 @@ const UNSENDABLE_KEYS: Array<[string, string]> = [
 const KEY_PARTS = ["sk-made", "up-key"];
 const WORDS = "word-a\nword-b";
 const WORD_PARTS = ["word-a", "word-b"];
+const NO_PARTS: string[] = [];
 
 /** Made-up headers of the `headers` option, and the parts of their values no printed client holds. */
 const OPTION_HEADERS = {
@@ -89,6 +93,85 @@ const OPTION_HEADER_PARTS = [
   "made-up-2",
   "bWFkZTp1cC1wYXNzd29yZA",
   "made-up-token",
+];
+
+/** Forms of the `headers` option that are not an object of header names and values. */
+const UNREAD_HEADERS: Array<[string, unknown]> = [
+  [
+    "an array of pairs",
+    [
+      ["X-Api-Key", "made-up-key-0001"],
+      ["X-Team", "made-up-team"],
+    ],
+  ],
+  ["a Headers object", new Headers({ "X-Api-Key": "made-up-key-0001" })],
+  ["a Map", new Map([["X-Api-Key", "made-up-key-0001"]])],
+  ["a Set", new Set(["X-Api-Key: made-up-key-0001"])],
+  ["a string", "X-Api-Key: made-up-key-0001"],
+  ["a number", 5],
+  ["a function", () => ({ "X-Api-Key": "made-up-key-0001" })],
+  ["false", false],
+];
+const UNREAD_HEADERS_SAID =
+  "headers must be an object of header names and values; " +
+  "an array of pairs, a Headers object, a Map or another iterable is not read";
+const UNREAD_HEADER_PARTS = ["made-up-key", "made-up-team", "X-Api-Key", "X-Team"];
+
+/** The header names the runtime keeps for itself, as a refusal lists them. */
+const KEPT_NAMES = [
+  "Connection",
+  "Content-Length",
+  "Expect",
+  "Host",
+  "Keep-Alive",
+  "Proxy-Connection",
+  "TE",
+  "Transfer-Encoding",
+  "Upgrade",
+];
+const KEPT_SAID =
+  "a header of the headers option is one the runtime keeps for itself: " +
+  "Connection, Content-Length, Expect, Host, Keep-Alive, Proxy-Connection, TE, Transfer-Encoding or Upgrade";
+/** Each kept name as a caller can write it: as listed, in lower case and in upper case, and one name in mixed case. */
+const KEPT_AS_GIVEN = [
+  ...new Set(KEPT_NAMES.flatMap((name) => [name, name.toLowerCase(), name.toUpperCase()])),
+  "hOsT",
+];
+/** Made-up headers with a kept name beside one a request carries. */
+const KEPT_GIVEN = { "X-Team": "made-up-team", Host: "made-up-word" };
+const UNSENDABLE_SAID = "a header of the headers option holds a character it cannot carry (TypeError)";
+
+/**
+ * Each way a caller's header reaches a request: the `headers` option through a call and
+ * through a stream, and a stream's own `headers`, each with its op and what its refusal
+ * says. The last row holds a header the runtime's `Headers` refuses beside the kept name,
+ * which keeps its own refusal.
+ */
+const KEPT_SENDS: Array<
+  [string, { headers?: Record<string, string> }, (t: Transport) => Promise<unknown>, string, string]
+> = [
+  [
+    "the headers option of a call",
+    { headers: KEPT_GIVEN },
+    (t) => t.postWithMeta("memory.get", {}),
+    "memory.get",
+    KEPT_SAID,
+  ],
+  [
+    "the headers option of a stream's transport",
+    { headers: KEPT_GIVEN },
+    (t) => t.stream(ASSISTANT_ROUTE, {}),
+    ASSISTANT_ROUTE,
+    KEPT_SAID,
+  ],
+  ["a stream's headers", {}, (t) => t.stream(ASSISTANT_ROUTE, {}, { headers: KEPT_GIVEN }), ASSISTANT_ROUTE, KEPT_SAID],
+  [
+    "the headers option of a call beside a header the runtime's Headers refuses",
+    { headers: { ...KEPT_GIVEN, "X-Api-Key": WORDS } },
+    (t) => t.postWithMeta("memory.get", {}),
+    "memory.get",
+    UNSENDABLE_SAID,
+  ],
 ];
 
 /** Fails when `text` holds one of `parts`. */
@@ -423,7 +506,7 @@ describe("credential hygiene", () => {
       (t: Transport) => t.post("memory.set", {}),
       "memory.set",
       "a header of the headers option holds a character it cannot carry",
-      true,
+      WORD_PARTS,
     ],
     [
       "a header name of the headers option",
@@ -431,7 +514,7 @@ describe("credential hygiene", () => {
       (t: Transport) => t.post("memory.set", {}),
       "memory.set",
       "a header of the headers option holds a character it cannot carry",
-      false,
+      ["word-b"],
     ],
     [
       "onBehalfOf",
@@ -439,7 +522,7 @@ describe("credential hygiene", () => {
       (t: Transport) => t.post("memory.set", {}),
       "memory.set",
       "the onBehalfOf option holds a character a header cannot carry",
-      false,
+      NO_PARTS,
     ],
     [
       "a call's idempotencyKey",
@@ -447,7 +530,7 @@ describe("credential hygiene", () => {
       (t: Transport) => t.post("memory.set", {}, { idempotencyKey: WORDS }),
       "memory.set",
       "the idempotencyKey option holds a character a header cannot carry",
-      false,
+      NO_PARTS,
     ],
     [
       "the namespace header of a stream",
@@ -455,7 +538,7 @@ describe("credential hygiene", () => {
       (t: Transport) => t.stream(ASSISTANT_ROUTE, {}, { headers: { "X-Loom-Namespace": WORDS } }),
       ASSISTANT_ROUTE,
       "the namespace option holds a character a header cannot carry",
-      false,
+      NO_PARTS,
     ],
     [
       "another header of a stream",
@@ -463,11 +546,11 @@ describe("credential hygiene", () => {
       (t: Transport) => t.stream(ASSISTANT_ROUTE, {}, { headers: { "X-Team": WORDS } }),
       ASSISTANT_ROUTE,
       "a header of the headers option holds a character it cannot carry",
-      false,
+      NO_PARTS,
     ],
   ])(
     "does not send a request with %s that the runtime refuses: the error names the option to fix, and it and the message text of each log line hold no part of the header",
-    async (_, opts, call, op, said, credential) => {
+    async (_, opts, call, op, said, masked) => {
       const f = runtimeFetch();
       const kept = keptLines();
       const t = new Transport({
@@ -489,14 +572,187 @@ describe("credential hygiene", () => {
       expect(refused.message).toBe(`${op}: not sent: ${said} (TypeError)`);
       expect(refused.cause).toBeUndefined();
       holdsNone(inspect(refused, { depth: 5, showHidden: true }), WORD_PARTS);
-      // A header outside the credential set is the debug line's argument as it is, so every row
-      // reads the message text of each line, and a credential header's row each line whole.
+      // A header's name, and a header outside the credential set, is the debug line's argument
+      // as it is, so every row reads the message text of each line, and a row whose header is a
+      // credential header reads each line whole for the parts of its value.
       holdsNone(kept.lines.map((l) => l.message).join("\n"), WORD_PARTS);
-      if (credential) holdsNone(inspect(kept.lines, { depth: 5 }), WORD_PARTS);
+      holdsNone(inspect(kept.lines, { depth: 5 }), masked);
       expect(kept.lines.filter((l) => l.level === "warn")).toEqual([]);
       expect(f.calls).toEqual([]);
     },
   );
+
+  it.each(KEPT_AS_GIVEN)(
+    "does not send a request with a header named %s, which the runtime keeps for itself, from the headers option or from a stream's headers",
+    async (name) => {
+      const given = { "X-Team": "made-up-team", [name]: "made-up-word" };
+      const sends: Array<[string, { headers?: Record<string, string> }, (t: Transport) => Promise<unknown>]> = [
+        ["memory.get", { headers: given }, (t) => t.postWithMeta("memory.get", {})],
+        [ASSISTANT_ROUTE, { headers: given }, (t) => t.stream(ASSISTANT_ROUTE, {})],
+        [ASSISTANT_ROUTE, {}, (t) => t.stream(ASSISTANT_ROUTE, {}, { headers: given })],
+      ];
+      for (const [op, opts, call] of sends) {
+        const f = fakeFetch([{ status: 200, body: {} }]);
+        const t = new Transport({ baseUrl: "http://x", apiKey: "sk-clean", fetch: f.fetch, logLevel: "off", ...opts });
+        const err = await call(t).then(
+          () => undefined,
+          (e: unknown) => e,
+        );
+        expect(err).toBeInstanceOf(LoomError);
+        const refused = err as LoomError;
+        expect([refused.name, refused.category, refused.retryable]).toEqual(["LoomError", "input", false]);
+        expect(refused.message).toBe(`${op}: not sent: ${KEPT_SAID}`);
+        expect(refused.cause).toBeUndefined();
+        holdsNone(inspect(refused, { depth: 5, showHidden: true }), ["made-up"]);
+        expect(f.calls).toEqual([]);
+      }
+    },
+  );
+
+  it("refuses a header the runtime's Headers refuses before a header named as one the runtime keeps for itself", async () => {
+    const f = fakeFetch([{ status: 200, body: {} }]);
+    const headers = { Host: "made-up-word", "X-Team": WORDS };
+    const t = new Transport({ baseUrl: "http://x", apiKey: "sk-clean", fetch: f.fetch, logLevel: "off", headers });
+    await expect(t.post("memory.get", {})).rejects.toMatchObject({
+      message: "memory.get: not sent: a header of the headers option holds a character it cannot carry (TypeError)",
+    });
+    expect(f.calls).toEqual([]);
+  });
+
+  it.each(KEPT_SENDS)(
+    "refuses a request with a header the runtime keeps for itself in %s before a token provider is asked for its token, and writes no log line",
+    async (_, opts, call, op, said) => {
+      const f = fakeFetch([{ status: 200, body: {} }]);
+      const kept = keptLines();
+      let asked = 0;
+      const token = () => {
+        asked += 1;
+        return "made-up-token-0001";
+      };
+      const t = new Transport({
+        baseUrl: "http://x",
+        tokenProvider: { token, label: "bot:made" },
+        fetch: f.fetch,
+        logger: kept.logger,
+        logLevel: "debug",
+        ...opts,
+      });
+      const err = await call(t).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(LoomError);
+      const refused = err as LoomError;
+      expect([refused.name, refused.category, refused.retryable]).toEqual(["LoomError", "input", false]);
+      expect(refused.message).toBe(`${op}: not sent: ${said}`);
+      expect(refused.cause).toBeUndefined();
+      expect(asked).toBe(0);
+      expect(f.calls).toEqual([]);
+      expect(kept.lines).toEqual([]);
+    },
+  );
+
+  it.each(KEPT_SENDS)(
+    "raises the refusal of a request with a header the runtime keeps for itself in %s when the token provider cannot hand a token",
+    async (_, opts, call, op, said) => {
+      const f = fakeFetch([{ status: 200, body: {} }]);
+      let asked = 0;
+      const token = (): string => {
+        asked += 1;
+        throw new BackendUnavailable("made-up sign-in: no answer");
+      };
+      const t = new Transport({
+        baseUrl: "http://x",
+        tokenProvider: { token, label: "bot:made" },
+        fetch: f.fetch,
+        logLevel: "off",
+        sleep: async () => {},
+        ...opts,
+      });
+      const err = await call(t).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      expect(err).not.toBeInstanceOf(BackendUnavailable);
+      expect(err).toBeInstanceOf(LoomError);
+      const refused = err as LoomError;
+      expect([refused.name, refused.category, refused.retryable]).toEqual(["LoomError", "input", false]);
+      expect(refused.message).toBe(`${op}: not sent: ${said}`);
+      expect(asked).toBe(0);
+      expect(f.calls).toEqual([]);
+    },
+  );
+
+  it.each(UNREAD_HEADERS)(
+    "does not build a transport or a client with %s as the headers option: the error holds no part of the option",
+    (_, headers) => {
+      const opts = { baseUrl: "http://x", headers: headers as Record<string, string> };
+      for (const build of [() => new Transport(opts), () => new LoomClient(opts)]) {
+        let err: unknown;
+        try {
+          build();
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(LoomError);
+        const refused = err as LoomError;
+        expect([refused.name, refused.category, refused.retryable]).toEqual(["LoomError", "input", false]);
+        expect(refused.message).toBe(`Transport: ${UNREAD_HEADERS_SAID}`);
+        expect(refused.cause).toBeUndefined();
+        holdsNone(inspect(refused, { depth: 5, showHidden: true }), UNREAD_HEADER_PARTS);
+      }
+    },
+  );
+
+  it("stream refuses an array of pairs as its headers before it asks for a token or builds a request", async () => {
+    const f = runtimeFetch();
+    let asked = 0;
+    const token = () => {
+      asked += 1;
+      return "made-up-token-0001";
+    };
+    const t = new Transport({ baseUrl: "http://x", tokenProvider: { token, label: "bot:made" }, fetch: f.fetch });
+    const headers = [["X-Api-Key", "made-up-key-0001"]] as unknown as Record<string, string>;
+    const err = await t.stream(ASSISTANT_ROUTE, {}, { headers }).then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(LoomError);
+    const refused = err as LoomError;
+    expect([refused.name, refused.category, refused.retryable]).toEqual(["LoomError", "input", false]);
+    expect(refused.message).toBe(`${ASSISTANT_ROUTE}: not sent: ${UNREAD_HEADERS_SAID}`);
+    expect(refused.cause).toBeUndefined();
+    holdsNone(inspect(refused, { depth: 5, showHidden: true }), UNREAD_HEADER_PARTS);
+    expect(f.calls).toEqual([]);
+    expect(asked).toBe(0);
+  });
+
+  it.each([
+    ["a class instance", () => Object.assign(new (class Bag {})(), { "X-Api-Key": "made-up-key-0001" })],
+    ["an object without a prototype", () => Object.assign(Object.create(null), { "X-Api-Key": "made-up-key-0001" })],
+  ])("reads %s as the headers option by its own properties", async (_, make) => {
+    const f = runtimeFetch();
+    const t = new Transport({ baseUrl: "http://x", headers: make() as Record<string, string>, fetch: f.fetch });
+    await t.post("memory.get", {});
+    expect(f.calls.map((c) => c["X-Api-Key"])).toEqual(["made-up-key-0001"]);
+  });
+
+  it.each([
+    ["null", null],
+    ["undefined", undefined],
+  ])("reads %s as the headers option as no headers", async (_, headers) => {
+    // The headers of a post and of a stream, without the request id each call makes up.
+    const sent = async (opts: { headers?: Record<string, string> }) => {
+      const f = runtimeFetch();
+      const t = new Transport({ baseUrl: "http://x", fetch: f.fetch, ...opts });
+      await t.post("memory.get", {});
+      await t.stream(ASSISTANT_ROUTE, {}, opts);
+      return f.calls.map(({ "X-Request-Id": _id, ...rest }) => rest);
+    };
+    const without = await sent({});
+    expect(without.map((c) => c.Accept)).toEqual(["application/json", "text/event-stream"]);
+    expect(await sent({ headers: headers as unknown as Record<string, string> })).toEqual(without);
+  });
 
   it.each([
     ["whitespace of any kind at its ends", " \tsk-madeup-key\r\n", "Bearer sk-madeup-key"],
@@ -717,18 +973,24 @@ describe("identifying headers and the response envelope", () => {
     const f = fakeFetch([
       { status: 200, body: {} },
       { status: 200, body: {} },
+      { status: 200, body: {} },
     ]);
-    const warned: string[] = [];
-    const noop = () => {};
-    const logger = { debug: noop, info: noop, warn: (m: string) => warned.push(m), error: noop };
-    const t = new Transport({ baseUrl: "http://x", fetch: f.fetch, logger, logLevel: "debug" });
+    const kept = keptLines();
+    const t = new Transport({ baseUrl: "http://x", fetch: f.fetch, logger: kept.logger, logLevel: "debug" });
+    const replaced = ["my id", `${"A".repeat(4000)}!`];
     await t.postWithMeta("memory.get", {}, { requestId: "dbg-0001" });
-    await t.postWithMeta("memory.get", {}, { requestId: "my id" });
-    expect(warned).toHaveLength(1);
-    expect(warned[0]).toContain('"my id"');
+    for (const requestId of replaced) await t.postWithMeta("memory.get", {}, { requestId });
+    // One warning for each replaced id, the same text for both, with no part of the id.
+    const said = "memory.get requestId is not 1-64 letters, digits, '.', '_' or '-'; a generated id is sent";
+    expect(kept.lines.filter((l) => l.level === "warn")).toEqual(
+      replaced.map(() => ({ level: "warn", message: said, args: [] })),
+    );
+    holdsNone(inspect(kept.lines, { depth: 5 }), ["my id", "AAAA"]);
     expect(f.calls[0].headers["X-Request-Id"]).toBe("dbg-0001");
-    expect(f.calls[1].headers["X-Request-Id"]).not.toBe("my id");
-    expect(f.calls[1].headers["X-Request-Id"]).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+    for (const [i, requestId] of replaced.entries()) {
+      expect(f.calls[i + 1].headers["X-Request-Id"]).not.toBe(requestId);
+      expect(f.calls[i + 1].headers["X-Request-Id"]).toMatch(/^[A-Za-z0-9._-]{1,64}$/);
+    }
   });
 
   it("postWithMeta and callWithResponse return request id, schema version, timing and rate limit", async () => {
@@ -757,6 +1019,7 @@ describe("identifying headers and the response envelope", () => {
       serverTimingMs: 12.5,
       rateLimit: { limit: 100, remaining: 99, resetAtMs: 6000 },
       attempts: 1,
+      replayed: false,
     });
     const client = new LoomClient(t);
     const r2 = await client.callWithResponse("memory.get", { org: "o", namespace: "n", agent: "a", memory_key: "k" });
@@ -764,5 +1027,320 @@ describe("identifying headers and the response envelope", () => {
     expect(r2.serverTimingMs).toBeUndefined();
     expect(r2.rateLimit).toBeUndefined();
     expect(r2.requestId).toMatch(/.+/);
+  });
+});
+
+describe("a redirect", () => {
+  const STATUSES = [301, 302, 303, 307, 308];
+  const ELSEWHERE = "https://other.example/x";
+  const PAGE = `moved to ${ELSEWHERE}`;
+  /** No part of the redirect's `Location` or of its body, nor the request id an answer from elsewhere names. */
+  const ANSWER_PARTS = ["moved", "other.example", "word-a", "word-e"];
+  const said = (status: number) =>
+    `the server answered a redirect${status ? ` (HTTP ${status})` : ""}, ` +
+    "which the client does not follow: set baseUrl to the address it redirects to";
+
+  /** A fetch double that answers every call with `answer()` and keeps what it was handed. */
+  function answering(answer: () => Response) {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const fetch = async (url: string, init: RequestInit): Promise<Response> => {
+      calls.push({ url, init });
+      return answer();
+    };
+    return { fetch, calls };
+  }
+
+  const redirect = (status: number, body = PAGE) => new Response(body, { status, headers: { Location: ELSEWHERE } });
+
+  /** What a browser hands a caller for a redirect it was told not to follow. */
+  const opaque = () =>
+    ({
+      type: "opaqueredirect",
+      status: 0,
+      ok: false,
+      headers: new Headers(),
+      body: null,
+      text: async () => "",
+      arrayBuffer: async () => new ArrayBuffer(0),
+    }) as unknown as Response;
+
+  /** The three sends of a transport, each on a route of its kind. */
+  const SENDS: Array<[string, string, (t: Transport) => Promise<unknown>]> = [
+    ["a post", "memory.set", (t) => t.post("memory.set", { value: "word-b" })],
+    ["a get", "me/service_accounts", (t) => t.get("me/service_accounts")],
+    ["a stream", ASSISTANT_ROUTE, (t) => t.stream(ASSISTANT_ROUTE, { question: "word-b" })],
+  ];
+
+  /** The redirect error of `send`, which holds no part of the answer and was asked once, unfollowed. */
+  async function refused(
+    f: ReturnType<typeof answering>,
+    op: string,
+    send: (t: Transport) => Promise<unknown>,
+    options: Partial<ConstructorParameters<typeof Transport>[0]> = {},
+  ): Promise<LoomError> {
+    const t = new Transport({
+      baseUrl: "http://x",
+      fetch: f.fetch,
+      sleep: async () => {},
+      logLevel: "off",
+      ...options,
+    });
+    const err = (await send(t).catch((e: unknown) => e)) as LoomError;
+    expect(err).toBeInstanceOf(LoomError);
+    expect([err.category, err.retryable, err.op, err.code]).toEqual(["input", false, op, ""]);
+    expect(err.cause).toBeUndefined();
+    holdsNone(`${err.message} ${JSON.stringify(err.detail)} ${inspect(err, { depth: 5 })}`, ANSWER_PARTS);
+    expect(f.calls.map((c) => c.init.redirect)).toEqual(["manual"]);
+    return err;
+  }
+
+  describe.each(SENDS)("%s answered a redirect is an error and is sent once", (_, op, send) => {
+    it.each(STATUSES)("HTTP %d", async (status) => {
+      const err = await refused(
+        answering(() => redirect(status)),
+        op,
+        send,
+      );
+      expect([err.status, err.message]).toEqual([status, said(status)]);
+    });
+
+    it("an opaque redirect is the same error", async () => {
+      const err = await refused(answering(opaque), op, send);
+      expect([err.status, err.message]).toEqual([0, said(0)]);
+    });
+  });
+
+  it("a redirect's JSON body names neither its message, its code nor whether it is retryable", async () => {
+    const body = JSON.stringify({
+      detail: { message: "word-a", code: "OVERLOADED", category: "capacity", retryable: true },
+    });
+    const err = await refused(
+      answering(() => redirect(307, body)),
+      "memory.set",
+      SENDS[0][2],
+    );
+    expect([err.status, err.message]).toEqual([307, said(307)]);
+    expect(err.detail).toEqual({ message: said(307) });
+  });
+
+  it("a redirect is not retried under a policy that names its status", async () => {
+    const f = answering(() => redirect(307));
+    // memory.set is idempotent: a retried status is asked again up to maxAttempts.
+    const err = await refused(f, "memory.set", SENDS[0][2], {
+      retry: { statuses: [307, 503], maxAttempts: 3, backoffMs: 1 },
+    });
+    expect(err.message).toBe(said(307));
+    expect(f.calls).toHaveLength(1);
+  });
+
+  /** A redirect whose body is `source`: a stream the caller's read waits on. */
+  const streamed = (source: UnderlyingSource<Uint8Array>) =>
+    new Response(new ReadableStream<Uint8Array>(source), { status: 307, headers: { Location: ELSEWHERE } });
+
+  describe.each(SENDS)("%s answered a redirect whose body is not read whole", (_, op, send) => {
+    it.each([
+      ["cut off", (): UnderlyingSource<Uint8Array> => ({ pull: (c) => c.error(new Error("moved, then cut off")) })],
+      ["never ends", (): UnderlyingSource<Uint8Array> => ({})],
+    ])("is the same error and is sent once when the body %s", async (_, source) => {
+      // Of the three, memory.set is deduplicated: a cut-off answer or a timeout of it is asked again.
+      const f = answering(() => streamed(source()));
+      const err = await refused(f, op, send, { timeoutMs: 20, retry: { maxAttempts: 3, backoffMs: 1 } });
+      expect([err.status, err.message]).toEqual([307, said(307)]);
+    });
+  });
+
+  /** A 200 that came through a redirect: what a `fetch` that does not honour `redirect: "manual"` hands over. */
+  const followed = (body: BodyInit, headers: Record<string, string> = {}) =>
+    Object.defineProperty(
+      new Response(body, { status: 200, headers: { "X-Request-Id": "word-e", ...headers } }),
+      "redirected",
+      {
+        value: true,
+      },
+    );
+
+  describe.each(SENDS)("%s answered through a redirect its fetch followed", (_, op, send) => {
+    it("is the redirect error with no status, and holds nothing of the answer", async () => {
+      const f = answering(() => followed(JSON.stringify({ stored: true, value: "word-a" })));
+      const err = await refused(f, op, send);
+      expect([err.status, err.message]).toEqual([0, said(0)]);
+      // The request id is the one the client sent, not the one the answer names.
+      expect(err.requestId).toBe((f.calls[0].init.headers as Record<string, string>)["X-Request-Id"]);
+    });
+
+    it("is the same error for an event stream, which is not read", async () => {
+      const f = answering(() => followed("data: word-a\n\n", { "Content-Type": "text/event-stream" }));
+      const err = await refused(f, op, send);
+      expect([err.status, err.message]).toEqual([0, said(0)]);
+    });
+  });
+
+  it("an answer that came through a redirect is not sent again with a fresh token", async () => {
+    const f = answering(() =>
+      Object.defineProperty(new Response("{}", { status: 401 }), "redirected", { value: true }),
+    );
+    const handed: string[] = [];
+    const tokenProvider = {
+      token: (refusedToken = "") => {
+        handed.push(refusedToken);
+        return `token-${handed.length}`;
+      },
+    };
+    const err = await refused(f, "memory.set", SENDS[0][2], { tokenProvider });
+    expect([err.status, err.message]).toEqual([0, said(0)]);
+    expect(handed).toEqual([""]);
+  });
+
+  // The two sends that keep an op's rate limit: a stream keeps none.
+  it.each(SENDS.slice(0, 2))("%s answered through a redirect leaves its next call unpaced", async (_, _op, send) => {
+    // The answer names a spent limit that resets in an hour: kept as the op's, it would hold the next call.
+    const spent = { "X-RateLimit-Limit": "1", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "3600" };
+    const f = answering(() => followed("{}", spent));
+    const slept: number[] = [];
+    const sleep = async (ms: number) => void slept.push(ms);
+    const t = new Transport({ baseUrl: "http://x", fetch: f.fetch, sleep, logLevel: "off" });
+    for (const _ of [1, 2]) await expect(send(t)).rejects.toMatchObject({ status: 0, message: said(0) });
+    expect(slept).toEqual([]);
+    expect(f.calls).toHaveLength(2);
+  });
+
+  type Asked = { method: string; path: string; headers: IncomingHttpHeaders; body: string };
+
+  /** A listener on loopback that keeps each request it is sent and answers it with `answer()`. */
+  async function listener(answer: () => { status: number; headers?: Record<string, string>; body?: string }) {
+    const asked: Asked[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        asked.push({
+          method: req.method ?? "",
+          path: req.url ?? "",
+          headers: req.headers,
+          body: Buffer.concat(chunks).toString(),
+        });
+        const { status, headers, body } = answer();
+        res.writeHead(status, headers ?? {});
+        res.end(body ?? "");
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const close = () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      });
+    return { asked, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close };
+  }
+
+  it("nothing reaches the address a redirect names", async () => {
+    const named = await listener(() => ({ status: 200, body: JSON.stringify({ stored: true }) }));
+    let location = `${named.url}/v1/memory.set`;
+    const first = await listener(() => ({ status: 307, headers: { Location: location }, body: PAGE }));
+    try {
+      // The runtime's own fetch: no double stands between the transport and the redirect.
+      const t = new Transport({
+        baseUrl: first.url,
+        apiKey: "key-1",
+        onBehalfOf: "word-c",
+        headers: { "X-Team": "word-d" },
+        sleep: async () => {},
+        logLevel: "off",
+      });
+      const send = () => t.post("memory.set", { value: "word-b" }).catch((e: unknown) => e);
+      expect(await send()).toMatchObject({ status: 307, message: said(307) });
+      expect(first.asked.map((r) => `${r.method} ${r.path}`)).toEqual(["POST /v1/memory.set"]);
+      // A `Location` no parser takes is the same answer, and is asked once.
+      location = "http://[not-a-host:made-up/secret-path";
+      expect(await send()).toMatchObject({ status: 307, message: said(307) });
+      expect(first.asked).toHaveLength(2);
+      expect(named.asked).toEqual([]);
+    } finally {
+      await first.close();
+      await named.close();
+    }
+  });
+
+  /** A session protection handle over a store that counts its marks. */
+  function family() {
+    const state = { value: "clean" as "clean" | "protected", marks: 0 };
+    const root = new SessionProtection({
+      read: async () => state.value,
+      mark: async () => {
+        state.marks++;
+        state.value = "protected";
+      },
+    });
+    return { state, root };
+  }
+
+  describe.each(SENDS)("%s answered a redirect under a session protection store", (_, op, send) => {
+    // The store reads the marker of a private source in the redirect's body, as in any answer.
+    const marked = JSON.stringify({ mirrored: true, detail: { message: "word-a" } });
+
+    it.each([
+      ["a redirect", 307, () => redirect(307, marked)],
+      ["an answer that came through a redirect", 0, () => followed(marked)],
+    ])("is observed first when %s holds a JSON object, then raised as the redirect", async (_, status, answer) => {
+      const { state, root } = family();
+      const err = await refused(answering(answer), op, send, { sessionProtection: root });
+      expect([err.status, err.message]).toEqual([status, said(status)]);
+      expect(state).toEqual({ value: "protected", marks: 1 });
+    });
+
+    it.each([
+      ["an empty body", () => redirect(307, "")],
+      ["a page", () => redirect(307)],
+      ["an opaque redirect", opaque],
+      ["a page that came through a redirect", () => followed(PAGE)],
+    ])("is withheld and marks the store when it is %s", async (_, answer) => {
+      const { state, root } = family();
+      const f = answering(answer);
+      const t = new Transport({ baseUrl: "http://x", fetch: f.fetch, sessionProtection: root, logLevel: "off" });
+      await expect(send(t)).rejects.toBeInstanceOf(SessionProtectionUnavailable);
+      expect(state).toEqual({ value: "protected", marks: 1 });
+      expect(f.calls).toHaveLength(1);
+    });
+  });
+
+  it("a stream answered through a redirect whose event stream never ends is withheld within the timeout", async () => {
+    const { state, root } = family();
+    let givenUp = false;
+    const f = answering(() =>
+      followed(
+        new ReadableStream<Uint8Array>({
+          start: (c) => c.enqueue(new TextEncoder().encode("data: word-a\n\n")),
+          cancel: () => {
+            givenUp = true;
+          },
+        }),
+        { "Content-Type": "text/event-stream" },
+      ),
+    );
+    const t = new Transport({
+      baseUrl: "http://x",
+      fetch: f.fetch,
+      sessionProtection: root,
+      timeoutMs: 20,
+      logLevel: "off",
+    });
+    await expect(SENDS[2][2](t)).rejects.toBeInstanceOf(SessionProtectionUnavailable);
+    expect(state.value).toBe("protected");
+    // The body is given up, not read on after the call has ended.
+    expect(givenUp).toBe(true);
+    expect(f.calls).toHaveLength(1);
+  });
+
+  it("a 300 and a 304 are handled as before", async () => {
+    const choices = answering(
+      () => new Response(JSON.stringify({ detail: { message: "word-a", code: "X" } }), { status: 300 }),
+    );
+    const t = new Transport({ baseUrl: "http://x", fetch: choices.fetch, logLevel: "off" });
+    const err = (await t.post("memory.get", {}).catch((e: unknown) => e)) as LoomError;
+    expect([err.status, err.code, err.message]).toEqual([300, "X", "word-a"]);
+    const unchanged = answering(() => new Response(null, { status: 304 }));
+    const again = new Transport({ baseUrl: "http://x", fetch: unchanged.fetch, logLevel: "off" });
+    const bare = (await again.post("memory.get", {}).catch((e: unknown) => e)) as LoomError;
+    expect([bare.status, bare.code, bare.message]).toEqual([304, "", "memory.get: HTTP 304"]);
   });
 });

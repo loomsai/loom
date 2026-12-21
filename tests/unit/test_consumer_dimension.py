@@ -468,6 +468,7 @@ def test_admin_consumers_joins_calls_and_outcome_feedback_per_window(
         limit: int,
         *,
         orgs: list[str] | None = None,
+        hidden: Any = (),
         operator: bool = False,
         ch: Any = None,
     ) -> list[dict[str, Any]]:
@@ -504,7 +505,7 @@ def test_admin_consumers_joins_calls_and_outcome_feedback_per_window(
         ]
 
     async def _outcomes(
-        since: int, limit: int, *, orgs: list[str] | None = None, ch: Any = None
+        since: int, limit: int, *, orgs: list[str] | None = None, hidden: Any = (), ch: Any = None
     ) -> list[dict[str, Any]]:
         seen.append(("o", since))
         return [

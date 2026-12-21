@@ -24,6 +24,7 @@ observe_record = Operation(
     idempotent=True,
     required_role=Role.WRITER,
     audit=False,
+    criticality="background",
 )
 
 observe_crystallize = Operation(

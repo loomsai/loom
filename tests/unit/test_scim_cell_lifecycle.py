@@ -31,7 +31,7 @@ def lifecycle(monkeypatch):
     monkeypatch.setattr(cell, "_view", cell._View())
     monkeypatch.setattr(cell, "_memo", None)
     monkeypatch.setattr(cell, "_awaiting_first_read", False)
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     monkeypatch.setattr(cell, "start_refresh_loop", lambda: "refresh-loop")
     monkeypatch.setattr(cell_router, "start_reader", lambda: "router-loop")
     # These tests fake the plain cell-state read; the org registry's read has its own tests.

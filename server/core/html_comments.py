@@ -3,8 +3,10 @@
 GitHub renders a pull request description and an issue report through HTML, so the text
 after a comment's end is shown. One rule for every reader of such text: the decisions
 block's end comment (`server/memory/domain/pr_block.py`), the PR text the history leg
-scores and read-back reads (`server/code/domain/pr_lexemes.py`) and a bug report's text
-(`server/tracker/domain/bisect.py`). Pure, and linear in the text."""
+scores and read-back reads (`server/code/domain/pr_lexemes.py`), the PR text read for the
+issues it closes (`server/code/domain/markdown_code.py`), a bug report's text
+(`server/tracker/domain/bisect.py`) and the text a reference rule reads
+(`server/knowledge/domain/reference_rules.py`). Pure, and linear in the text."""
 
 from __future__ import annotations
 

@@ -4,10 +4,14 @@ from __future__ import annotations
 
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
+from server.clients import _http
 from server.clients import gdrive_push as client
 from server.clients._vendor import VendorError
+
+pytestmark = pytest.mark.usefixtures("draw_scope")
 
 
 @pytest.mark.asyncio
@@ -87,3 +91,25 @@ async def test_watch_response_must_bind_requested_channel(
             address="https://loom.example/hook",
             drive_id="",
         )
+
+
+@pytest.mark.asyncio
+async def test_a_stop_answered_a_redirect_is_the_vendor_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when stopping a channel, answered a redirect to another host, sends a
+    request there or reads the redirect as a stopped channel."""
+    seen: list[httpx.Request] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "https://elsewhere.example/stop"})
+        return httpx.Response(204)
+
+    async with _http._build(transport=httpx.MockTransport(answer)) as http:
+        monkeypatch.setattr(client, "get_client", lambda: http)
+        with pytest.raises(VendorError, match="^stop push channel: http_302$") as refused:
+            await client.stop("token", {"id": "channel", "resource_id": "resource"})
+    assert refused.value.status == 302
+    assert [str(r.url) for r in seen] == ["https://www.googleapis.com/drive/v3/channels/stop"]

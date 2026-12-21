@@ -33,6 +33,16 @@ CLIENT_CALL = (
     "not by a person"
 )
 NEEDS_CHECKOUT = "needs a working tree and the repository's git history"
+AGENT_READ = (
+    "an agent's read inside its task; a person asks the same question through Ask AI or "
+    "the Library search"
+)
+WORKER_PROTOCOL = "a worker subject's protocol with the server"
+SERVER_PAGE = "a page the server renders, not a dashboard view"
+# Interim only: an op a later change gives a control. Its reason is
+# f"{NOT_YET_IN_DASHBOARD}: <the control that will call it>", and the change that adds the
+# call site deletes the entry.
+NOT_YET_IN_DASHBOARD = "not in the dashboard yet; a later change adds the control that calls it"
 
 
 def _named_once(*groups: dict[str, str]) -> dict[str, str]:
@@ -61,12 +71,10 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "code.edit_context",
             "code.enclosing",
             "code.examples",
-            "code.files",
             "code.first_build",
             "code.grep",
             "code.history",
             "code.impact",
-            "code.outline",
             "code.path_guards",
             "code.pr_check",
             "code.read",
@@ -111,7 +119,7 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "knowledge.corrections.checkpoint",
             "knowledge.corrections.close",
             "knowledge.corrections.open",
-            # the Library searches its documents with knowledge.search
+            # the Documents page searches its documents with knowledge.search
             "knowledge.grep",
             "knowledge.query",
             # an agent files a draft case; the suite's page lists it under Draft cases
@@ -182,6 +190,8 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "code.coverage.watch",
             "code.hook_events",
             "code.outcome",
+            "code.paths_ingest",
+            "code.paths_status",
             "code.scip_ingest",
             "code.scip_status",
             # a person undoes their own `loom ingest-transcript` run from the CLI
@@ -197,11 +207,8 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "memory.keys",
             # an SDK reads raw turns; an agent searches them through loom_search
             "memory.recall",
-            # an SDK or a coding plugin lists and counts the link and kind suggestions
-            "memory.suggestions",
             "observe.crystallize",
             "observe.record",
-            "ops.capabilities",
             # polled by clients; the dashboard shows deployment health on its own pages
             "ops.incidents",
             "run.retract_credit",
@@ -218,6 +225,11 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
         "an org admin sets the org's default retention from the API or an SDK; the "
         "Namespaces page shows each namespace's own retention, and the value the org "
         "default gives is in namespace.get's effective retention",
+    ),
+    dict.fromkeys(
+        ("org.scim.issue", "org.scim.revoke"),
+        "an org admin issues the org's SCIM token once, from the API or an SDK, and pastes it "
+        "into their identity provider's provisioning settings",
     ),
     dict.fromkeys(
         ("org.sso.delete", "org.sso.get", "org.sso.set"),
@@ -245,6 +257,11 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
         ),
         "a chat client calls it for the message its user picks, and the user finds saved "
         "messages there",
+    ),
+    # ---- development knowledge an agent records
+    dict.fromkeys(
+        ("hypothesis.record", "requirement.record", "experiment.record"),
+        "recorded by agents through loom_op",
     ),
     # ---- a pull request's description, edited on the forge
     {
@@ -285,8 +302,9 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "the memory drawer saves an edit with memory.set and brings an earlier version "
             "back with memory.update_by_id, by the id it holds"
         ),
-        "namespace.list": (
-            "the namespace picker lists namespace.list_mine and finds others with namespace.browse"
+        "namespace.list_accessible": (
+            f"{CLIENT_CALL}: an agent checks its token's effective namespace roles. "
+            "The dashboard reads memberships and token roles through namespace.list_mine"
         ),
         "namespace.summary": (
             "an agent's one-call orientation on a namespace; the Assistant page's overview reads "
@@ -296,7 +314,7 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "memory.list under the procedure_ key prefix; the Memories page lists the same rows"
         ),
         "search.query": (
-            "each page searches its own plane: Memories memory.search, the Library "
+            "each page searches its own plane: Memories memory.search, Documents "
             "knowledge.search, Conversations conversation.search"
         ),
         "assistant.ask": (
@@ -308,27 +326,38 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "it until the Assistant page's chat"
         ),
         "insights.query": (
-            "the assistant agent's SQL tool; no dashboard page calls it until the Assistant "
-            "page's chat"
+            f"{AGENT_READ}: the assistant agent's SQL tool, which no dashboard page calls "
+            "until the Assistant page's chat"
+        ),
+        "knowledge.catalog": (
+            f"{NOT_YET_IN_DASHBOARD}: Library → Sources, the Catalogue tab; the Library page "
+            "lists sources through knowledge.source.list"
+        ),
+        "knowledge.source.import_archive": (
+            f"{NOT_YET_IN_DASHBOARD}: Library → Sources, the source's Jobs section"
         ),
         "knowledge.source.live": (
             "Requires a protected live result view; the dashboard reads stored copies"
         ),
         "knowledge.source.worker.claim": (
-            "a worker subject's protocol with the server: no person opens a turn; the "
-            "Sources page shows each assigned source's sync state"
+            f"{WORKER_PROTOCOL}: no person opens a turn; the Sources page shows each "
+            "assigned source's sync state"
         ),
         "knowledge.source.worker.commit": (
-            "a worker subject's protocol with the server: no person ends a turn; the "
-            "Sources page shows each assigned source's sync state"
+            f"{WORKER_PROTOCOL}: no person ends a turn; the Sources page shows each "
+            "assigned source's sync state"
         ),
         "knowledge.source.worker.put": (
-            "a worker subject's protocol with the server: no person uploads a source's "
-            "document; the Library shows the copies as documents of the namespace"
+            f"{WORKER_PROTOCOL}: no person uploads a source's document; the Documents page "
+            "shows the copies as documents of the namespace"
+        ),
+        "knowledge.source.worker.renew": (
+            f"{WORKER_PROTOCOL}: no person renews a turn's upstream share; the Sources page "
+            "shows each source's upstream rate"
         ),
         "knowledge.source.worker.stored": (
-            "a worker subject's protocol with the server: it answers ids and hashes for "
-            "the worker to compare; the Library shows the copies as documents"
+            f"{WORKER_PROTOCOL}: it answers ids and hashes for the worker to compare; the "
+            "Documents page shows the copies as documents"
         ),
         "knowledge.source.worker_approve": (
             "Experimental source worker setup; the dashboard has no worker approval view yet"
@@ -346,4 +375,17 @@ NOT_IN_DASHBOARD: dict[str, str] = _named_once(
             "Experimental source worker setup; the dashboard has no team source view yet"
         ),
     },
+    # ---- live sources, until their tab
+    dict.fromkeys(
+        (
+            "live.source.add",
+            "live.source.approve",
+            "live.source.check",
+            "live.source.remove",
+            "live.source.rotate",
+            "live.source.set_spec",
+        ),
+        f"{NOT_YET_IN_DASHBOARD}: the Live tab under Library → Sources",
+    ),
+    {"live.query": AGENT_READ},
 )

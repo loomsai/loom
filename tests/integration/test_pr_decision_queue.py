@@ -9,6 +9,7 @@ The repository is a registry entry of a fresh org; the switch's state row is wri
 
 from __future__ import annotations
 
+import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import asdict, replace
@@ -118,7 +119,7 @@ async def test_enqueue_is_idempotent(trunk: RepoConfig) -> None:
     )
     assert _stored(first) == asdict(expected)
     held = await pr_decision_reads.heads(get_client(), trunk.org, trunk.namespace, [42, 43])
-    assert held == {42: [pr_decision_reads.Head(sha256_text(body), 0, expected.queued_at)]}
+    assert held == {42: [pr_decision_reads.Head(sha256_text(body), 0, expected.queued_at, 0)]}
 
     # B is a new body; the return to A is a new row, and A's first row stays as it was.
     assert await pr_decision_queue.enqueue_reads(trunk, [_pr(B)]) == pr_decision_queue.Queued(1, 0)
@@ -149,3 +150,114 @@ async def test_a_pr_merged_before_read_back_is_not_queued(trunk: RepoConfig) -> 
     old = replace(_pr(A), merged_at=datetime(2020, 1, 1))
     assert await pr_decision_queue.enqueue_reads(trunk, [old]) == pr_decision_queue.Queued()
     assert await _rows(trunk) == []
+
+
+def _read_row(cfg: RepoConfig, n: int, merged_at: datetime, **kw: Any) -> pr_decision_reads.ReadRow:
+    body = f"Body of PR {n}: keep the part size at 8 MiB."
+    return pr_decision_reads.ReadRow(
+        org=cfg.org,
+        namespace=cfg.namespace,
+        pr_number=n,
+        body_sha256=sha256_text(body),
+        repo_id=pr_decision_queue.repo_id_of_entry(cfg),
+        title=f"PR {n}",
+        body=body,
+        block_claims=(),
+        files=("src/upload.py",),
+        merged_at=merged_at,
+        author_association="MEMBER",
+        forge="github",
+        queued_at=merged_at + timedelta(minutes=1),
+        **kw,
+    )
+
+
+_S = 1_000_000_000
+
+
+async def _due(cfg: RepoConfig, now_ns: int, limit: int = 100) -> list[int]:
+    rows = await pr_decision_reads.due(
+        get_client(), cfg.org, cfg.namespace, now_ns=now_ns, limit=limit
+    )
+    return [r.pr_number for r in rows]
+
+
+async def test_marks_survive_a_second_enqueue(trunk: RepoConfig) -> None:
+    """Fails when a key queued again replaces the worker's mark: the queued version is
+    always below a mark's."""
+    await pr_decision_queue.enqueue_reads(trunk, [_pr(A)])
+    [queued] = await _rows(trunk)
+    ch = get_client()
+    await pr_decision_reads.mark(
+        ch, pr_decision_reads.ReadRow(**_stored(queued)), state="read", **pr_decision_reads.BLANK
+    )
+    await pr_decision_reads.enqueue(ch, [pr_decision_reads.ReadRow(**_stored(queued))])
+    [row] = await _rows(trunk)
+    assert (row["state"], row["body"]) == ("read", "")
+
+
+async def test_due_orders_oldest_merge_first(trunk: RepoConfig) -> None:
+    """Fails when `due` answers in another order than oldest merge first, or answers a row
+    already read."""
+    at = naive_utc_now().replace(microsecond=0) - timedelta(minutes=30)
+    ch = get_client()
+    await pr_decision_reads.enqueue(
+        ch,
+        [
+            _read_row(trunk, 3, at + timedelta(minutes=2)),
+            _read_row(trunk, 1, at + timedelta(minutes=3)),
+            _read_row(trunk, 2, at),
+            _read_row(trunk, 4, at - timedelta(minutes=1), state="read", version=5),
+        ],
+    )
+    assert await _due(trunk, time.time_ns()) == [2, 3, 1]
+
+
+async def test_due_leaves_out_rows_in_backoff(trunk: RepoConfig) -> None:
+    """Fails when rows waiting out a backoff fill the LIMIT ahead of a row never tried,
+    or a row is due before its wait (5 minutes after one failure, 10 after two)."""
+    now = time.time_ns()
+    at = naive_utc_now().replace(microsecond=0) - timedelta(hours=1)
+    waiting = [
+        _read_row(trunk, 100 + i, at + timedelta(seconds=i), attempts=1, version=now)
+        for i in range(101)
+    ]
+    fresh = _read_row(trunk, 1, at + timedelta(minutes=10))
+    twice = _read_row(trunk, 2, at + timedelta(minutes=11), attempts=2, version=now - 6 * 60 * _S)
+    await pr_decision_reads.enqueue(get_client(), [*waiting, fresh, twice])
+    # PR 2 failed twice, six minutes ago: it waits ten minutes from its mark
+    assert await _due(trunk, now) == [1]
+    assert await _due(trunk, now + 3 * 60 * _S, limit=200) == [1]
+    later = await _due(trunk, now + 5 * 60 * _S, limit=200)
+    assert later == [r.pr_number for r in waiting] + [1, 2]
+
+
+async def test_due_backoff_stops_at_six_hours(trunk: RepoConfig) -> None:
+    """Fails when the wait keeps doubling past six hours, or overflows for a row with
+    many attempts."""
+    now = time.time_ns()
+    at = naive_utc_now().replace(microsecond=0) - timedelta(days=1)
+    row = _read_row(trunk, 7, at, attempts=40, version=now - (6 * 3600 + 1) * _S)
+    await pr_decision_reads.enqueue(get_client(), [row])
+    assert await _due(trunk, now) == [7]
+    assert await _due(trunk, now - 2 * _S) == []
+
+
+async def test_read_today_counts_today_only(trunk: RepoConfig) -> None:
+    """Fails when the daily cap counts a read from before the start of the UTC day, or a
+    row not read."""
+    midnight = naive_utc_now().replace(hour=0, minute=0, second=0, microsecond=0)
+    at = midnight - timedelta(days=2)
+    await pr_decision_reads.enqueue(
+        get_client(),
+        [
+            _read_row(
+                trunk, 1, at, state="read", read_at=midnight - timedelta(minutes=1), version=2
+            ),
+            _read_row(trunk, 2, at, state="read", read_at=midnight, version=2),
+            _read_row(trunk, 3, at, state="skipped", reason="too_short", version=2),
+            _read_row(trunk, 4, at),
+        ],
+    )
+    n = await pr_decision_reads.read_today(get_client(), trunk.org, trunk.namespace, since=midnight)
+    assert n == 1

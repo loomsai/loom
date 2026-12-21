@@ -2,8 +2,8 @@
 ClickHouse: an hour of query_log grouped by the quota key's org, the query tag and the
 table an insert names, its materialized views' targets credited to its writers; merges by
 table; the rollup's marks and the month read; each org's bytes in ClickHouse and in the
-document bucket. Under the Postgres authority, each org's bytes in Postgres, on a
-database of the test's own."""
+document bucket, whose catalog under the Postgres authority is Postgres's. Under the
+Postgres authority, each org's bytes in Postgres, on a database of the test's own."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from server.core.ch import CHClient, quota_key_var, set_query_tag
 from server.core.ch_writes import async_insert_settings
 from server.insights.domain import usage_cost
 from server.insights.store import usage
+from server.knowledge.store import pg_blobs
 from server.settings import settings
 from tests.integration._pg_database import own_database
 from tests.integration._resources import unique_org
@@ -162,6 +163,8 @@ async def test_the_month_read_names_the_hours_rolled_up(ch: CHClient) -> None:
 
 
 async def test_each_orgs_bytes_in_clickhouse_and_the_bucket(ch: CHClient, probe: str) -> None:
+    if pg.enabled():
+        pytest.skip("under the Postgres authority the catalog is Postgres's")
     org = unique_org("usage-held")
     await ch.insert(probe, [{"org": org, "n": i} for i in range(5)])
     await ch.insert(
@@ -185,6 +188,23 @@ async def test_each_orgs_bytes_in_clickhouse_and_the_bucket(ch: CHClient, probe:
             },
         ],
     )
+
+    held = await usage.held_ch_bytes(ch)
+    bucket = await usage.held_bucket_bytes(ch)
+
+    assert held[org] > 0
+    assert bucket[org] == 7
+
+
+async def test_each_orgs_bucket_bytes_from_the_postgres_catalog(ch: CHClient, probe: str) -> None:
+    if not pg.enabled():
+        pytest.skip("the pytest process is not of the Postgres authority")
+    org = unique_org("usage-held-pg")
+    await ch.insert(probe, [{"org": org, "n": i} for i in range(5)])
+    # The catalog names an original whose bytes ClickHouse holds by the location '', which
+    # the bucket's sum leaves out.
+    await pg_blobs.put(org, "ns", "a" * 64, 7, "blobs/a")
+    await pg_blobs.put(org, "ns", "b" * 64, 1, "")
 
     held = await usage.held_ch_bytes(ch)
     bucket = await usage.held_bucket_bytes(ch)

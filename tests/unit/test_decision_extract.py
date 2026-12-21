@@ -2467,7 +2467,7 @@ async def test_a_held_model_call_stops_the_run_before_any_write(monkeypatch) -> 
     report = await _run(window_chars=len(BODY) + 1)
     # The first window's decision is not written and nothing is retired; no third call.
     assert isinstance(report.held, ModelCallRefused) and len(calls) == 2
-    assert report.error == "model calls for o are held (MODEL_CALL_REFUSED); try again later"
+    assert report.error == "model calls for 'o' are held (MODEL_CALL_REFUSED); try again later"
     assert world.recorded == [] and world.deletes == [] and world.audits == []
     assert cli.exit_code(report) == 1
 
@@ -2489,7 +2489,7 @@ async def test_a_hold_on_a_write_s_embedding_stops_the_run_as_a_hold(monkeypatch
     monkeypatch.setattr(search, "handle_memory_search", held_search)
     report = await _run()
     # A hold, not a refused write: nothing is counted refused and nothing is retired.
-    assert report.held is not None and report.error.startswith("model calls for o are held")
+    assert report.held is not None and report.error.startswith("model calls for 'o' are held")
     assert report.dropped == [] and report.refused == []
     assert world.recorded == [] and world.deletes == [] and report.retired == []
     assert cli.exit_code(report) == 1
@@ -2565,6 +2565,40 @@ async def test_a_hold_on_a_later_write_keeps_what_was_written_and_retires_nothin
     assert len(world.recorded) == 1
     assert [e for e, _, _ in world.audits] == ["decision.record"]
     assert report.held is not None and world.deletes == [] and report.retired == []
+
+
+@pytest.mark.asyncio
+async def test_a_decision_whose_publication_is_pending_is_written_audited_and_the_run_goes_on(
+    monkeypatch,
+) -> None:
+    """Fails when a decision that decision.record committed with its record, edges and
+    supersedes, then answered PUBLICATION_PENDING for (under Postgres), is reported as
+    refused, misses its audit row or its lineage edge, or the next decision is not
+    written."""
+    from server.core.pg_lease import PublicationPending
+    from server.memory.app import decision
+
+    first = _candidate()
+    second = _candidate(scenario="how the merge reads its runs", outcome="merge runs by key")
+    world = _World(monkeypatch, [first, second])
+    world.keep_written = True
+    world.edges = []
+    record = decision.handle_decision_record
+
+    async def pending_first(inp, *, provenance):
+        await record(inp, provenance=provenance)
+        if len(world.recorded) == 1:
+            raise PublicationPending(memory_key=_key(first), record_id="rec-1")
+
+    monkeypatch.setattr(decision, "handle_decision_record", pending_first)
+    report = await _run()
+    assert report.dropped == [] and len(world.recorded) == 2
+    assert [(r.memory_key, r.action) for r in report.records] == [
+        (_key(first), "written"),
+        (_key(second), "written"),
+    ]
+    assert [e for e, _, _ in world.audits] == ["decision.record", "decision.record"]
+    assert sorted(e.key[4] for e in world.edge_writes) == sorted([_key(first), _key(second)])
 
 
 @pytest.mark.asyncio
@@ -3663,10 +3697,13 @@ def _link_repo(
     seen: dict[str, list[str]] = {"symbol": [], "writer": [], "list": []}
 
     def trunk(org, repo):
-        # acme/bare: a repository with no remote to tag rows with
+        # acme/bare: a repository with no remote to tag rows with, which the two values
+        # after it find too
         known = {
             "acme/widgets": (TRUNK, REPO_TAG),
             "acme/bare": (TRUNK, ""),
+            "git@git.example:acme/api.git": (TRUNK, ""),
+            "/team/acme/api": (TRUNK, ""),
             "acme/gadgets": ("code-gadgets", "repo:9999999999"),
         }
         return known.get(repo, ("", ""))
@@ -3806,6 +3843,23 @@ async def test_a_row_extracted_before_the_repo_tag_is_revised_to_carry_it(monkey
             {"repo": "acme/bare"},
             set(),
             "repository 'acme/bare' has no remote to tag its rows with; use --into repo",
+        ),
+        # A refusal names a repository as an op's does: a remote as its host/owner/name,
+        # and a value that names none by no reference.
+        (
+            {"repo": "git@git.example:acme/api.git"},
+            set(),
+            "repository 'git.example/acme/api' has no remote to tag its rows with; use --into repo",
+        ),
+        (
+            {"repo": "/team/acme/api"},
+            set(),
+            "the repository --repo names has no remote to tag its rows with; use --into repo",
+        ),
+        (
+            {"repo": "ci@git.example:acme/api"},
+            set(),
+            "no repository 'git.example/acme/api' you may read is configured in o",
         ),
     ],
 )
@@ -4093,6 +4147,40 @@ async def test_a_run_with_another_repo_refuses_over_rows_linked_to_the_first(mon
         "--repo and --into source, or delete them first"
     )
     assert world.prompts == [] and world.recorded == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_with_the_repo_refuses_over_rows_tagged_with_another_id_of_it(
+    monkeypatch,
+) -> None:
+    """Fails when a run with `--repo` reads, tags again or rewrites the document's rows
+    that carry a `repo:` tag other than the one the repository's remote gives, or when a
+    run after a person deleted them writes again a decision the document states in the
+    same words."""
+    other_id = "repo:fedcba9876"
+    c = _candidate()
+    world = _World(monkeypatch, [c])
+    world.record(_key(c), _same_fields(c), files=[HEADER], tags=["decision", other_id])
+    _link_repo(monkeypatch, world)
+    report = await _run(repo="acme/widgets", into="source")
+    assert report.error == (
+        f"this document's decisions are linked to a repository ({other_id}); run with its "
+        "--repo and --into source, or delete them first"
+    )
+    assert world.prompts == [] and world.recorded == [] and world.updates == []
+    # Deleted by a person: the run is read, and the person's delete stands.
+    (row,) = world.rows
+    quote = lineage.Quote(
+        "We spill into sorted runs like ORDER BY.", None, "", None, None, None, ""
+    )
+    world.rows = []
+    world.edges = [_edge(row, quotes=(quote,))]
+    world.last[_key(c)] = _gone(row.memory_id)
+    world.history[_key(c)] = _history(c)
+    report = await _run(repo="acme/widgets", into="source")
+    assert report.error == ""
+    assert [(r.memory_key, r.action) for r in report.records] == [(_key(c), "deleted_by_person")]
+    assert world.recorded == [] and world.updates == []
 
 
 @pytest.mark.asyncio
@@ -5786,6 +5874,169 @@ async def test_a_refused_edge_is_not_rewritten_with_turns(monkeypatch) -> None:
     assert world.edge_rewrites == [] and world.edge_writes == []
 
 
+# ------------------------------------------------------------------ check flags
+
+
+def _flag_reads(monkeypatch: pytest.MonkeyPatch, *, terms: tuple[str, ...] = ()) -> list[Any]:
+    """The glossary and entity reads check flags make, each call recorded; the entity
+    graph types `ORDER BY` as an organisation."""
+    calls: list[Any] = []
+
+    async def glossary_terms(org, namespace):
+        calls.append(("glossary", namespace))
+        return terms
+
+    async def entity_names(org, namespace, candidates):
+        calls.append(("entities", namespace, tuple(candidates)))
+        return tuple(c for c in candidates if c == "order by")
+
+    monkeypatch.setattr(de, "glossary_terms", glossary_terms)
+    monkeypatch.setattr(de, "entity_names", entity_names)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_a_meeting_edge_carries_the_check_flags_of_its_words(monkeypatch) -> None:
+    world = _World(monkeypatch, [_candidate()])
+    _meeting(monkeypatch, world)
+    reads = _flag_reads(monkeypatch, terms=("sorted runs", "Spil"))
+    world.keep_written = True
+    world.edges = []
+    await _run()
+    (edge,) = world.edge_writes
+    flags = [(f.category, f.text, f.field, f.quote_index) for f in edge.check_flags]
+    # A name before a near-term spelling before an exact term; then field order.
+    assert flags == [
+        ("name", "ORDER BY", "reasoning", None),
+        ("term_near", "spill", "outcome", None),
+        ("term_near", "spills", "scenario", None),
+        ("term", "sorted runs", "outcome", None),
+    ]
+    assert {f.suggestion for f in edge.check_flags[1:3]} == {"Spil"}
+    # A field's flag is timed by the outcome quote's turn.
+    assert {(f.offset_ms, f.said_at) for f in edge.check_flags} == {(5_000, _SAID)}
+    for f in edge.check_flags:
+        assert f.char_end > f.char_start
+    assert [c[0] for c in reads] == ["glossary", "entities"]
+    assert "order by" in reads[1][2]
+
+
+@pytest.mark.asyncio
+async def test_one_run_reads_the_glossary_and_the_entity_graph_once(monkeypatch) -> None:
+    second = _candidate(scenario="when the final DISTINCT spills", outcome="spill at the limit")
+    world = _World(monkeypatch, [_candidate(), second])
+    _meeting(monkeypatch, world)
+    reads = _flag_reads(monkeypatch, terms=("sorted runs",))
+    world.keep_written = True
+    world.edges = []
+    await _run()
+    assert len(world.edge_writes) == 2
+    assert [c[0] for c in reads] == ["glossary", "entities"]
+    by_outcome = {
+        e.key[4]: [(f.category, f.text) for f in e.check_flags] for e in world.edge_writes
+    }
+    assert ("term", "sorted runs") in by_outcome[_key(_candidate())]
+
+
+@pytest.mark.asyncio
+async def test_a_chat_or_document_edge_carries_no_flags_and_reads_no_glossary(monkeypatch) -> None:
+    for metadata in ({"source_kind": "slack", "source_modified_at": _HELD}, {}):
+        world = _World(monkeypatch, [_candidate()])
+        _meeting(monkeypatch, world)
+        world.metadata = dict(metadata)
+        reads = _flag_reads(monkeypatch, terms=("sorted runs",))
+        world.keep_written = True
+        world.edges = []
+        await _run()
+        (edge,) = world.edge_writes
+        assert edge.check_flags == ()
+        assert reads == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_glossary_read_flags_without_it_and_says_so(monkeypatch) -> None:
+    world = _World(monkeypatch, [_candidate()])
+    _meeting(monkeypatch, world)
+    _flag_reads(monkeypatch)
+
+    async def down(org, namespace):
+        raise RuntimeError("glossary unreachable")
+
+    monkeypatch.setattr(de, "glossary_terms", down)
+    world.keep_written = True
+    world.edges = []
+    with degradations.scoped() as noted:
+        report = await _run()
+    assert [r.action for r in report.records] == ["written"]
+    (edge,) = world.edge_writes
+    assert [(f.category, f.text) for f in edge.check_flags] == [("name", "ORDER BY")]
+    assert any("decisions.extract: glossary_unread" in n for n in noted)
+
+
+@pytest.mark.asyncio
+async def test_a_live_meeting_edge_without_flags_is_rewritten_with_them(monkeypatch) -> None:
+    c = _candidate()
+    world = _World(monkeypatch, [c])
+    _meeting(monkeypatch, world)
+    _flag_reads(monkeypatch)
+    world.record(_key(c), _same_fields(c), files=[HEADER])
+    (row,) = world.rows
+    await _run()
+    ((located, _over),) = world.edge_rewrites
+    world.edge_rewrites.clear()
+    world.edges = [replace(located, check_flags=())]
+    report = await _run()
+    assert [r.action for r in report.records] == ["unchanged"]
+    ((edge, _over),) = world.edge_rewrites
+    assert [(f.category, f.text) for f in edge.check_flags] == [("name", "ORDER BY")]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_glossary_read_leaves_a_stored_edges_flags_as_they_are(monkeypatch) -> None:
+    c = _candidate()
+    world = _World(monkeypatch, [c])
+    _meeting(monkeypatch, world)
+    _flag_reads(monkeypatch, terms=("sorted runs",))
+    world.record(_key(c), _same_fields(c), files=[HEADER])
+    await _run()
+    ((located, _over),) = world.edge_rewrites
+    assert ("term", "sorted runs") in [(f.category, f.text) for f in located.check_flags]
+    world.edge_rewrites.clear()
+    world.edges = [located]
+
+    async def down(org, namespace):
+        raise RuntimeError("glossary unreachable")
+
+    monkeypatch.setattr(de, "glossary_terms", down)
+    with degradations.scoped() as noted:
+        report = await _run()
+    assert [r.action for r in report.records] == ["unchanged"]
+    # The flags found without the glossary are fewer: the stored edge keeps its own.
+    assert world.edge_rewrites == [] and world.edge_writes == []
+    assert any("decisions.extract: glossary_unread" in n for n in noted)
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_row_the_check_left_out_is_flagged_in_its_stored_words(monkeypatch) -> None:
+    c = _candidate(outcome="spill into 20 sorted runs")
+    world = _World(monkeypatch, [c])
+    _meeting(monkeypatch, world)
+    _flag_reads(monkeypatch)
+    stored = {**_same_fields(c), "outcome": "spill into 18 sorted runs"}
+    world.record(_key(c), stored, files=[HEADER], pinned=True)
+    # The reply judges the claims but leaves the stored row out: no verdict.
+    world.support_replies = [
+        json.dumps({"claims": [{"id": i, "supported": True} for i in ("0.o", "0.r0", "0.x0")]})
+    ]
+    report = await _run()
+    (rec,) = report.records
+    assert rec.action == "unchanged" and world.recorded == []
+    assert rec.body["outcome"] == "spill into 18 sorted runs"
+    ((edge, _over),) = world.edge_rewrites
+    numbers = [(f.text, f.field, f.char_start) for f in edge.check_flags if f.category == "number"]
+    assert numbers == [("18", "outcome", stored["outcome"].index("18"))]
+
+
 # ------------------------------------------------------------------ people's reviews
 
 
@@ -6211,6 +6462,32 @@ async def test_a_pr_edge_holds_unlocated_quotes(monkeypatch) -> None:
         (q.char_start, q.char_end, q.turn_id, q.said_at) == (None, None, None, None)
         for q in edge.quotes
     )
+
+
+@pytest.mark.asyncio
+async def test_a_pr_read_under_another_repo_id_is_refused_over_the_rows_of_the_first(
+    monkeypatch,
+) -> None:
+    """Fails when a read of a PR under one repository id reads or writes over the decisions
+    a read of it under another id wrote, or when the read-back worker takes that refusal
+    for a read: the worker tries a failed read again and, 7 days after the row was
+    queued, skips it `retries_over`."""
+    from server.code.workers import pr_decisions
+
+    world = _pr_world(monkeypatch, [_pr_candidate()])
+    await _pr_run()
+    ((inp,), (row,)) = world.recorded, world.rows
+    assert "repo:r1" in inp.tags
+    row.tags = list(inp.tags)  # the stand-in stores the row without the tags it was sent
+    world.prompts.clear()
+    world.recorded.clear()
+    report = await _pr_run(repo_id="r2")
+    assert report.error == (
+        "this document's decisions are linked to a repository (repo:r1); run with its "
+        "--repo and --into source, or delete them first"
+    )
+    assert world.prompts == [] and world.recorded == [] and world.deletes == []
+    assert pr_decisions._failure(report) == report.error
 
 
 @pytest.mark.asyncio

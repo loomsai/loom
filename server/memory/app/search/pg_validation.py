@@ -1,11 +1,13 @@
 """Search under the Postgres authority: ClickHouse ranks, Postgres says what is current.
 
-A search is admitted at a barrier (`admit`: every revision through each searched
-namespace's generation is in ClickHouse, or 503 PROJECTION_BEHIND), and each memory
-hit is served only while the head of its own key still shows what its document was
-built from (`validate`, `stale_flags`); a page is refilled once from the ranked
-remainder and counts what it dropped (`stale_dropped`). What is checked and what is
-not: docs/architecture/storage-authority.md, "Search".
+A read at the barrier (`admit`: every revision through each namespace's generation is in
+ClickHouse, or 503 PROJECTION_BEHIND) waits for what is owed. A `memory.search` reads its
+namespaces' gap from Postgres instead (`server.memory.app.search.overlay`) and waits here
+only for a namespace past the overlay's cap that holds an owed delivery and the markers its
+overlay does not stand for (`admit_seen`). Each memory hit is served only while the head of
+its own key still shows what its document was built from (`validate`, `stale_flags`); a page
+is refilled once from the ranked remainder and counts what it dropped (`stale_dropped`).
+What is checked and what is not: docs/architecture/storage-authority.md, "Search".
 """
 
 from __future__ import annotations
@@ -60,7 +62,25 @@ async def admit(
     listing = await unconfirmed.listing()
     seen = await pg_memory.barrier(org, namespaces, owed, parked=parked, marked=listing is not None)
     if seen.parked:
-        _note_parked()
+        note_parked()
+    return await admit_seen(org, namespaces, seen, listing, cap_s, owed, parked=parked)
+
+
+async def admit_seen(
+    org: str,
+    namespaces: Sequence[str] | None,
+    seen: pg_memory.Barrier,
+    listing: unconfirmed.Listing | None,
+    cap_s: float | None,
+    owed: int = pg_memory.SEARCHED,
+    *,
+    parked: pg_memory.Parked | None = None,
+) -> bool:
+    """The wait `admit` describes, for what a statement of the barrier's kind saw (`seen`,
+    read under `listing`), and whether the rest of the read goes sequentially. The search
+    overlay's gap read (`server.memory.app.search.overlay`) waits here too, for the
+    namespaces past its cap that hold an owed delivery, and confirms the markers of
+    `namespaces`, those it does not overlay, up to `seen.marked`."""
     confirming = listing if listing is not None and not listing.shared else None
     if not seen.behind and not (confirming and seen.marked):
         return bool(seen.marked)
@@ -85,11 +105,11 @@ async def admit(
         and not seen.parked
         and await pg_memory.parked_in(org, list(seen.behind), owed, parked)
     ):
-        _note_parked()
+        note_parked()
     return True
 
 
-def _note_parked() -> None:
+def note_parked() -> None:
     degradations.partial("memory.search", "writes_parked")
 
 
@@ -169,7 +189,7 @@ def doc_sha256(h: Any) -> str:
     """The content hash of the stored row a hit's text came from, which the head must
     hold; '' where the leg read none, where it is no content hash, and for a hit showing
     a chunk's passage, which the chunk is judged by. A hit read back from a parked page
-    has none here: the page keeps it as the hit's guidance digest (`search_pages._parked`)
+    has none here: the page keeps it as the hit's guidance digest (`search_pages.parked_row`)
     and the page's head read drops a hit whose head holds another
     (`guidance._head_holds_hit`)."""
     sha = hash_text(h._row_content_sha256)

@@ -42,6 +42,8 @@ async def _saga_row(
         requested_at=datetime.now(UTC).replace(tzinfo=None, microsecond=0),
         attempts=attempts,
         mirror_marked=True,
+        reference="",
+        detail="",
     )
     failure_reason = "step broke" if status == "failed" else ""
     await checkpoint(

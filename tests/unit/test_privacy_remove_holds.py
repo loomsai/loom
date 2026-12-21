@@ -16,7 +16,16 @@ from server.knowledge.app.removal_audit import DEFERRED, REMOVED, address_sha256
 from server.knowledge.domain.legal_holds import HoldsUnreadable
 from server.knowledge.domain.removals import NoHolds
 from server.knowledge.store import document_removals as store
-from tests.unit.test_document_removals import ACTOR, DOC_A, DOC_B, NS, ORG, _head, _World
+from tests.unit.test_document_removals import (
+    ACTOR,
+    DOC_A,
+    DOC_B,
+    NS,
+    ORG,
+    RETENTION,
+    _head,
+    _World,
+)
 from tests.unit.test_document_removals import world as world  # the fixture
 
 U1, U2 = "doc://one", "doc://two"
@@ -56,7 +65,15 @@ def _refuse(
 
 async def _remove(uris: Sequence[str]) -> app.RemoveResult:
     return await app.privacy_remove(
-        ORG, NS, uris, cause="retention", source=None, pass_id="p1", actor=ACTOR, held=NoHolds()
+        ORG,
+        NS,
+        uris,
+        cause="retention",
+        source=None,
+        pass_id="p1",
+        actor=ACTOR,
+        held=NoHolds(),
+        decided=RETENTION,
     )
 
 

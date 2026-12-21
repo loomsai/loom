@@ -13,10 +13,14 @@ import difflib
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
-from server.core.hashing import sha256_value
+from server.core.hashing import sha256_text, sha256_value
+from server.core.principals import UNMAPPED, USER
 from server.erasure.domain.person_hash import (
+    HashedNeedles,
+    Needles,
+    key_prefix,
     local_part_tokens,
     name_tokens,
     normalize_identifier,
@@ -24,7 +28,14 @@ from server.erasure.domain.person_hash import (
     person_hash,
     text_names_person,
 )
-from server.knowledge.domain.discussion import Turn, TurnMap, speaker_key
+from server.erasure.domain.scopes import SpeakerScope, hashed_identifiers
+from server.knowledge.domain.discussion import (
+    SLACK_ITEM_TYPES,
+    Participant,
+    Turn,
+    TurnMap,
+    speaker_key,
+)
 from server.memory.domain import refusals
 
 QUOTE_RUN = refusals.ANCHOR  # consecutive words that make a decision a quote
@@ -33,6 +44,60 @@ MAX_SUGGESTIONS = 20  # not a setting: per namespace
 SIMILAR_RATIO = 0.85  # not a setting: difflib ratio of a similar spelling
 _MIN_SIMILAR_CHARS = 5  # not a setting: a shorter name is never "similar"
 _TURN_HASH_VERSION = "loom-turn:v1"
+# What a match names the person by, strongest first, before a name alone: an email, an
+# upstream id, a chat member id.
+STRONG_BASES = ("email", "uid", "slack_id")
+# The chat source kind: a preview takes its member ids as chat member ids, not upstream ids.
+CHAT_KIND = "slack"
+# The kind of the logins a repository's change history names its authors by: a keep-out
+# entry holds each as the upstream id `uid:github:<login>`.
+CODE_HOST_KIND = "github"
+# The kinds an upstream id given to a preview may be of: the code host's logins. A chat
+# member id is given as a chat member id.
+UPSTREAM_KINDS = (CODE_HOST_KIND,)
+# How one of the person's upstream ids was found: beside the person's email on a stored
+# item, by a chat workspace's member lookup of the email, or given in the request.
+Step = Literal["email", "slack_id", "supplied"]
+# What the person is to a listed document: a speaker of a meeting or chat, the author of a
+# written item's body, a commenter on it, or a participant with no turn of their own.
+DocRole = Literal["authored", "commented", "spoke", "participant"]
+
+
+@dataclass(frozen=True, slots=True)
+class MatchedId:
+    """One of the person's upstream ids in one source kind, and the step that found it."""
+
+    kind: str
+    id: str  # as the stored items write it: a login, a member id, an account id
+    step: Step
+
+
+def resolve(
+    emails: Iterable[str],
+    looked_up: Mapping[str, Collection[str]],
+    supplied: Iterable[str],
+    stored: Mapping[str, Collection[str]],
+) -> dict[str, MatchedId]:
+    """The person's chat member ids, keyed by id, each with the step that found it: every
+    id a chat map stores beside one of `emails` (`stored`, step `email`), every id a chat
+    workspace's lookup answered for one of them (`looked_up`, step `slack_id`), an id both
+    found keeping `email`, then each id given (`supplied`), which keeps `supplied` even
+    where an email also resolved it. An email's stored id never hides the lookup's others:
+    an account made again, or one of another workspace, is the person's too. `stored` and
+    `looked_up` are keyed by lower-cased email."""
+    wanted = sorted({e.strip().lower() for e in emails})
+    steps: tuple[tuple[Mapping[str, Collection[str]], Step], ...] = (
+        (stored, "email"),
+        (looked_up, "slack_id"),
+    )
+    found: dict[str, MatchedId] = {}
+    for by_email, step in steps:
+        for email in wanted:
+            for ident in sorted(by_email.get(email, ())):
+                found.setdefault(ident, MatchedId(CHAT_KIND, ident, step))
+    for ident in supplied:
+        found[ident] = MatchedId(CHAT_KIND, ident, "supplied")
+    return found
 
 
 class PersonKeys(Protocol):
@@ -43,6 +108,10 @@ class PersonKeys(Protocol):
     def has_slack(self, slack_id: str) -> bool: ...
 
     def has_name(self, label: str) -> bool: ...
+
+    def has_uid(self, kind: str, ident: str) -> bool:
+        """Whether `ident` is one of the person's upstream ids in source kind `kind`."""
+        ...
 
     def selection_key(self, label: str) -> str:
         """The key a selection names `label` by; '' for a blank label."""
@@ -62,6 +131,7 @@ class ClearPerson:
     emails: frozenset[str]
     slack_ids: frozenset[str]
     names: frozenset[str]
+    uids: frozenset[str] = frozenset()  # upstream ids, each `<kind>:<id>`
 
     @classmethod
     def of(
@@ -76,7 +146,14 @@ class ClearPerson:
     def with_slack(self, slack_ids: Iterable[str]) -> ClearPerson:
         """The person with more Slack member ids (found from an email)."""
         return ClearPerson(
-            self.emails, self.slack_ids | _normalized("slack_id", slack_ids), self.names
+            self.emails, self.slack_ids | _normalized("slack_id", slack_ids), self.names, self.uids
+        )
+
+    def with_uids(self, uids: Iterable[str]) -> ClearPerson:
+        """The person with more upstream ids, each `<kind>:<id>` (a code-host login the
+        request gives, as the change histories searched write it)."""
+        return ClearPerson(
+            self.emails, self.slack_ids, self.names, self.uids | _normalized("uid", uids)
         )
 
     def has_email(self, email: str) -> bool:
@@ -88,6 +165,9 @@ class ClearPerson:
     def has_name(self, label: str) -> bool:
         return normalize_name(label) in self.names
 
+    def has_uid(self, kind: str, ident: str) -> bool:
+        return normalize_identifier("uid", f"{kind}:{ident}") in self.uids
+
     def selection_key(self, label: str) -> str:
         return normalize_name(label)
 
@@ -96,18 +176,63 @@ class ClearPerson:
         keys = {speaker_key("email", v) for v in self.emails}
         keys |= {speaker_key("slack_id", v) for v in self.slack_ids}
         keys |= {speaker_key("name", v) for v in self.names}
+        keys |= {speaker_key("uid", v) for v in self.uids}
         keys.discard("")
         return sorted(keys)
 
 
 @dataclass(frozen=True, slots=True)
 class HashedPerson:
-    """A person's identifiers as stored: `person_hash` of each."""
+    """A person's identifiers as stored: `person_hash` of each, and the hashes of the
+    token sequences a title or a decision is searched for (`title_token_hashes`)."""
 
     org: str
     emails: frozenset[str]
     slack_ids: frozenset[str]
     names: frozenset[str]
+    title_tokens: frozenset[str] = frozenset()
+    uids: frozenset[str] = frozenset()  # person_hash of each upstream id, `<kind>:<id>`
+
+    @classmethod
+    def of_scope(cls, org: str, scope: SpeakerScope) -> HashedPerson:
+        """The person a stored speaker scope names."""
+        if not scope.hashed:
+            raise ValueError("a speaker scope is hashed before it names a stored person")
+        return cls(
+            org,
+            frozenset(scope.emails),
+            frozenset(scope.slack_user_ids),
+            frozenset(scope.speaker_names),
+            frozenset(scope.title_tokens),
+        )
+
+    @classmethod
+    def of_request(cls, org: str, scope: SpeakerScope) -> HashedPerson:
+        """The person a request's scope names, hashed as its stored form will hold them."""
+        ids = hashed_identifiers(org, scope)
+        return cls(
+            org,
+            frozenset(ids["emails"]),
+            frozenset(ids["slack_user_ids"]),
+            frozenset(ids["speaker_names"]),
+        )
+
+    @classmethod
+    def of_entry(cls, org: str, row: Mapping[str, object]) -> HashedPerson:
+        """The person a `loom.speaker_suppressions` row names."""
+        return cls(
+            org,
+            _hash_set(row.get("email_sha256")),
+            _hash_set(row.get("slack_id_sha256")),
+            _hash_set(row.get("name_sha256")),
+            _hash_set(row.get("title_token_sha256")),
+            _hash_set(row.get("uid_sha256", ())),
+        )
+
+    @property
+    def needles(self) -> HashedNeedles:
+        """What a text is searched with for the person's names."""
+        return HashedNeedles(self.org, self.title_tokens)
 
     def has_email(self, email: str) -> bool:
         return _hashed(self.org, "email", email) in self.emails
@@ -118,8 +243,17 @@ class HashedPerson:
     def has_name(self, label: str) -> bool:
         return _hashed(self.org, "name", label) in self.names
 
+    def has_uid(self, kind: str, ident: str) -> bool:
+        return _hashed(self.org, "uid", f"{kind}:{ident}") in self.uids
+
     def selection_key(self, label: str) -> str:
-        return _hashed(self.org, "name", label)
+        return label_hash(self.org, label)
+
+
+def _hash_set(value: object) -> frozenset[str]:
+    if not isinstance(value, (list, tuple)) or not all(isinstance(h, str) for h in value):
+        raise ValueError("a stored hash column is a list of strings")
+    return frozenset(value)
 
 
 def _hashed(org: str, kind: str, value: str) -> str:
@@ -130,23 +264,49 @@ def _hashed(org: str, kind: str, value: str) -> str:
         return ""
 
 
+def receipt_spellings(
+    person: PersonKeys, values: Iterable[str]
+) -> tuple[frozenset[str], frozenset[str]]:
+    """(unmapped, addresses): of the values receipts and ledger rows name people by, the
+    person's, lower-cased as the erasure predicates bind them. An `unmapped:<id>` value is
+    the person's when its id is one of their chat member ids or addresses; another value,
+    a `user:` audience entry's included, when it is one of their addresses. An address
+    may still be a Loom principal's, which the caller checks."""
+    unmapped: set[str] = set()
+    addresses: set[str] = set()
+    for v in values:
+        if v.lower().startswith(USER):
+            v = v[len(USER) :]
+        if v.lower().startswith(UNMAPPED):
+            ident = v[len(UNMAPPED) :]
+            if ident and (person.has_slack(ident) or person.has_email(ident)):
+                unmapped.add(v.lower())
+        elif "@" in v and person.has_email(v):
+            addresses.add(v.lower())
+    return frozenset(unmapped), frozenset(addresses)
+
+
 @dataclass(frozen=True, slots=True)
 class DocMatch:
     turn_ids: tuple[int, ...]  # matched turns, after the selection narrowed them
     # Matched labels before the selection: turn labels, then the names of matched
     # participants not among them, each in its first spelling.
     labels: tuple[str, ...]
-    basis: str  # "email" | "slack_id" | "name_only" | ""
+    basis: str  # "email" | "uid" | "slack_id" | "name_only" | ""
     participants: tuple[int, ...]  # participant indexes to remove, after the selection
     turn_hashes: tuple[str, ...]  # turn_sha256 of turn_ids, sorted, distinct
 
 
 def _basis(found: Collection[str]) -> str:
-    if "email" in found:
-        return "email"
-    if "slack_id" in found:
-        return "slack_id"
+    for strong in STRONG_BASES:
+        if strong in found:
+            return strong
     return "name_only" if "name" in found else ""
+
+
+def _uid_match(person: PersonKeys, p: Participant | None) -> bool:
+    """Whether `p`'s upstream id (`Participant.upstream_id`) is one of the person's."""
+    return p is not None and bool(p.upstream_id) and person.has_uid(p.store_kind, p.store_id)
 
 
 def _ties(turn_map: TurnMap) -> dict[str, set[str]]:
@@ -161,13 +321,16 @@ def _ties(turn_map: TurnMap) -> dict[str, set[str]]:
 def _participant_basis(
     person: PersonKeys, turn_map: TurnMap, ties: Mapping[str, set[str]]
 ) -> list[str]:
-    """Per participant: how it matches the person ('email', 'slack_id', 'name') or ''."""
-    chat = turn_map.kind == "chat"
+    """Per participant: how it matches the person ('email', 'uid', 'slack_id', 'name') or
+    ''."""
+    slack = turn_map.slack_keyed()
     out: list[str] = []
     for q in turn_map.participants:
         if q.email and person.has_email(q.email):
             out.append("email")
-        elif chat and q.store_id and person.has_slack(q.store_id):
+        elif _uid_match(person, q):
+            out.append("uid")
+        elif slack and q.store_id and person.has_slack(q.store_id):
             out.append("slack_id")
         elif (
             not q.email
@@ -192,7 +355,9 @@ def _turn_basis(
     p = parts[turn.speaker_ref] if 0 <= turn.speaker_ref < len(parts) else None
     if p is not None and p.email and person.has_email(p.email):
         return "email"
-    if turn_map.kind == "chat" and p is not None and p.store_id and person.has_slack(p.store_id):
+    if _uid_match(person, p):
+        return "uid"
+    if turn_map.slack_keyed() and p is not None and p.store_id and person.has_slack(p.store_id):
         return "slack_id"
     tied_elsewhere = (p is not None and bool(p.email)) or _foreign(
         person, ties, normalize_name(turn.speaker)
@@ -241,17 +406,76 @@ def match_turn_map(
 
 def key_basis(person: PersonKeys, keys: Iterable[str]) -> str:
     """How a map's speaker keys name the person, as S1 and S6 judge it in SQL: "email",
-    "slack_id", "name_only" or ''. The kind is read from the key's prefix."""
+    "uid", "slack_id", "name_only" or ''. The kind is read from the key's prefix."""
     found: set[str] = set()
     for key in keys:
         kind, _, value = key.partition(":")
         if kind == "email" and person.has_email(value):
             found.add("email")
+        elif kind == "uid":
+            source, _, ident = value.partition(":")
+            if person.has_uid(source, ident):
+                found.add("uid")
         elif kind == "slack_id" and person.has_slack(value):
             found.add("slack_id")
         elif kind == "name" and person.has_name(value):
             found.add("name")
     return _basis(found)
+
+
+def role_of(turn_map: TurnMap, turn_ids: Collection[int]) -> DocRole:
+    """What the person is to a document: `participant` when no turn of it is theirs (an
+    attendee, a mail thread's recipient); else `spoke` in a meeting or a chat conversation,
+    and in a written item (an issue, a mail thread, a page) `authored` when its body is
+    theirs, else `commented`."""
+    if not turn_ids:
+        return "participant"
+    if turn_map.kind == "meeting" or turn_map.item_type in SLACK_ITEM_TYPES:
+        return "spoke"
+    return "authored" if _body_turn(turn_map) in turn_ids else "commented"
+
+
+def _body_turn(turn_map: TurnMap) -> int | None:
+    """The turn id of a written item's body: its first turn. An issue's map lists its
+    author first and holds no body turn when the body is empty (`issues.compose_issue`):
+    its first turn counts only when that author wrote it, so a first comment by someone
+    else never makes them its author."""
+    if not turn_map.turns:
+        return None
+    first = turn_map.turns[0]
+    if turn_map.item_type == "issue_thread" and first.speaker_ref != 0:
+        return None
+    return first.turn_id
+
+
+def upstream_id_of(turn_map: TurnMap, p: Participant) -> str:
+    """`p`'s upstream id, `<kind>:<id>`: the one its map's builder keyed, else in a chat
+    conversation its store id as a member id of the chat kind; '' when it has none."""
+    if p.upstream_id:
+        return p.upstream_id
+    return f"{CHAT_KIND}:{p.store_id}" if turn_map.slack_keyed() and p.store_id else ""
+
+
+def labels_by_id(turn_map: TurnMap, turn_ids: Collection[int]) -> dict[str, set[str]]:
+    """upstream id -> the speaker labels the turns of `turn_ids` are written under, for
+    each turn whose participant has an upstream id (`upstream_id_of`)."""
+    wanted, people = set(turn_ids), turn_map.participants
+    out: dict[str, set[str]] = {}
+    for t in turn_map.turns:
+        if t.turn_id in wanted and t.speaker.strip() and 0 <= t.speaker_ref < len(people):
+            if ident := upstream_id_of(turn_map, people[t.speaker_ref]):
+                out.setdefault(ident, set()).add(t.speaker)
+    return out
+
+
+def edits_unattributed(person: PersonKeys, turn_map: TurnMap) -> bool:
+    """Whether one of the person's participants is marked as the last editor of a passage
+    another author created: the source attributes the edit to that author, so it is no
+    unit of the person's."""
+    return any(
+        p.edits_unattributed and ((p.email and person.has_email(p.email)) or _uid_match(person, p))
+        for p in turn_map.participants
+    )
 
 
 def turn_body(text: str, turn: Turn) -> str:
@@ -266,28 +490,31 @@ def turn_sha256(label: str, body: str) -> str:
     return sha256_value([_TURN_HASH_VERSION, normalize_name(label), refusals.tokens(body)])
 
 
-def preview_sha256(
-    selection: Mapping[str, Mapping[str, Sequence[str]]],
-    turns: Mapping[str, Mapping[str, Sequence[str]]],
+def label_hash(org: str, label: str) -> str:
+    """A speaker label's name hash, as a stored selection and a preview record keep it;
+    '' for a blank label, which selects nothing."""
+    return _hashed(org, "name", label)
+
+
+def preview_namespace_sha256(
+    selection: Mapping[str, Sequence[str]], turns: Mapping[str, Sequence[str]]
 ) -> str:
-    """The hash an erasure request is checked against: per namespace and document, the
-    selected labels and the selected turns' hashes. Order free; an empty turn list
+    """One namespace's part of `preview_sha256`: per document, the selected labels' name
+    hashes (`label_hash`) and the selected turns' hashes. Order free; an empty turn list
     counts as none."""
     return sha256_value(
         {
-            "v": 1,
-            "selection": {
-                ns: {
-                    uri: sorted({normalize_name(lb) for lb in labels}) for uri, labels in d.items()
-                }
-                for ns, d in selection.items()
-            },
-            "turns": {
-                ns: {uri: sorted(set(hashes)) for uri, hashes in d.items() if hashes}
-                for ns, d in turns.items()
-            },
+            "selection": {uri: sorted(set(labels)) for uri, labels in selection.items()},
+            "turns": {uri: sorted(set(hashes)) for uri, hashes in turns.items() if hashes},
         }
     )
+
+
+def preview_sha256(parts: Mapping[str, str]) -> str:
+    """The hash an erasure request is checked against: each namespace the preview answered
+    with its part (`preview_namespace_sha256`). The preview computes it over its answer,
+    the request over the preview record and its narrowing, one namespace at a time."""
+    return sha256_value({"v": 2, "namespaces": dict(parts)})
 
 
 def _windows(words: Sequence[str]) -> Iterable[tuple[str, ...]]:
@@ -302,6 +529,14 @@ def quote_runs(bodies: Sequence[str]) -> set[tuple[str, ...]]:
     return runs
 
 
+def quote_run_hashes(org: str, runs: Iterable[tuple[str, ...]]) -> frozenset[str]:
+    """Keyed hashes, salted by the org as `person_hash` is, of runs of QUOTE_RUN words
+    (`quote_runs` of the person's words in one item): what a preview record keeps of
+    those words, never the words."""
+    prefix = f"{key_prefix(org)}quote_run:"
+    return frozenset(sha256_text(prefix + " ".join(run)) for run in runs)
+
+
 def quotes_person(texts: Sequence[str], runs: Collection[tuple[str, ...]]) -> bool:
     """Whether a text holds one of the person's runs of QUOTE_RUN words."""
     if not runs:
@@ -309,7 +544,7 @@ def quotes_person(texts: Sequence[str], runs: Collection[tuple[str, ...]]) -> bo
     return any(w in runs for t in texts for w in _windows(refusals.tokens(t)))
 
 
-def names_person(texts: Sequence[str], needles: frozenset[tuple[str, ...]]) -> bool:
+def names_person(texts: Sequence[str], needles: Needles) -> bool:
     """Whether a text names the person (`text_names_person`)."""
     return any(text_names_person(t, needles) is not None for t in texts)
 
@@ -318,7 +553,7 @@ def mention_count(
     turn_map: TurnMap,
     text: str,
     matched: Collection[int],
-    needles: frozenset[tuple[str, ...]],
+    needles: Needles,
 ) -> int:
     """How many turns of other speakers name the person: what an erasure keeps."""
     return sum(
@@ -326,6 +561,71 @@ def mention_count(
         for t in turn_map.turns
         if t.turn_id not in matched and text_names_person(turn_body(text, t), needles) is not None
     )
+
+
+def leaked_windows(texts: Sequence[str], removed: Sequence[str], kept: Sequence[str]) -> int:
+    """How many runs of QUOTE_RUN words of `texts` (a rewrite's text, title and topic)
+    are runs of a `removed` turn's body and of no `kept` body: another speaker's mention
+    or quote stays. 0 when no 8-word run of a removed turn survives."""
+    runs = quote_runs(removed) - quote_runs(kept)
+    if not runs:
+        return 0
+    return sum(1 for t in texts for w in _windows(refusals.tokens(t)) if w in runs)
+
+
+REMOVED_KEY_CHARS = 16  # not a setting: 64 bits bound the items; a false match reopens a step
+
+
+def removed_turn_keys(turn_map: TurnMap, text: str, turn_ids: Collection[int]) -> tuple[str, ...]:
+    """The prefix of each removed turn's `turn_sha256`, sorted and distinct: what a
+    census looks for in a later head, never the words."""
+    wanted = set(turn_ids)
+    return tuple(
+        sorted(
+            {
+                turn_sha256(t.speaker, turn_body(text, t))[:REMOVED_KEY_CHARS]
+                for t in turn_map.turns
+                if t.turn_id in wanted
+            }
+        )
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SuppressionEntry:
+    """One `loom.speaker_suppressions` row, read back."""
+
+    entry_id: str
+    erasure_id: str
+    reference: str
+    person: HashedPerson
+    retitle_later: bool
+    retitled: frozenset[str]  # address_sha256 of the documents the erasure retitled
+    selected: Mapping[str, frozenset[str]]  # address_sha256 -> name hashes: narrowed ones
+    kept_titles: frozenset[str]  # address_sha256 of the titles kept
+    decision_reach: tuple[str, ...] | None  # ("*",): every namespace; None: not read
+    include_naming_decisions: bool | None  # None as decision_reach
+    state: str  # active | removed
+    # address_sha256 of the synced documents erased whole: a later version at one of them
+    # is kept out while its title or text holds one of `forms` (`keep_out.version_held`).
+    added: frozenset[str] = frozenset()
+    forms: frozenset[str] = frozenset()  # keep_out.form_sha256 of the person's forms
+    # address_sha256 of the person's items in a namespace the erasure did not search.
+    units: frozenset[str] = frozenset()
+    # Applies only at `added` and `units`: written for a namespace the preview did not
+    # search, so a turn of the person elsewhere there is stored.
+    limited: bool = False
+
+    def reaches(self, namespace: str) -> bool:
+        """Whether the erasure purges the decisions of `namespace`."""
+        if self.decision_reach is None:
+            raise ValueError("an entry read without its decision reach")
+        return "*" in self.decision_reach or namespace in self.decision_reach
+
+    def selected_for(self, address_hash: str) -> frozenset[str] | None:
+        """The name hashes the admin kept selected in a narrowed document; None when the
+        document was not narrowed (every matched turn goes)."""
+        return self.selected.get(address_hash)
 
 
 def resembles(label: str, given: Sequence[tuple[str, ...]]) -> bool:
@@ -466,26 +766,44 @@ def _gone_line(uri: str, doc: GoneDoc | None, turns: int, revision: int | None) 
 
 
 __all__ = [
+    "CHAT_KIND",
+    "CODE_HOST_KIND",
     "MAX_SUGGESTIONS",
     "QUOTE_RUN",
     "SAMPLE_CHARS",
     "SIMILAR_RATIO",
+    "STRONG_BASES",
+    "UPSTREAM_KINDS",
     "ChangeDoc",
     "ClearPerson",
     "DocMatch",
+    "DocRole",
     "GoneDoc",
     "HashedPerson",
+    "MatchedId",
     "PersonKeys",
+    "Step",
+    "SuppressionEntry",
     "change_lines",
+    "edits_unattributed",
     "given_tokens",
     "key_basis",
+    "label_hash",
+    "labels_by_id",
+    "leaked_windows",
     "match_turn_map",
     "mention_count",
     "names_person",
+    "preview_namespace_sha256",
     "preview_sha256",
+    "quote_run_hashes",
     "quote_runs",
     "quotes_person",
+    "removed_turn_keys",
     "resembles",
+    "resolve",
+    "role_of",
     "turn_body",
     "turn_sha256",
+    "upstream_id_of",
 ]

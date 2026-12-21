@@ -1244,6 +1244,7 @@ def rationale_section(
     paths_full: int = 0,
     links_skipped: int = 0,
     refused: bool = False,
+    narrowed: bool = False,
     paths_maybe_cut: bool = False,
     no_repo: bool = False,
     no_paths: bool = False,
@@ -1268,7 +1269,7 @@ def rationale_section(
     verdict = next((v for v in ("check", "unknown", "clear") if v in verdicts), "none")
     left_to_check = sum(1 for d in left_out if has_check(d))
     counts = (paths_left, paths_full, links_skipped, left_to_check)
-    flags = (no_repo, no_paths, refused, paths_maybe_cut)
+    flags = (no_repo, no_paths, refused, narrowed, paths_maybe_cut)
     incomplete = any(flags) or any(n > 0 for n in counts)
     if incomplete and verdict in ("clear", "none"):
         verdict = "unknown"
@@ -1277,6 +1278,9 @@ def rationale_section(
         causes.append("no_paths")
     if refused:
         causes.append("trunk_not_readable")
+    if narrowed:
+        # its own cause: the grant on the trunk is not read for a narrowed request
+        causes.append("read_scope_narrowed")
     if diff is None and "unknown" in verdicts:
         causes.append("diff_unread")
     if diff_cut:

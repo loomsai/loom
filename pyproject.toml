@@ -22,8 +22,9 @@ classifiers = [
 
 dependencies = [
   "fastapi>=0.118",
-  "uvicorn[standard]>=0.50", # ssl_context_factory, and a worker exiting 3 stops all (server/core/tls.py)
-  "pydantic>=2.14",          # an object (dict) takes fail_fast
+  "pywin32>=311; sys_platform == 'win32'", # Lite checks the data directory access list
+  "uvicorn[standard]>=0.50",               # ssl_context_factory, and a worker exiting 3 stops all (server/core/tls.py)
+  "pydantic>=2.14",                        # an object (dict) takes fail_fast
   "pydantic-settings>=2.5",
   # The YAML settings file (server/settings/_file.py); uvicorn[standard] pulls it in too.
   "pyyaml>=6.0",
@@ -64,7 +65,11 @@ dependencies = [
   # RE2 (linear-time, no backtracking) for caller-supplied regexes matched in
   # Python: code.grep's line step and context.fetch. Same engine as ClickHouse's
   # match(), so a pattern means the same thing in both places.
-  "google-re2>=1.1",
+  # server/knowledge/domain/reference_rules.py also reads its private binding
+  # (`re2._re2`): the floor is the release it was written against, and the lock pins
+  # the release the unit tests check it on. Every build of a release line is numbered
+  # 1.1.<date>, so `<1.2` only keeps a new line out; the lock and the tests are the check.
+  "google-re2>=1.1.20251105,<1.2",
   # Postgres for the Postgres storage profile (LOOM_STORAGE_AUTHORITY=postgres): the async
   # driver and its pool. Imported only when that profile is configured.
   "asyncpg>=0.30",
@@ -77,7 +82,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Bounded in-process HTTP schema checks; not installed by the runtime or ordinary unit jobs.
-contract = ["schemathesis==4.34.4"]
+contract = ["schemathesis==4.35.3"]
 # Lemmagen3 English lemmatizer — covers irregular morphology Snowball misses
 # (went/go, mice/mouse, children/child). Matches ClickHouse's
 # lemmatize('en', ...) byte-for-byte: deploy/lemmagen3/en.bin, which ClickHouse
@@ -90,11 +95,12 @@ lemma = [
   "lemmagen3>=3.3",
 ]
 dev = [
-  "lemmagen3>=3.3",                    # the server's own lexical leg; tests exercise it
-  "clickhouse-loom-server[aws]",       # the export-analytics tests exercise boto3
-  "clickhouse-loom-server[extractor]", # the extractor's parser tests parse every format
+  "lemmagen3>=3.3",                      # the server's own lexical leg; tests exercise it
+  "clickhouse-loom-server[aws]",         # the export-analytics tests exercise boto3
+  "clickhouse-loom-server[extractor]",   # the extractor's parser tests parse every format
+  "clickhouse-loom-server[transcriber]", # the transcriber's tests decode real media
   "pytest>=8.0",
-  "hypothesis>=6.170.17,<7",           # bounded domain properties; no service or runtime dependency
+  "hypothesis>=6.170.17,<7",             # bounded domain properties; no service or runtime dependency
   "pytest-asyncio>=0.24",
   "pytest-httpx>=0.32",
   "pytest-rerunfailures>=15.0",
@@ -112,6 +118,7 @@ dev = [
   # moves those counts with no code change, so both are pinned.
   "mypy==2.3.1",
   "types-PyYAML>=6.0",
+  "types-pywin32",
   "ruff==0.16.9",
   "build>=1.0",
   # Translation table verification uses the documentation site's parser.
@@ -129,10 +136,22 @@ ingest = [
 # The reference extractor's parsers (extractor/loom_extractor/), for its tests in this
 # environment. The server never imports them; the service installs extractor/pyproject.toml.
 extractor = [
-  "cryptography>=50,<51", # pypdf's AES: a PDF encrypted with an owner password alone opens
-  "pyarrow>=26,<27",      # Parquet: a major may change what its decoder accepts, reviewed before a bump
+  "cryptography>=50,<51",            # pypdf's AES: a PDF encrypted with an owner password alone opens
+  "pyarrow>=26,<27",                 # Parquet: a major may change what its decoder accepts, reviewed before a bump
   "pypdf>=6.21,<7",
-  "sqlglot>=30.27,<31",   # imports sqlglot.tokenizer_core, which a major may move
+  "sqlglot>=30.27,<31",              # imports sqlglot.tokenizer_core, which a major may move
+  "tzdata; sys_platform == 'win32'", # Named time zones in Parquet timestamps
+]
+# The reference extractor's transcriber mode (extractor/loom_extractor/stt/), for its tests in
+# this environment and so the image lock holds what they ran; the extractor's `stt` extra
+# holds the same list. The server never imports them.
+transcriber = [
+  "av>=19.1,<20",          # decoding; the image builds it from source on a decoders-only LGPL FFmpeg
+  "httpx>=0.28,<0.29",     # the openai_compatible backend's one client, in the service process
+  "numpy>=2.5,<3",
+  "onnx-asr>=0.13,<0.14",  # the transducer runtime; its feature extraction is part of what a profile runs
+  "onnxruntime==1.30.0",
+  "sherpa-onnx>=2.0.4,<3", # the offline speaker diarizer
 ]
 # `loom export-analytics` uploads to S3 under an assumed role, and
 # LOOM_DOCUMENT_OBJECT_STORE=s3 keeps document originals in a bucket; native Bedrock
@@ -177,7 +196,8 @@ scip = [
 # Lazy-imported by server/embedding/local.py with an actionable error
 # message when missing.
 local-embedder = [
-  "fastembed>=0.9.1", # the first to allow pillow 13, which fixes critical CVEs in 12.x
+  "fastembed>=0.9.1",   # the first to allow pillow 13, which fixes critical CVEs in 12.x
+  "tokenizers>=0.23.2", # counts an input in the model's own tokens before inference
 ]
 
 [project.scripts]
@@ -230,21 +250,25 @@ markers = [
   "lite_differs(reason): needs what Loom Lite does not have by design; skips under the Lite harness (tests/integration/_lite_server.py)",
   "destructive: stops merges, drops or rewrites shared objects; needs a disposable ClickHouse",
   "provider: calls a real LLM or embedding provider; skips without its key",
+  "local_model: runs the local embedder's own libraries, to count with a model's tokenizer or to build a model from its directory; skips without them or the model's pinned tokenizer files, and fails instead under LOOM_TEST_REQUIRE_LOCAL_MODEL=1 (ci.yml's local-model job)",
   "recovery: kills, restarts or resumes a worker, saga or migration mid-flight",
   "copy_head_check: a unit test that runs the post-copy head re-check (off by default in unit)",
   "doctor_tier_read: a unit test that runs loom doctor's read of the failing code-index tiers (off by default in unit)",
   "claim_cap: a unit test that runs the namespace gate's claim cap (off by default in unit)",
+  "sharing_loads: a unit test that runs the reads of an org's collection tree and groups (off by default in unit)",
   "registry_rows: a unit test that runs the gate's repository registry read (off by default in unit)",
   "deleted_value_check: a unit test that runs a write's read of the refusal policy for the values it is about to write (off by default in unit)",
   "suite_gate: a unit test that runs a write's read of the required regression suites (off by default in unit)",
   "review_gate: a unit test that runs a write's read of the namespace review rule (off by default in unit)",
   "code_lead: a unit test that runs the lead block of code.symbol and code.grep (off by default in unit)",
   "page_documents: a unit test that runs a search page's read of its hits' documents (off by default in unit)",
+  "budget_store: a unit test that runs the upstream budget's choice of store (an in-memory store by default in unit)",
   "upstream_edges: a unit test that runs the read of the watched edges out of served rows' keys (off by default in unit)",
   "review_rules: a unit test that runs the review gate's reads of rules and protected documents (off by default in unit)",
   "document_drafts: a unit test that runs the reads of loom.document_drafts (off by default in unit)",
   "legal_holds: a unit test that runs the read of a namespace's active legal holds (off by default in unit)",
-  "source_controls: a unit test that runs the statements of a source's retention, change and governance rows (off by default in unit)",
+  "retirement_records: a unit test that runs the writes of the removal records a source's retirement makes (off by default in unit)",
+  "source_controls: a unit test that runs the statements of a source's retention, change, governance and card rows (off by default in unit)",
   "authority_copy: a unit test of an erasure or a redaction reaching a `loom authority migrate` pre-copy (off by default in unit)",
   "overtaken_check: a unit test that runs a document write's check for a delete that overtook it, and a delete's second look for that write's chunks (both off by default in unit)",
   "copy_stamps: a unit test that runs the withhold check's stamp read (off by default in unit)",
@@ -262,18 +286,32 @@ exclude = ["tests/"]
 
 # Optional packages imported lazily with a fallback, present in some
 # environments and not others: lemmagen3 comes with `[dev]` and `[lemma]`,
-# fastembed with `[local-embedder]`, and tiktoken is undeclared (the
-# embedders approximate token counts without it). mypy's error for them
-# would differ by environment; their call sites are typed through local
-# Protocols.
+# fastembed and tokenizers with `[local-embedder]`, and tiktoken is
+# undeclared (the embedders approximate token counts without it). mypy's error
+# for them would differ by environment; their call sites are typed through
+# local Protocols.
 [[tool.mypy.overrides]]
-module = ["fastembed", "fastembed.*", "lemmagen3", "tiktoken", "tiktoken.*"]
+module = [
+  "fastembed",
+  "fastembed.*",
+  "lemmagen3",
+  "tiktoken",
+  "tiktoken.*",
+  "tokenizers",
+  "tokenizers.*",
+]
 ignore_missing_imports = true
 
 # chDB (the engine Loom Lite runs in-process, `server/core/chdb.py`) is installed only with
 # Loom Lite; the server imports it only to refuse a missing one with the fix.
 [[tool.mypy.overrides]]
 module = ["chdb", "chdb.*"]
+ignore_missing_imports = true
+
+# The transcriber's model runtimes ship no type information; its model process types what
+# they answer through its own dataclasses.
+[[tool.mypy.overrides]]
+module = ["onnxruntime", "onnxruntime.*", "sherpa_onnx", "sherpa_onnx.*"]
 ignore_missing_imports = true
 
 # pyarrow ships no type information; the extractor's Parquet reader types what it reads as Any.
@@ -379,6 +417,8 @@ exclude = [
   # Inputs whose exact bytes and line numbers tests assert on.
   "tests/fixtures/**",
   "scripts/scip_harness/vendor/**",
+  # The timeline benchmark's reader: its pre-registration errata names the SHA-256 of these bytes.
+  "bench/issue_fix_timeline/read.py",
   # Generated by scripts/codegen/sdk_py_gen.py and sdk_py_client_gen.py; their --check compares bytes.
   "sdk/python/loom/ops.py",
   "sdk/python/loom/client.py",
@@ -424,6 +464,8 @@ external = ["PLR0915"]
 # Generated by scripts/codegen/sdk_py_gen.py and sdk_py_client_gen.py: their file-level noqa is the generator's, not ours to prune.
 "sdk/python/loom/ops.py" = ["RUF100"]
 "sdk/python/loom/client.py" = ["RUF100"]
+# Generated by scripts/codegen/content_census.py: each line is one model field's key and its reason.
+"server/operations/content_census.py" = ["E501"]
 # Bench scripts are short-lived runners (one-shot, asyncio.run from
 # main). ASYNC230/240 catch blocking IO inside async funcs — meant
 # for library code where it stalls the event loop. Bench scripts

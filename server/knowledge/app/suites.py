@@ -27,6 +27,10 @@ a write of new text under a document address it covers does
 (`server/knowledge/app/document_gate.py`). A publish that omits `required` keeps the
 requirement in force.
 
+A case may pin the evidence it rests on (`server/knowledge/app/suite_pins.py`): a
+publish stores each pin with its item's current revision and digest, and a read serves
+the ids of the cases whose pinned evidence changed since (`drifted`).
+
 A publish's audit row records counts, the document's length and a keyed hash of it
 (`publish_audit_subject`): the audit log is read by every reader of the namespace and
 outlives an erasure, so no case text or id reaches it. A publish that changes the
@@ -66,8 +70,9 @@ from server.knowledge.api.models_suites import (
     SuiteDraft,
     _SuiteHead,
 )
-from server.knowledge.app import suite_stores
+from server.knowledge.app import suite_pins, suite_stores
 from server.knowledge.app.reports import readable_by_caller
+from server.knowledge.domain import suite_pins as pin_rules
 from server.knowledge.domain import suites
 from server.knowledge.store import suites as repo
 from server.memory.app.provenance import writer_actor
@@ -85,6 +90,9 @@ REQUIRED_MIGRATION = 138  # tests/unit/test_proposal_requirement.py ties it to t
 # 189_knowledge_suite_documents.sql added the document selection: a build below it
 # writes revisions that state none and serves a suite without its documents.
 DOCUMENTS_MIGRATION = 189  # tests/unit/test_knowledge_suites.py ties it to the file
+# 288_suite_case_pins_gate.sql marks the first build that stores a case's evidence pins: a
+# build below it drops them when it copies a case.
+PINS_MIGRATION = 288  # tests/unit/test_knowledge_suites.py ties it to the file
 REQUIREMENT_EVENT = "knowledge.suites.requirement"
 # The TTL of a publish's claim on its namespace's suites, which bounds the work under it.
 _CLAIM_TTL_S = 30  # not a setting: the statement bound under the claim is derived from it
@@ -104,12 +112,15 @@ async def handle_knowledge_suites_publish(
     prefixes = suites.selection(input.memory_key_prefixes)
     cases = [case.model_dump() for case in input.cases]
     suites.check_cases(cases)
+    # Before any read: a pin of another namespace is refused whatever that one holds.
+    pin_rules.check_pins(cases, input.namespace)
     gate, serves = _fleet_gate(input)
     if not await machines.fleet_at(get_client(), gate):
         raise OverloadedError(
             f"not every replica {serves} yet; retry once the rollout is done",
             retry_after_s=30,
         )
+    cases = await _with_pins(input, cases)
     publish = _publish(input, keys, prefixes, cases)
     if pg.enabled():
         # A cancelled request still runs its transaction to its commit.
@@ -217,18 +228,41 @@ async def _publish_held(
     return KnowledgeSuitesPublishOutput(written=True, revision=revision, required=required)
 
 
+async def _with_pins(
+    input: KnowledgeSuitesPublishInput, cases: list[suites.Case]
+) -> list[suites.Case]:
+    """`cases` as the revision stores them. With a pin, each is kept as the revision the
+    publish edits (`expected_revision`) stores it or resolved to its item's current
+    revision and digest, read before the claim: a head that moved meanwhile answers
+    `conflict` under it, and nothing resolved here is stored. Every read is sequentially
+    consistent, so an item written just before the publish is pinned at that write."""
+    if not any(case["pins"] for case in cases):
+        return [pin_rules.stored(case) for case in cases]
+    with own_write_reads():
+        head = None
+        if input.expected_revision:
+            head = await suite_stores.head(
+                input.org, input.namespace, input.suite, input.expected_revision
+            )
+        head_cases = suites.parse_cases(head["cases"]) if head else []
+        return await suite_pins.resolve(input.org, input.namespace, cases, head_cases)
+
+
 def _fleet_gate(input: KnowledgeSuitesPublishInput) -> tuple[int, str]:
     """The migration every live replica must run before this publish is taken, and what
     a replica at it does: the highest gate the request needs. A document selection that
-    is not empty waits for the replicas that store one; an omitted or an empty one does
-    not, so a suite without documents publishes during a rollout from the file `get`
-    served."""
-    if input.source_uris or input.source_uri_prefixes:
-        return DOCUMENTS_MIGRATION, "stores a suite's document selection"
+    is not empty waits for the replicas that store one, and a case's pin for those that
+    keep pins; an omitted or an empty selection and a case without pins do not, so a
+    suite without them publishes during a rollout from the file `get` served."""
+    gates = [(SUITES_MIGRATION, "serves regression suites")]
     if input.required:
         # A build below the requirement's migration accepts a proposal without its checks.
-        return REQUIRED_MIGRATION, "checks a required suite before an accept"
-    return SUITES_MIGRATION, "serves regression suites"
+        gates.append((REQUIRED_MIGRATION, "checks a required suite before an accept"))
+    if input.source_uris or input.source_uri_prefixes:
+        gates.append((DOCUMENTS_MIGRATION, "stores a suite's document selection"))
+    if any(case.pins for case in input.cases):
+        gates.append((PINS_MIGRATION, "stores a case's evidence pins"))
+    return max(gates)
 
 
 def _documents_after(
@@ -330,9 +364,9 @@ def _check_namespace(
 
 async def handle_knowledge_suites_get(input: KnowledgeSuitesGetInput) -> KnowledgeSuitesGetOutput:
     """One revision of a suite with its cases; the current one by default, and with it
-    the suite's pending drafts. An origin of a case or a draft is served only when the
-    caller can read its run or its report and that still exists; any other is left out
-    with no marker."""
+    the suite's pending drafts, and the ids of its cases whose pinned evidence drifted.
+    An origin of a case or a draft is served only when the caller can read its run or
+    its report and that still exists; any other is left out with no marker."""
     with own_write_reads():  # a job reads right after a publish, on any replica
         row = await suite_stores.head(input.org, input.namespace, input.suite, input.revision)
         if row is None:
@@ -346,6 +380,7 @@ async def handle_knowledge_suites_get(input: KnowledgeSuitesGetInput) -> Knowled
         )
         drafted = [suites.parse_case(draft["content"]) for draft in pending]
         served = await _served_origins(input.org, [*cases, *drafted])
+        drifted = await suite_pins.drifted_ids(input.org, input.namespace, cases)
     for case in (*cases, *drafted):
         stored = [(str(o["namespace"]), str(o["run_id"])) for o in case["origin"]]
         case["origin"] = [suites.served_entry(pair) for pair in stored if pair in served]
@@ -369,6 +404,7 @@ async def handle_knowledge_suites_get(input: KnowledgeSuitesGetInput) -> Knowled
             for draft, case in zip(pending, drafted, strict=True)
         ],
         required=bool(row["required"]),
+        drifted=drifted,
     )
 
 
@@ -432,9 +468,13 @@ def publish_audit_subject(
 ) -> dict[str, Any]:
     """What a publish's audit row records, never a case's text or id: the suite, what
     the publish was made from and what it answered, counts of what the document covers
-    and holds, and the length and keyed hash of its cases as sent. A document list the
-    request stated is counted; one it left out is absent."""
-    document = suites.canonical([case.model_dump() for case in input.cases])
+    and holds, and the length and keyed hash of its cases as a revision stores them
+    before pin resolution (`pin_rules.stored`: no `pins` on a case that holds none, each
+    pin's namespace emptied, the pins sorted). A document list the request stated is
+    counted; one it left out is absent, and so are the pins when no case holds one. No
+    pin's key or path is recorded: only how many there are."""
+    document = suites.canonical([pin_rules.stored(case.model_dump()) for case in input.cases])
+    pins = sum(len(case.pins) for case in input.cases)
     stated = {
         name: len(set(sent))
         for name, sent in (
@@ -455,6 +495,7 @@ def publish_audit_subject(
         "memory_key_prefixes": len(set(input.memory_key_prefixes)),
         **stated,
         "cases": suites.kind_counts(case.kind for case in input.cases),
+        **({"pins": pins} if pins else {}),
         "chars": len(document),
         "content_hmac": keyed_hash(document),
     }

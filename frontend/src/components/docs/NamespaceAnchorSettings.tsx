@@ -3,7 +3,7 @@ import { Select } from "@clickhouse/click-ui/Select";
 import { Switch } from "@clickhouse/click-ui/Switch";
 import type { CodeRepoSummary, DocumentRulesOut } from "../../api";
 import { docsText } from "../../lib/docsText";
-import { notApplied } from "../../lib/notApplied";
+import { notApplied, notAppliedLine } from "../../lib/notApplied";
 import { NO_REPO, repoValue, useReadableRepos } from "../../lib/readableRepos";
 import { Alert } from "../ui";
 
@@ -23,6 +23,12 @@ export interface NamespaceAnchorSettingsProps {
   /** The place's other document rules, shown first in the same section. */
   children?: ReactNode;
 }
+
+/** The words each anchor field's control shows, for a save an older server ignored. */
+const ANCHOR_LABELS = {
+  document_auto_anchors: docsText("ui.settings.auto_anchors"),
+  document_repo: docsText("ui.settings.document_repo"),
+};
 
 /** The listed repository the rules name: by the reference written, else by its name. */
 function chosenRepo(rules: DocumentRulesOut, repos: readonly CodeRepoSummary[]): CodeRepoSummary | null {
@@ -58,8 +64,8 @@ export function NamespaceAnchorSettings({
   const exclusions = chosen?.documents?.auto_anchor_exclude ?? [];
   const send = async (patch: AnchorRulesPatch) => {
     const answer = await save(patch);
-    const field = answer ? notApplied(answer, Object.keys(patch))[0] : undefined;
-    setIgnored(field ?? "");
+    const missed = answer ? notApplied(answer, Object.keys(patch)) : [];
+    setIgnored(missed.length ? notAppliedLine(missed, { labels: ANCHOR_LABELS }) : "");
   };
   // A repository named but not listed (the caller cannot read it) keeps its reference.
   const current = chosen ? repoValue(chosen) : rules.document_repo ? rules.document_repo_ref || NO_REPO : NO_REPO;
@@ -108,7 +114,7 @@ export function NamespaceAnchorSettings({
           </ul>
         </div>
       )}
-      {ignored && <Alert role="alert" state="warning" text={docsText("ui.not_supported_write", { field: ignored })} />}
+      {ignored && <Alert role="status" state="warning" text={ignored} />}
     </section>
   );
 }

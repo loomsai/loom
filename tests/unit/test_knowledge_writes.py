@@ -22,7 +22,7 @@ from server.knowledge.api.models_knowledge import (
     KnowledgeUpdateMetadataInput,
     KnowledgeUpsertInput,
 )
-from server.knowledge.app import ingest, source_sync
+from server.knowledge.app import catalog_tags, ingest, source_sync
 from server.knowledge.app import writes as kh
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, KnowledgeSource
 from server.knowledge.store import chunks as knowledge_repo
@@ -341,7 +341,7 @@ def test_a_source_document_carries_its_trunks_repository_tag_else_its_repo_setti
         return True
 
     monkeypatch.setattr(source_sync, "_may_write", free)
-    monkeypatch.setattr(source_sync, "_repo_tag", lambda src: trunk)
+    monkeypatch.setattr(catalog_tags, "trunk_repo_tag", lambda src: trunk)
     src = dataclasses.replace(_source(), repo=repo)
     with pipeline_actor(SYNC_WORKER_ACTOR):
         asyncio.run(
@@ -349,7 +349,7 @@ def test_a_source_document_carries_its_trunks_repository_tag_else_its_repo_setti
                 src, {"id": "file-1", "name": "Plan"}, "doc-a", "body", ingested_format="markdown"
             )
         )
-    assert store.documents[-1]["tags"] == ["source-kind:design_doc", *tagged, "source:decks"]
+    assert store.documents[-1]["tags"] == ["source-kind:design_doc", "source:decks", *tagged]
 
 
 def test_an_erased_documents_write_requests_an_index_reset(

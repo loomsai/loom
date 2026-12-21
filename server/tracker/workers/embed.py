@@ -68,7 +68,7 @@ def due_scope() -> list[tuple[str, str]]:
     included — each is embedded from its own source into its own rows."""
     from server.tracker.domain.namespaces import configured_namespaces
 
-    return sorted((cfg.org, ns) for ns, cfg in configured_namespaces().items())
+    return [(cfg.org, cfg.namespace) for cfg in configured_namespaces()]
 
 
 # namespaces whose upstream column turned out populated: said once per process
@@ -153,8 +153,8 @@ async def _run(
     make = source_factory or tracker_source
     emb = embedder or _embedder()
     refused = await org_registry.work_refused()
-    namespaces = sorted(configured_namespaces().items())
-    for ns, cfg in org_registry.taken(namespaces, refused, lambda item: item[1].org):
+    for cfg in org_registry.taken(configured_namespaces(), refused, lambda cfg: cfg.org):
+        ns = cfg.namespace
         if await customer.switched_off(cfg.org):
             continue  # its cursor stays put: the pages wait until the org is back on
         # every configured namespace, restricted included: its own source, its

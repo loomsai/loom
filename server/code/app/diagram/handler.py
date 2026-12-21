@@ -61,7 +61,7 @@ from server.code.domain.mermaid import (
     node_ids,
     render_flowchart,
 )
-from server.code.domain.units import MCP_REPLY_MAX_CHARS, estimate_tokens, reply_chars, utf16_len
+from server.code.domain.units import estimate_tokens, reply_chars, reply_max_chars, utf16_len
 from server.code.store.index import CodeRepo
 from server.core.errors import LoomServerError, NotFoundError, ValidationError
 from server.memory.app.provenance import label_actor
@@ -247,23 +247,24 @@ def _indexed(org: str, ns: str) -> list[str]:
 
 
 def fit_to_reply(graph: DiagramGraph, *, as_of: str, comment: str) -> CodeDiagramOutput:
-    """The reply for `graph`, its whole payload as `_served` sends it at most
-    MCP_REPLY_MAX_CHARS characters as the transport writes it, and its text at most
-    TEXT_BUDGET UTF-16 units. Each round keeps the share of nodes and edges the measured
-    overshoot allows, less FIT_MARGIN, and at least one fewer of a list that is not empty,
-    so the loop ends by the `more` node alone at the latest, whose reply fits by
+    """The reply for `graph`, its whole payload as `_served` sends it at most the reply's
+    character budget (`units.reply_max_chars`) as the transport writes it, and its text at
+    most TEXT_BUDGET UTF-16 units. Each round keeps the share of nodes and edges the
+    measured overshoot allows, less FIT_MARGIN, and at least one fewer of a list that is not
+    empty, so the loop ends by the `more` node alone at the latest, whose reply fits by
     construction."""
+    max_chars = reply_max_chars()
     while True:
         out = _output(graph, as_of=as_of, comment=comment)
         served = out.model_dump() | {"trace_run_id": SERVED_TRACE_RUN_ID}
         size, units = reply_chars(served), utf16_len(out.mermaid)
-        if size <= MCP_REPLY_MAX_CHARS and units <= TEXT_BUDGET:
+        if size <= max_chars and units <= TEXT_BUDGET:
             return out
         n, e = len(graph.nodes), len(graph.edges)
         if not n and not e:  # unreachable while the floor's parts keep their caps
             logger.error("code.diagram floor reply over the cap: %d chars, %d units", size, units)
             return out
-        share = FIT_MARGIN * min(MCP_REPLY_MAX_CHARS / size, TEXT_BUDGET / units)
+        share = FIT_MARGIN * min(max_chars / size, TEXT_BUDGET / units)
         graph = trim(
             graph,
             keep_nodes=min(n - 1, math.floor(n * share)) if n else 0,

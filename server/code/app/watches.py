@@ -12,6 +12,12 @@ inbox), and the delivery holds a lease on that id while it checks for the
 event and inserts it. A crash between the event insert and the watch's
 delivered version leaves a pending watch whose event already exists; the next
 pass writes the delivered version and emits nothing.
+
+Under the Postgres authority a watch is a row of Postgres's
+loom.code_coverage_watches: delivered is one update of it, and the pass walks the
+undelivered watches by key, so every watch is reached in turn however many wait on a
+commit no tier covers. A watch is deleted 3 days after its delivery, or 30 days after
+it was last watched while still undelivered: watching it again keeps it waiting.
 """
 
 from __future__ import annotations
@@ -26,7 +32,8 @@ from typing import Any
 from server.code.domain.coverage_watch import CoverageWatch
 from server.code.domain.index.state import IndexState
 from server.code.store import coverage_watches as repo
-from server.core import leases, org_registry
+from server.code.store import pg_coverage_watches as pg_repo
+from server.core import leases, org_registry, pg
 from server.core.datetimes import naive_utc_now
 from server.core.errors import PreconditionFailedError
 from server.tasks.app.inboxes import next_version, server_version
@@ -64,13 +71,22 @@ def tier_summary(coverage: dict[str, Any]) -> list[dict[str, Any]]:
 @dataclass(frozen=True, slots=True)
 class NotifyResult:
     """One delivery pass: the pending watches it read, how many it delivered,
-    how many of those posted their event now, and how many name a namespace
-    that is no longer configured."""
+    how many of those posted their event now, how many name a namespace
+    that is no longer configured, and, under the Postgres authority, how many
+    watches past their time it deleted and whether the walk read a full page, which
+    the next pass reads past."""
 
     pending: int
     delivered: int = 0
     emitted: int = 0
     unknown_namespace: int = 0
+    expired: int = 0
+    more: bool = False
+
+
+# Under the Postgres authority, the key of the last watch the notify walk reached: the
+# next pass reads past it. None starts the walk from the first key.
+_walked_to: tuple[str, str, str, str] | None = None
 
 
 def new_watch(
@@ -104,6 +120,32 @@ def next_watch_version(
     )
 
 
+async def watch(
+    org: str, namespace: str, commit_sha: str, inbox: str, created_by: str
+) -> CoverageWatch:
+    """The watch of the key, made now unless one is there. Under the Postgres authority
+    it is one upsert, which restarts an undelivered watch's 30 days."""
+    if pg.enabled():
+        return await pg_repo.watch(org, namespace, commit_sha, inbox, created_by)
+    found = await repo.fetch_watch(org, namespace, commit_sha, inbox)
+    if found is not None:
+        return found
+    made = new_watch(org, namespace, commit_sha, inbox, created_by)
+    await repo.insert_watch_version(made)
+    return made
+
+
+async def unwatch(org: str, namespace: str, commit_sha: str, inbox: str) -> bool:
+    """Delete the watch of the key; whether there was one."""
+    if pg.enabled():
+        return await pg_repo.unwatch(org, namespace, commit_sha, inbox)
+    found = await repo.fetch_watch(org, namespace, commit_sha, inbox)
+    if found is None:
+        return False
+    await repo.insert_watch_version(next_watch_version(found, is_deleted=1))
+    return True
+
+
 def _event_row(
     watch: CoverageWatch, task_id: str, tiers: list[dict[str, Any]], seq: int
 ) -> dict[str, Any]:
@@ -132,8 +174,9 @@ def _event_row(
 
 
 async def deliver(watch: CoverageWatch, coverage: dict[str, Any]) -> tuple[bool, CoverageWatch]:
-    """Post the ready event (unless it already exists) and write the watch's
-    delivered version. Returns (emitted now, the delivered row)."""
+    """Post the ready event (unless it already exists) and mark the watch delivered
+    (a new version, or under the Postgres authority its row). Returns (emitted now, the
+    delivered watch)."""
     from server.tasks.app import wakeups as task_wakeups
 
     org, inbox = watch.org, watch.inbox
@@ -153,6 +196,10 @@ async def deliver(watch: CoverageWatch, coverage: dict[str, Any]) -> tuple[bool,
             task_wakeups.inbox_key(org, inbox),
             task_wakeups.poster_key(org, watch.created_by),
         )
+    if pg.enabled():
+        # None: a racing delivery marked it first, or it was unwatched meanwhile.
+        at = await pg_repo.mark_delivered(watch)
+        return emitted, dataclasses.replace(watch, delivered_at=at or naive_utc_now())
     delivered = next_watch_version(watch, delivered_at=naive_utc_now())
     await repo.insert_watch_version(delivered)
     return emitted, delivered
@@ -160,22 +207,38 @@ async def deliver(watch: CoverageWatch, coverage: dict[str, Any]) -> tuple[bool,
 
 async def notify_once(*, limit: int = 5000) -> NotifyResult:
     """One pass: every pending watch, grouped by namespace with one state
-    read per namespace; the covered ones are delivered."""
+    read per namespace; the covered ones are delivered. Under the Postgres
+    authority the pass first deletes the watches past their time
+    (`pg_coverage_watches.expire`) and reads up to `limit` watches from the key the
+    last pass reached, starting again from the first after a short page. The walk
+    moves past each watch before checking it, so a pass cut by its deadline goes on
+    after the watch it was cut on, which the next lap checks again."""
     from server.code.app.index import shards
     from server.code.domain.index.repos import derived_once, repo_for_namespace
     from server.code.store.index import CodeRepo
 
+    global _walked_to
     refused = await org_registry.work_refused()
     if refused is None:  # a shut cell gate: nothing may be taken
         return NotifyResult(pending=0)
-    watches = await repo.pending_watches(limit=limit, refused=refused)
+    expired = 0
+    walking = pg.enabled()
+    walked_to: tuple[str, str, str, str] | None = None
+    if walking:
+        expired = await pg_repo.expire()
+        watches = await pg_repo.pending(_walked_to, limit=limit, refused=refused)
+        if len(watches) == limit:
+            walked_to = pg_repo.key_of(watches[-1])
+    else:
+        watches = await repo.pending_watches(limit=limit, refused=refused)
     watches = [w for w in watches if org_registry.takes_work(w.org, refused)]
     # A workers pod in Postgres mode delivers the watches of the entries its shard owns: a
     # commit's coverage is judged against the entry's mirror, which that pod holds.
     mine = set(await shards.owned_namespaces(sorted({(w.org, w.namespace) for w in watches})))
     watches = [w for w in watches if (w.org, w.namespace) in mine]
     if not watches:
-        return NotifyResult(pending=0)
+        _walked_to = walked_to
+        return NotifyResult(pending=0, expired=expired, more=walked_to is not None)
     delivered = emitted = unknown = 0
     groups: dict[tuple[str, str], list[CoverageWatch]] = {}
     for w in watches:
@@ -186,19 +249,30 @@ async def notify_once(*, limit: int = 5000) -> NotifyResult:
             cfg = repo_for_namespace(org, ns)
             if cfg is None:
                 unknown += len(rows)
+                if walking:
+                    _walked_to = pg_repo.key_of(rows[-1])
                 continue
             state = states.get((org, ns)) or {}
             for w in rows:
+                # Past the watch before its check, so one slower than the pass's deadline
+                # does not hold back the watches after it; a delivery is safe to repeat.
+                if walking:
+                    _walked_to = pg_repo.key_of(w)
                 try:
                     coverage = await coverage_for(cfg, w.commit_sha, state)
-                    if not coverage.get("ready"):
-                        continue
-                    posted, _ = await deliver(w, coverage)
+                    if coverage.get("ready"):
+                        posted, _ = await deliver(w, coverage)
+                        delivered += 1
+                        emitted += int(posted)
                 except Exception as e:  # noqa: BLE001 — one watch must not stop the pass
                     log.warning("code_coverage_notify: %s/%s@%s: %s", org, ns, w.commit_sha, e)
-                    continue
-                delivered += 1
-                emitted += int(posted)
+    # Past the full page's last key, or after a short page back to the first.
+    _walked_to = walked_to
     return NotifyResult(
-        pending=len(watches), delivered=delivered, emitted=emitted, unknown_namespace=unknown
+        pending=len(watches),
+        delivered=delivered,
+        emitted=emitted,
+        unknown_namespace=unknown,
+        expired=expired,
+        more=walked_to is not None,
     )

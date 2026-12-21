@@ -8,8 +8,13 @@ from server.memory.api.models_context_offload import (
     ContextOffloadInput,
     ContextOffloadOutput,
 )
-from server.memory.app.context_offload import handle_context_fetch, handle_context_offload
+from server.memory.app.context_offload import (
+    fetch_resume,
+    handle_context_fetch,
+    handle_context_offload,
+)
 from server.operations.base import Operation, Role
+from server.operations.reply_shape import ReplyShape
 
 context_offload = Operation(
     name="context.offload",
@@ -31,6 +36,13 @@ context_fetch = Operation(
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
+    reply_shape=ReplyShape(
+        kind="ranges",
+        paths=("content",),
+        narrow=("limit", "pattern"),
+        resume=fetch_resume,
+        resume_field=("next_offset", "offset"),
+    ),
 )
 
 OPERATIONS = [context_offload, context_fetch]

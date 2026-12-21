@@ -10,7 +10,9 @@ from functools import partial
 from typing import Any
 
 from server.core.background import create_deferred_task
+from server.knowledge.app.hit_documents import stored_at
 from server.knowledge.app.source_corpus import LostCorpus
+from server.llm import endpoint_posture
 from server.memory.app.ask.abstain import _early_answer
 from server.memory.app.ask.cascade import (
     _answer_with_deep_pass,
@@ -18,6 +20,7 @@ from server.memory.app.ask.cascade import (
     _audit_answer,
     _mid_verify,
     _route_tier,
+    deep_reason,
 )
 from server.memory.app.ask.context_blocks import (
     AskBlock,
@@ -334,30 +337,38 @@ async def _generate_answer(
         llm = CheckedAskLLM(llm, checked) if llm is not None else None
         llm_cheap = CheckedAskLLM(llm_cheap, checked) if llm_cheap is not None else None
     ans = _AskAnswer(tier=tier, reason=reason, client=client)
-    await _answer_with_deep_pass(
-        run,
-        reader,
-        ans,
-        llm=llm,
-        llm_cheap=llm_cheap,
-        depth=depth,
-        temporal_question=temporal_question,
-        deep_select=deep_select,
-        deep_first=deep_first,
-    )
+    # Each call below hands its model the window and the block, and a deep pass the ranked
+    # pool past the window too: it is judged by where every row and passage was read, a
+    # mirror's included, not by the request's namespace alone.
+    deep = deep_reason(depth, temporal_question)
+    deep_pool = run.ranked[: int(run.settings.memory_ask_deep_evidence_pool)] if deep else []
+    carried = run.read_from(deep_pool) | {stored_at(h)[0] for h in block.passages}
+    with endpoint_posture.carrying(carried):
+        await _answer_with_deep_pass(
+            run,
+            reader,
+            ans,
+            llm=llm,
+            llm_cheap=llm_cheap,
+            depth=depth,
+            temporal_question=temporal_question,
+            deep_select=deep_select,
+            deep_first=deep_first,
+        )
 
-    await _mid_verify(run, reader, ans, llm=llm)
+        await _mid_verify(run, reader, ans, llm=llm)
 
-    verdict, note, premise_text, _deferred_run = await _audit_answer(
-        run,
-        ans,
-        llm=llm,
-        llm_cheap=llm_cheap,
-        consistency_mode=consistency_mode,
-        premise=premise,
-        precedent_key=precedent_key,
-        precedent_shape=precedent_shape,
-    )
+        verdict, note, premise_text, _deferred_run = await _audit_answer(
+            run,
+            ans,
+            llm=llm,
+            llm_cheap=llm_cheap,
+            consistency_mode=consistency_mode,
+            premise=premise,
+            precedent_key=precedent_key,
+            precedent_shape=precedent_shape,
+            carried=carried,
+        )
     if checked is not None:
         await checked.require()
         if not checked.fresh():

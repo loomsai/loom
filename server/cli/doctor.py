@@ -7,11 +7,15 @@ import argparse
 import functools
 import json
 import sys
-from typing import Any
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from server import __version__
 from server.cli._ch import connect_declared, disconnect, reads
 from server.core.ch_names import database, qualify, quote
+
+if TYPE_CHECKING:
+    from server.core.object_store import ReplicaRule
 
 
 def _version() -> str:
@@ -219,22 +223,51 @@ def _doctor_preflight_check() -> tuple[str, str, str]:
     return ("clickhouse_preflight", WARN, f"ClickHouse {server.version}: " + "; ".join(warnings))
 
 
+def _doctor_clickhouse_version() -> tuple[str, str, str]:
+    """The `clickhouse_version` line: the oldest replica's version against Loom's floor.
+    Below the floor `clickhouse_preflight` fails with the same sentence; this line is
+    the one the upgrade notes name."""
+    from server.core.schema import preflight
+
+    try:
+        version = preflight.read_oldest_version()
+    except preflight.PreflightError as e:
+        return ("clickhouse_version", FAIL, str(e))
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return ("clickhouse_version", FAIL, f"{type(e).__name__}: {e}")
+    if refusal := preflight.floor_refusal(version):
+        return ("clickhouse_version", FAIL, refusal)
+    return (
+        "clickhouse_version",
+        PASS,
+        f"ClickHouse {version} on every replica; floor {preflight.floor_of(version)}",
+    )
+
+
 def _doctor_keyring_check(settings: Any) -> tuple[str, str, str]:
     """The `signing_keyring` doctor line, read with this host's root secret:
     the kid that signs, kids that do not unseal here, and whether the
-    keyring was recorded under another root (`server.auth.keyring`)."""
+    keyring was recorded under another root (`server.auth.keyring`). Under the
+    Postgres authority the keyring is read from Postgres."""
     from datetime import datetime
 
-    from server.auth import keyring
+    from server.auth import keyring, pg_keyring
+    from server.core import pg
 
-    try:
-        rows = _doctor_ch_query(settings, keyring.READ_SQL + " FORMAT JSONEachRow", {})
-    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
-        return ("signing_keyring", WARN, f"could not read loom.signing_keys: {e}")
-    for r in rows:
-        r["activate_at"] = datetime.fromisoformat(r["activate_at"])
-        r["server_now"] = datetime.fromisoformat(r["server_now"])
-        r["retired"] = bool(int(r["retired"]))
+    if pg.enabled():
+        try:
+            rows = _doctor_pg_read(pg_keyring.rows)
+        except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+            return ("signing_keyring", WARN, f"could not read loom.signing_keys in Postgres: {e}")
+    else:
+        try:
+            rows = _doctor_ch_query(settings, keyring.READ_SQL + " FORMAT JSONEachRow", {})
+        except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+            return ("signing_keyring", WARN, f"could not read loom.signing_keys: {e}")
+        for r in rows:
+            r["activate_at"] = datetime.fromisoformat(r["activate_at"])
+            r["server_now"] = datetime.fromisoformat(r["server_now"])
+            r["retired"] = bool(int(r["retired"]))
     st = keyring.status(rows)
     problems = []
     if st["root_row"] == "other":
@@ -253,10 +286,85 @@ def _doctor_keyring_check(settings: Any) -> tuple[str, str, str]:
     return ("signing_keyring", PASS, f"signs as {st['signing_kid']}; {len(rows)} row(s)")
 
 
+def _doctor_bucket_lifecycle_check(settings: Any) -> tuple[str, str, str]:
+    """The `document_bucket_lifecycle` line: whether an erased or removed original's last
+    version leaves the document bucket and each bucket it replicates into. Loom deletes the
+    current object; a versioned bucket keeps it as a noncurrent version until a lifecycle
+    rule expires it, and a replica keeps its copy unless delete markers are replicated
+    and its own rule expires it. A missing rule fails and a refused read warns, since
+    Loom cannot tell then. The window a rule sets is the deployment's restore window for
+    erased originals, so any covering rule passes, naming how long it keeps them. Never
+    prints a bucket's name."""
+    name = "document_bucket_lifecycle"
+    bucket = settings.document_s3_bucket
+    if not bucket:
+        return (name, PASS, "no document bucket")
+    from server.core import object_store
+
+    try:
+        rules = object_store.bucket_rules(bucket, object_store.root_prefix())
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return (name, WARN, f"bucket rules unreadable ({type(e).__name__})")
+    if rules.refused:
+        return (
+            name,
+            WARN,
+            f"bucket rules unreadable ({rules.error}): grant {rules.refused} to check that "
+            "erased originals expire",
+        )
+    if rules.error:
+        return (name, WARN, f"bucket rules unreadable ({rules.error})")
+    if not rules.versioned:
+        return (name, PASS, "not versioned: a delete is final")
+    if rules.days is None:
+        return (
+            name,
+            FAIL,
+            "versioned with no noncurrent-version expiry under the document prefix: erased "
+            "originals stay as noncurrent versions; add NoncurrentVersionExpiration "
+            "(NoncurrentDays 1)",
+        )
+    lines = [
+        (
+            PASS,
+            f"noncurrent versions expire after {rules.days} day(s): an erased original's "
+            f"last version is gone within {object_store.bound_hours(rules.days)} h",
+        )
+    ]
+    lines += [_replica_line(n, r) for n, r in enumerate(rules.replicas, 1)]
+    worst = max((grade for grade, _ in lines), key=(PASS, WARN, FAIL).index)
+    return (name, worst, "; ".join(words for _, words in lines))
+
+
+def _replica_line(n: int, replica: ReplicaRule) -> tuple[str, str]:
+    """The grade and words of the `n`th bucket the document bucket replicates into,
+    numbered, never named."""
+    from server.core.object_store import bound_hours
+
+    if not replica.delete_markers:
+        return (
+            FAIL,
+            f"replica {n} does not replicate delete markers: it keeps erased originals as "
+            "current versions",
+        )
+    if not replica.readable:
+        return (
+            WARN,
+            f"replica {n}: lifecycle not readable with this credential; check its noncurrent "
+            "expiry",
+        )
+    if replica.days is None:
+        return (FAIL, f"replica {n} has no noncurrent-version expiry")
+    return (PASS, f"replica {n}: delete markers replicated, {bound_hours(replica.days)} h")
+
+
 # The attempt kinds keyed by the caller's address (`server.auth.attempts.client_address`).
 _ADDRESS_KINDS = ("login.address", "signup.human", "signup.agent")
 # Fewer address-keyed attempts than this in the window is too little to judge by.
 _PROXY_MIN_ATTEMPTS = 20
+# Under Postgres, the attempt buckets the doctor sums at most: the count only has to
+# reach _PROXY_MIN_ATTEMPTS.
+_PROXY_COUNT_ROWS = 1000  # not a setting: bounds a diagnostic read, not a pass
 _LOOPBACK = ("127.0.0.1", "::1")
 
 
@@ -284,14 +392,23 @@ def _doctor_scim_token_check(
 
 def _doctor_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
     """The `trusted_proxies` doctor line: WARN when LOOM_TRUSTED_PROXIES is the
-    default and the last day's address-keyed attempts all came from one
-    non-loopback peer, which is a load balancer whose X-Forwarded-For is ignored:
-    every client then shares one sign-in and sign-up limit."""
-    from server.auth.attempts import _digest
+    default and the last day's address-keyed attempts (under Postgres the last
+    hour's, which its retention keeps) all came from one non-loopback peer, which
+    is a load balancer whose X-Forwarded-For is ignored: every client then shares
+    one sign-in and sign-up limit."""
+    from server.core import pg
 
     trusted = str(settings.trusted_proxies).strip()
     if trusted != "127.0.0.1":
         return ("trusted_proxies", PASS, f"LOOM_TRUSTED_PROXIES={trusted}")
+    if pg.enabled():
+        return _doctor_pg_trusted_proxies_check()
+    return _doctor_ch_trusted_proxies_check(settings)
+
+
+def _doctor_ch_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
+    from server.auth.attempts import _digest
+
     sql = (
         "SELECT sum(c) AS n, max(c) AS top_n, argMax(k, c) AS top FROM ("
         "SELECT key_sha256 AS k, count() AS c FROM loom.auth_attempts "
@@ -313,6 +430,51 @@ def _doctor_trusted_proxies_check(settings: Any) -> tuple[str, str, str]:
         f"all {n} sign-in/sign-up attempts in 24 h came from one non-loopback address while "
         "LOOM_TRUSTED_PROXIES is the default: behind a load balancer every client shares its "
         "limits. Set LOOM_TRUSTED_PROXIES to the balancer's addresses or CIDRs.",
+    )
+
+
+def _doctor_pg_read[T](read: Callable[[Any], Awaitable[T]]) -> T:
+    """`read(conn)` on a session of this deployment's Postgres, each statement bounded."""
+    import asyncio
+
+    from server.core import pg
+    from server.core.ch import get_client
+
+    async def go() -> T:
+        ch = get_client()
+        try:
+            await connect_declared(
+                ch, org_free=reads("loom doctor reads Postgres"), check_authority=True
+            )
+            async with pg.dedicated(statement_timeout_ms=5000) as conn:
+                return await read(conn)
+        finally:
+            await disconnect(ch)
+
+    return asyncio.run(asyncio.wait_for(go(), timeout=10))
+
+
+def _doctor_pg_trusted_proxies_check() -> tuple[str, str, str]:
+    """The line under Postgres: bounded probes of the last hour's address-keyed attempts
+    (`pg_attempts.address_spread`), on a session of this deployment's Postgres."""
+    from server.auth import pg_attempts
+    from server.auth.attempts import _digest
+
+    try:
+        n, top, other = _doctor_pg_read(
+            lambda conn: pg_attempts.address_spread(conn, _ADDRESS_KINDS, _PROXY_COUNT_ROWS)
+        )
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return ("trusted_proxies", WARN, f"could not read loom.auth_attempts in Postgres: {e}")
+    if n < _PROXY_MIN_ATTEMPTS or other or top in {_digest(a) for a in _LOOPBACK}:
+        return ("trusted_proxies", PASS, f"default; {n} address-keyed attempt(s) in the last hour")
+    return (
+        "trusted_proxies",
+        WARN,
+        f"all of the last hour's sign-in/sign-up attempts ({n} or more) came from one "
+        "non-loopback address while LOOM_TRUSTED_PROXIES is the default: behind a load "
+        "balancer every client shares its limits. Set LOOM_TRUSTED_PROXIES to the "
+        "balancer's addresses or CIDRs.",
     )
 
 
@@ -359,17 +521,20 @@ def _doctor_keeper_check(settings: Any) -> tuple[str, str, str]:
     return ("keeper", PASS, "Keeper present; leases and claims are KeeperMap keys")
 
 
-# Tables whose guarantees rest on a sequentially consistent read seeing every
-# acknowledged insert: the sign-in/sign-up limits, the single signing-key retire,
-# task.create's idempotency key, the single coverage ready event, the bucket
-# walk and user erasure of document originals, and a knowledge delete's read after a
-# restore (under the Postgres authority also the read that drops a head ClickHouse no
-# longer holds, an erasure's read of the document ids it refuses afterwards and the
-# originals sweep's ClickHouse read after its read of the unpublished commits), a
-# skill save's compare-and-set and per-namespace bounds, the archive gate of a
-# skill fetch (an archive another replica acknowledged stops the fetch serving), and
-# the order of a namespace's vector index resets and the state read of a write an
-# erasure overtook.
+# Tables whose guarantees rest on a sequentially consistent read seeing every acknowledged
+# insert: the sign-in/sign-up limits and the single signing-key retire (under
+# ClickHouse-only; the Postgres authority holds both tables in Postgres), task.create's
+# idempotency key (ClickHouse-only: under the Postgres authority a task is a Postgres row),
+# the single coverage ready event, the bucket walk and user erasure of document originals,
+# and a knowledge delete's read after a restore (under the Postgres authority also the read
+# that drops a head ClickHouse no longer holds, an erasure's read of the document ids it
+# refuses afterwards and the originals sweep's ClickHouse read after its read of the
+# unpublished commits), a skill save's compare-and-set and per-namespace bounds, the archive
+# gate of a skill fetch (an archive another replica acknowledged stops the fetch serving),
+# and the order of a namespace's vector index resets and the state read of a write an
+# erasure overtook. Under the Postgres authority that state is Postgres's: the one
+# sequential read of its ClickHouse table left is the boot's copy, before any process
+# serves, which waits for the replica it reads.
 _SEQUENTIAL_TABLES = (
     "auth_attempts",
     "signing_keys",
@@ -381,6 +546,17 @@ _SEQUENTIAL_TABLES = (
     "skills",
     "chunk_vector_state",
     "audit_log",
+)
+_POSTGRES_HELD = ("auth_attempts", "signing_keys", "tasks", "chunk_vector_state")
+# Under the Postgres authority also the code-link worker's: its rescans of loom.memory,
+# its first pass's read of the queue's tail, and its read of its cursors, rescan entries
+# and first-pass marker, each of which must see every row acknowledged before it; and the
+# conversation reads of a message's saved state and tombstone after a write.
+_SEQUENTIAL_TABLES_PG = (
+    "memory",
+    "memory_code_link_queue",
+    "code_index_state",
+    "conversation_states",
 )
 
 
@@ -394,32 +570,50 @@ def _doctor_replica_consistency_check(settings: Any) -> tuple[str, str, str]:
     evidence read, the originals sweep's read, a skill save's compare-and-set and
     per-namespace bounds, a skill fetch's archive gate, a vector index reset, the
     state read of a write an erasure overtook or an audit verifier pass on one replica
-    can miss another's write. SharedMergeTree and one server are exact."""
+    can miss another's write; under the Postgres authority so can the code-link worker's
+    rescans and its reads of the queue's tail and of its cursors, which then leave a
+    write unlinked until it is rewritten, and a conversation read after a save or a
+    compaction. SharedMergeTree and one server are exact."""
+    from server.core import pg
+
+    # Under Postgres the sign-in limits, the keyring, the tasks and the vector index state
+    # live in Postgres.
+    ch_authority = not pg.enabled()
     sql = (
         "SELECT table, total_replicas FROM system.replicas WHERE database = {db:String} "
         "AND table IN {tables:Array(String)} AND total_replicas > 1 AND table IN ("
         "SELECT name FROM system.tables WHERE database = {db:String} "
         "AND engine LIKE 'Replicated%') FORMAT JSONEachRow"
     )
+    read = [t for t in _SEQUENTIAL_TABLES if ch_authority or t not in _POSTGRES_HELD]
+    if not ch_authority:
+        read += _SEQUENTIAL_TABLES_PG
     try:
-        rows = _doctor_ch_query(
-            settings, sql, {"db": database(), "tables": list(_SEQUENTIAL_TABLES)}
-        )
+        rows = _doctor_ch_query(settings, sql, {"db": database(), "tables": read})
     except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
         return ("replica_consistency", WARN, f"could not read system.replicas: {e}")
     if not rows:
         return ("replica_consistency", PASS, "sequential reads see every acknowledged insert")
     tables = ", ".join(f"loom.{r['table']} ({r['total_replicas']} replicas)" for r in rows)
+    limits, vector, worker = "", "", ""
+    if ch_authority:
+        limits = "a sign-in limit, a signing-key retire, a task.create retry, "
+        vector = ", a vector index reset, the state read of a write an erasure overtook"
+    else:
+        worker = (
+            "; the code-link worker's rescans and its reads of the queue's tail and of its "
+            "cursors can miss one and leave a write unlinked, and so can a conversation "
+            "read after a save or a compaction"
+        )
     return (
         "replica_consistency",
         WARN,
-        f"{tables}: a sign-in limit, a signing-key retire, a task.create retry, a "
-        "coverage ready event, the document bucket's walk or user erasure, a knowledge "
-        "delete's read after a restore, a knowledge head's check, an erasure's evidence "
-        "read, the originals sweep's read, a skill save's compare-and-set and "
-        "per-namespace bounds, a skill fetch's archive gate, a vector index reset, the "
-        "state read of a write an erasure overtook or an audit verifier pass on one "
-        "replica can miss another's write. Send every Loom process to one replica.",
+        f"{tables}: {limits}a coverage ready event, the document bucket's walk or user "
+        "erasure, a knowledge delete's read after a restore, a knowledge head's check, an "
+        "erasure's evidence read, the originals sweep's read, a skill save's compare-and-set "
+        f"and per-namespace bounds, a skill fetch's archive gate{vector} or an audit "
+        f"verifier pass on one replica can miss another's write{worker}. Send every Loom "
+        "process to one replica.",
     )
 
 
@@ -448,6 +642,35 @@ def _doctor_block_columns_check(settings: Any) -> tuple[str, str, str]:
         "migration is pending. On a ClickHouse that sets them only at creation, a table "
         "that held rows keeps its layout: a retention restamp of it runs as an ALTER UPDATE "
         "mutation, as on a server without lightweight updates, and no action is needed.",
+    )
+
+
+def _doctor_restore_backlog_check(settings: Any) -> tuple[str, str, str]:
+    """The `restore_backlog` doctor line: WARN while `loom.restore_backlog`, the scratch
+    table of a reconcile after a ClickHouse restore, is left: the run stopped before its
+    end, and the table still holds the memory rows it copied
+    (`server/memory/store/restore_backlog.py`). Only the Postgres authority creates it."""
+    from server.core import pg
+
+    if not pg.enabled():
+        return ("restore_backlog", PASS, "no reconcile republishes on this deployment")
+    try:
+        rows = _doctor_ch_query(
+            settings,
+            "SELECT name FROM system.tables WHERE database = {db:String} "
+            "AND name = 'restore_backlog' FORMAT JSONEachRow",
+            {"db": database()},
+        )
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return ("restore_backlog", WARN, f"could not read system.tables: {e}")
+    if not rows:
+        return ("restore_backlog", PASS, "no reconcile's scratch table is left")
+    return (
+        "restore_backlog",
+        WARN,
+        "loom.restore_backlog is left by a `loom reconcile --restored clickhouse` that did "
+        "not finish, and holds the memory rows it copied: run the reconcile again, which "
+        "drops it when it ends (a server's boot drops it too)",
     )
 
 
@@ -496,6 +719,80 @@ def _doctor_session_search_checks() -> list[tuple[str, str, str]]:
     ]
 
 
+_SOURCES_CAPPED_READ_S = 5.0  # not a setting: a bound on one diagnostic read, not on serving
+
+
+def _doctor_sources_capped_check() -> tuple[str, str, str]:
+    """The `sources_capped` doctor line: how many mirrored sources assigned to a worker
+    store a `permission_lag_bound_s` above the deployment's cap, so every read applies the
+    cap to them instead, and whether the cap is below the least bound an assignment may
+    set. The cap is the one the server applies, its stored override first, read without
+    adopting the overrides, so every other line grades as it would without this one. A
+    WARN while either holds, never a FAIL: the cap is the narrower bound."""
+    import asyncio
+    import contextlib
+
+    from server.core import runtime_overrides, settings_overrides
+    from server.core.ch import get_client
+    from server.core.errors import ValidationError
+    from server.knowledge.domain.assigned_source import bound_floor_s
+    from server.knowledge.store import sources as source_store
+    from server.settings import PERMISSION_LAG_CAP_SETTING as CAP
+
+    def cap_in(snapshot: runtime_overrides.Snapshot) -> int:
+        stored = snapshot.get(runtime_overrides.SETTING, {}).get((CAP,))
+        if stored is not None:
+            with contextlib.suppress(ValidationError):  # the server ignores it too
+                return int(settings_overrides.check_field(CAP, stored))
+        return int(settings_overrides.started_with(CAP))
+
+    async def read() -> tuple[int, int]:
+        client = get_client()
+        try:
+            await connect_declared(
+                client, org_free=reads("loom doctor counts capped sources"), check_authority=True
+            )
+            cap = cap_in(await runtime_overrides.load(ch=client))
+            return await source_store.count_bound_above(cap, ch=client), cap
+        finally:
+            first = sys.exception()
+            try:
+                await disconnect(client)
+            except BaseException:  # keep the diagnostic failure when close also fails
+                if first is None:
+                    raise
+
+    try:
+        capped, cap = asyncio.run(asyncio.wait_for(read(), timeout=_SOURCES_CAPPED_READ_S))
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        reason = str(e) or f"no answer within {_SOURCES_CAPPED_READ_S:g} s"
+        return ("sources_capped", WARN, f"not checked: {type(e).__name__}: {reason}")
+    held = (
+        f"{capped} mirrored source(s) store a permission_lag_bound_s above {CAP} ({cap} s) "
+        "and are read at the cap."
+    )
+    if cap < (floor := bound_floor_s()):
+        below = (
+            f"{CAP} ({cap} s) is below the least permission_lag_bound_s, twice "
+            f"knowledge_source_sync_interval_seconds ({floor} s): every bound an assignment "
+            "sends is refused, and an access list can expire before the turn that reads it "
+            "again."
+        )
+        fix = (
+            f"Fix: raise the cap to at least {floor} s (`loom settings set {CAP} {floor}`), "
+            "or lower LOOM_KNOWLEDGE_SOURCE_SYNC_INTERVAL_SECONDS."
+        )
+        return ("sources_capped", WARN, f"{below} {held} {fix}" if capped else f"{below} {fix}")
+    if not capped:
+        return ("sources_capped", PASS, f"no mirrored source's bound is above the cap ({cap} s)")
+    return (
+        "sources_capped",
+        WARN,
+        f"{held} Fix: none to keep the cap; a platform admin who raises it (`loom settings "
+        f"set {CAP} <seconds>`) restores each source's own bound.",
+    )
+
+
 def _doctor_ch_read_checks(settings: Any | None) -> list[tuple[str, str, str]]:
     """The doctor lines that read ClickHouse; skipped (`settings` None) when it
     did not answer."""
@@ -509,7 +806,9 @@ def _doctor_ch_read_checks(settings: Any | None) -> list[tuple[str, str, str]]:
                 "keeper",
                 "replica_consistency",
                 "block_number_columns",
+                "restore_backlog",
                 "session_search",
+                "sources_capped",
             )
         ]
     return [
@@ -519,7 +818,9 @@ def _doctor_ch_read_checks(settings: Any | None) -> list[tuple[str, str, str]]:
         _doctor_keeper_check(settings),
         _doctor_replica_consistency_check(settings),
         _doctor_block_columns_check(settings),
+        _doctor_restore_backlog_check(settings),
         *_doctor_session_search_checks(),
+        _doctor_sources_capped_check(),
     ]
 
 
@@ -635,13 +936,46 @@ def _read_code_registry() -> None:
         return
 
 
+def _doctor_egress() -> tuple[tuple[Any, ...], bool]:
+    """The last hour's calls to unlisted hosts and whether enforce waits for a process
+    without the check, read once from ClickHouse as `/v1/health` reads them; neither
+    when ClickHouse cannot be read within 5 s."""
+    import asyncio
+
+    from server.core.ch import get_client
+    from server.observability import egress
+    from server.settings import settings
+
+    if not settings.ch_host:
+        return (), False
+
+    async def read() -> tuple[tuple[Any, ...], bool]:
+        client = get_client()
+        try:
+            await connect_declared(client, org_free=reads("loom doctor reads outbound hosts"))
+            return await egress.refusals_for_health(), await egress.egress_state() == "pending"
+        finally:
+            first = sys.exception()
+            try:
+                await disconnect(client)
+            except BaseException:  # keep the diagnostic failure when close also fails
+                if first is None:
+                    raise
+
+    try:
+        return asyncio.run(asyncio.wait_for(read(), timeout=5))
+    except Exception:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return (), False
+
+
 def _doctor_problems() -> list[Any]:
     """The shared problem list as the doctor sees it: settings, and the failing
-    code-index tiers and out-of-date coverage gaps read once from ClickHouse, with
-    their repositories and forge hosts named — no probed dim, breaker, lease or ledger
-    before boot. When that read runs (code intelligence on, ClickHouse and the
-    registry read) it first adopts the deployment's runtime setting overrides, so every
-    problem is graded as the server grades it; otherwise the environment's values.
+    code-index tiers, out-of-date coverage gaps and calls to unlisted outbound hosts read
+    once from ClickHouse, with their repositories, forge hosts and outbound hosts named —
+    no probed dim, breaker or lease before boot. When the code-index read runs (code
+    intelligence on, ClickHouse and the registry read) it first adopts the deployment's
+    runtime setting overrides, so every problem is graded as the server grades it;
+    otherwise the environment's values.
     Empty when settings do not load (the `settings_load` check already says so)."""
     try:
         from server.code.app.index.sandbox import job_owed, layout_refusal, sandbox_available
@@ -652,6 +986,7 @@ def _doctor_problems() -> list[Any]:
 
         tiers = _doctor_tier_failures()  # first: it adopts the runtime overrides
         status, detail = _doctor_reader_probe(settings)
+        egress_refusals, egress_pending = _doctor_egress()
         # Probed on every host: the probe's warning, printed above the checks, is where a
         # refused add sends the operator. A problem only where a repository job is owed.
         sandboxed = sandbox_available()
@@ -667,6 +1002,10 @@ def _doctor_problems() -> list[Any]:
                 code_tier_names="all",  # the host's own view, with the deployment's credentials
                 out_of_date_gaps=event_coverage_gaps.gaps(),
                 out_of_date_names=True,  # only the operator runs the doctor
+                endpoint_names="hosts",
+                egress_refusals=egress_refusals,
+                egress_names="hosts",
+                egress_pending=egress_pending,
             ),
         )
         if status == "not_probed" and detail:
@@ -790,15 +1129,28 @@ def _run_live_checks(allowed_roles: tuple[str, ...] = ()) -> list[tuple[str, str
         if settings_ok and ch_ok
         else ("clickhouse_preflight", WARN, "skipped (ClickHouse not reachable)")
     )
+    checks.append(
+        _doctor_clickhouse_version()
+        if settings_ok and ch_ok
+        else ("clickhouse_version", WARN, "skipped (ClickHouse not reachable)")
+    )
 
     # 4b. The OTel erasure index and the signing keyring: only once ClickHouse answered.
     checks += _doctor_ch_read_checks(settings if settings_ok and ch_ok else None)
 
-    # 4c. A cell's state, its tenancy marker and its org triggers (LOOM_CELL set only).
+    # 4c. The document bucket's noncurrent-version expiry; a bucket read, no ClickHouse.
+    if settings_ok:
+        checks.append(_doctor_bucket_lifecycle_check(settings))
+
+    # 4d. A cell's state, its tenancy marker and its org triggers (LOOM_CELL set only).
     if settings_ok and ch_ok and settings.cell:
         from server.cli import doctor_cell
 
         checks += doctor_cell.cell_checks(allowed_roles)
+
+    # 4d. The SQL surface's grants in Postgres, read through ClickHouse (Postgres only).
+    if settings_ok and ch_ok:
+        checks += _sql_surface_checks()
 
     # 5. LLM provider resolution: what extraction runs on and
     # what decided it; WARN when the provider was inferred (or named) but its
@@ -809,6 +1161,34 @@ def _run_live_checks(allowed_roles: tuple[str, ...] = ()) -> list[tuple[str, str
         checks.append(("llm_provider", PASS, "skipped (settings did not load)"))
 
     return checks
+
+
+def _sql_surface_checks() -> list[tuple[str, str, str]]:
+    """Under the Postgres authority, the SQL surface as each replica reads it
+    (`sql_surface_pg.doctor_checks`); nothing under ClickHouse-only."""
+    import asyncio
+
+    from server.core import pg
+
+    if not pg.enabled():
+        return []
+    from server.core.ch import get_client
+    from server.insights.app import sql_surface_pg
+
+    async def go() -> list[tuple[str, str, str]]:
+        client = get_client()
+        try:
+            await connect_declared(client, org_free=reads("loom doctor reads the SQL surface"))
+            return await sql_surface_pg.doctor_checks(client)
+        finally:
+            await disconnect(client)
+
+    try:
+        # Each request of the probe's login and read, in a thread, times out within
+        # LOGIN_WITHIN_S (30 s), so the thread ends soon after this gives up.
+        return asyncio.run(asyncio.wait_for(go(), timeout=60))
+    except Exception as e:  # noqa: BLE001 — a doctor line must never crash the doctor
+        return [("sql_surface", WARN, f"not checked: {type(e).__name__}: {e}")]
 
 
 def _stray_org_checks(budget_s: float) -> list[tuple[str, str, str]]:

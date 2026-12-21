@@ -18,13 +18,14 @@ import pytest
 
 from server.core import bm25
 from server.core.past_time import record_bound_ns
-from server.core.vectors import quantized_setting
 from server.core.vectors.index import state as index_state
 from server.knowledge.app import bm25 as knowledge_bm25
 from server.knowledge.app import copy_freshness, lexical_leg
 from server.knowledge.app.search import ChunkHit, HybridSearchQuery
 from server.knowledge.domain.chunk_terms import TERM_MAX_BYTES
 from server.knowledge.domain.date_range import DateRange
+from server.knowledge.domain.docset import DocSetFilter
+from server.settings import settings
 from tests.unit import clickhouse_local
 from tests.unit.clickhouse_local import KeptCH, ddl
 from tests.unit.test_chunk_terms_view import (
@@ -40,6 +41,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 MODEL = "m"
+# An assigned source whose copies a case withholds.
+COPY_SOURCE = "11111111-1111-4111-8111-111111111111"
 # The text statement, by the split only it sends.
 TEXT_STATEMENT = "splitByNonAlpha(context_lc)"
 POSTINGS_RANKING = "FROM loom.chunk_terms WHERE org = {org:String} AND namespace IN"
@@ -134,7 +137,7 @@ def _a_process_of_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
     as a plain scan, whose order is exact."""
     index_state.reset_cache()
     knowledge_bm25.reset_cache()
-    monkeypatch.setattr(quantized_setting, "_quantized_codes_supported", False)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
 
 
 @pytest.fixture
@@ -232,7 +235,8 @@ def _filters() -> list[dict[str, Any]]:
         {"formats": ["sql", ""]},
         {"block_types": ["sql_statement"]},
         {"every_token": ["alpha"]},
-        {"contains": "Beta"},
+        {"docset": DocSetFilter(contains="Beta")},
+        {"docset": DocSetFilter(contains="Beta", contains_whole=True)},
         {"shared_only": True, "uri_prefixes": ["notes/"], "tags": ["blue"]},
     ]
 
@@ -459,7 +463,7 @@ async def test_the_text_statement_is_never_issued_for_a_complete_namespace(
     assert tied_page.hits == nearest.hits
     ch.sent.clear()
     absent = await lexical_leg.rank(_q(["absent"], top_k=3), ch=ch)
-    assert absent == lexical_leg.LexicalPage([], methods=("postings",))
+    assert absent == lexical_leg.LexicalPage([], methods=("postings",), lexical="exhaustive")
     filtered = await lexical_leg.rank(_q(["window"], top_k=3, tags=["red"]), ch=ch)
     assert _keys(filtered.hits) == [("guide", 0, 7)]
     assert len((await lexical_leg.rank(_q(["rollback", "deploy"], top_k=20), ch=ch)).hits) == 10
@@ -588,22 +592,55 @@ async def test_a_hidden_chunk_takes_no_place_of_a_default_ranking(
     assert "hidden = 0" not in ranking and not ch.text_statements()
 
 
-async def test_a_filter_or_a_withheld_source_makes_the_ranking_take_a_key_set(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_filter_or_a_withheld_source_makes_the_ranking_take_a_key_set() -> None:
     """Fails when a request with a filter beside `shared_only`, or one over a namespace
     in which the copies of a source are withheld, ranks its postings with no key set:
     the window would hold the ids of chunks the request's scope leaves out."""
-    held = [copy_freshness.Withheld()]
+    none = copy_freshness.Withheld()
+    assert not lexical_leg._narrowed(_q(["deploy"]), none)
+    assert not lexical_leg._narrowed(_q(["deploy"], shared_only=True), none)
+    assert lexical_leg._narrowed(_q(["deploy"], tags=["team"]), none)
+    assert lexical_leg._narrowed(_q(["deploy"], uri_prefixes=["guides/"]), none)
+    held = copy_freshness.Withheld(pairs=frozenset({("n", COPY_SOURCE)}))
+    assert lexical_leg._narrowed(_q(["deploy"]), held)
+
+
+async def test_a_postings_page_counts_the_withheld_copies_it_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A withheld copy outscores the two documents the page serves. Fails when the
+    page changes, when the copy is not counted once under an open tally, when the copy
+    ranked below a full page's last hit is counted, or when a statement is sent to
+    count without a tally."""
+    from server.knowledge.app import coverage_tally
+    from server.knowledge.domain.assigned_source import assigned_uri
+
+    ahead, below = assigned_uri(COPY_SOURCE, "page-1"), assigned_uri(COPY_SOURCE, "page-2")
+    ch = _db(
+        tmp_path,
+        after=[
+            _chunk(ahead, "deploy " * 6),
+            _chunk("doc0", "deploy deploy filler"),
+            _chunk("doc1", "deploy filler filler"),
+            _chunk(below, "deploy " + "filler " * 12),
+        ],
+    )
+    ch.create(_COMPLETE.format(ns="n"))
+    _serve(monkeypatch, ch)
 
     async def withheld(org: str, namespaces: Any, *, ch: Any = None) -> copy_freshness.Withheld:
-        return held[0]
+        return copy_freshness.Withheld(pairs=frozenset({("n", COPY_SOURCE)}))
 
     monkeypatch.setattr(copy_freshness, "withheld", withheld)
-    assert not await lexical_leg._narrowed(_q(["deploy"]), None)
-    assert not await lexical_leg._narrowed(_q(["deploy"], shared_only=True), None)
-    assert await lexical_leg._narrowed(_q(["deploy"], tags=["team"]), None)
-    assert await lexical_leg._narrowed(_q(["deploy"], uri_prefixes=["guides/"]), None)
-    source = "11111111-1111-4111-8111-111111111111"
-    held[0] = copy_freshness.Withheld(pairs=frozenset({("n", source)}))
-    assert await lexical_leg._narrowed(_q(["deploy"]), None)
+    plain = await lexical_leg.rank(_q(["deploy"], top_k=2), ch=ch)
+    assert _keys(plain.hits) == [("doc0", 0, 7), ("doc1", 0, 7)]
+    assert not any(" AS stale" in sql for sql, _params in ch.sent)
+    ch.sent.clear()
+    with coverage_tally.collect() as tally:
+        counted = await lexical_leg.rank(_q(["deploy"], top_k=2), ch=ch)
+    assert counted == plain
+    assert tally.withheld == {"unverified_copy": {("n", ahead)}}
+    [count] = [sql for sql, _params in ch.sent if " AS stale" in sql]
+    # Every row it reads is a withheld copy: the ranking's first window, no more.
+    assert "FROM loom.chunks" in count and " AS held" not in count
+    assert count.endswith("LIMIT {window:UInt32}") and "* 2" not in count

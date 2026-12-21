@@ -696,7 +696,8 @@ function ReportedDocuments({ reports }: { reports: CuratorReports }) {
   );
 }
 
-const openCount = (reports: CuratorReports) => reports.missing + reports.incorrect + reports.outdated;
+const openCount = (reports: CuratorReports) =>
+  reports.missing + reports.incorrect + reports.outdated + (reports.remove ?? 0);
 
 /** Whether the answer's reports leave the card nothing to say: they were read, none is
  *  open and nothing is unlisted. An answer with no reports says nothing either. */
@@ -721,7 +722,8 @@ function ReportsLine({ reports }: { reports: CuratorReports }) {
     <Line>
       {code && "Too many reported items to list here. "}
       Open reports: {fmtInt(reports.incorrect)} incorrect, {fmtInt(reports.outdated)} outdated,{" "}
-      {fmtInt(reports.missing)} missing knowledge.{" "}
+      {fmtInt(reports.missing)} missing knowledge
+      {reports.remove ? `, ${fmtInt(reports.remove)} removal request${reports.remove === 1 ? "" : "s"}` : ""}.{" "}
       {parseChTime(reports.oldest_at) && (
         <>
           The oldest was filed <ListTime time={reports.oldest_at} />.{" "}

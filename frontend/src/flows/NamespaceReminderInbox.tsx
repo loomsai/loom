@@ -108,7 +108,13 @@ export function NamespaceReminderInbox({ org, namespace }: { org: string; namesp
       ? restrictedReason(grants, whoami, scope, { name: namespace, adminWord: "admin", what: "its settings" })
       : rows === null || !whoami
         ? unreadLine(grants.loading || !whoami, namespace)
-        : manageLine(whoami, holdsDirectRow(rows, namespace), false, namespace);
+        : manageLine(
+            whoami,
+            holdsDirectRow(rows, namespace),
+            false,
+            namespace,
+            rows.find((r) => r.namespace === namespace)?.token_role,
+          );
 
   const save = async (to: string) => {
     setSaving(true);

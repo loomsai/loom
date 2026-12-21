@@ -84,6 +84,7 @@ class _FakeMemory:
 class _FakeAgent:
     def __init__(self, memory: _FakeMemory) -> None:
         self.memory = memory
+        self.agent = "bot"
         self.transport = SimpleNamespace(session_protection=None)
         self.closed_on: asyncio.AbstractEventLoop | None = None
 
@@ -179,6 +180,8 @@ def test_search_with_a_query_ranks_then_fetches_values_and_applies_prefix_filter
     assert hits[0].value == {"seat": "aisle", "kind": "pref"}
     s = mem.searches[0]
     assert s["tags"] == ["lg:users"] and s["top_k"] >= 2
+    # ranks only the rows bulk_get reads: the bound agent's, in this namespace
+    assert (s["agent_id"], s["namespace_scope"]) == ("bot", "this")
     # paging: offset 2 → the third in-prefix hit
     page = store.search(("users",), query="seat", limit=5, offset=2)
     assert [h.key for h in page] == ["diet"]

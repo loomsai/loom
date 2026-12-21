@@ -17,6 +17,7 @@ from server.knowledge.domain.anchor_grammar import AnchorRules, parse_document
 from server.knowledge.domain.chunking import chunk_document
 from server.knowledge.domain.frontmatter import read_frontmatter
 from server.knowledge.domain.hidden_text import Part
+from tests.unit.embedder_tokens import window_spec
 
 
 def _render(*parts: Part) -> tuple[str, list[tuple[int, int]]]:
@@ -42,7 +43,7 @@ def _sections(text: str, hidden: list[tuple[int, int]]) -> list[tuple[str, ...]]
 
 
 def _chunk_paths(text: str, hidden: list[tuple[int, int]]) -> list[tuple[str, ...]]:
-    return [c.section_path for c in chunk_document(text, size=2000, stride=2000, apart=hidden)]
+    return [c.section_path for c in chunk_document(text, spec=window_spec(2000), apart=hidden)]
 
 
 def test_a_hidden_heading_opens_no_section_in_parse_or_chunks() -> None:

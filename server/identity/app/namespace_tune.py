@@ -18,8 +18,15 @@ text written from stored entity names, and once accepted it goes into extraction
 as written while the type is among the namespace's first 20 accepted types by name, which
 the draft's `limits` say.
 
-The document drafts (the chunk size and stride, an extractor route per format) come from
-`server.knowledge.app.tune`, which cuts a sample of the documents again in process.
+The document drafts (the window of the documents' main content class, an extractor route
+per format) come from `server.knowledge.app.tune`, which cuts a sample of the documents
+again in process.
+
+`sources` chooses where drafts come from: "memories", every draft above, and "code",
+entity types with code refs from the domain types in the namespace's indexed repositories
+(`server.identity.app.namespace_tune_code`, no model). With "code" alone the audit, every
+read of the namespace's memory rows and the wait for its memory writes to be published
+are skipped, so the code drafts name no writer as affected.
 
 Each section is guarded: one that cannot be read lands in `skipped` and drafts nothing.
 
@@ -34,6 +41,7 @@ import hashlib
 import logging
 import re
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -764,10 +772,15 @@ async def guide_and_category_drafts(
 
 async def handle_namespace_tune(input: NamespaceTuneInput) -> NamespaceTuneOutput:
     run = TuneRun(input)
-    published = pg_validation.published_reads(
-        input.org,
-        [input.namespace],
-        lambda reason: run.skipped.append(f"{pg_validation.PROJECTION}: {reason}"),
+    # Code alone reads no memory row, so it waits for no memory write to be published.
+    published = (
+        pg_validation.published_reads(
+            input.org,
+            [input.namespace],
+            lambda reason: run.skipped.append(f"{pg_validation.PROJECTION}: {reason}"),
+        )
+        if "memories" in input.sources
+        else nullcontext()
     )
     async with published:
         return await _tune(input, run)
@@ -775,6 +788,18 @@ async def handle_namespace_tune(input: NamespaceTuneInput) -> NamespaceTuneOutpu
 
 async def _tune(input: NamespaceTuneInput, run: TuneRun) -> NamespaceTuneOutput:
     out = NamespaceTuneOutput(org=input.org, namespace=input.namespace, computed_at=naive_utc_now())
+    if "memories" in input.sources:
+        await _memory_drafts(input, run, out)
+    # Imported here: the code drafts build on this module's run, as the ontology drafts do.
+    from server.identity.app.namespace_tune_code import code_drafts
+
+    out.proposals += await code_drafts(run, out)
+    out.skipped = run.skipped
+    return out
+
+
+async def _memory_drafts(input: NamespaceTuneInput, run: TuneRun, out: NamespaceTuneOutput) -> None:
+    """The drafts from the namespace's rows, audit, entity graph and documents."""
     org, ns = input.org, input.namespace
 
     agent_rows = await run.guarded(
@@ -828,5 +853,3 @@ async def _tune(input: NamespaceTuneInput, run: TuneRun) -> NamespaceTuneOutput:
         p.id = proposal_id(p.target, p.proposed)
     out.proposals += documents.proposals
     out.chunking = documents.chunking
-    out.skipped = run.skipped
-    return out

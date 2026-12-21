@@ -284,9 +284,12 @@ async def supersede_same_key_rows(
     follows: list[Follow],
     policy: str | None = None,
     agent: str = "",
+    flagged: set[str] | None = None,
 ) -> int:
     """Retire every older live row that shares a key with one of `new_rows`; the
     retired pairs go to `follows`, for the caller to follow once its relations are in.
+    A row of `new_rows` that an older row outranks is flagged `conflicted` beside it
+    instead (`refuse_outranked`), and its id added to `flagged` when the flag landed.
 
     Only under `newest_wins`; every other policy leaves same-key rows live for the
     conflict resolver to judge.
@@ -349,12 +352,14 @@ async def supersede_same_key_rows(
                 agent=agent,
                 intent=intent,
             )
-            await refuse_outranked(
+            landed = await refuse_outranked(
                 org=org,
                 namespace=namespace,
                 kept=kept_entries(tracker.outranked, planned),
                 path=SAME_KEY_NEWEST_WINS,
             )
+            if flagged is not None:
+                flagged |= landed
         log.info(
             "same-key supersession (%s): %d older rows retired behind %d keys in %s/%s",
             policy,

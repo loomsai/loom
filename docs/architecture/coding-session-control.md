@@ -651,14 +651,17 @@ deadline:
 - **New.** `session.brief_save` with `if_revision: 0`, empty sections and trigger
   `manual` creates revision 1; the server checks the revision under the brief's claim, so
   two sessions racing one name get one create and one 409. A 409 reads the brief and
-  answers who saved it last and from which repository, or that it is closed. The binding
-  is written only after the create.
+  answers who saved it last and, for a brief saved from one repository, which one (its
+  project when it stores none), or that it is closed. The binding is written only after
+  the create.
 - **Continue.** `session.brief_get` with its sections. A missing name lists `work/` briefs
   once (`session.brief_list`, which an older server answers unfiltered; the plugin filters
   the keys itself) and answers with up to three names within two edits or sharing the
   first four characters. The bound workstream, open, changes nothing. A closed one is
   reopened with `session.brief_close` (`state: "open"`) before the binding. The answer and
-  the brief notice are built before any write.
+  the brief notice are built before any write. The answer for an open workstream names
+  the repository only for a brief saved from one, and the project for one that stores
+  none.
 - **List.** `session.brief_list` with `key_prefixes: ["work/"]`, `state: "open"` and a
   limit of 11, most recently saved first; the answer shows 10, one line each, and says
   more exist when the eleventh came back. A line names the workstream, marked when it is
@@ -706,11 +709,11 @@ switch records marks the briefs not yet told as told (`forgetBriefs`), before a 
 queues its own: under Claude Code a prompt that is only a switch is blocked and delivers
 nothing, so after `work new` or `work close` the next prompt would otherwise give the
 agent the brief of a workstream the session has left. The brief must reach the agent
-inline, and Claude Code shows a hook's text whole only up to 10,000 characters
-(`PRIMER_TEXT_MAX`): on a prompt that carries a brief, `mergedAnswer` in
-`hooks/loom-record.mjs` drops whole script contexts from the last until the answer fits,
-never the switch line or the brief. Under Codex, `relayContext` puts it after the
-person's line.
+inline, so the answer stays within 10,000 bytes of UTF-8 (`PRIMER_TEXT_MAX`; Claude Code
+shows 10,000 characters whole, and Codex keeps about as many bytes inline): on a prompt
+that carries a brief, `mergedAnswer` in `hooks/loom-record.mjs` drops whole script
+contexts from the last until the answer fits, never the switch line or the brief. Under
+Codex, `relayContext` puts it after the person's line.
 
 ### Help and the session start
 
@@ -836,9 +839,9 @@ back, no side B and no decision: a later flag may be the id cut, which a resolve
 so a token that reads the whole namespace decides it. The queue compares
 `conflict_with`, not the version: a later flag or unlink of the row writes at its read
 version + 1, which an epoch-nanosecond version read as a JSON number does not show.
-`memory.health` reports `conflicted` (`conflicts_ops.conflicted_count`): the count the session primer's
-conflicts line and the Review queue badge read, cached per read scope for
-`LOOM_MEMORY_CONFLICTS_COUNT_TTL_S`.
+`memory.health` reports `conflicted` (`conflicts_ops.conflicted_count`): the count the
+session primer's conflicts line reads, and `total` beside the Review queue's
+`open_conflicts`, cached per read scope for `LOOM_MEMORY_CONFLICTS_COUNT_TTL_S`.
 
 **After the response.** The probe's reads run before the write answers; the mark and
 its audit row run in a task after it (`after_write.schedule`), at most
@@ -1115,9 +1118,11 @@ For a Claude Code or Codex session, `_ingest_off_record.off_view` reads the sess
 (`server/cli/client_state.py`, the Python reader of the record described above) and the
 offhold file, then the run ledgers through `run.list`: the import's target namespace, and
 the namespace the plugin records to when it differs (`ledger_scope`, resolved once per
-command: `LOOM_NAMESPACE`, `~/.loom/config.json`, the token's first concrete namespace,
-else `coding`; under `LOOM_PROJECT_SCOPE=namespace`, `LOOM_PROJECT_NAME`, else each
-session's project namespace). It fails closed: an unreadable record, an offhold file, a
+command: `LOOM_NAMESPACE`, `~/.loom/config.json`, the token's `saves_to`, its first
+concrete namespace, else `coding`; under `LOOM_PROJECT_SCOPE=namespace`, `LOOM_PROJECT_NAME`
+as given, else each session's project folder as a namespace name takes it
+(`_ingest_off_record.project_namespace`) and the folder's name as given when it differs,
+where an older plugin recorded). It fails closed: an unreadable record, an offhold file, a
 ledger that cannot be read (an HTTP error, a full page of 200 runs, a value of the wrong
 type), or a ledger off mark with more spans than the record holds skips the session
 whole. Otherwise `kept_turns` keeps what the plugin's `keptTurns` sends: it drops
@@ -1145,7 +1150,9 @@ and the titler's refusal mark removed, and reconciles again
 titles turns that reach the thread later. No later page reaches a thread whose turns are
 all gone, so the call that reads the batch's last page also blanks, ten per call, the
 titles a call that stopped after its mutation left (`left_titled_threads`). It answers
-`more` while turns or such titles remain.
+`more` while turns or such titles remain. Under the Postgres authority it blanks the
+thread's head instead (`pg_threads.untitle`), and that scan also takes the threads whose
+head's publication is still pending, keeping those whose head shows the titler's work.
 A batch of `t` turns in `n` threads takes at least max(⌈t/700⌉, ⌈n/10⌉) calls, one waited
 mutation each; the CLI sends them one after another, so 2,000 short sessions take at least
 200 calls, about 4 to 10 minutes. A dry run counts the batch's distinct turns and threads,

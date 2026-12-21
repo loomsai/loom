@@ -4,17 +4,21 @@ code.recent_commits.
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field
 
 from server.code.api.models_common import _CodeIdentity
 from server.code.domain.event_coverage import EventCoverage
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 # ============================================================
 # code.index_status
 # ============================================================
 
 
-class CodeIndexStatusInput(_CodeIdentity):
+class CodeIndexStatusInput(_CodeIdentity, ReplyChars):
     # A merge commit (7–40 hex) to check against every tier. The answer rides
     # `commit_coverage`: `ready` once the fast tier and every compiler tier with a
     # watermark have reached it. A reviewer polls this before analysing a merged PR.
@@ -73,10 +77,10 @@ class CodeCommitCoverage(BaseModel):
     # later merge changed read differently in the index than at the commit; a reviewer
     # trusts its own checkout for them.
     commits_since: int = -1
-    paths_changed_since: list[str] = Field(default_factory=list)
+    paths_changed_since: Annotated[list[str], CONTENT] = Field(default_factory=list)
     paths_changed_count: int = -1
     paths_truncated: bool = False
-    paths_changed_overlap: list[str] = Field(default_factory=list)
+    paths_changed_overlap: Annotated[list[str], CONTENT] = Field(default_factory=list)
 
 
 class CodeWorkerStatus(BaseModel):
@@ -133,7 +137,7 @@ class CodeTierHealth(BaseModel):
     fix: str = ""
     # for a failing record, the line of error that says why (the compiler's first error, a
     # fetch's refusal); "" otherwise
-    error_line: str = ""
+    error_line: Annotated[str, CONTENT] = ""
     failing_since: str = ""  # ISO-8601 UTC of the first failed pass in the current run
     last_failed_at: str = ""
     failed_passes: int = 0  # failed passes in a row
@@ -270,7 +274,7 @@ class CodeIndexStatusOutput(BaseModel):
 # ============================================================
 
 
-class CodeCoverageInput(_CodeIdentity):
+class CodeCoverageInput(_CodeIdentity, ReplyChars):
     pass
 
 
@@ -375,13 +379,13 @@ class CodeCoverageOutput(BaseModel):
 # ============================================================
 
 
-class CodeIndexErrorsInput(_CodeIdentity):
+class CodeIndexErrorsInput(_CodeIdentity, ReplyChars):
     # At most this many files, newest first (1..1000).
     limit: int = Field(default=100, ge=1, le=1000)
 
 
 class CodeIndexErrorRow(BaseModel):
-    path: str
+    path: Annotated[str, CONTENT]
     lang: str = ""
     error: str
     indexed_commit: str = ""
@@ -400,14 +404,14 @@ class CodeIndexErrorsOutput(BaseModel):
 # ============================================================
 
 
-class CodeRecentCommitsInput(_CodeIdentity):
+class CodeRecentCommitsInput(_CodeIdentity, ReplyChars):
     # At most this many commits, newest ingest first (1..100).
     limit: int = Field(default=20, ge=1, le=100)
 
 
 class CodeRecentCommitRow(BaseModel):
     commit: str
-    subject: str = ""  # from the bare clone; empty if unreadable
+    subject: Annotated[str, CONTENT] = ""  # from the bare clone; empty if unreadable
     committed_at: str = ""
     ingested_at: str = ""  # newest row written for this commit
     files: int = 0  # files (re)indexed at this commit

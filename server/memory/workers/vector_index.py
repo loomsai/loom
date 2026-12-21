@@ -1,6 +1,6 @@
-"""Select the namespaces whose memory vectors get an HNSW index, then build, verify and
-drop each namespace's index. A pass with the index turned off and no namespace left to
-drop is one read of the state table."""
+"""Build, verify and drop the memory vector index of each namespace whose method is
+`hnsw`. A pass with no such namespace and none left to drop is one read of the state
+table."""
 
 from server.core.ch import set_query_tag
 from server.core.vectors.index.build import MAX_PASS_SECONDS as MAX_PASS_SECONDS

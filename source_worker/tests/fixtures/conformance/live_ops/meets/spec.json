@@ -1,0 +1,24 @@
+{
+  "words": ["live_ops"],
+  "live_ops": [
+    {
+      "name": "open_items",
+      "tool": "count-open-items",
+      "golden": {
+        "project": "acme-web"
+      },
+      "deadline_s": 5,
+      "delay_s": 0,
+      "result_schema": {
+        "type": "object",
+        "required": ["open"],
+        "properties": {
+          "open": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  ]
+}

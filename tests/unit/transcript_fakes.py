@@ -1,5 +1,5 @@
-"""A fake Loom server for `loom ingest-transcript` tests, answering through a patched
-`urllib.request.urlopen`: capabilities, namespace.get, grants.list, run.list, the import
+"""A fake Loom server for `loom ingest-transcript` tests, answering in place of
+`_client.open_request`: capabilities, namespace.get, grants.list, run.list, the import
 and append ops with the server's dedup, the thread reads, the extraction queue, and
 conversation.undo_import's scripted answers."""
 

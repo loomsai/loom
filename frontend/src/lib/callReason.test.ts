@@ -1,8 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
-import { PAGE_OP_MIN_ROLE, ROLE_LOADING, callReason, codeMember, needsLine, roleGap } from "./callReason";
+import { PAGE_OP_MIN_ROLE, ROLE_LOADING, callReason, codeMember, manageLine, needsLine, roleGap } from "./callReason";
 import { OP_MIN_ROLE } from "./canCall";
+import { roleOnNamespace } from "./namespaceRole";
 import { generatedOpsText } from "../test/opNames";
+
+const LIMITS = "its own role, and any grant it acts within there, limit it.";
 
 const row = (role: MyNamespaceEntry["role"], status: MyNamespaceEntry["status"] = "active"): MyNamespaceEntry => ({
   namespace: "team",
@@ -71,6 +74,56 @@ describe("callReason", () => {
     expect(
       callReason("memory.pin", { role: null, loading: false, rows: [] }, token(["USER"], ["team"]), "team"),
     ).toMatch(/^Needs writer/);
+  });
+
+  it("tells a scoped or delegated token the role it acts as, limited by its own role and the grant", () => {
+    // The person admins team and notes; the token was minted admin on gated, viewer on team.
+    const scoped: WhoAmI = { ...token([], ["gated", "team"]), ns_roles: { gated: "admin", team: "viewer" } };
+    const rows: MyNamespaceEntry[] = [
+      { ...row("jwt"), namespace: "gated", token_role: "admin" },
+      { ...row("admin"), token_role: "viewer" },
+      { ...row("admin"), namespace: "notes" },
+    ];
+    const read = (ns: string) => ({ role: roleOnNamespace(scoped, rows, ns), loading: false, rows });
+    expect(callReason("memory.pin", read("gated"), scoped, "gated")).toBeNull();
+    expect(callReason("memory.pin", read("team"), scoped, "team")).toBe(
+      `Needs writer on team. This token acts as viewer there: ${LIMITS}`,
+    );
+    expect(needsLine("memory.pin", read("team"), scoped, "team")).toBe(
+      `Needs writer on team. This token acts as viewer there: ${LIMITS}`,
+    );
+    // A row without token_role (outside the map, or from a replica that does not answer it).
+    expect(callReason("memory.pin", read("notes"), scoped, "notes")).toBe(
+      "The server decides this token's access to notes; it does not show here.",
+    );
+    expect(needsLine("memory.pin", read("notes"), scoped, "notes")).toBeNull();
+    expect(manageLine(scoped, true, false, "team", "viewer")).toBe(
+      `Needs admin on team. This token acts as viewer there: ${LIMITS}`,
+    );
+    expect(manageLine(scoped, true, false, "notes", undefined)).toBe(
+      "The server decides this token's access to notes; it does not show here.",
+    );
+    expect(manageLine(scoped, true, true, "acme/app @ main", "writer")).toBe(
+      `Needs maintainer on acme/app @ main. This token acts as writer there: ${LIMITS}`,
+    );
+    // A delegated `*` token's role there is list_mine's token_role, not its flat claim.
+    const star: WhoAmI = { ...token(["WRITER"], ["*"]), delegated: true };
+    const capped = [{ ...row("viewer"), token_role: "viewer" as const }];
+    expect(
+      callReason(
+        "memory.pin",
+        { role: roleOnNamespace(star, capped, "team"), loading: false, rows: capped },
+        star,
+        "team",
+      ),
+    ).toBe(`Needs writer on team. This token acts as viewer there: ${LIMITS}`);
+    // A delegated token's row outside its claim.
+    const delegated: WhoAmI = { ...token(["WRITER"], ["team"]), delegated: true };
+    const outside = [{ ...row("admin"), namespace: "notes" }];
+    const role = roleOnNamespace(delegated, outside, "notes");
+    expect(callReason("memory.pin", { role, loading: false, rows: outside }, delegated, "notes")).toBe(
+      "The server decides this token's access to notes; it does not show here.",
+    );
   });
 
   it("leaves it to the server when a `*` claim's flat role reaches the op over a lower grant row", () => {
@@ -184,6 +237,11 @@ describe("PAGE_OP_MIN_ROLE", () => {
   it("carries the Served revisions section's two reads", () => {
     expect(PAGE_OP_MIN_ROLE["run.revision_runs"]).toBe("viewer");
     expect(PAGE_OP_MIN_ROLE["run.compare_revisions"]).toBe("viewer");
+  });
+
+  // Fails when a source's Explain access offers its call to a role below the registry's.
+  it("carries Explain access's call at namespace admin", () => {
+    expect(PAGE_OP_MIN_ROLE["knowledge.access.explain"]).toBe("admin");
   });
 
   // An op in both maps would have two roles to keep in step, and `callReason` reads this one.

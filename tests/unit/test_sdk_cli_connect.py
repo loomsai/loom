@@ -127,8 +127,8 @@ def test_connect_uses_the_normal_profile_credentials(wire, monkeypatch, capsys) 
             request.headers["Authorization"] = "Bearer private-profile-bearer"
             yield request
 
-    monkeypatch.setattr("loom.agent.StoredLogin", Login)
-    monkeypatch.setattr("loom.agent.signed_in_server", lambda _profile: "https://profile.test")
+    monkeypatch.setattr("loom.transport.StoredLogin", Login)
+    monkeypatch.setattr("loom.transport.signed_in_server", lambda _profile: "https://profile.test")
     wire.body = {
         "connections": [
             {
@@ -182,7 +182,7 @@ def test_the_sign_in_a_refusal_names_carries_the_server_and_profile_of_the_run(
     assert cli.main(["connect", "google", *given]) == 1
     err = capsys.readouterr().err
     login = err.split("`")[1]
-    assert err == f"{hint}sign-in with `loom login --server https://loom.example --profile work`.\n"
+    assert err == f"{hint}sign-in: run `loom login --server https://loom.example --profile work`.\n"
     assert session_of(login) == (None, "https://loom.example", "work")
     assert parsed(login).cmd == "login" and wire.seen == []
     # The stored file, which holds no session, answers in place of the fixture's
@@ -190,8 +190,22 @@ def test_the_sign_in_a_refusal_names_carries_the_server_and_profile_of_the_run(
     monkeypatch.setattr("loom.credentials.signed_in_server", signed_in_server)
     wire.status = 403
     assert cli.main(["connect", "google"]) == 1
-    assert capsys.readouterr().err == f"{hint}sign-in with `loom login`.\n"
+    assert capsys.readouterr().err == f"{hint}sign-in: run `loom login`.\n"
     assert wire.seen[-1].url.host == "localhost" and len(wire.seen) == 1
+
+
+def test_the_sign_in_a_refusal_names_at_the_server_of_the_default_session_is_a_login(
+    wire, capsys
+) -> None:
+    """Fails when a run given `--server` at the server the default profile's session is
+    for is told that profile is signed in elsewhere: a sign-in there ends no other
+    session, so the line is the `loom login` of that server."""
+    hint = "loom connect: could not read your provider dashboard link. Check your server and "
+    wire.status = 403
+    assert cli.main(["connect", "google", "--server", "https://loom.test"]) == 1
+    err = capsys.readouterr().err
+    assert err == f"{hint}sign-in: run `loom login --server https://loom.test`.\n"
+    assert wire.seen[-1].url.host == "loom.test"
 
 
 def test_the_sign_in_a_refusal_names_keeps_the_server_of_the_profiles_session(
@@ -201,14 +215,14 @@ def test_the_sign_in_a_refusal_names_keeps_the_server_of_the_profiles_session(
     leaves out the server that profile's session is for: `loom login` signs in at
     `LOOM_BASE_URL`, else localhost, and replaces the session the profile holds, so the
     copied command moves the profile to another server. Fails too when the address is
-    printed with its `user:password@`, or when a profile that holds no session prints a
-    server."""
+    printed with its fragment, where a credential can ride, or when a profile that holds
+    no session prints a server."""
     hint = "loom connect: could not read your provider dashboard link. Check your server and "
     monkeypatch.setenv("LOOM_BASE_URL", "https://other.loom.example")
     stored = {"access_token": "t", "expires_at": int(time.time()) + 3600}
     profiles = {
         "work": {**stored, "server": "https://staging.loom.example"},
-        "held": {**stored, "server": "https://ci:s3cret@staging.loom.example"},
+        "held": {**stored, "server": "https://staging.loom.example#s3cret"},
     }
     (tmp_path / "credentials").write_text(json.dumps({"profiles": profiles}))
     wire.status = 403
@@ -216,13 +230,13 @@ def test_the_sign_in_a_refusal_names_keeps_the_server_of_the_profiles_session(
     for profile in profiles:
         assert cli.main(["connect", "google", "--profile", profile]) == 1
         err = capsys.readouterr().err
-        assert err == f"{hint}sign-in with `loom login --server {server} --profile {profile}`.\n"
+        assert err == f"{hint}sign-in: run `loom login --server {server} --profile {profile}`.\n"
         assert session_of(err.split("`")[1]) == (None, server, profile)
         # The run asked the server of the session, not the one of the environment.
         assert wire.seen[-1].url.host == "staging.loom.example"
     assert len(wire.seen) == 2
     assert cli.main(["connect", "google", "--profile", "new"]) == 1
-    assert capsys.readouterr().err == f"{hint}sign-in with `loom login --profile new`.\n"
+    assert capsys.readouterr().err == f"{hint}sign-in: run `loom login --profile new`.\n"
     assert len(wire.seen) == 2
 
 
@@ -233,24 +247,31 @@ def test_the_sign_in_a_refusal_names_keeps_the_server_of_the_default_session(
     `--profile`, with `LOOM_BASE_URL` unset, leaves out the server of the default
     profile's session, which is the server the run asked: `loom login` signs in at
     localhost and replaces that session. Fails too when it names a profile, or when a
-    run that read its server from `LOOM_BASE_URL` prints a server: `loom login` reads
-    the same variable."""
+    run that read another server from `LOOM_BASE_URL` is told to sign the default
+    profile in there, which would end its session: it gets the line `loom whoami`
+    prints."""
     hint = "loom connect: could not read your provider dashboard link. Check your server and "
     # The stored file answers in place of the fixture's stand-in.
     monkeypatch.setattr("loom.credentials.signed_in_server", signed_in_server)
     stored = {"access_token": "t", "expires_at": int(time.time()) + 3600}
-    profiles = {"default": {**stored, "server": "https://ci:s3cret@staging.loom.example"}}
+    profiles = {"default": {**stored, "server": "https://staging.loom.example#s3cret"}}
     (tmp_path / "credentials").write_text(json.dumps({"profiles": profiles}))
     wire.status = 403
     server = "https://staging.loom.example"
     assert cli.main(["connect", "google"]) == 1
     err = capsys.readouterr().err
-    assert err == f"{hint}sign-in with `loom login --server {server}`.\n"
+    assert err == f"{hint}sign-in: run `loom login --server {server}`.\n"
     assert session_of(err.split("`")[1]) == (None, server, None)
     assert wire.seen[-1].url.host == "staging.loom.example"
     monkeypatch.setenv("LOOM_BASE_URL", "https://other.loom.example")
     assert cli.main(["connect", "google"]) == 1
-    assert capsys.readouterr().err == f"{hint}sign-in with `loom login`.\n"
+    held = (
+        f"profile 'default' is signed in to {server}, not https://other.loom.example; "
+        "ask it with `loom whoami --profile default`, or sign in here with "
+        "`loom login --server https://other.loom.example --profile '<name>'` and give the "
+        "commands that call it `--profile '<name>'` (or set LOOM_PROFILE)"
+    )
+    assert capsys.readouterr().err == f"{hint}sign-in: {held}.\n"
     assert wire.seen[-1].url.host == "other.loom.example" and len(wire.seen) == 2
 
 

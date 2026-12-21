@@ -1,0 +1,14 @@
+{
+  "op": "knowledge.access.explain",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "item": "parity/runbook.md",
+    "principal": "parity@example.com"
+  },
+  "refusal": {
+    "status": 403,
+    "code": "AUTH_INSUFFICIENT",
+    "why": "Explaining who can read an item needs a namespace admin, and every leg of the test reads with a viewer token of the namespace."
+  }
+}

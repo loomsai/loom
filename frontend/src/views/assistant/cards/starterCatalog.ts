@@ -94,7 +94,9 @@ export function starterQuestion(op: CardOp, args: CardArgs): string {
         ? `How are ${args.entity} and its neighbours related?`
         : "What do the facts in this namespace's memories connect?";
     case "namespace.tune":
-      return "What could be improved in this namespace?";
+      return args.sources?.length === 1 && args.sources[0] === "code"
+        ? "Which terms does this namespace's code define?"
+        : "What could be improved in this namespace?";
     case "namespace.worklist":
       // The label as it is: the read takes no argument to name.
       return starterOf(op).label;

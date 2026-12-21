@@ -33,7 +33,9 @@ lexical order of their suffixes, which is not the order anyone intended.
 `tests/unit/test_migration_numeric_order.py` fails on a file not named
 `NNN_description.sql`, on a shared number, on a free number below a journal's last, and
 on a file that takes one of the old free numbers it pins in the ClickHouse journal; `000`
-stays free in the Postgres and router journals.
+stays free in the Postgres and router journals. A number two merged files already share
+stays, pinned in that test: a merged file is never renamed, since a deployed ledger that
+applied it refuses a build without its name.
 
 A file numbered below another that merged first runs out of order: a ClickHouse
 database that already ran the higher file runs it afterwards, unlike a fresh install,
@@ -135,6 +137,27 @@ names its own user, which another server may not have), under the Postgres autho
 out the partition key of the memory tables and of the tenant-partitioned tables without a
 vector index ([partitioning](../architecture/clickhouse.md#partitioning-and-ttl)), and waits
 for every mutation a file issues before recording it (`LOOM_MIGRATE_MUTATION_WAIT_S`).
+Under the Postgres authority a view of `server/core/schema/mode_views.py` gets its variant
+after a file that redefines it and at the end of every run
+([conversation state](../architecture/storage-layout.md#conversation-state)): a migration
+that changes such a view's columns changes the variant too, which
+`tests/unit/test_mode_views.py` checks.
+
+Under the Postgres authority a run that is not dry, with files pending or not, ends by
+dropping `memory_code_link_queue_mv` once the code-link worker's first pass has run. The
+step runs after the files, outside the migration lock, and keeps no ledger record; a dry run
+with nothing pending says whether a run would drop the view. A boot reaches the runner only
+when files are pending, so with boot migrations on (the default) a boot with none runs this
+step alone. ClickHouse-only keeps the view ([storage
+authority](../architecture/storage-authority.md#the-code-link-workers-cursors)).
+
+Every run but `--status`, with files pending or not, ends by adding or removing
+`loom.chunks`' two text indexes in its `exclude_materialize_skip_indexes_on_merge`, from
+`LOOM_KNOWLEDGE_TEXT_INDEX_MERGES` (`server/core/schema/chunks_text_index_merges.py`), and
+keeps every other index the setting names. A run that is not dry sends the `ALTER TABLE … MODIFY SETTING` only when
+the value changes, outside the migration lock and with no ledger record; a dry run prints
+it. A boot runs the step only when files are pending
+([merges and skip indexes](../architecture/clickhouse.md#merges-and-skip-indexes)).
 
 **Block-number columns.** A lightweight `UPDATE` needs `enable_block_number_column` and
 `enable_block_offset_column` on its table, which `032_table_settings.sql` and
@@ -181,7 +204,13 @@ rebuilt, never altered:
 CREATE TABLE loom.code_test_facets ( ...every column, unchanged... ) ... ORDER BY (...);
 ```
 
-That statement is the only copy of the target DDL. The runner
+That statement is the only copy of the target DDL. A statement before it in the file is a
+step on the old layout, for rows the new key would read differently: the tool runs it on
+the live table before its copy and again before its swap, then, after the swap, reads the
+old table with it and inserts into the new one; the runner runs it only where it copies
+the rows itself (chDB), so it skips it after the tool's swap. A step must change no read
+under the old key, and a rerun must write nothing there, or after the swap only rows the
+new key collapses; a statement after the target runs as in any file. The runner
 (`server/core/schema/table_rebuild.py`) compares the live table's `sorting_key` and
 `partition_key` with it: a match records the file, an empty table (a fresh install) is
 exchanged for a twin with the target DDL on the spot, and a table with rows fails the boot
@@ -198,13 +227,20 @@ python -P -m scripts.ops.table_rebuild --table code_test_facets --yes
 
 Every changing action (`--yes` alone, `--rollback`, `--drop-pre-rebuild`) prints the
 ClickHouse it talks to and its plan, and changes nothing without `--yes`. The tool copies
-every row (not FINAL) into `loom.<t>_rebuild` in bounded batches, copies the parts written
-meanwhile, checks the row count under FINAL and the newest version of a sample of keys,
-swaps with `EXCHANGE TABLES`, and keeps the old table as `loom.<t>_pre_rebuild` for
-`--rollback` until `--drop-pre-rebuild`. It refuses to swap, keeping the twin, when an
-`ALTER` changed the live table during the copy: exit 6 for one ClickHouse runs as a
-mutation (dropping, renaming or retyping a column, dropping an index, a TTL), exit 3 for
-one that only moves its metadata time (an index, a setting, a column's default or codec).
+every row (not FINAL) into `loom.<t>_rebuild` in bounded batches, part by part in insert
+order, so of two rows of one version the twin keeps the later insert as the live table
+does. It copies the parts written meanwhile, checks the row count under FINAL and the
+newest version of a sample of keys, swaps with `EXCHANGE TABLES`, and keeps the old table
+as `loom.<t>_pre_rebuild` for `--rollback` until `--drop-pre-rebuild`. A run with steps
+that stopped after its exchange is finished by the same command with `--yes`, which runs
+the steps reading the rollback copy; run it before `--drop-pre-rebuild`. The version is
+the `ReplacingMergeTree` engine's column, a `version` number or a `created_at` time read
+in seconds. A target that appends columns to the old key keeps apart rows the old table
+merges, so there the check compares both tables by the old key: the keys each holds, and
+the newest version of each. It refuses to swap, keeping the twin, when an `ALTER` changed
+the live table during the copy: exit 6 for one ClickHouse runs as a mutation (dropping,
+renaming or retyping a column, dropping an index, a TTL), exit 3 for one that only moves
+its metadata time (an index, a setting, a column's default or codec).
 An added column fails the copy (exit 1, no swap), or the run exits 3 after the last verify
 pass. A rebuild does not carry an `ALTER` over: restate it in the target statement, then
 rerun with `--restart`. It also refuses a table no migration declares.

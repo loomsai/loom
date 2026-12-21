@@ -170,17 +170,18 @@ def test_a_cursor_is_read_back_as_it_was_stored(cursor: Cursor) -> None:
 def test_a_key_too_long_to_store_restarts_its_leg_and_keeps_the_namespace() -> None:
     # Fails when a long key cuts the cursor in the store, which would read as no cursor
     # and send the sweep back to its first namespace.
-    cursor = Cursor(0, "acme", "team", plan.PAIR_KEYS, ("x" * 600, "y", "k"))
+    wide = plan.MAX_CURSOR
+    cursor = Cursor(0, "acme", "team", plan.PAIR_KEYS, ("x" * wide, "y", "k"))
     text = cursor.text()
     assert len(text) <= plan.MAX_CURSOR
     assert Cursor.parse(text) == Cursor(0, "acme", "team", plan.PAIR_KEYS)
     # The sweep's times stay when the namespace itself is too long to store.
-    lost = Cursor(1, "o" * 600, "team", began="2031-05-01T10:00:00", since="2031-05-01T08:00:00")
+    lost = Cursor(1, "o" * wide, "team", began="2031-05-01T10:00:00", since="2031-05-01T08:00:00")
     assert Cursor.parse(lost.text()) == Cursor(
         1, began="2031-05-01T10:00:00", since="2031-05-01T08:00:00"
     )
     # A namespace too long to store leaves the org: the pass starts at its first one.
-    assert Cursor.parse(Cursor(1, "acme", "n" * 600, keyed=1).text()) == Cursor(1, "acme", keyed=1)
+    assert Cursor.parse(Cursor(1, "acme", "n" * wide, keyed=1).text()) == Cursor(1, "acme", keyed=1)
 
 
 def _stored_before(cursor: Cursor) -> str:
@@ -230,7 +231,8 @@ def test_the_stored_cursor_keeps_the_form_of_the_build_before_in_its_first_eight
     ]
     assert parts[7:] == [1, 0, 0]
     # Every stored form has the ten, the ones cut to fit too.
-    for long in (Cursor(1, "acme", "team", plan.KEPT, ("x" * 600,)), Cursor(1, "o" * 600)):
+    wide = plan.MAX_CURSOR
+    for long in (Cursor(1, "acme", "team", plan.KEPT, ("x" * wide,)), Cursor(1, "o" * wide)):
         assert len(json.loads(long.text())) == 10
         assert json.loads(replace(long, orgs_began=9, orgs_since=7).text())[7:] == [0, 9, 7]
 

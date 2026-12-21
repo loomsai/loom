@@ -86,7 +86,7 @@ function footer(card: TurnCard): ReactNode {
         <OpenIn page="Memories" onOpen={() => go("memories")} />
       );
     case "knowledge.inspect":
-      return <OpenIn page="Library" onOpen={() => go("knowledge")} />;
+      return <OpenIn page="Documents" onOpen={() => go("knowledge")} />;
     case "namespace.tune":
       return <OpenIn page="Settings" onOpen={() => go("setup", { tab: "structure" })} />;
     default:
@@ -95,10 +95,10 @@ function footer(card: TurnCard): ReactNode {
 }
 
 /** The controls a card re-reads with: the audit's window and its Over time window, and the
- *  mentor's agent and window, selects with no model call; and the tune card's entity type
- *  toggle, the one that takes a model call. They sit outside the body, which every read
- *  replaces, so a select keeps the focus through its own read. `blocked` is the card's own
- *  gate, which its Read again shows. */
+ *  mentor's agent and window, selects with no model call; and the tune card's toggles, the
+ *  entity type drafts that take a model call and the drafts from code. They sit outside the
+ *  body, which every read replaces, so a select keeps the focus through its own read.
+ *  `blocked` is the card's own gate, which its Read again shows. */
 function Controls({
   card,
   reread,
@@ -173,11 +173,14 @@ function Controls({
   return null;
 }
 
-/** The tune card's "Draft entity types", a toggle the card reads again with. Off by
+/** The tune card's toggles, each re-reading the card. "Draft entity types" is off by
  *  default: the drafts take a model call over the entities the namespace's facts are most
- *  about, and the server drafts them only for an admin of the namespace, so turning them on
- *  is an admin's; turning them off is anyone's. Either way it reads, so the card's own gate
- *  comes first. Never disabled while it reads: a read again replaces the one in flight. */
+ *  about, and the server drafts them only for an admin of the namespace. "Draft from code"
+ *  adds entity types drafted from the domain types in the namespace's indexed repositories
+ *  (`sources`), with no model call; a card started from code alone (Structure's Draft from
+ *  code) says so and offers the memories' drafts too. Turning either on is an admin's;
+ *  turning it off is anyone's. Either way it reads, so the card's own gate comes first.
+ *  Never disabled while it reads: a read again replaces the one in flight. */
 function TuneControls({
   card,
   reread,
@@ -190,20 +193,54 @@ function TuneControls({
   const namespace = useChat((s) => s.namespace) ?? "";
   const whoami = useStore((s) => s.whoami);
   const roleRead = useNamespaceRoleRead(namespace);
-  const on = card.args.draftEntityTypes === true;
-  const reason = blocked ?? (on ? null : roleReason("admin", roleRead, whoami, namespace));
+  const types = card.args.draftEntityTypes === true;
+  const sources = card.args.sources ?? [];
+  const code = sources.includes("code");
+  const codeOnly = code && !sources.includes("memories");
+  const reason = (on: boolean) => blocked ?? (on ? null : roleReason("admin", roleRead, whoami, namespace));
   return (
-    <Unavailable reason={reason} tip="One model call drafts the types of the entities the facts are most about.">
-      <Button
-        type="secondary"
-        htmlType="button"
-        className="tune-toggle"
-        aria-pressed={on}
-        onClick={() => reread({ draftEntityTypes: !on })}
+    <div className="flex flex-wrap items-center gap-3">
+      {!codeOnly && (
+        <Unavailable
+          reason={reason(types)}
+          tip="One model call drafts the types of the entities the facts are most about."
+        >
+          <Button
+            type="secondary"
+            htmlType="button"
+            className="tune-toggle"
+            aria-pressed={types}
+            onClick={() => reread({ draftEntityTypes: !types })}
+          >
+            Draft entity types
+          </Button>
+        </Unavailable>
+      )}
+      <Unavailable
+        reason={reason(code)}
+        tip="Drafts entity types from the domain types in this namespace's indexed repositories; no model call."
       >
-        Draft entity types
-      </Button>
-    </Unavailable>
+        <Button
+          type="secondary"
+          htmlType="button"
+          className="tune-toggle"
+          aria-pressed={code}
+          onClick={() => reread({ sources: code ? undefined : ["memories", "code"] })}
+        >
+          Draft from code
+        </Button>
+      </Unavailable>
+      {codeOnly && (
+        <>
+          <span className="text-xs text-text-muted">Drafts from code only.</span>
+          <Unavailable reason={blocked}>
+            <Button type="secondary" htmlType="button" onClick={() => reread({ sources: ["memories", "code"] })}>
+              Also draft from memories
+            </Button>
+          </Unavailable>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -310,6 +347,7 @@ function Body({
       return (
         <TuneBody
           tune={card.data as NamespaceTune}
+          turnId={turn.id}
           fresh={isFresh(turn.id)}
           readAt={card.readAt}
           onReadAgain={onReadAgain}

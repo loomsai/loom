@@ -111,7 +111,10 @@ ABILITIES = (
 
 _RAW = "https://raw.githubusercontent.com/mohammadtavakoli78/BEAM/main/chats"
 _DEFAULT_READER = os.environ.get("BENCH_READER_MODEL") or "gpt-4o-mini"
-_DEFAULT_JUDGE = os.environ.get("BENCH_JUDGE_MODEL") or "gpt-4o-2024-08-06"
+# The judge's fingerprint (bench/judge_configs.py) pins this literal, never the
+# environment's override.
+_PINNED_JUDGE = "gpt-4o-2024-08-06"
+_DEFAULT_JUDGE = os.environ.get("BENCH_JUDGE_MODEL") or _PINNED_JUDGE
 _JUDGE_ATTEMPTS = 4  # per judge request, with backoff between them
 
 # BEAM's generator stamps every user turn with its plan coordinates.

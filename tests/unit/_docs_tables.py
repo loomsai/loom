@@ -1,6 +1,7 @@
 """Reading the tables of a documentation page, for the tests that hold a page to the code:
-a section's text, a table's rows by column, the code spans and operations of a cell, the
-TypeScript method of an operation, and what a documented `loom ...` command stands for."""
+a section's text, a row's cells, a table's rows by column, the code spans and operations
+of a cell, the TypeScript method of an operation, and what a documented `loom ...` command
+stands for."""
 
 from __future__ import annotations
 
@@ -21,8 +22,14 @@ _PATH_WORD = re.compile(r"[a-z][a-z-]*(\|[a-z][a-z-]*)*")
 def section(page: Path, heading: str) -> str:
     """The text under `heading`, up to the next heading of its level or above."""
     level = heading.split(" ", 1)[0]
-    body = page.read_text().split(f"\n{heading}\n", 1)[1]
+    body = page.read_text(encoding="utf-8").split(f"\n{heading}\n", 1)[1]
     return re.split(rf"\n#{{1,{len(level)}}} ", body, maxsplit=1)[0]
+
+
+def cells(row: str) -> list[str]:
+    """The cells of a table row. A `|` ends a cell wherever it stands, in a code span
+    too; `\\|` is a literal bar."""
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", row)[1:-1]]
 
 
 def table(page: Path, heading: str, columns: list[str]) -> list[dict[str, str]]:
@@ -34,12 +41,9 @@ def table(page: Path, heading: str, columns: list[str]) -> list[dict[str, str]]:
             lines.append(line)
         elif lines:
             break
-    rows = [
-        [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", line)[1:-1]]
-        for line in lines
-    ]
+    rows = [cells(line) for line in lines]
     assert rows and rows[0] == columns, f"{page.name} {heading}: header {rows[:1]}"
-    return [dict(zip(columns, cells, strict=True)) for cells in rows[2:]]
+    return [dict(zip(columns, row, strict=True)) for row in rows[2:]]
 
 
 def code_spans(cell: str) -> list[str]:

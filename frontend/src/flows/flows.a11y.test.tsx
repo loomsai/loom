@@ -101,6 +101,8 @@ vi.mock("../api", async (importOriginal) => {
   };
 });
 
+import { listMine } from "../api";
+
 const identity = { org: "dev", namespace: "team", agent: "dashboard" };
 
 // A copy rule's preview, and the run of it: two memories to propose, one held back, one
@@ -264,6 +266,7 @@ beforeEach(() => {
   useStore.setState({
     whoami: { authenticated: true, subject: "op@example.com", org: "dev", roles: ["ADMIN"] },
     identity,
+    myNamespaces: null,
   });
 });
 
@@ -319,7 +322,9 @@ describe("dialogs: every control is labelled and axe is clean", () => {
   });
 
   it("CopyToNamespaceDialog", async () => {
-    render(<CopyToNamespaceDialog open onOpenChange={noop} source={identity} memoryKey="user_coffee" />);
+    // The destinations come from the stored list_mine rows, as Propose to namespace's do.
+    useStore.setState({ myNamespaces: await listMine("dev") });
+    render(<CopyToNamespaceDialog open onOpenChange={noop} source={identity} memoryKey="user_coffee" searchable />);
     // The destination Select leaves its loading state once the writable namespaces arrive.
     await screen.findByText("Select a namespace…");
     await expectLabelledAndClean("CopyToNamespaceDialog");

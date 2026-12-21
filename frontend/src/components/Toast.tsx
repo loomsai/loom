@@ -22,6 +22,9 @@ import { isPublicationPending, PUBLICATION_PENDING, writeWarning, errorRequestId
  * user has time to reach it (WCAG 2.2.1): it stays until the action runs, it is dismissed,
  * or four later toasts push it off the stack. A toast raised with `stays` has no clock
  * either: it says something to read after its surface closed, and leaves the same ways.
+ * `onLeave` runs once when a toast leaves by any way but its action: dismissed (its close
+ * button or `dismissToast`), pushed off the stack, or replaced under its key. A write held
+ * while its Undo is on screen is sent then.
  *
  * Announcement: the viewport is a persistent `aria-live="polite"` region,
  * so success and info toasts inserted into it are read; an error toast
@@ -58,6 +61,8 @@ export interface ToastItem {
   action?: ToastAction;
   /** No clock: the toast leaves when it is dismissed or pushed off the stack. */
   stays?: boolean;
+  /** Runs once when the toast leaves, unless its action ran. */
+  onLeave?: () => void;
 }
 
 export interface ToastAction {
@@ -71,13 +76,15 @@ export interface ToastOpts {
   durationMs?: number;
   action?: ToastAction;
   stays?: boolean;
+  onLeave?: () => void;
 }
 
 let _toastSeq = 1;
 const _listeners = new Set<(t: ToastItem) => void>();
+const _dismissers = new Set<(id: number) => void>();
 
-/** Trigger a toast from anywhere. */
-export function toast(msg: string, kind: ToastKind = "ok", opts: ToastOpts = {}): void {
+/** Trigger a toast from anywhere; its id, for `dismissToast`. */
+export function toast(msg: string, kind: ToastKind = "ok", opts: ToastOpts = {}): number {
   const item: ToastItem = {
     id: _toastSeq++,
     msg,
@@ -87,8 +94,15 @@ export function toast(msg: string, kind: ToastKind = "ok", opts: ToastOpts = {})
     durationMs: opts.durationMs,
     action: opts.action,
     stays: opts.stays,
+    onLeave: opts.onLeave,
   };
   _listeners.forEach((l) => l(item));
+  return item.id;
+}
+
+/** Remove the toast `toast()` returned `id` for, if it still shows. */
+export function dismissToast(id: number): void {
+  _dismissers.forEach((d) => d(id));
 }
 
 /** An error toast for a thrown value: `context: <the server's words>` (the context is the
@@ -155,7 +169,8 @@ const KIND_ICON: Record<ToastKind, { name: IconName; color: string }> = {
  *  press landed on the toasts, which sit over every dialog; a dialog closed by a press on a
  *  toast, or on the expired session's card, would lose what was typed into it. */
 export function keepOpenOnToasts(e: Event): boolean {
-  if (!(e.target instanceof Element) || !e.target.closest("[data-toast-viewport]")) return false;
+  // Undo can detach the card from the viewport before the dialog handles the press.
+  if (!(e.target instanceof Element) || !e.target.closest("[data-toast-viewport], [data-toast-kind]")) return false;
   e.preventDefault();
   return true;
 }
@@ -165,6 +180,16 @@ export function keepOpenOnToasts(e: Event): boolean {
  *  silences it. */
 export function ToastViewport({ pinned = null }: { pinned?: ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  // The toasts shown, read and changed outside the state updater, so each toast that left
+  // has its `onLeave` run once even where React runs an updater twice.
+  const shown = useRef<ToastItem[]>([]);
+  const change = useCallback((next: (was: ToastItem[]) => ToastItem[], acted?: number) => {
+    const was = shown.current;
+    const now = next(was);
+    shown.current = now;
+    setItems(now);
+    for (const t of was) if (t.id !== acted && !now.includes(t)) t.onLeave?.();
+  }, []);
 
   // Load the error wording soon after the shell paints, so an error toast never fetches it:
   // in a tab opened before a redeploy that fetch would miss, and the toast would fall back
@@ -176,19 +201,21 @@ export function ToastViewport({ pinned = null }: { pinned?: ReactNode }) {
     return () => window.clearTimeout(t);
   }, []);
 
-  const dismiss = useCallback((id: number) => {
-    setItems((prev) => prev.filter((x) => x.id !== id));
-  }, []);
+  const dismiss = useCallback((id: number) => change((prev) => prev.filter((x) => x.id !== id)), [change]);
+  // The action ran: the toast leaves without its `onLeave`.
+  const acted = useCallback((id: number) => change((prev) => prev.filter((x) => x.id !== id), id), [change]);
 
   useEffect(() => {
     const onToast = (t: ToastItem) => {
-      setItems((prev) => [...prev.filter((x) => !t.key || x.key !== t.key), t].slice(-MAX_STACK));
+      change((prev) => [...prev.filter((x) => !t.key || x.key !== t.key), t].slice(-MAX_STACK));
     };
     _listeners.add(onToast);
+    _dismissers.add(dismiss);
     return () => {
       _listeners.delete(onToast);
+      _dismissers.delete(dismiss);
     };
-  }, []);
+  }, [change, dismiss]);
 
   return (
     <div
@@ -199,13 +226,21 @@ export function ToastViewport({ pinned = null }: { pinned?: ReactNode }) {
     >
       {pinned}
       {items.map((t) => (
-        <ToastCard key={t.id} item={t} onDismiss={dismiss} />
+        <ToastCard key={t.id} item={t} onDismiss={dismiss} onAction={acted} />
       ))}
     </div>
   );
 }
 
-function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: number) => void }) {
+function ToastCard({
+  item,
+  onDismiss,
+  onAction,
+}: {
+  item: ToastItem;
+  onDismiss: (id: number) => void;
+  onAction: (id: number) => void;
+}) {
   const icon = KIND_ICON[item.kind];
   const action = item.action;
   const remaining = useRef(item.durationMs ?? DURATION_MS[item.kind]);
@@ -267,7 +302,7 @@ function ToastCard({ item, onDismiss }: { item: ToastItem; onDismiss: (id: numbe
           type="secondary"
           htmlType="button"
           onClick={() => {
-            onDismiss(item.id);
+            onAction(item.id);
             action.run();
           }}
         >

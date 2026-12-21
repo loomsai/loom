@@ -17,6 +17,7 @@ import pytest
 from server.core import lease_writes
 from server.erasure.store import steps_ledgers as ledger_steps
 from server.erasure.store.predicates import REPORT_PERSON
+from server.knowledge.domain.reports import resolution_action_text
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 
 pytestmark = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
@@ -185,6 +186,55 @@ async def test_a_worded_resolution_goes_with_its_author_and_a_reference_stays(
         *[("", "", "")] * 6,
         ("shared", KEY, ""),
     ]
+
+
+def _removal(report_id: str, version: int, writer: str, action: str, reason_by: str = "") -> str:
+    """A version of a removal request filed by alice, its stored action `action`."""
+    reason = "Not ours to remove." if reason_by else ""
+    return (
+        f"('o', 'ns', '{report_id}', {version}, 'remove', 'dismissed', 'document',"
+        f" 'zoom://acme/weekly', 'alice', '{reason}', '{reason_by}', '{action}',"
+        f" 'human:{writer}', '{writer}', now64(3))"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("unfenced")
+async def test_a_declined_request_keeps_its_kind_without_the_decliner_s_words(
+    tmp_path: Path,
+) -> None:
+    declined = resolution_action_text("declined", "", "Not ours to remove.")
+    rule = resolution_action_text("rule_added", "r_12", "", "zoom://acme/weekly")
+    ch = KeptCH(
+        tmp_path,
+        ddl("knowledge_reports"),
+        "INSERT INTO loom.knowledge_reports (org, namespace, report_id, version, kind, state,"
+        " target_kind, target_key, reporter, reason, reason_by, resolution_action, actor,"
+        " written_by, created_at) SETTINGS optimize_on_insert = 0 VALUES "
+        + ", ".join(
+            [
+                _removal("r7", 1, "alice", ""),
+                _removal("r7", 2, "erin", declined, reason_by="erin"),
+                _removal("r8", 1, "alice", ""),
+                # What erin did is no one's words: the rule's id and the item's address stay.
+                _removal("r8", 2, "erin", rule),
+            ]
+        ),
+    )
+
+    await ledger_steps.delete_knowledge_reports_by_user("o", ["erin"], ch=ch)
+
+    rows = await ch.query_all(
+        "SELECT report_id, version, reason, resolution_action, actor"
+        " FROM loom.knowledge_reports ORDER BY report_id, version"
+    )
+    assert [(r["report_id"], r["version"], r["resolution_action"], r["reason"]) for r in rows] == [
+        ("r7", 1, "", ""),
+        ("r7", 2, resolution_action_text("declined", "", ""), ""),
+        ("r8", 1, "", ""),
+        ("r8", 2, rule, ""),
+    ]
+    assert [r["actor"] for r in rows] == ["human:alice", "", "human:alice", ""]
 
 
 class _Counted:

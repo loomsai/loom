@@ -35,7 +35,7 @@ import datetime
 import enum
 import types
 import typing
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator, Mapping
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -101,9 +101,14 @@ _BODIES: dict[str, dict[str, Any]] = {
     "code.scip_ingest": {"batch_id": "00000000-0000-4000-8000-000000000001"},
     # A timeline names a session or a run: one of the two.
     "code.session_timeline": {"session_id": "s"},
+    "code.paths_ingest": {"batch_id": "00000000-0000-4000-8000-000000000001"},
     "knowledge.synthesize": {"source_uris": ["doc://a"]},
     # A speaker preview names one identifier of the person at least.
     "erasure.speaker_preview": {"namespaces": ["n"], "identifiers": {"emails": ["a@b.c"]}},
+    # A words-kept-out entry is `sx_` and 12 hex characters.
+    "erasure.suppressions_remove": {"entry_id": "sx_" + _HEX[:12]},
+    # A removal request names exactly one of a transcript or thread address and a decision.
+    "knowledge.reports.request_removal": {"target": {"source_uri": "doc://a"}},
     # A hold is addressed as `H-<number>`.
     "knowledge.legal_hold.update": {"hold_id": "H-1"},
     "knowledge.legal_hold.release": {"hold_id": "H-1"},
@@ -200,6 +205,10 @@ _BODIES: dict[str, dict[str, Any]] = {
     "knowledge.source.worker.put": {"text_sha256": "a" * 64, "mime_type": "text/plain"},
     # A document draft's id is a UUID.
     "knowledge.draft_decide": {"draft_id": "00000000-0000-4000-8000-000000000005"},
+    # A live source's spec is approved by its digest, 64 lower-case hex characters.
+    "live.source.approve": {"digest": "a" * 64},
+    # A live request runs calls or reads a page of a handle, never both.
+    "live.query": {"calls": [{"op": "team/events/daily", "params": {}}]},
 }
 
 
@@ -313,7 +322,15 @@ def _app() -> Iterator[_Env]:
         yield from _patched_app(monkeypatch)
 
 
-def _patched_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Env]:
+def _patched_app(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    real: Collection[str] = (),
+    answers: Mapping[str, Mapping[str, Any]] | None = None,
+) -> Iterator[_Env]:
+    """The router and the MCP dispatch over every op, each with a stub handler but the ops
+    `real` names, which keep their own. A stub answers its op's output model with no field
+    set, or with the fields `answers` holds for the op."""
     import server.auth.authz as authz
     import server.auth.bearer as bearer_mod
     import server.code.app.member_writes as member_writes
@@ -323,13 +340,15 @@ def _patched_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Env]:
     ran: list[str] = []
 
     def _stub(op: Operation) -> Operation:
+        fields = (answers or {}).get(op.name, {})
+
         async def _handler(_inp: Any) -> BaseModel:
             ran.append(op.name)
-            return op.output_model.model_construct()
+            return op.output_model.model_construct(**fields)
 
         return dataclasses.replace(op, handler=_handler)
 
-    ops = [_stub(op) for op in ALL_OPERATIONS]
+    ops = [op if op.name in real else _stub(op) for op in ALL_OPERATIONS]
 
     def _verify(token: str) -> AuthInfo:
         if token not in _TOKENS:
@@ -357,7 +376,6 @@ def _patched_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Env]:
     monkeypatch.setattr(settings, "auth_required", True)
     monkeypatch.setattr(settings, "code_org", ORG)
     monkeypatch.setattr(settings, "code_namespace", NAMESPACE)
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(type(settings), "auth_actually_required", lambda self: True)
     monkeypatch.setattr(http_mod, "ALL_OPERATIONS", ops)
     monkeypatch.setattr(bearer_mod, "authenticate_token", AsyncMock(side_effect=_verify))
@@ -535,17 +553,19 @@ def test_an_op_kept_off_mcp_is_refused_there_for_every_role(env: _Env) -> None:
 def test_the_upload_ops_keep_their_role_floor_where_mcp_serves_them(
     env: _Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """`mcp_code_upload_tools` takes the two upload ops off the hidden roster; the gates
+    """`mcp_code_upload_tools` takes the upload ops off the hidden roster; the gates
     then hold them as they hold every op on MCP."""
     monkeypatch.setattr(settings, "mcp_code_upload_tools", True)
     by_name = {op.name: op for op in ALL_OPERATIONS}
-    ingest, status = by_name["code.scip_ingest"], by_name["code.scip_status"]
-    refused = _mcp(ingest, _body(ingest), Role.VIEWER)["result"]
-    assert refused["isError"] and refused["structuredContent"]["code"] == "AUTH_INSUFFICIENT"
-    assert env.ran == []
-    assert not _mcp(ingest, _body(ingest), Role.WRITER)["result"]["isError"]
-    assert not _mcp(status, _body(status), Role.VIEWER)["result"]["isError"]
-    assert env.ran == ["code.scip_ingest", "code.scip_status"]
+    for upload in ("scip", "paths"):
+        env.ran.clear()
+        ingest, status = by_name[f"code.{upload}_ingest"], by_name[f"code.{upload}_status"]
+        refused = _mcp(ingest, _body(ingest), Role.VIEWER)["result"]
+        assert refused["isError"] and refused["structuredContent"]["code"] == "AUTH_INSUFFICIENT"
+        assert env.ran == []
+        assert not _mcp(ingest, _body(ingest), Role.WRITER)["result"]["isError"]
+        assert not _mcp(status, _body(status), Role.VIEWER)["result"]["isError"]
+        assert env.ran == [f"code.{upload}_ingest", f"code.{upload}_status"]
 
 
 def test_another_orgs_admin_reaches_no_handler_the_transport_can_check(env: _Env) -> None:

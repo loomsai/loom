@@ -4,12 +4,15 @@ hashed at the commit the anchor was taken at, never at a later one.
 A defect these fail on: a baseline taken at the pass's head (a change between the write
 and the pass is lost), a commit a history rewrite took that fails the pass instead of
 being baselined at the head and said, a file that does not parse marked baselined or
-left out of the log, and rows hashed under older rules whose state the new prints
-contradict left as they were."""
+left out of the log, rows hashed under older rules whose state the new prints
+contradict left as they were, and a baseline or re-hash whose row holds a print, a place
+or a version other than the definitions it was read from give."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
+from datetime import datetime
 from typing import Any
 
 import pytest
@@ -19,7 +22,8 @@ from server.code.domain.anchor import Definition
 from server.knowledge.app import anchor_baselines
 from server.knowledge.app.anchor_pass import AnchorPassResult
 from server.knowledge.app.anchor_subject import DocumentAnchors
-from server.knowledge.domain.anchor_rows import AnchorRow, anchor_row
+from server.knowledge.domain import marks
+from server.knowledge.domain.anchor_rows import AnchorRow, anchor_row, tombstones, version_after
 
 ORG, CNS = "acme", "acme-billing"
 WROTE, HEAD = "w" * 40, "h" * 40
@@ -156,3 +160,113 @@ async def test_rows_under_old_rules_are_rehashed_and_their_state_turns(
     _files(subject).files[(HEAD, "src/billing.py")] = code.FileAt([], [_charge("base")])
     back = await anchor_baselines._baseline(subject, _owed(**old, state="changed"), HEAD, "v2")
     assert back is not None and back.writes[0]["state"] == "fresh"
+
+
+NOW = datetime(2026, 3, 1, 12, 0)
+
+
+@pytest.fixture
+def now(monkeypatch: pytest.MonkeyPatch) -> datetime:
+    monkeypatch.setattr(anchor_baselines, "naive_utc_now_ms", lambda: NOW)
+    return NOW
+
+
+def _prints(base: Definition, checked: Definition) -> dict[str, str]:
+    """The print columns of a row whose baseline is `base` and last check `checked`."""
+    return {
+        "body_hash": base.body_hash,
+        "checked_hash": checked.body_hash,
+        "sig_hash": base.sig_hash,
+        "checked_sig_hash": checked.sig_hash,
+        "doc_blind_hash": base.doc_blind_hash,
+        "checked_doc_blind_hash": checked.doc_blind_hash,
+        "own_hash": base.own_hash,
+        "checked_own_hash": checked.own_hash,
+    }
+
+
+async def test_an_owed_symbol_baseline_writes_every_print_of_its_definition(
+    subject: DocumentAnchors, now: datetime
+) -> None:
+    charge = replace(_charge("at-write"), own_hash="own-0")
+    _files(subject).files[(WROTE, "src/billing.py")] = code.FileAt([], [charge])
+    edit = await anchor_baselines._baseline(subject, _owed(), HEAD, "v2")
+    assert edit is not None
+    assert edit.writes == [
+        anchor_row(
+            _owed(),
+            version=version_after(100, now),
+            fingerprint_version="v2",
+            **_prints(charge, charge),
+            anchored_hash="at-write",
+            start_line=3,
+            end_line=9,
+        )
+    ]
+
+
+async def test_a_definition_moved_by_the_anchored_commit_is_baselined_where_the_index_places_it(
+    subject: DocumentAnchors, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its anchored file no longer holds it: the one definition of its name among the
+    files the index places that name in is the baseline, and the row moves there."""
+    moved = replace(_charge("at-write"), path="src/payments.py", start_line=20, end_line=26)
+    asked: list[list[str]] = []
+
+    async def candidates(org: str, cns: str, *, names: list[str]) -> list[Definition]:
+        asked.append(names)
+        return [moved, _charge("indexed")]  # the index still places it in its old file too
+
+    monkeypatch.setattr(code, "candidates", candidates)
+    _files(subject).files[(WROTE, "src/billing.py")] = code.FileAt([], [])
+    _files(subject).files[(WROTE, "src/payments.py")] = code.FileAt([], [moved])
+    edit = await anchor_baselines._baseline(subject, _owed(), HEAD, "v2")
+    assert edit is not None and asked == [["charge"]]
+    version = version_after(100, now)
+    assert edit.writes == [
+        *tombstones([_owed()], now, actor=marks.WORKER_ACTOR),
+        anchor_row(
+            _owed(),
+            version=version,
+            fingerprint_version="v2",
+            **_prints(moved, moved),
+            path="src/payments.py",
+            anchored_path="src/payments.py",
+            anchored_hash="at-write",
+            start_line=20,
+            end_line=26,
+        ),
+    ]
+
+
+@pytest.mark.parametrize("checked_found", [True, False])
+async def test_a_rehash_writes_the_baselines_prints_beside_the_checked_ones(
+    subject: DocumentAnchors, now: datetime, checked_found: bool
+) -> None:
+    """The baseline is hashed at its source and the last check at its checked commit, or,
+    when its checked definition is gone there, the baseline stands for both."""
+    base = replace(_charge("base"), own_hash="own-0")
+    checked = replace(_charge("now", "sig-1"), own_hash="own-1")
+    _files(subject).files[(WROTE, "src/billing.py")] = code.FileAt([], [base])
+    _files(subject).files[(HEAD, "src/billing.py")] = code.FileAt([], [checked] * checked_found)
+    old = _owed(fingerprint_version="v1", checked_commit=HEAD, state="fresh")
+    edit = await anchor_baselines._baseline(subject, old, HEAD, "v2")
+    assert edit is not None
+    turned = {"state": "changed", "changed_since": HEAD, "change_kind": "signature"}
+    assert edit.writes == [
+        anchor_row(
+            old,
+            version=version_after(100, now),
+            fingerprint_version="v2",
+            **_prints(base, checked if checked_found else base),
+            **(turned if checked_found else {}),
+        )
+    ]
+
+
+async def test_a_rehash_whose_baseline_left_the_mirror_stays_owed(
+    subject: DocumentAnchors,
+) -> None:
+    _files(subject).files[(HEAD, "src/billing.py")] = code.FileAt([], [_charge("now")])
+    old = _owed(fingerprint_version="v1", checked_commit=HEAD)
+    assert await anchor_baselines._baseline(subject, old, HEAD, "v2") is None

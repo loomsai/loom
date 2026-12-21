@@ -5,8 +5,9 @@ pass through.
 is the vector read over loom's own index of the record. `_AppGate` is what the
 store's admission and bounded read need from outside the store: the
 self-service registry's refresh, the QA client (credential and read), the
-record-contract check and the directory's classification of a restricted
-namespace. It is installed when this package is imported.
+record-contract check, the directory's classification of a restricted
+namespace and the namespace's relation registry. It is installed when this
+package is imported.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from datetime import datetime
 from typing import Any
 
 from server.tracker.domain.errors import TrackerUnavailable
+from server.tracker.domain.relation_names import RelationNames
 from server.tracker.store import source as store_source
 from server.tracker.store.embed import EmbedHit, TrackerEmbedRepo
 from server.tracker.store.source.base import install_gate
@@ -40,6 +42,11 @@ class _AppGate:
         from server.identity.app import namespace_classification
 
         return bool(await namespace_classification.is_restricted(org, namespace))
+
+    async def relations(self, org: str, namespace: str) -> RelationNames:
+        from server.identity.app import namespace_ontology
+
+        return RelationNames.of(await namespace_ontology.load_relations(org, namespace))
 
     async def query_rows(
         self,

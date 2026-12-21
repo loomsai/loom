@@ -12,9 +12,9 @@ const N_UPSERT = { doc_id: "d", outcome: "published", revision: 7, written: true
 const N_BULK = { ...N1_BULK, outcomes: [{ source_uri: "a", outcome: "published", revision: 1 }] };
 const GUARDED_ENTRY = { content: "x", source_uri: "a", expected_revision: 0 };
 
-function transport(answer: unknown) {
+function transport(answer: unknown, headers?: Record<string, string>) {
   const fetch = async () => new Response(JSON.stringify(answer), { status: 200, headers: { "X-Request-Id": "rid-1" } });
-  return new Transport({ baseUrl: "http://loom.test/", apiKey: "k", fetch, retry: { maxAttempts: 1 } });
+  return new Transport({ baseUrl: "http://loom.test/", apiKey: "k", fetch, retry: { maxAttempts: 1 }, headers });
 }
 
 function result(data: unknown): CallResult<unknown> {
@@ -120,6 +120,45 @@ describe("an answer that did not apply a sent field", () => {
         "knowledge.list: this server does not support delimiter, lines; it answered without them",
       );
       expect(() => checkApplied("knowledge.list", body, result({ ignored_args: [] }))).not.toThrow();
+    } finally {
+      spec.appliedFields = kept;
+    }
+  });
+
+  it("a person filter an older server ignored throws; the applied page and an unsent field pass", async () => {
+    const sent = { person_email: "ada@example.com" };
+    const err = await transport({ rows: [], ignored_args: ["person_email"] })
+      .post("erasure.list", sent)
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(NotAppliedError);
+    expect(err).not.toBeInstanceOf(OlderReplicaError);
+    const raised = err as NotAppliedError;
+    expect([raised.fields, raised.stored, raised.retryable, raised.status]).toEqual([
+      ["person_email"],
+      false,
+      true,
+      200,
+    ]);
+    expect(raised.message).toBe("erasure.list: this server does not support person_email; it answered without it");
+    expect(await transport({ rows: [] }).post("erasure.list", sent)).toEqual({ rows: [] });
+    const unsent = { rows: [], ignored_args: ["person_email"] };
+    expect(await transport(unsent).post("erasure.list", { status: "done" })).toEqual(unsent);
+  });
+
+  it("an audience header the answer does not echo throws, for an op whose row names audience", async () => {
+    const spec = OP_BY_NAME["memory.search"] as { appliedFields?: Record<string, string> };
+    const kept = spec.appliedFields;
+    spec.appliedFields = { audience: "audience" };
+    try {
+      const header = { "x-loom-AUDIENCE": "group:g1" };
+      const err = await transport({ results: [] }, header)
+        .post("memory.search", { query: "q" })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(NotAppliedError);
+      expect([(err as NotAppliedError).fields, (err as NotAppliedError).stored]).toEqual([["audience"], false]);
+      const echoed = { results: [], audience: ["group:g1"] };
+      expect(await transport(echoed, header).post("memory.search", { query: "q" })).toEqual(echoed);
+      expect(await transport({ results: [] }).post("memory.search", { query: "q" })).toEqual({ results: [] });
     } finally {
       spec.appliedFields = kept;
     }

@@ -386,7 +386,8 @@ async def test_trailer_in_a_decisions_block_links_the_run(
 
     monkeypatch.setattr(pr_history, "_merged_prs", merged_prs)
     result = pr_history.CodePrHistoryResult()
-    assert await pr_history._sync_repo(w["cfg"], CodeRepo(), result)
+    keep = pr_history.KeepOut(w["cfg"], pr_history.WORKER_ACTOR)
+    assert await pr_history._sync_repo(w["cfg"], CodeRepo(), result, keep)
     assert (result.prs_upserted, result.trailer_markers, result.errors) == (1, 1, [])
 
     code = await _code(w, run_id)

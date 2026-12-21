@@ -130,6 +130,7 @@ export function LiveSourcePicker({
 // search`); a word a later server sends is shown as sent.
 const STATUS_WORDS = new Map([
   ["cut_off", "cut off"],
+  ["rate_limited", "rate limited"],
   ["not_found", "not found"],
 ]);
 const REASON_WORDS = new Map([

@@ -26,7 +26,7 @@ def register_identity_cli(sub: Any) -> None:
 
 
 def _cmd_reindex(args: argparse.Namespace) -> int:
-    from server.auth import identity_index, tenancy
+    from server.auth import identity_index, sso_links, tenancy
     from server.identity.app import identity_reindex
 
     if not identity_index.on():
@@ -38,6 +38,7 @@ def _cmd_reindex(args: argparse.Namespace) -> int:
         return 2
 
     async def _run(_ch: Any) -> int:
+        await sso_links.require_copied()  # it would post each linked account unverified
         orgs = [args.org] if args.org else [org async for org in identity_reindex.cell_orgs()]
         failed = 0
         async with tenancy.router_client() as client:

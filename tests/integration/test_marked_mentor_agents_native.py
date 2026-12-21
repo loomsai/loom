@@ -100,6 +100,7 @@ def profile(client: CHClient, org: str) -> mentor.ProfileReads:
             "gets": mentor_app.GETS,
             "searches": mentor_app.SEARCHES,
             "packs": mentor_app.PACKS,
+            "reads": mentor_app.READS,
         },
         limits={
             "ttl": 3600,
@@ -126,7 +127,6 @@ def profile(client: CHClient, org: str) -> mentor.ProfileReads:
         "hot_keys",
         "top_id_prefix",
         "namespace_ledger",
-        "subjects",
     ],
 )
 async def test_profile_facts_ignore_protected_historical_values(

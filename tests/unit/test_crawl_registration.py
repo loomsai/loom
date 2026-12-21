@@ -76,6 +76,106 @@ async def test_retained_metadata_is_exact_scoped_and_never_becomes_a_request_pri
         await authz.check_authorized(approval.claims, Role.ADMIN, "team", "shared-space")
 
 
+async def test_an_org_admin_token_of_every_org_approves_no_source(
+    world: Any,
+    key_view: list[str],
+) -> None:
+    """An org admin administers its own org: a token of `*` that holds org_admin is the
+    org admin of no org (`authz.org_admin_of`), though its claim admits it to the
+    namespace."""
+    state, _http = world
+    with pytest.raises(registration.Refused):
+        await _approval(state, org="*")
+
+
+async def test_a_stored_approval_an_org_admin_of_every_org_sealed_is_refused(
+    world: Any,
+    key_view: list[str],
+) -> None:
+    """A source a token of `*` holding org_admin registered on a build that admitted it
+    stays stored, but the check of its approval that every crawl turn and every read of its
+    indexed copy makes (`Approval.validate`) refuses it: the token is the org admin of no
+    org (`authz.org_admin_of`)."""
+    state, _http = world
+    _auth, registrant, original, _raw = await _approval(state)
+    await registration.load(original, _SCOPE, registrant=registrant).validate()
+    frame = json.loads(unseal(registration.PURPOSE, original))
+    frame["claims"]["org"] = "*"
+    encoded = seal(registration.PURPOSE, json.dumps(frame))
+    approval = registration.load(encoded, _SCOPE, registrant=registrant)
+    for fresh in (True, False):
+        with pytest.raises(registration.Refused):
+            await approval.validate(fresh=fresh)
+
+
+async def test_a_platform_admins_stored_approval_is_judged_off_the_readers_host(
+    world: Any,
+    key_view: list[str],
+) -> None:
+    """A stored approval holds the registrant's claims, so they are judged off any host,
+    as the crawl worker judges them: a read of the indexed copy on the org's own host
+    passes the approval a platform admin's token of `*` sealed on the deployment's host,
+    though that host counts the role as `org_admin` (`AuthInfo.wielded_roles`), of no
+    org on a token of `*`."""
+    from server.auth import org_host
+
+    state, _http = world
+    _auth, registrant, encoded, _raw = await _approval(state, org="*", roles=["platform_admin"])
+    approval = registration.load(encoded, _SCOPE, registrant=registrant)
+    bound = org_host.bind(_SCOPE.org)
+    try:
+        for fresh in (True, False):
+            await approval.validate(fresh=fresh)
+        assert org_host.current() == _SCOPE.org
+    finally:
+        org_host.unbind(bound)
+
+
+async def test_a_refused_stored_approval_restores_the_readers_host(
+    world: Any,
+    key_view: list[str],
+) -> None:
+    from server.auth import org_host
+
+    state, _http = world
+    _auth, registrant, encoded, _raw = await _approval(state, sid="client-session")
+    state.grant = Role.WRITER
+    bound = org_host.bind(_SCOPE.org)
+    try:
+        with pytest.raises(PermissionError):
+            await registration.load(encoded, _SCOPE, registrant=registrant).validate()
+        assert org_host.current() == _SCOPE.org
+    finally:
+        org_host.unbind(bound)
+
+
+async def test_a_platform_admins_live_token_is_judged_on_the_org_host(
+    world: Any,
+    key_view: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A presenter's own token is judged on the host it calls. A platform admin's token of
+    the org counts the role as `org_admin` there, for which a registry row is a repository
+    with code self-service off too, so a writer grant does not administer it."""
+    from server.auth import org_host
+
+    state, _http = world
+    state.grant = Role.WRITER
+
+    async def is_repository(_org: str, _namespace: str, *, self_service_off_too: bool) -> bool:
+        return self_service_off_too
+
+    monkeypatch.setattr(state, "is_repository", is_repository)
+    bound = org_host.bind(_SCOPE.org)
+    try:
+        auth = verify_token(_token(roles=["platform_admin"]))
+        for fresh in (True, False):
+            with acting_as(auth), pytest.raises(PermissionError):
+                await registration.current_permit(_SCOPE, fresh=fresh)
+    finally:
+        org_host.unbind(bound)
+
+
 @pytest.mark.parametrize("field", ["org", "namespace", "source_id"])
 async def test_an_approval_copied_from_another_scope_fails_its_scope_check(
     world: Any,
@@ -124,12 +224,19 @@ async def test_namespace_demotion_refuses_retained_named_claim_using_fresh_real_
     world: Any,
     key_view: list[str],
 ) -> None:
+    """A demoted grant caps a retained claim that names the namespace. Only an org admin's
+    token its principal does not use itself, such as a third-party client's sign-in
+    session, is held to it: its own token administers every standard namespace of its org
+    (`authz.org_reach`)."""
     state, _http = world
-    _auth, registrant, encoded, _raw = await _approval(state)
+    _auth, registrant, encoded, _raw = await _approval(state, sid="client-session")
     approval = registration.load(encoded, _SCOPE, registrant=registrant)
     state.grant = Role.WRITER
     with pytest.raises(PermissionError):
         await approval.validate()
+    _auth, registrant, encoded, _raw = await _approval(state)
+    state.grant = Role.WRITER
+    await registration.load(encoded, _SCOPE, registrant=registrant).validate()
 
 
 async def test_flat_wildcard_org_role_keeps_existing_additive_claim_semantics(

@@ -483,7 +483,7 @@ async def test_a_refusal_a_grade_and_the_review_search_carry_their_request_id(
         "accept_with_the_first_hash_refused_with_the_current_hash": server.ops(APPLY, REVIEWER)[1],
         "accept_after_the_source_edit_refused": server.ops(APPLY, REVIEWER)[2],
         "second_accept_publishes_nothing": server.ops(APPLY, REVIEWER)[4],
-        "reviewer_cannot_accept_its_own_proposal": server.ops(DECIDE, REVIEWER)[2],
+        "reviewer_accepts_its_own_proposal_only_as_its_own": server.ops(DECIDE, REVIEWER)[2],
         "run_1_graded_once": server.ops("run.grade")[0],
         "resolve_before_publication_refused": server.ops(UPDATE)[1],
         "plan_applied_and_the_definition_promoted": server.ops(APPLY, REVIEWER)[3],
@@ -599,7 +599,7 @@ async def test_a_base_url_the_client_does_not_take_is_a_named_input_miss(
     assert (code, result["status"]) == (3, "not_ready")
     [found] = stage(result, "preflight")["misses"]
     assert (found["kind"], found["what"]) == ("input", "--base-url")
-    assert found["detail"] == "not an http or https URL with a host"
+    assert found["detail"] == "not an http or https URL with a host and no user:password@"
     assert not server.calls and stage(result, "setup")["status"] == "not_run"
 
 
@@ -3327,9 +3327,9 @@ FAULTS: list[tuple[str, Change, set[str]]] = [
         {"team_note_served_once_accepted"},
     ),
     (
-        "a proposer's acceptance of its own proposal is decided",
+        "a proposer's acceptance of its own proposal is decided as a second reader's",
         wrong("a proposer accepts"),
-        {"reviewer_cannot_accept_its_own_proposal"},
+        {"reviewer_accepts_its_own_proposal_only_as_its_own"},
     ),
     (
         "the plan the reviewer reads holds another text",
@@ -4443,19 +4443,26 @@ async def test_a_password_in_the_base_url_reaches_neither_the_file_nor_a_stream(
 ) -> None:
     held = "http://operator:a-password@example.invalid"
     names = ["--org", ORG, "--team-namespace", TEAM, "--reporter-namespace", OWN]
-    # The client sends the userinfo as its credentials, so the server verifies no token.
+    refused = "--base-url: not an http or https URL with a host and no user:password@"
+    # The client takes no address that holds a `user:password@`, so no call is sent.
     path = tmp_path / "result.json"
     assert await kf.main(["run", *arguments(path, base=held), *names]) == 3
-    assert read(path)["run"]["base_url"] == BASE
+    result = read(path)
+    assert result["run"]["base_url"] == BASE
+    [found] = stage(result, "preflight")["misses"]
+    assert f"{found['what']}: {found['detail']}" == refused
+    assert not server.calls
 
     # A run's deployment is the same one with or without the userinfo.
     passed = tmp_path / "passed.json"
     assert (await run(kf, passed))[0] == 0
-    assert await cleanup(kf, passed, base=held) == 1
+    sent = len(server.calls)
+    assert await cleanup(kf, passed, base=held) == 3
     assert await cleanup(kf, passed, base="http://operator:a-password@another.invalid") == 3
     printed = capsys.readouterr()
     assert f"--base-url: the run used {BASE}" in printed.err
-    assert "cleanup: a call was refused: 401 AUTH_INVALID" in printed.err
+    assert f"cleanup: refused: {refused}" in printed.err
+    assert len(server.calls) == sent
     for text in (path.read_text(), passed.read_text(), printed.out, printed.err):
         assert "a-password" not in text
 
@@ -4467,7 +4474,10 @@ async def test_a_password_in_the_base_url_reaches_neither_the_file_nor_a_stream(
         ({"base": "http://another.invalid"}, f"--base-url: the run used {BASE}"),
         ({"base": "http://[::1"}, f"--base-url: the run used {BASE}"),
         # It reads as the run's address, and the client does not take it.
-        ({"base": " " + BASE}, "--base-url: not an http or https URL with a host"),
+        (
+            {"base": " " + BASE},
+            "--base-url: not an http or https URL with a host and no user:password@",
+        ),
         ({"keys": owners(reviewer="")}, "--reviewer-api-key: not set"),
         ({"keys": owners(reporter="")}, "--reporter-api-key: not set"),
     ],

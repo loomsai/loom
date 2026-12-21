@@ -23,7 +23,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field, fields
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 # Bumped when the JSON shape changes in a way an older reader cannot read. An
 # added field needs no bump: a reader keeps the fields it knows and drops the rest.
@@ -37,6 +37,11 @@ MAX_SECTION_CHARS = 500  # not a setting: part of the wire contract
 # And on a table: its columns (a spreadsheet's widest sheet) and each column name.
 MAX_COLUMNS = 16_384  # not a setting: part of the wire contract
 MAX_COLUMN_CHARS = 500  # not a setting: part of the wire contract
+
+# What an audio or video artifact's coverage may name lost: speaker labels, word times, word
+# scores, and a video's pictures, which no transcript reads.
+MediaLost = Literal["speakers", "word_times", "word_confidence", "visual"]
+MEDIA_LOST: tuple[MediaLost, ...] = get_args(MediaLost)
 
 BlockType = Literal[
     "heading",
@@ -125,11 +130,11 @@ class Failure:
 @dataclass(frozen=True)
 class Coverage:
     """How much of the source made it into blocks. `unit` is what the format is
-    made of (`lines`, `statements`, `keys`, `chars`), `total` how many there
-    are and `extracted` how many made it; `failed` names each unit that did
-    not. `lost` lists capabilities the artifact cannot serve for this source
-    (`sql_structure` for an unparsed statement), so a partial extraction is
-    never reported as complete."""
+    made of (`lines`, `statements`, `keys`, `chars`; `seconds` of audio or video),
+    `total` how many there are and `extracted` how many made it; `failed` names
+    each unit that did not. `lost` lists capabilities the artifact cannot serve
+    for this source (`sql_structure` for an unparsed statement, MEDIA_LOST for a
+    transcript), so a partial extraction is never reported as complete."""
 
     unit: str
     total: int
@@ -214,6 +219,8 @@ class Artifact:
     attrs: dict[str, Any] = field(default_factory=dict)
     # A tabular source's values, beside the blocks its rows are searched by.
     tables: tuple[Table, ...] = ()
+    # An audio or video source's turns, in the transcript upload form, in place of blocks.
+    transcript: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out = {
@@ -229,6 +236,8 @@ class Artifact:
         }
         if self.tables:
             out["tables"] = [t.to_dict() for t in self.tables]
+        if self.transcript is not None:
+            out["transcript"] = self.transcript
         return out
 
     def to_json(self) -> bytes:

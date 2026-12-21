@@ -19,7 +19,7 @@ from statistics import mean
 from typing import Any
 
 from bench.bootstrap import paired_bootstrap
-from bench.design_rationale.llm import cost_usd, price, read_ledger
+from bench.design_rationale.llm import cost_usd, listed, read_ledger
 from bench.design_rationale.taskset import (
     EXTRACTED_ARMS,
     GOLD_LIST,
@@ -626,7 +626,7 @@ def summary(ts: TaskSet, metrics: dict[str, Any], out_dir: Path) -> dict[str, An
     rows, dropped = read_ledger(out_dir / "ledger.jsonl")
     for row in rows:
         by_stage[row["stage"]] += row["usd"]
-    priced = price(flags["reader"]) is not None
+    priced = listed(flags["reader"])
     answer_usd: dict[int, float] = defaultdict(float)
     answer_n: dict[int, int] = defaultdict(int)
     for key, a in answers.items():

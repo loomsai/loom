@@ -61,7 +61,7 @@ def test_an_outright_revoke_outlives_a_cutoff_written_after_it(table) -> None:
     asyncio.run(revocation.refresh())
     tomorrow = int(time.time()) + 86400
     assert revocation.is_revoked("eve", issued_at=tomorrow)
-    assert asyncio.run(revocation.subjects_revoked(["eve"], issued_at=tomorrow))
+    assert asyncio.run(revocation.subjects_revoked(["eve"], issued_at=tomorrow, org=""))
 
 
 def test_a_cutoff_alone_ends_only_earlier_tokens(table) -> None:
@@ -71,8 +71,8 @@ def test_a_cutoff_alone_ends_only_earlier_tokens(table) -> None:
     before, after = int(cutoff.timestamp()) - 1, int(cutoff.timestamp())
     assert revocation.is_revoked("sa:bot", issued_at=before)
     assert not revocation.is_revoked("sa:bot", issued_at=after)
-    assert asyncio.run(revocation.subjects_revoked(["sa:bot"], issued_at=before))
-    assert not asyncio.run(revocation.subjects_revoked(["sa:bot"], issued_at=after))
+    assert asyncio.run(revocation.subjects_revoked(["sa:bot"], issued_at=before, org=""))
+    assert not asyncio.run(revocation.subjects_revoked(["sa:bot"], issued_at=after, org=""))
 
 
 def test_the_cutoffs_read_from_the_store_agree_with_the_token_check(table) -> None:
@@ -85,7 +85,7 @@ def test_the_cutoffs_read_from_the_store_agree_with_the_token_check(table) -> No
             "lee", issued_before=now + timedelta(seconds=6), reason="r", revoked_by="ops"
         )
     )
-    found = asyncio.run(revocation.cutoffs(["eve", "lee", "kim"]))
+    found = asyncio.run(revocation.cutoffs(["eve", "lee", "kim"], org=""))
     assert found == {"eve": None, "lee": int(now.timestamp()) + 6}
     asyncio.run(revocation.refresh())
     assert revocation.is_revoked("lee", issued_at=int(now.timestamp()) + 5)
@@ -118,7 +118,9 @@ def test_scims_revocation_counts_as_the_subjects_own(table, own, scim) -> None:
         expected = None
     revoked = own is not None or scim is not None
 
-    assert asyncio.run(revocation.cutoffs(["lee"])) == ({"lee": expected} if revoked else {})
+    assert asyncio.run(revocation.cutoffs(["lee"], org="")) == (
+        {"lee": expected} if revoked else {}
+    )
     for refreshed in (False, True):
         if refreshed:
             revocation._recent.clear()
@@ -128,7 +130,7 @@ def test_scims_revocation_counts_as_the_subjects_own(table, own, scim) -> None:
         for iat in (now, now + 15, now + 25):
             dead = revoked and (expected is None or iat < expected)
             assert revocation.is_revoked("lee", issued_at=iat) is dead, (refreshed, iat)
-            assert asyncio.run(revocation.subjects_revoked(["lee"], issued_at=iat)) is dead
+            assert asyncio.run(revocation.subjects_revoked(["lee"], issued_at=iat, org="")) is dead
 
 
 def test_a_subject_that_looks_like_a_cutoff_is_its_own(table) -> None:
@@ -150,7 +152,7 @@ def test_a_later_revoke_does_not_lower_an_operator_cutoff_here(table) -> None:
     issued = int(now.timestamp())
     # This process and ClickHouse agree, before and after a refresh.
     assert revocation.is_revoked("sa:bot", issued_at=issued)
-    assert asyncio.run(revocation.subjects_revoked(["sa:bot"], issued_at=issued))
+    assert asyncio.run(revocation.subjects_revoked(["sa:bot"], issued_at=issued, org=""))
     asyncio.run(revocation.refresh())
     assert revocation.is_revoked("sa:bot", issued_at=issued)
 
@@ -167,6 +169,7 @@ def test_the_list_shows_an_operator_cutoff_and_scims_without_the_nul(capsys, mon
                     "jti": revocation.CUTOFF_PREFIX + revocation.org_admin_key("acme", "a/b"),
                     "issued_before": "2026-10-17",
                 },
+                {"jti": revocation.org_scim_key("acme", "ana"), "issued_before": None},
             ]
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: _Rows())
@@ -175,11 +178,13 @@ def test_the_list_shows_an_operator_cutoff_and_scims_without_the_nul(capsys, mon
         {"jti": "sa:bot", "issued_before": "2026-10-16", "kind": "cutoff"},
         {"jti": "lee", "issued_before": None, "kind": "scim"},
         {"jti": "a/b", "issued_before": "2026-10-17", "kind": "org_admin", "org": "acme"},
+        {"jti": "ana", "issued_before": None, "kind": "org_scim", "org": "acme"},
     ]
     for as_json in (False, True):
         _print_revocations(rows, as_json=as_json)
     out = capsys.readouterr().out
     assert "cutoff→sa:bot" in out and "scim→lee" in out and "org_admin→acme/a/b" in out
+    assert "org_scim→acme/ana" in out
     assert "\x00" not in out and "\\u0000" not in out
 
 

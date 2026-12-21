@@ -200,7 +200,7 @@ def test_fork_source_read_is_authorised_like_cross_promote(monkeypatch: pytest.M
     )
     # legacy token without the source namespace in its claim and no grant
     _wire(monkeypatch, auth=_auth(namespaces=("team",)), grant=None)
-    with pytest.raises(AuthInsufficientError, match="cannot read o/library"):
+    with pytest.raises(AuthInsufficientError, match="cannot read 'o/library'"):
         asyncio.run(handle_procedure_fork(inp))
     # ... but a VIEWER grant on the source is enough
     rec = _wire(monkeypatch, auth=_auth(namespaces=("team",)), grant=Role.VIEWER)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -27,6 +28,7 @@ async def worker_boot(monkeypatch):
     fail = [False]
     first_error = [expected]
     sent = []  # the child's Postgres statements
+    cell_rows = []  # the arguments of each cell row upsert
     cleanup_errors = {}
     gate = retirement.get_gate()
 
@@ -45,10 +47,11 @@ async def worker_boot(monkeypatch):
     async def enroll():
         gate.enrolled = True
 
-    async def execute(sql, *_args):
+    async def execute(sql, *args):
         sent.append(sql)
         if sql == instances._UPSERT_CELL:
             events.append("cell beat")
+            cell_rows.append(args)
             if fail[0]:
                 raise first_error[0]
         return "OK"
@@ -95,6 +98,7 @@ async def worker_boot(monkeypatch):
     monkeypatch.setattr(loop, "add_signal_handler", lambda *_args: None)
     monkeypatch.setattr(worker_main.threading, "Thread", Thread)
     monkeypatch.setattr(settings, "cell", "eu-2")
+    monkeypatch.setattr(settings, "storage_authority", "postgres")  # a cell needs it
     monkeypatch.setattr(settings, "serves_traffic", True)
     monkeypatch.setattr(settings, "instance_heartbeat_seconds", 10.0)
     monkeypatch.setattr(leader, "_CURRENT", None)
@@ -123,6 +127,7 @@ async def worker_boot(monkeypatch):
         fail=fail,
         first_error=first_error,
         sent=sent,
+        cell_rows=cell_rows,
         cleanup_errors=cleanup_errors,
         gate=gate,
     )
@@ -172,15 +177,63 @@ async def test_first_worker_cell_write_failure_retains_cause_and_never_starts_wo
 
 
 @pytest.mark.asyncio
-async def test_worker_without_cell_keeps_its_existing_no_observation_boot(worker_boot, monkeypatch):
+async def test_worker_outside_a_cell_writes_its_cell_row_under_postgres(worker_boot, monkeypatch):
+    """Under the Postgres authority the child writes its cell row with LOOM_CELL unset too,
+    carrying its own participant id, so prepare counts it before the LOOM_CELL rollout
+    (fails while the child writes the row only with LOOM_CELL set). It reads no cell
+    state."""
+    from server.core.provider_process import process_identity
+
     value = worker_boot
     monkeypatch.setattr(settings, "cell", "")
     try:
         async with asyncio.timeout(1.0):
             await worker_main._serve(-1, -1)
-        assert "cell state" not in value.events and "cell beat" not in value.events
+        assert "cell state" not in value.events
+        assert value.events.index("cell beat") < value.events.index("services")
         assert "supervisor" in value.events
-        assert value.producers == []
+        _, cell_name, mode, fingerprint = value.cell_rows[0]
+        assert (cell_name, mode) == ("", "")
+        assert json.loads(fingerprint)["participant_id"] == str(process_identity())
+        # The loop is the child's own producer, stopped before its retirement.
+        assert value.producers and all(task.done() for task in value.producers)
+    finally:
+        for task in value.tasks + value.producers:
+            task.cancel()
+        await asyncio.gather(*value.tasks, *value.producers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_first_cell_write_outside_a_cell_is_logged_and_the_child_boots(
+    worker_boot, monkeypatch, caplog
+):
+    """Outside a cell the first write is logged as a later one is: a deployment that runs no
+    cell boots its workers as before."""
+    value = worker_boot
+    value.fail[0] = True
+    monkeypatch.setattr(settings, "cell", "")
+    try:
+        async with asyncio.timeout(1.0):
+            await worker_main._serve(-1, -1)
+        assert "cell beat" in value.events and "supervisor" in value.events
+        assert "cell heartbeat failed: RuntimeError: first cell write failed" in caplog.text
+    finally:
+        for task in value.tasks + value.producers:
+            task.cancel()
+        await asyncio.gather(*value.tasks, *value.producers, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_clickhouse_only_child_writes_no_cell_row(worker_boot, monkeypatch):
+    value = worker_boot
+    monkeypatch.setattr(settings, "cell", "")
+    monkeypatch.setattr(settings, "storage_authority", "clickhouse")
+    try:
+        async with asyncio.timeout(1.0):
+            await worker_main._serve(-1, -1)
+        assert value.sent == []
+        assert "cell state" not in value.events
+        assert "supervisor" in value.events
     finally:
         for task in value.tasks + value.producers:
             task.cancel()

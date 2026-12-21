@@ -134,6 +134,12 @@ async def test_personal_mint_refuses_nonprimary_sessions_before_writing(
     with pytest.raises(HTTPException) as failure:
         await _mint(monkeypatch, _caller(**claims), personal=True)
     assert failure.value.status_code == 403
+    # The refusal names the step that makes one, not a role the caller lacks, and says so
+    # in `reason`, which the dashboard words as the session's refusal.
+    assert failure.value.detail["message"].startswith(
+        "sign in with your password or SSO to connect your own agent"
+    )
+    assert failure.value.detail["reason"] == "sign_in_required"
     assert saved == []
 
 
@@ -142,6 +148,7 @@ async def test_personal_mint_refuses_auth_off(monkeypatch: pytest.MonkeyPatch, g
     with pytest.raises(HTTPException) as failure:
         await _mint(monkeypatch, _caller(session_id="sid", first_party=True), personal=True)
     assert failure.value.status_code == 403 and saved == []
+    assert failure.value.detail["reason"] == "sign_in_required"
 
 
 async def test_personal_mint_refuses_on_behalf_header(

@@ -1,8 +1,8 @@
 """Chunking for knowledge.add / knowledge.upsert.
 
-The pure chunker is verified inline (headless text takes the legacy sliding
-window; headed documents get section-aware chunking);
-end-to-end checks that a long-form document produces N chunks and search
+The pure chunker is verified inline (headless text is windowed over its whole text;
+headed documents get section-aware chunking), in windows of the serving embedder's
+tokens; end-to-end checks that a long-form document produces N chunks and search
 returns results from the matching chunk index."""
 
 from __future__ import annotations
@@ -35,45 +35,51 @@ def _pairs(chunks):  # (idx, text) view of the Chunk objects the chunker returns
 def test_short_content_is_one_chunk() -> None:
     chunks = chunk_text("hello world")
     assert _pairs(chunks) == [(0, "hello world")]
-    assert chunks[0].section_path == () and chunks[0].meta == {}
+    assert chunks[0].section_path == ()
+    assert chunks[0].meta == {
+        "content_class": "prose",
+        "tokens": chunks[0].tokens,
+        "char_start": 0,
+        "line_start": 1,
+    }
+    assert chunks[0].tokens > 0
+
+
+def _small_windows(monkeypatch) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "knowledge_window_tokens_prose", 32)
+    monkeypatch.setattr(settings, "knowledge_window_stride_share", 0.75)
 
 
 def test_long_content_is_windowed(monkeypatch) -> None:
-    from server.settings import settings
+    from server.embedding import get_embedder
 
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 10)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 8)
-    # 25 chars: idx0=[0:10], idx1=[8:18], idx2=[16:25]; loop terminates
-    # because idx 2's window covers to end-of-string.
-    text = "0123456789abcdefghij56789"  # len 25
-    chunks = _pairs(chunk_text(text))
-    assert len(chunks) == 3
-    assert chunks[0] == (0, text[0:10])
-    assert chunks[1] == (1, text[8:18])
-    assert chunks[2] == (2, text[16:25])
-    # Windows overlap by (size - stride) = 2 chars
-    assert text[8:10] in chunks[0][1] and text[8:10] in chunks[1][1]
+    _small_windows(monkeypatch)
+    text = "word " * 300
+    chunks = chunk_text(text)
+    assert len(chunks) > 3
+    counter = get_embedder()
+    for a, b in zip(chunks, chunks[1:], strict=False):
+        # Each window starts inside the one before: consecutive windows overlap.
+        assert a.char_start < b.char_start < a.char_start + len(a.text)
+    assert all(c.tokens <= 32 and counter.count_tokens(c.text) <= c.tokens for c in chunks)
+    assert chunks[-1].char_start + len(chunks[-1].text) == len(text)
 
 
 def test_headed_content_chunks_by_section(monkeypatch) -> None:
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 40)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 30)
-    doc = "# Intro\n\nintro text\n\n## Details\n\ndetails text that is long enough to window twice over\n"
+    _small_windows(monkeypatch)
+    doc = (
+        "# Intro\n\nintro text\n\n## Details\n\n"
+        + "details text that is long enough to window twice over " * 6
+        + "\n"
+    )
     chunks = chunk_text(doc)
     assert [c.section_path for c in chunks][:1] == [("Intro",)]
     assert all(c.section_path in {("Intro",), ("Intro", "Details")} for c in chunks)
+    assert sum(c.section_path == ("Intro", "Details") for c in chunks) > 1
     assert not any("## Details" in c.text for c in chunks)  # no chunk straddles the heading
     assert [c.idx for c in chunks] == list(range(len(chunks)))
-
-
-def test_disabled_chunking_with_size_zero(monkeypatch) -> None:
-    from server.settings import settings
-
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 0)
-    chunks = chunk_text("a" * 1000)
-    assert len(chunks) == 1
 
 
 @pytest.mark.asyncio
@@ -88,17 +94,16 @@ async def test_long_doc_lands_as_multiple_chunks(
     from server.settings import settings
 
     # We can't monkeypatch settings in the server process from here. But the
-    # default chunk_size=1500 in settings.py applies in the server. Build a
-    # >1500-char document and verify multiple chunks.
-    assert settings.knowledge_chunk_size == 1500
+    # default prose window of 400 tokens applies in the server. Build a document of
+    # well over 400 tokens and verify multiple chunks.
+    assert settings.knowledge_window_tokens_prose == 400
 
     ns = f"ck-{uuid.uuid4().hex[:6]}"
     src = f"doc://long-{uuid.uuid4().hex[:6]}"
     long_text = (
         "ClickHouse is a column-oriented database management system "
         "that allows generating analytical data reports in real time. "
-    ) * 60  # well over 1500 chars
-    assert len(long_text) > 1500
+    ) * 60  # about 7,300 characters, well over 400 tokens
 
     async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
         result = await a.knowledge.add(
@@ -130,9 +135,9 @@ async def test_upsert_supersedes_all_old_chunks(control_plane_url, ch_client) ->
 
     ns = f"ck-up-{uuid.uuid4().hex[:6]}"
     src = f"doc://re-{uuid.uuid4().hex[:6]}"
-    # >1500 chars so the chunker (default size 1500) splits into >1
-    long_a = "alpha content for chunking. " * 80
-    long_b = "beta content for chunking. " * 80
+    # Well over the default prose window of 400 tokens, so the chunker splits it
+    long_a = "alpha content for chunking. " * 150
+    long_b = "beta content for chunking. " * 150
 
     async with Agent(org=ORG, namespace=ns, agent="w", base_url=control_plane_url) as a:
         first = await a.knowledge.add(content=long_a, source_uri=src, title="A")

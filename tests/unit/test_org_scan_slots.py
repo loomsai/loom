@@ -26,6 +26,7 @@ from server.core.diagnostics import private_work
 from server.core.errors import RateLimitedError
 from server.core.pg import PostgresUnavailableError
 from server.settings import settings
+from tests.unit._search_plan import NO_DEADLINE, search_plan
 
 
 class _Table:
@@ -475,7 +476,7 @@ async def test_a_knowledge_search_keeps_its_request_on_every_counted_read(
     monkeypatch.setattr(knowledge_search, "resolve_search", _scope)
     monkeypatch.setattr(knowledge_search, "_run_search", _search)
     search = _with_org(
-        "acme", include_hidden=False, known_as_of=None, glossary=False, live_sources=[]
+        "acme", include_hidden=False, page="", known_as_of=None, glossary=False, live_sources=[]
     )
     with request_work.bind(request_work.RequestWork()), ch_mod.query_tag("knowledge.search r1"):
         with pytest.raises(LookupError):
@@ -633,7 +634,9 @@ async def _knowledge_search() -> None:
     from server.knowledge.app import knowledge_search
 
     with pytest.raises(LookupError):
-        await knowledge_search.handle_knowledge_search(_with_org("acme", include_hidden=False))
+        await knowledge_search.handle_knowledge_search(
+            _with_org("acme", include_hidden=False, page="")
+        )
 
 
 async def _conversation_search() -> None:
@@ -658,21 +661,24 @@ async def _loom_search() -> None:
 
     with pytest.raises(ValidationError):
         await fanout.search_sections(
-            org="acme",
-            namespace="ns",
-            agent="a",
-            query="why",
-            top_k=5,
-            tags=[],
-            kinds_first=[],
-            namespace_scope="this",
-            recipe="",
-            bodies="full",
-            page="",
-            explain=False,
-            repo_namespace="",
-            tracker_plan=None,
-            reviewed_only=True,
+            await search_plan(
+                org="acme",
+                namespace="ns",
+                agent="a",
+                query="why",
+                top_k=5,
+                tags=[],
+                kinds_first=[],
+                namespace_scope="this",
+                recipe="",
+                bodies="full",
+                page="",
+                explain=False,
+                repo_namespace="",
+                tracker_plan=None,
+                reviewed_only=True,
+            ),
+            NO_DEADLINE,
         )
 
 

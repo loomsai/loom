@@ -235,7 +235,7 @@ def test_a_failed_chmod_is_logged_once_per_path(
         raise PermissionError(1, "Operation not permitted", str(path))
 
     monkeypatch.setattr(bootstrap, "_CHMOD_FAILED", set())
-    monkeypatch.setattr(bootstrap.os, "chmod", _refuse)
+    monkeypatch.setattr(bootstrap.os, "fchmod", _refuse)
     with caplog.at_level(logging.WARNING, logger="loom.code_index.bootstrap"):
         for _ in range(3):
             bootstrap.restrict_dir(git_dir)

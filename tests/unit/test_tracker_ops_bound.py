@@ -147,7 +147,7 @@ async def test_pr_files_statement_shape(monkeypatch) -> None:
 
     monkeypatch.setattr(src, "_rows", _rows)
     monkeypatch.setattr(src, "repos", lambda: ["ClickHouse/ClickHouse"])
-    monkeypatch.setattr(src, "_privacy", lambda: "")
+    monkeypatch.setattr(src, "_item_scope", lambda alias="": "")
     out = await src.pr_files(ORG, "tracker-clickhouse", [900, 900, 0])
     assert out == {900: ["a.cpp"]} and seen["params"]["nums"] == [900]
     assert (

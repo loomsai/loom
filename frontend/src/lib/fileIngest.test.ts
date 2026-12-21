@@ -13,7 +13,22 @@ vi.mock("../api", async (importOriginal) => ({
 }));
 import { ingestKnowledge, type KnowledgeFormats, knowledgeIngestStatus, uploadKnowledgeFile } from "../api";
 import { readableFormats } from "../flows/FileIngest";
-import { FollowLost, fileVerdict, heldBySuite, ingestClock, ingestFile, ingestStep, titleFromName } from "./fileIngest";
+import {
+  FollowLost,
+  fileKinds,
+  fileVerdict,
+  heldBySuite,
+  ingestClock,
+  ingestFile,
+  ingestStep,
+  isMediaJob,
+  LOST_LABEL,
+  lostLabels,
+  titleFromName,
+  transcribedLine,
+  WAIT_CODES,
+} from "./fileIngest";
+import { absoluteTime } from "./format";
 
 const realSleep = ingestClock.sleep;
 
@@ -33,6 +48,31 @@ const FORMATS: KnowledgeFormats = {
 };
 
 const file = (name: string, type = "", size = 10) => ({ name, type, size });
+
+describe("fileKinds", () => {
+  const all = (available: boolean | null, transcript = true): KnowledgeFormats => ({
+    ...FORMATS,
+    formats: FORMATS.formats.map((f) => ({ ...f, available: f.format === "transcript" ? transcript : available })),
+  });
+
+  it("names the kinds read, none when only paste works, and nothing known when it could not be asked", () => {
+    expect(fileKinds(FORMATS)).toBe("PDF, Markdown or text");
+    expect(fileKinds(all(false))).toBe("");
+    // The extractor could not be asked: the files may read, so nothing is said of them.
+    expect(fileKinds(all(null))).toBeNull();
+    expect(fileKinds(null)).toBeNull();
+  });
+
+  it("names at most six", () => {
+    const every = ["pdf", "docx", "pptx", "xlsx", "markdown", "text", "html", "csv"].map((format) => ({
+      format,
+      extensions: [format],
+      media_types: [],
+      available: true,
+    }));
+    expect(fileKinds({ ...FORMATS, formats: every })).toBe("PDF, Word, slide deck, spreadsheet, Markdown or text");
+  });
+});
 
 describe("fileVerdict", () => {
   it("names the format by extension, then media type, then the default", () => {
@@ -91,16 +131,55 @@ describe("fileVerdict", () => {
   it("says nothing it does not know when the server did not list its formats", () => {
     expect(fileVerdict(file("deck.pptx"), null)).toEqual({ format: "", available: null, refusal: "", listed: false });
   });
+
+  // Fails when a recording over the upload cap is refused without saying what to do instead,
+  // or an audio file or a document over it is told to export its audio.
+  it("tells a recording over the upload cap how to send it", () => {
+    const cap = 64 * 1024 * 1024;
+    const withMedia: KnowledgeFormats = {
+      ...FORMATS,
+      max_upload_bytes: cap,
+      formats: [
+        ...FORMATS.formats,
+        { format: "video", extensions: ["mp4"], media_types: ["video/mp4"], available: true },
+        { format: "audio", extensions: ["m4a"], media_types: ["audio/mp4"], available: true },
+      ],
+    };
+    const size = 200 * 1024 * 1024;
+    const capSaid = "this deployment takes files up to 64.0 MB.";
+    const video = fileVerdict(file("standup.mp4", "video/mp4", size), withMedia);
+    expect(video.refusal).toBe(
+      `standup.mp4 is 200.0 MB; ${capSaid} Export the audio only (an audio file is a fraction of the video's ` +
+        "size), or read long recordings from a recording source.",
+    );
+    expect(video).toMatchObject({ format: "", available: false, listed: false });
+    expect(fileVerdict(file("call", "audio/mp4", size), withMedia).refusal).toBe(
+      `call is 200.0 MB; ${capSaid} Read long recordings from a recording source.`,
+    );
+    expect(fileVerdict(file("spec.pdf", "", size), withMedia).refusal).toBe(`spec.pdf is 200.0 MB; ${capSaid}`);
+  });
+});
+
+describe("isMediaJob", () => {
+  // Fails when a transcript's text counts as media: Add document would offer it transcription
+  // options the server names as ignored.
+  it("is true for audio and video only", () => {
+    expect(isMediaJob({ format: "audio" })).toBe(true);
+    expect(isMediaJob({ format: "video" })).toBe(true);
+    for (const format of ["pdf", "transcript", "text", ""]) expect(isMediaJob({ format })).toBe(false);
+  });
 });
 
 describe("ingestStep", () => {
-  const s = (state: string, more: Record<string, unknown> = {}) => ({
+  const s = (state: string, more: Partial<Parameters<typeof ingestStep>[0]> = {}) => ({
     state,
     stage: "",
     revision: 2,
     chunks: 7,
     error_code: "",
     error_message: "",
+    format: "markdown",
+    coverage: null,
     ...more,
   });
   it("words each state and stage", () => {
@@ -129,6 +208,81 @@ describe("ingestStep", () => {
     // Any other failed job, and a job that has not ended, is not a hold.
     expect(heldBySuite(s("failed", { error_code: "format_mismatch" }))).toBe(false);
     expect(heldBySuite(s("pending", { error_code: "checks_required" }))).toBe(false);
+  });
+
+  it("words an audio or video job's transcribe stage", () => {
+    const media = (state: string, more: Partial<Parameters<typeof ingestStep>[0]> = {}) =>
+      s(state, { format: "audio", stage: "transcribe", ...more });
+    expect(ingestStep(media("pending"))).toBe("Queued for transcription…");
+    expect(ingestStep(media("processing"))).toBe("Transcribing…");
+    expect(ingestStep(media("pending", { error_code: "retrying" }))).toBe("Waiting to try again…");
+    // After the transcript, the job reads as any document's.
+    expect(ingestStep(media("processing", { stage: "embed" }))).toBe("Embedding…");
+  });
+
+  // Fails when a wait reads as a failure, restates or drops the server's reason, or hides
+  // its code, which knowledge.ingest_status answers the same.
+  it("words each wait with its code, the server's message and the next try", () => {
+    expect([...WAIT_CODES].sort()).toEqual([
+      "extractor_busy",
+      "extractor_unavailable",
+      "optout_unreadable",
+      "over_budget",
+      "over_quota",
+      "quota_unread",
+    ]);
+    for (const code of WAIT_CODES) {
+      const message = `the job waits (${code})`;
+      const waiting = s("pending", { stage: "transcribe", format: "video", error_code: code, error_message: message });
+      expect(ingestStep(waiting)).toBe(`Waiting (${code}): ${message}`);
+      expect(ingestStep({ ...waiting, next_attempt_at: null })).toBe(`Waiting (${code}): ${message}`);
+      const at = "2026-03-01T14:30:00Z";
+      expect(ingestStep({ ...waiting, next_attempt_at: at })).toBe(
+        `Waiting (${code}): ${message} until ${absoluteTime(at)}`,
+      );
+    }
+  });
+
+  it("words a transcription's failure with the code knowledge.ingest_status answers", () => {
+    for (const [code, message] of [
+      ["too_long", "the recording is 5 hours long; this deployment transcribes up to 4 hours"],
+      ["no_speech", "the recording holds no speech"],
+      ["no_extractor", "no transcriber of this deployment reads audio"],
+    ]) {
+      const failed = s("failed", { format: "audio", stage: "transcribe", error_code: code, error_message: message });
+      expect(ingestStep(failed)).toBe(`Failed (${code}): ${message}`);
+    }
+  });
+
+  // Fails when a transcript, partial for what it does not carry, reads as a file Loom
+  // could read only in part, or names a raw lost value.
+  it("words a transcribed job's end, naming what the transcript does not carry", () => {
+    expect(ingestStep(s("ready", { format: "audio", chunks: 5 }))).toBe("Ready: revision 2, 5 chunks, transcribed");
+    const video = s("partial", { format: "video", chunks: 5, coverage: { lost: ["visual"] } });
+    expect(ingestStep(video)).toBe(
+      "Ready: revision 2, 5 chunks, transcribed; not in the transcript: the video's picture (audio only)",
+    );
+    const remote = s("partial", { format: "audio", chunks: 5, coverage: { lost: ["speakers", "word_confidence"] } });
+    expect(ingestStep(remote)).toBe(
+      "Ready: revision 2, 5 chunks, transcribed; not in the transcript: speakers, word confidence",
+    );
+  });
+
+  it("words each value a transcript may lack, and passes an unknown one through", () => {
+    expect(Object.keys(LOST_LABEL).sort()).toEqual(["speakers", "visual", "word_confidence", "word_times"]);
+    expect(lostLabels(["visual", "speakers", "word_times", "word_confidence"])).toBe(
+      "the video's picture (audio only), speakers, word times, word confidence",
+    );
+    expect(lostLabels(["slides"])).toBe("slides");
+    expect(lostLabels([])).toBe("");
+  });
+
+  it("gives every view of a transcribed end one line", () => {
+    expect(transcribedLine({ coverage: null })).toBe("transcribed");
+    expect(transcribedLine({ coverage: { lost: [] } })).toBe("transcribed");
+    expect(transcribedLine({ coverage: { lost: ["visual"] } })).toBe(
+      "transcribed; not in the transcript: the video's picture (audio only)",
+    );
   });
 });
 
@@ -291,6 +445,51 @@ describe("ingestFile", () => {
     expect(queued).toEqual([
       ["job-1", ["source_modified_at"]],
       ["job-1", []],
+    ]);
+  });
+
+  // Fails when a transcription, which can take hours, is polled every second.
+  it("polls every 5 s while the job is in its transcribe stage, else every second", async () => {
+    vi.mocked(uploadKnowledgeFile).mockResolvedValue({
+      upload_id: "up-1",
+      sha256: "",
+      size: 1,
+      filename: "a.m4a",
+      format: "audio",
+      expires_at: "",
+    });
+    vi.mocked(ingestKnowledge).mockResolvedValue({ ingestion_id: "job-1", state: "pending", source_uri: "a" });
+    const base = {
+      found: true,
+      ingestion_id: "job-1",
+      source_uri: "a",
+      error_code: "",
+      error_message: "",
+      format: "audio",
+      coverage: null,
+      warnings: [],
+      chunks: 1,
+      revision: 1,
+    };
+    vi.mocked(knowledgeIngestStatus)
+      .mockResolvedValueOnce({ ...base, state: "pending", stage: "transcribe" })
+      .mockResolvedValueOnce({ ...base, state: "processing", stage: "transcribe" })
+      .mockResolvedValueOnce({ ...base, state: "processing", stage: "embed" })
+      .mockResolvedValueOnce({ ...base, state: "ready", stage: "" });
+    const pauses: number[] = [];
+    ingestClock.sleep = async (ms: number) => {
+      pauses.push(ms);
+    };
+    const steps: string[] = [];
+    await ingestFile({ org: "o", namespace: "n" }, new File(["a"], "a.m4a"), { source_uri: "a" }, (line) =>
+      steps.push(line),
+    );
+    expect(pauses).toEqual([5000, 5000, 1000]);
+    expect(steps.slice(2)).toEqual([
+      "Queued for transcription…",
+      "Transcribing…",
+      "Embedding…",
+      "Ready: revision 1, 1 chunk, transcribed",
     ]);
   });
 });

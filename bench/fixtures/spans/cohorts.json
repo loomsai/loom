@@ -1,0 +1,61 @@
+{
+ "version": 1,
+ "cohorts": [
+  {
+   "name": "cohort-a",
+   "attribute": "service.name",
+   "equals": "agent-a"
+  },
+  {
+   "name": "cohort-b",
+   "attribute": "service.name",
+   "prefix": "agent-b"
+  }
+ ],
+ "question_attribute": "session.id",
+ "tool_classes": [
+  [
+   "loom_search",
+   "loom_read"
+  ],
+  [
+   "loom_fetch",
+   "loom_read"
+  ],
+  [
+   "loom_memory_set",
+   "loom_write"
+  ],
+  [
+   "search_notes",
+   "consumer_read"
+  ],
+  [
+   "lookup_*",
+   "consumer_read"
+  ],
+  [
+   "run_query",
+   "consumer_read"
+  ],
+  [
+   "write_note",
+   "consumer_write"
+  ]
+ ],
+ "input_includes_cache": "auto",
+ "cache_write_ttl": "5m",
+ "query_log": {
+  "cohort": "cohort-a",
+  "columns": {
+   "ts": "event_time",
+   "question": "session",
+   "statement": "query",
+   "error": "exception"
+  }
+ },
+ "prompt_version_attribute": "prompt.version",
+ "live_query_tools": [
+  "run_query"
+ ]
+}

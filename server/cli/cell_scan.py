@@ -15,7 +15,9 @@ The scan reads, one statement per table and no long transaction:
 
 Log tables (`cell_ch.LOG_TABLES`) are listed and judged but never scanned: a log row keeps
 the org a caller typed, before any check, so placing a log-only org would let anyone pin an
-org name to this cell. Every refusal is a `Refusal`, returned by the listing (but for a host
+org name to this cell. In Postgres mode a security mirror (`server.core.pg_mirrors`) is
+listed and judged but not scanned either: its orgs are its Postgres head's, which the
+Postgres listing scans. Every refusal is a `Refusal`, returned by the listing (but for a host
 that answers outside the cluster's names, which raises `Refused`) and raised in `Refused` by
 the scan, so attach and doctor print the same names and reasons."""
 
@@ -28,7 +30,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.core import cell_sync, ch_errors, ch_names, pg
+from server.core import cell_sync, ch_errors, ch_names, pg, pg_mirrors
 from server.core.cell import ORG_FREE, named_org, org_name_refusal
 from server.core.cell_ch import (
     LOG_TABLES,
@@ -47,6 +49,7 @@ from server.core.ch import query_tag
 from server.core.ch_errors import error_code, error_line
 from server.erasure.store.census import classified_tables
 from server.erasure.store.steps_pg import PG_CENSUS, PG_NO_MEMORY_CONTENT
+from server.insights.domain import sql_surface_pg as surface_pg
 from server.insights.store.cell_catalog import own_refusals
 
 # Tables a worker drains into another table, deleting what it moved: each is scanned
@@ -78,10 +81,6 @@ _sleep = asyncio.sleep  # the seam the retry tests replace
 # holds a row for each org placed on the cell, suspended and deleted ones too, so a row
 # there places nothing.
 NOT_ORG_DATA = frozenset({"loom.orgs"})
-
-
-def pg_quote(name: str) -> str:
-    return '"' + name.replace('"', '""') + '"'
 
 
 # -- the table list ----------------------------------------------------------------------
@@ -192,17 +191,22 @@ def provider_copies(tables: Iterable[Table]) -> list[Refusal]:
 def judge_clickhouse(
     tables: list[Table], classified: Iterable[str], topology: Topology
 ) -> tuple[list[Table], list[Refusal]]:
-    """The tables to scan (log tables and views left out) and the refusals: an engine the
-    scan cannot read, a table erasure does not classify, a table whose replicas cannot be
-    synced or that a scan through one host would read only part of."""
+    """The tables to scan (log tables, views and, in Postgres mode, security mirrors left
+    out) and the refusals: an engine the scan cannot read, a table erasure does not
+    classify, a table whose replicas cannot be synced or that a scan through one host
+    would read only part of."""
     known = set(classified)
     scanned, refusals = [], []
     for t in tables:
         if t.engine in _SKIPPED_ENGINES:
             continue  # stores no rows: a TO view's target is listed itself
+        if t.engine == "PostgreSQL" and t.name in surface_pg.TABLES:
+            # The SQL surface's tables store no rows; the writer check verifies each reads
+            # its own Postgres view over this deployment's collection.
+            continue
         if problem := _table_problem(t, known, topology):
             refusals.append(Refusal(f"clickhouse {t.canonical}", problem))
-        elif t.canonical not in LOG_TABLES:
+        elif t.canonical not in LOG_TABLES and not pg_mirrors.mirrored(t.canonical):
             scanned.append(t)
     return scanned, refusals
 
@@ -426,18 +430,6 @@ def configured_orgs(*values: Mapping[str, Any] | None) -> set[str]:
     return out
 
 
-# The skip scan: one index probe per distinct org, each the next org past the last.
-_PG_SKIP_SCAN = """
-WITH RECURSIVE o(org) AS (
-    (SELECT org FROM {table} WHERE org IS NOT NULL ORDER BY org LIMIT 1)
-    UNION ALL
-    SELECT n.org FROM o, LATERAL (
-        SELECT t.org FROM {table} t WHERE t.org > o.org ORDER BY t.org LIMIT 1
-    ) n
-)
-SELECT org FROM o
-"""
-
 # A plain btree index (not partial, not on an expression) whose first key is `org`, with the
 # column's collation and the default operator class, so `ORDER BY org` and `>` use it.
 _PG_ORG_INDEX = """
@@ -452,11 +444,6 @@ SELECT EXISTS (
       AND i.indcollation[0] = a.attcollation AND opc.opcdefault
 )
 """
-
-
-def pg_skip_scan_sql(table: str) -> str:
-    schema, _, name = table.partition(".")
-    return _PG_SKIP_SCAN.format(table=f"{pg_quote(schema)}.{pg_quote(name)}")
 
 
 async def pg_orgs(table: str, budget: cell_sync.Budget) -> list[str]:
@@ -478,7 +465,7 @@ async def pg_orgs(table: str, budget: cell_sync.Budget) -> list[str]:
                             )
                         ]
                     )
-                return [str(r["org"]) for r in await conn.fetch(pg_skip_scan_sql(table))]
+                return [str(r["org"]) for r in await conn.fetch(pg.skip_scan_sql(table))]
         except Refused:
             raise
         except Exception as e:  # noqa: BLE001 — a failed statement is retried or named

@@ -14,7 +14,7 @@ def _capture_reads(monkeypatch) -> tuple[list[tuple[str, str, str]], list[list[s
     its text and its query tag, and the names of each fence they take."""
     from contextlib import asynccontextmanager
 
-    from server.core import lease_writes
+    from server.core import lease_writes, pg
     from server.core.ch import current_query_tag
     from server.erasure.store import refusals
 
@@ -32,8 +32,12 @@ def _capture_reads(monkeypatch) -> tuple[list[tuple[str, str, str]], list[list[s
         fences.append(names)
         yield lambda uncertain: None
 
+    async def no_jobs(sql, *args):
+        return []  # the scope holds no extraction job (`refusals._record_jobs`)
+
     monkeypatch.setattr(refusals, "_default_client", CH)
     monkeypatch.setattr(lease_writes, "fenced_many", fenced)
+    monkeypatch.setattr(pg, "fetch", no_jobs)
     return read, fences
 
 
@@ -41,10 +45,13 @@ def _paged(read: list[tuple[str, str, str]]) -> list[str]:
     return [table for table, sql, _ in read if "page_key" in sql]
 
 
-async def test_the_refusal_step_reads_history_but_not_the_delivered_tables(monkeypatch):
-    """Under Postgres the refusal step drains the scope's fences and pages every source
-    but what a delivery writes: `memory.refusals.delivered` reads those, once nothing a
-    removed delivery sent can still land."""
+async def test_under_postgres_the_refusal_step_takes_no_fence_and_skips_the_delivered_tables(
+    monkeypatch,
+):
+    """Under Postgres no send takes a refusal fence, so the refusal step drains none. It
+    pages every source but what a delivery or a content send writes:
+    `memory.refusals.delivered` reads those, once nothing a removed delivery or a content
+    send in flight sent can still land."""
     from server.core import pg
     from server.erasure.store import refusals
 
@@ -52,15 +59,17 @@ async def test_the_refusal_step_reads_history_but_not_the_delivered_tables(monke
     read, fences = _capture_reads(monkeypatch)
     assert await refusals.capture_user("o", "alice") == 0
     assert await refusals.capture_namespace("o", "n") == 0
-    assert len(fences) == 2  # each capture's drain
+    assert fences == []
     others = {table for table, _ in refusals._sources()} - set(refusals._DELIVERED)
     assert set(_paged(read)) == others
+    assert not {"loom.memory_evidence", "loom.memory_chunks"} & set(_paged(read))
     assert {tag for *_, tag in read} == {"erasure.memory_refusals"}
 
 
 async def test_under_clickhouse_alone_the_refusal_step_reads_every_table(monkeypatch):
-    """A ClickHouse-authority saga runs no second capture, so its refusal step pages
-    memory rows and search documents too."""
+    """A ClickHouse-authority saga runs no second capture, so its refusal step drains the
+    scope's fences, which every sender takes there, and pages memory rows and search
+    documents too."""
     from server.core import pg
     from server.erasure.store import refusals
 
@@ -87,7 +96,7 @@ async def test_the_delivered_capture_reads_only_the_delivered_tables_under_its_o
     monkeypatch,
 ):
     """The capture after `pg_memory.delete`'s wait takes no fence and reads only what a
-    delivery writes, tagged apart from the refusal step."""
+    delivery or a content send writes, tagged apart from the refusal step."""
     from server.erasure.store import refusals
 
     read, fences = _capture_reads(monkeypatch)
@@ -98,6 +107,8 @@ async def test_the_delivered_capture_reads_only_the_delivered_tables_under_its_o
         "loom.memory_versions",
         "loom.memory_embeddings",
         "loom.session_summaries",
+        "loom.memory_evidence",
+        "loom.memory_chunks",
     }
     assert {tag for *_, tag in read} == {"erasure.memory_refusals_delivered"}
 
@@ -625,8 +636,8 @@ async def test_a_delete_page_writes_its_twin_rows_before_it_commits(monkeypatch,
 
     class Connection:
         async def cursor(self, sql, *args):
-            if "loom.memory_revisions" in sql:
-                yield {**head, "row": {"value": '"the old fact"'}}
+            if "loom.memory_journal" in sql:
+                yield {**head, "row": {"value": '"the journal fact"'}}
             else:
                 yield {**head, "row": {"value": '"the current fact"'}}
 
@@ -668,7 +679,7 @@ async def test_a_delete_page_writes_its_twin_rows_before_it_commits(monkeypatch,
 
 
 @pytest.mark.parametrize("user_id", [None, "alice"])
-async def test_native_erasure_keeps_cleared_revision_identity_without_fingerprinting_null(
+async def test_native_erasure_captures_journal_rows_and_heads_under_their_typed_identity(
     monkeypatch, user_id
 ):
     from types import SimpleNamespace
@@ -676,16 +687,18 @@ async def test_native_erasure_keeps_cleared_revision_identity_without_fingerprin
     from server.erasure.store import refusals, steps_pg
 
     identity = {"org": "o", "namespace": "n", "agent": "a", "user_id": "alice", "memory_key": "k"}
-    # A head's identity is in its typed columns, whether or not its row repeats it.
+    # A head's and a journal row's identity is in their typed columns, whether or not
+    # their row repeats it.
     head = {**identity, "session_id": "s", "memory_id": "m", "version": 3, "content_sha256": "c"}
+    journal = {**head, "version": 2, "content_sha256": "b"}
     payload = {"value": '"current fact"', "value_json": "{}"}
+    older = {"value": '"older fact"', "value_json": "{}"}
     recorded, dependents = [], []
 
     class Connection:
         async def cursor(self, sql, *args):
-            if "loom.memory_revisions" in sql:
-                assert "coalesce(r.memory_key, r.row->>'memory_key'" in sql
-                yield {**identity, "row": None, "content_key": None}
+            if "loom.memory_journal" in sql:
+                yield {**journal, "row": older, "content_key": None}
             else:
                 yield {**head, "row": payload, "content_key": None}
 
@@ -706,8 +719,8 @@ async def test_native_erasure_keeps_cleared_revision_identity_without_fingerprin
     monkeypatch.setattr(refusals, "_default_client", lambda: None)
     monkeypatch.setattr(refusals, "capture_native_chunks", capture)
     await steps_pg._capture_history(Connection(), "r.org=$1", "org=$1", ["o"], user_id)
-    assert recorded == [{**payload, **head}]
-    assert dependents == ([identity, head] if user_id else [])
+    assert recorded == [{**older, **journal}, {**payload, **head}]
+    assert dependents == ([journal, head] if user_id else [])
 
 
 @pytest.mark.parametrize("value", [None, "", 0, False, {"b": 2, "a": 1}, [1, 2]])

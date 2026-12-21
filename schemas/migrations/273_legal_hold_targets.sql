@@ -1,0 +1,7 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- projects a namespace's legal holds onto its mirror and reads the `repository` hold
+-- target (`HOLD_TARGETS_MIGRATION` in server/knowledge/domain/legal_holds.py).
+-- knowledge.legal_hold.place and knowledge.legal_hold.update write a hold on a mirrored
+-- source or a repository's documents only once every live process runs this version
+-- (`machines.fleet_at`): an older build reads a `repository` target as unreadable holds,
+-- and retires a held mirrored copy.

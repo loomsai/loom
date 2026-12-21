@@ -1,15 +1,21 @@
-import { type ReactNode, useCallback, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { Button } from "@clickhouse/click-ui/Button";
 import { ButtonGroup } from "@clickhouse/click-ui/ButtonGroup";
-import type { DecisionCheckFlag, DecisionQuote } from "../../api";
+import { ApiError, type DecisionQuote } from "../../api";
 import { listReviewQueue, type QueueQuote, type QueueRow, type ReviewQueueFilters } from "../../api/reviewQueue";
-import { ConfirmationLabel, OriginBadge, SaidBy } from "../../components/DecisionTrust";
+import {
+  CheckFlagChips,
+  ConfirmationLabel,
+  OriginBadge,
+  QuoteWords,
+  SaidBy,
+  useQuoteIds,
+} from "../../components/DecisionTrust";
 import { DecisionReviewActions } from "../../components/DecisionReviewActions";
 import { TableSkeleton } from "../../components/Skeleton";
-import { MarkedPieces, SpanMark } from "../../components/SpanMark";
 import { Chip } from "../../components/ui";
 import { ListState } from "../../components/ui/ListState";
-import { codePointSlice, spanPieces } from "../../lib/discussion";
+import { type FlagSpan, flagSpans } from "../../lib/checkFlags";
 import { listTimeTitle, SENSITIVE_LABEL, utcDate } from "../../lib/format";
 import { actorName } from "../../lib/grantSubject";
 import { useAbortableEffect } from "../../lib/hooks";
@@ -74,20 +80,59 @@ interface Listed {
   degraded: string[];
 }
 
-/** The Meetings and chat tab. `probe` is the tab's count (`limit: 1`, default filters): its
- *  participant count turns the participant filter on, and "N others wait" is its total
- *  less that count. `onReviewed` follows each review made here, so the count is read again. */
+export const MEETINGS_UNAVAILABLE = "Available once every Loom replica runs this version.";
+
+/** The Meetings and chat tab: its count read first (`limit: 1`, default filters), then the
+ *  list, and the count read again after each review. A fleet mid-upgrade (503 OVERLOADED)
+ *  shows the tab closed; another failed count opens the list with none. `marked` opens it
+ *  on the decisions marked wrong, as Browse does while nothing waits. */
+export function DiscussionReviewTab({ marked, onReviewed }: { marked?: boolean; onReviewed?: () => void }) {
+  const identity = useIdentity();
+  const [reviews, setReviews] = useState(0);
+  const [probe, setProbe] = useState<{ total: number; participant_items: number } | "unavailable" | null>(null);
+  useAbortableEffect(
+    (signal, live) => {
+      listReviewQueue(identity, { limit: 1 }, { signal })
+        .then((p) => {
+          if (live()) setProbe({ total: p.total, participant_items: p.participant_items });
+        })
+        .catch((e) => {
+          const unavailable = e instanceof ApiError && e.status === 503 && e.code === "OVERLOADED";
+          if (live()) setProbe(unavailable ? "unavailable" : { total: 0, participant_items: 0 });
+        });
+    },
+    [identity.org, identity.namespace, reviews],
+  );
+  if (probe === "unavailable") return <p className="m-0 text-sm text-text-muted">{MEETINGS_UNAVAILABLE}</p>;
+  if (probe === null) return <TableSkeleton label="Loading decisions" />;
+  return (
+    <DiscussionReviewPanel
+      probe={probe}
+      marked={marked}
+      onReviewed={() => {
+        setReviews((n) => n + 1);
+        onReviewed?.();
+      }}
+    />
+  );
+}
+
+/** The Meetings and chat tab's list. `probe` is the tab's count: its participant count
+ *  turns the participant filter on, and "N others wait" is its total less that count.
+ *  `onReviewed` follows each review made here, so the count is read again. */
 export function DiscussionReviewPanel({
   probe,
+  marked: openMarked = false,
   onReviewed,
 }: {
   probe: { total: number; participant_items: number };
+  marked?: boolean;
   onReviewed?: () => void;
 }) {
   const identity = useIdentity();
   const sourceUri = useUrlParam("source_uri") ?? "";
   const memoryKey = useUrlParam("key") ?? "";
-  const [view, setView] = useState<View>("waiting");
+  const [view, setView] = useState<View>(openMarked ? "marked" : "waiting");
   const [origin, setOrigin] = useState<Origin>("all");
   const [mine, setMine] = useState(probe.participant_items > 0);
   const [withFlags, setWithFlags] = useState(false);
@@ -349,6 +394,8 @@ function QueueRowView({
   const mark = row.confirmation.marked_wrong;
   const when = marked ? (mark?.at ?? null) : row.item.item_time;
   const uri = row.item.source_uri;
+  const ids = useQuoteIds(row.memory_id);
+  const spans = row.quote && row.sensitivity !== "high" ? flagSpans(ids.flags, row.check_flags, row.quote) : [];
   return (
     <li className="rounded border border-border p-3">
       <div className="flex flex-wrap items-center gap-2 text-xs text-text-muted">
@@ -381,8 +428,9 @@ function QueueRowView({
         (row.sensitivity === "high" ? (
           <SaidBy quote={row.quote} origin={row.origin} />
         ) : (
-          <QuoteView row={row} quote={row.quote} />
+          <QuoteView row={row} quote={row.quote} spans={spans} quoteId={ids.quote} />
         ))}
+      <CheckFlagChips flags={row.check_flags} spans={spans} quoteId={ids.quote} />
       <MoreQuotes row={row} marked={marked} />
       {onShowAll && uri && (
         <Button type="secondary" htmlType="button" className="mt-2" onClick={() => onShowAll(uri)}>
@@ -414,45 +462,26 @@ function QueueRowView({
   );
 }
 
-/** The words a flagged span's hidden note says: "check flag: number", with ", may be Rusk"
- *  when a flag on it names a suggestion. */
-export function flagNote(flags: DecisionCheckFlag[]): string {
-  const kind = flags[0]?.category === "term_near" ? "term" : (flags[0]?.category ?? "word");
-  const suggestion = flags.find((f) => f.suggestion)?.suggestion;
-  return `check flag: ${kind}${suggestion ? `, may be ${suggestion}` : ""}`;
-}
-
-/** The quote's words, each check-flag span marked in a span the flag's chip names
- *  (`flag-<memory_id>-<index>`), each low-confidence span marked elsewhere; the turns before
- *  and after it dimmed; then who said it and its link. */
-function QuoteView({ row, quote }: { row: QueueRow; quote: QueueQuote }) {
-  const length = Array.from(quote.text).length;
-  const flags = row.check_flags.filter((f) => f.field === "quote" && f.quote_index === 0);
-  const ranges = [...new Map(flags.map((f) => [`${f.char_start}:${f.char_end}`, f])).values()]
-    .filter((f) => f.char_start < f.char_end && f.char_end <= length)
-    .sort((a, b) => a.char_start - b.char_start);
-  const parts: ReactNode[] = [];
-  let at = 0;
-  ranges.forEach((f, index) => {
-    if (f.char_start < at) return;
-    if (f.char_start > at)
-      parts.push(
-        <MarkedPieces key={`t${at}`} pieces={spanPieces(quote.text, at, f.char_start, quote.low_confidence_spans)} />,
-      );
-    const on = flags.filter((g) => g.char_start === f.char_start && g.char_end === f.char_end);
-    parts.push(
-      <span key={`f${index}`} id={`flag-${row.memory_id}-${index}`}>
-        <SpanMark note={flagNote(on)}>{codePointSlice(quote.text, f.char_start, f.char_end)}</SpanMark>
-      </span>,
-    );
-    at = f.char_end;
-  });
-  if (at < length)
-    parts.push(<MarkedPieces key={`t${at}`} pieces={spanPieces(quote.text, at, length, quote.low_confidence_spans)} />);
+/** The quote's words (in `quoteId`), each check-flag span marked in the wrapper its chip
+ *  names (`flagSpans`), each low-confidence span marked elsewhere; the turns before and
+ *  after it dimmed; then who said it and its link. */
+function QuoteView({
+  row,
+  quote,
+  spans,
+  quoteId,
+}: {
+  row: QueueRow;
+  quote: QueueQuote;
+  spans: FlagSpan[];
+  quoteId: string;
+}) {
   return (
     <figure className="m-0 mt-2 text-sm">
       {quote.turn_before && <p className="m-0 text-xs text-text-muted [overflow-wrap:anywhere]">{quote.turn_before}</p>}
-      <blockquote className="m-0 my-1 border-l-2 border-border pl-3 [overflow-wrap:anywhere]">{parts}</blockquote>
+      <blockquote id={quoteId} className="m-0 my-1 border-l-2 border-border pl-3 [overflow-wrap:anywhere]">
+        <QuoteWords text={quote.text} spans={spans} lowConfidence={quote.low_confidence_spans} />
+      </blockquote>
       {quote.turn_after && <p className="m-0 text-xs text-text-muted [overflow-wrap:anywhere]">{quote.turn_after}</p>}
       <SaidBy quote={quote} origin={row.origin} />
     </figure>

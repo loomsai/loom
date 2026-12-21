@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 from server.auth.jwt import AuthInfo, mint_token, verify_token
 from server.memory.app import after_write
@@ -72,6 +75,101 @@ def test_row_without_auth_has_empty_actor():
     row = led.build_row(operation="memory.list", org="o", namespace="n", keys=["k"], auth=None)
     assert row["actor"] == "" and row["token_id"] == ""
     assert row["operation"] == "memory.list"
+
+
+@pytest.mark.parametrize(
+    "named", [{}, {"agent": None}, {"agent": ""}], ids=["not passed", "None", "empty"]
+)
+def test_the_row_of_a_read_that_names_no_agent_carries_the_dash(named):
+    """Fails when the row of a read that names no agent carries another agent than `-`,
+    the label a `breadth_within` leaf keyed by agent is bound to for such a call."""
+    row = led.build_row(operation="memory.keys", org="o", namespace="n", keys=["k"], **named)
+    assert row["agent"] == "-"
+
+
+@pytest.mark.parametrize("agent", ["webshop", "*", " ada "])
+def test_the_row_carries_a_named_agent_as_given(agent):
+    """Fails when the row carries another agent than the one the read names: `*` and an
+    agent with white space around it are filed as they stand."""
+    row = led.build_row(operation="memory.list", org="o", namespace="n", agent=agent, keys=["k"])
+    assert row["agent"] == agent
+
+
+def test_the_reads_whose_input_holds_no_agent_file_the_dash(monkeypatch):
+    """Fails when the exposure row of `memory.inspect`, `skill.check` or `memory.keys`,
+    whose inputs declare no agent, or of `memory.changes` sent with no agent or with an
+    empty one, carries another agent than `-`."""
+    from server.identity.api.models_skills import SkillMemoryRef
+    from server.identity.app import skill_from_memories
+    from server.memory.api.models_crud import MemoryKeysInput
+    from server.memory.api.models_inspect import MemoryInspectInput
+    from server.memory.api.models_temporal import MemoryChangesInput
+    from server.memory.app import inspect as memory_inspect
+    from server.memory.app import query
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
+    build_row = led.build_row
+    built: list[dict[str, Any]] = []
+
+    def kept(**kw: Any) -> dict[str, Any]:
+        built.append(build_row(**kw))
+        return built[-1]
+
+    # The filers drop the row `record_exposure` returns. No running loop: none is written.
+    monkeypatch.setattr(led, "build_row", kept)
+    memory_inspect._record_exposure(
+        MemoryInspectInput(org="o", namespace="n", subject="user", id="u1"), ["k1"]
+    )
+    skill_from_memories.note_served("o", [SkillMemoryRef(namespace="n", key="k2")])
+    query._record_read_exposure("memory.keys", MemoryKeysInput(org="o", namespace="n"), ["k3"])
+    since = datetime(2030, 1, 1, tzinfo=UTC)
+    for changes in (
+        MemoryChangesInput(org="o", namespace="n", since=since),
+        MemoryChangesInput(org="o", namespace="n", since=since, agent=""),
+    ):
+        query._record_read_exposure("memory.changes", changes, ["k4"])
+    assert [(row["operation"], row["agent"]) for row in built] == [
+        ("memory.inspect", "-"),
+        ("skill.check", "-"),
+        ("memory.keys", "-"),
+        ("memory.changes", "-"),
+        ("memory.changes", "-"),
+    ]
+
+
+def test_a_row_filed_in_a_judged_call_carries_the_agent_the_gate_noted(monkeypatch):
+    """Fails when `record_exposure`, in a request whose gate noted the agent it counts
+    the call under (`request_work.note_exposed_agent`), files its row under another agent
+    than the noted one, whatever agent it is handed and also while diagnostics are
+    private; or when, with no note in the request or outside a request, the row carries
+    another agent than the one handed, `-` for none."""
+    from server.core import request_work
+    from server.core.diagnostics import private_work
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "memory_exposure_ledger_enabled", True)
+
+    def filed(**handed: Any) -> str:
+        # No running loop: the row is built and returned, not written.
+        row = led.record_exposure(
+            operation="context.pack", org="o", namespace="n", keys=["k"], **handed
+        )
+        assert row is not None
+        return str(row["agent"])
+
+    assert request_work.exposed_agent() is None
+    assert (filed(agent="*"), filed()) == ("*", "-")
+    with request_work.bind(request_work.RequestWork()):
+        assert request_work.exposed_agent() is None
+        assert (filed(agent="*"), filed()) == ("*", "-")
+        request_work.note_exposed_agent("webshop")
+        assert request_work.exposed_agent() == "webshop"
+        assert (filed(agent="*"), filed()) == ("webshop", "webshop")
+        with private_work():
+            assert request_work.current() is None
+            assert filed(agent="*") == "webshop"
+    assert filed(agent="*") == "*"
 
 
 def test_keys_of_skips_computed_rows_and_counts_below_floor():

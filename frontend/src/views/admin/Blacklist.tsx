@@ -17,16 +17,16 @@ import { OrgGuardrails } from "./OrgGuardrails";
 import { RowMenu } from "../../components/ui/RowMenu";
 import { useStore, useIdentity } from "../../lib/state";
 import { Skeleton } from "../../components/Skeleton";
-import { EmptyState } from "../../components/EmptyState";
 import { toast, toastError } from "../../components/Toast";
 import { relativeTime } from "../../lib/format";
 import { parseChTime } from "../../lib/chTime";
 import { useAbortableEffect } from "../../lib/hooks";
 import { canCall } from "../../lib/canCall";
-import { NO_NAMESPACE_PICKED, useNamespaceRoleRead } from "../../lib/namespaceRole";
+import { useNamespaceRoleRead } from "../../lib/namespaceRole";
 import { callReason, needsLine } from "../../lib/callReason";
 import { PageContainer } from "../../layout/PageContainer";
 import { ScopeBadge } from "../../components/ScopeBadge";
+import { PageLink } from "../../components/PageLink";
 import { oneOf } from "../../lib/oneOf";
 import { GatedIconButton } from "../../components/ui/GatedIconButton";
 import { Chip, ListTime, LoadingSkeleton, PageHeader, Unavailable } from "../../components/ui";
@@ -57,14 +57,15 @@ const PATTERN_FIELD_LABELS: Record<PatternType, string> = {
   regex: "Regular expression to block",
 };
 
+/** What a caller without an org admin claim reads on Guardrails in place of its panels. */
+export const ORG_GUARDRAILS_NEED_ORG_ADMIN = "The org's extraction rules and its model-call switch need an org admin.";
+
 /**
- * Page wrapper for /admin/guardrails: the pattern list below with full page chrome, and
- * the org's extraction rules and model-call switch for an org admin claim. With no
- * namespace picked the patterns, which are a namespace's, give way to a line, and the org's
- * panels stay.
+ * /admin/guardrails: the org's extraction rules and model-call switch, for an org admin
+ * claim. The namespace's never-save patterns are on Settings › Memory, where a writer adds
+ * one: the page links there.
  */
 export function Blacklist() {
-  const org = useStore((s) => s.identity?.org ?? "");
   const namespace = useStore((s) => s.identity?.namespace ?? "");
   const orgAdmin = useStore((s) => hasOrgAdminClaim(s.whoami));
   return (
@@ -72,13 +73,14 @@ export function Blacklist() {
       <PageHeader title="Guardrails">
         <ScopeBadge kind="namespace" value={namespace} />
       </PageHeader>
-      {/* Keyed by namespace: a switch starts with no rows and no sweep from the old one. */}
-      {namespace ? (
-        <PrivacyFilters key={`${org}/${namespace}`} />
-      ) : (
-        <p className="m-0 text-sm text-text-muted">{NO_NAMESPACE_PICKED}</p>
-      )}
-      {orgAdmin && <OrgGuardrails />}
+      <p className="m-0 text-sm text-text-muted">
+        The never-save patterns are on{" "}
+        <PageLink view="setup" query={{ tab: "memory" }} namespace={namespace} mono={false}>
+          Settings › Memory
+        </PageLink>
+        .
+      </p>
+      {orgAdmin ? <OrgGuardrails /> : <p className="text-sm text-text-muted">{ORG_GUARDRAILS_NEED_ORG_ADMIN}</p>}
     </PageContainer>
   );
 }
@@ -90,17 +92,10 @@ export interface PrivacyFilterStarter {
   label: string;
 }
 
-/** `compact` (the Settings → Memory tab): one add row, a divided list, one muted line
- *  when empty — no framed form, no icon block. The default shape is the Guardrails admin
- *  page's. Its list does not reread on a namespace switch, while add and sweep use the
- *  current namespace, so a caller keys it by org and namespace. */
-export function PrivacyFilters({
-  compact = false,
-  starters = [],
-}: {
-  compact?: boolean;
-  starters?: PrivacyFilterStarter[];
-} = {}) {
+/** The never-save patterns of Settings › Memory: one add row, a divided list, one muted
+ *  line when empty. Its list does not reread on a namespace switch, while add and sweep use
+ *  the current namespace, so a caller keys it by org and namespace. */
+export function PrivacyFilters({ starters = [] }: { starters?: PrivacyFilterStarter[] } = {}) {
   const identity = useIdentity();
   const whoami = useStore((s) => s.whoami);
   const [rows, setRows] = useState<BlacklistRow[] | null>(null);
@@ -251,14 +246,7 @@ export function PrivacyFilters({
       )}
       {/* One form for every role, so its Add keeps its focus as the role resolves: below
           writer its fields are disabled and Add says what it needs. */}
-      <div className={compact ? "mb-3" : "rounded-xl border border-border bg-surface p-4 mb-4"}>
-        {!compact && <div className="text-xs font-medium text-text-muted mb-2">Add pattern</div>}
-        {!compact && (
-          <div className="text-xs text-text-muted mb-3">
-            Values matching any pattern below will be silently dropped before they're written. Use it for secrets, PII,
-            or anything you don't want the agent to remember.
-          </div>
-        )}
+      <div className="mb-3">
         <div className="flex flex-wrap items-center gap-2">
           {/* A basis, not 0: beside two selects a narrow page wraps them under the field. */}
           <div className="min-w-0 flex-1 basis-full sm:basis-64">
@@ -340,8 +328,9 @@ export function PrivacyFilters({
         {/* For every role: what a listed pattern refuses follows from how it matches. */}
         <div className="mt-3 max-w-2xl space-y-1 text-xs text-text-muted leading-relaxed">
           <p>
-            Contains text matches wherever the text appears, capitals included. A regular expression uses RE2 syntax, at
-            most 256 characters.
+            Contains text matches wherever the text appears, in any case: in a stored value its ASCII letters, in plain
+            text every letter. A regular expression uses RE2 syntax, at most 256 characters, and matches as written:
+            start it with (?i) to match any case.
           </p>
           <p>
             A pattern is matched against the value as Loom stores it, as JSON text: a quote is{" "}
@@ -352,50 +341,29 @@ export function PrivacyFilters({
         </div>
       </div>
 
-      {/* Mounted before the read answers, so the count is announced when it lands. */}
-      {!compact && (
-        <p className="mb-2 text-xs text-text-muted tabular" aria-live="polite">
-          {rows !== null && loadError === null ? `${rows.length} ${rows.length === 1 ? "pattern" : "patterns"}` : ""}
-        </p>
-      )}
       {rows === null && loadError === null && (
         <LoadingSkeleton label="Loading privacy filters">
-          <Skeleton className={compact ? "h-10 w-full" : "h-40 w-full"} />
+          <Skeleton className="h-10 w-full" />
         </LoadingSkeleton>
       )}
       {loadError !== null && <ListState kind="error" things="privacy filters" error={loadError} onRetry={reload} />}
-      {rows !== null && rows.length === 0 && compact && (
+      {rows !== null && rows.length === 0 && (
         <p className="text-xs text-text-muted" role="status">
           {canAdd ? "No patterns yet." : "Nothing is refused here yet."}
         </p>
-      )}
-      {rows !== null && rows.length === 0 && !compact && (
-        <EmptyState
-          icon="line-in-circle"
-          title="No patterns"
-          description={
-            canAdd
-              ? "Add a pattern above to prevent matching memories from being written."
-              : "Nothing is refused here yet."
-          }
-        />
       )}
       {rows !== null && rows.length > 0 && (
         <>
           <PrivacyFiltersHitSummary rows={rows} />
           <div
-            className={compact ? "rounded-lg border border-border bg-surface divide-y divide-border" : "space-y-1.5"}
+            className="rounded-lg border border-border bg-surface divide-y divide-border"
             aria-busy={refreshing || undefined}
           >
             {rows.map((r) => (
               <div
                 key={r.pattern_id}
                 aria-busy={sweeping === r.pattern_id || undefined}
-                className={
-                  compact
-                    ? "flex items-center gap-3 px-3 py-2"
-                    : "flex items-center gap-3 p-3 rounded-xl border border-border bg-surface"
-                }
+                className="flex items-center gap-3 px-3 py-2"
               >
                 <div className="flex-1 min-w-0">
                   <div className="font-mono text-sm text-text truncate">{r.pattern}</div>

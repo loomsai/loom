@@ -61,7 +61,7 @@ async def test_physical_cost_diagnostics_are_bounded_and_exclude_query_text(monk
     assert result.get("clickhouse_query_costs") == expected
     assert result["clickhouse_parts"] == [{"rows": 1, "parts": 1}]
     assert result["postgres_rows"] == dict.fromkeys(
-        ("memory_current", "memory_revisions", "memory_deliveries", "audit_outbox"), 1
+        ("memory_current", "memory_journal", "memory_deliveries", "audit_outbox"), 1
     )
     assert "secret" not in json.dumps(result)
     sql = ch.query_all.await_args_list[0].args[0]
@@ -590,9 +590,9 @@ async def test_a_delivery_block_times_the_lanes_from_its_due_time_until_none_is_
     monkeypatch.setattr(settings, "pg_delivery_batch_rows", 2)
     monkeypatch.setattr(gate, "DRAIN_POLL_S", 0)
     block = _staged_block(4)
-    block.due_ns = 1_000_000_000
+    block.due = 1.0
     owed = AsyncMock(side_effect=[4, 2, 0])
-    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: 3_000_000_000)
+    monkeypatch.setattr(gate, "time", SimpleNamespace(monotonic=lambda: 3.0))
     events = []
     rps = await gate._delivery(
         SimpleNamespace(fetchval=owed),
@@ -662,12 +662,12 @@ async def test_canonical_full_rows_audits_and_expected_vectors_use_real_fake_emb
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("commit_ms", "due_ms"), [(10, 50), (200, 200)])
+@pytest.mark.parametrize(("returned", "due"), [(0.01, 0.05), (0.2, 0.2)])
 async def test_stage_commits_the_block_with_its_documents_through_the_real_interface(
-    monkeypatch, commit_ms, due_ms
+    monkeypatch, returned, due
 ):
-    """The block is due when a lane can first claim it: when the commit returns, or
-    `DUE_AFTER_S` after it began when the commit took less."""
+    """The block is due when a lane can first claim it: when the commit returns, or at
+    `Committed.due` when the commit returned before it."""
     from server.memory.store import pg_memory
 
     block = gate.Block(
@@ -680,14 +680,13 @@ async def test_stage_commits_the_block_with_its_documents_through_the_real_inter
     monkeypatch.setattr(gate, "_debt", debt)
     monkeypatch.setattr(gate, "_absent", absent)
     committed = pg_memory.Committed(
-        rows=block.rows, audits=block.audits, seqs=[("org", "ns", 1)], targets=[7]
+        rows=block.rows, audits=block.audits, seqs=[("org", "ns", 1)], targets=[7], due=0.05
     )
     commit = AsyncMock(return_value=committed)
     real = inspect.signature(pg_memory.commit_versions)
     monkeypatch.setattr(pg_memory, "commit_versions", commit)
     conn = SimpleNamespace(fetchval=AsyncMock(return_value=0))
-    clock = iter([0, commit_ms * 1_000_000])
-    monkeypatch.setattr(gate.time, "perf_counter_ns", lambda: next(clock))
+    monkeypatch.setattr(gate, "time", SimpleNamespace(monotonic=lambda: returned))
     assert await gate._stage(conn, object(), block) is committed
     assert commit.await_args.kwargs == {
         "writer": gate.SUBJECT,
@@ -699,8 +698,7 @@ async def test_stage_commits_the_block_with_its_documents_through_the_real_inter
     real.bind(*commit.await_args.args, **commit.await_args.kwargs)
     assert block.seqs == [("org", "ns", 1)]
     assert [call.args[1] for call in debt.await_args_list] == [0]
-    assert pg_memory.DUE_AFTER_S == 0.05
-    assert block.due_ns == due_ms * 1_000_000
+    assert block.due == due
     absent.assert_awaited_once()
 
 
@@ -2464,7 +2462,7 @@ def native_guard_edges(monkeypatch, config, events):
     monkeypatch.setattr(repos, "settings", native_settings)
     monkeypatch.setattr(cell, "_view", cell._View())
     monkeypatch.setattr(cell, "_deployment_id", "")
-    monkeypatch.setattr(cell, "_code_orgs", None)
+    monkeypatch.setattr(cell, "_operator_orgs", None)
     monkeypatch.setattr(tenancy, "_held", set())
     tenancy._elsewhere.clear()
     monkeypatch.setattr(ch, "get_client", Client)

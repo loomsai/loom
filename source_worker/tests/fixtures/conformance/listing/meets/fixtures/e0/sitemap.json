@@ -1,0 +1,13 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/sitemap.xml"
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/xml"
+    },
+    "body": "<?xml version=\"1.0\" encoding=\"UTF-8\"?><!-- cnry-7d1f --><sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><sitemap><loc>https://docs.example.com/sitemap-docs.xml</loc></sitemap><sitemap><loc>https://docs.example.com/sitemap-guides.xml</loc></sitemap></sitemapindex>"
+  }
+}

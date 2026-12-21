@@ -138,6 +138,58 @@ def test_suggestion_version_keeps_first_seen_at() -> None:
     assert new["version"] > stored["version"]
 
 
+def _end(label: str, key: str) -> domain.PromptRow:
+    return domain.PromptRow(
+        label=label,
+        key=key,
+        memory_id=f"id-{key}",
+        sha256="a" * 64,
+        value=key,
+        kind="",
+        status="",
+        pending_kind="",
+        pending_status="",
+        said_by="",
+        user_id="-",
+        session_id="s-1",
+        held=False,
+        stage="",
+        key_shared=False,
+    )
+
+
+def test_a_refresh_moves_its_owner_last_and_drops_the_least_recent() -> None:
+    """Fails when an owner already listed who asks again keeps an old place: once the list
+    holds MAX_OWNERS, the next new owner would cut the one who just asked."""
+    owners = [f"human:o{i}" for i in range(domain.MAX_OWNERS)]
+    link = domain.Proposed(
+        type="link",
+        memory=_end("N1", "auth/login"),
+        target=_end("S1", "auth/tokens"),
+        relation="depends_on",
+        from_key="auth/login",
+        to_key="auth/tokens",
+        kind="",
+        status="",
+        reason="login reads the tokens",
+        quote="login needs",
+        said_by="user",
+    )
+
+    def refresh(previous: list[str], owner: str) -> list[str]:
+        job = store.Job.from_row(job_row(owner=owner))
+        row = store.pending_row(
+            job, link, fingerprint=FP, previous=suggestion(owners=previous), model="m", now=NOW
+        )
+        return list(row["owners"])
+
+    again = refresh(owners, owners[0])
+    assert again == [*owners[1:], owners[0]]
+    assert refresh(again, "human:new") == [*owners[2:], owners[0], "human:new"]
+    assert refresh(["human:a", "human:b"], "human:a") == ["human:b", "human:a"]
+    assert refresh(["human:a"], "") == ["human:a"]
+
+
 def test_job_version_keeps_enqueued_at() -> None:
     job = store.Job.from_row(job_row())
     later = NOW + timedelta(days=2)
@@ -193,6 +245,7 @@ def _reads() -> list[tuple[str, Callable[[RecordingCH], Any]]]:
         ("due_jobs", lambda ch: store.due_jobs(limit=1, exclude_orgs=(), now=NOW, ch=ch)),
         ("stale_jobs", lambda ch: store.stale_jobs(now=NOW, ch=ch)),
         ("job", lambda ch: store.job("o", "team", "c-1", ch=ch)),
+        ("newest_versions", lambda ch: store.newest_versions([("o", "team", "c-1")], ch=ch)),
         ("by_fingerprints", lambda ch: store.by_fingerprints("o", "team", [FP], ch=ch)),
         ("rejected", lambda ch: store.rejected("o", "team", [FP], ch=ch)),
         ("by_ids", lambda ch: store.by_ids("o", "team", ["0123456789abcdef"], ch=ch)),
@@ -200,7 +253,10 @@ def _reads() -> list[tuple[str, Callable[[RecordingCH], Any]]]:
         ("pending_count", lambda ch: store.pending_count("o", "team", now=NOW, ch=ch)),
         ("pending_for_keys", lambda ch: store.pending_for_keys("o", "team", keys, now=NOW, ch=ch)),
         ("pending_for_rows", lambda ch: store.pending_for_rows("o", "team", ["m-1"], ch=ch)),
-        ("pending_naming", lambda ch: store.pending_naming("o", "team", "k", "a" * 64, ch=ch)),
+        (
+            "pending_naming",
+            lambda ch: store.pending_naming("o", "team", "k", "m-1", "a" * 64, ch=ch),
+        ),
         (
             "pending_kind_rows",
             lambda ch: store.pending_kind_rows("o", "team", exclude_keys=[], now=NOW, ch=ch),
@@ -212,7 +268,7 @@ async def test_every_select_is_final_and_limited() -> None:
     read = {
         name
         for name, fn in inspect.getmembers(store, inspect.iscoroutinefunction)
-        if fn.__module__ == store.__name__ and not name.startswith(("put_", "_"))
+        if fn.__module__ == store.__name__ and not name.startswith(("put_", "purge_", "_"))
     }
     assert read == {name for name, _ in _reads()}, "a new read needs a case here"
     for name, call in _reads():
@@ -221,6 +277,37 @@ async def test_every_select_is_final_and_limited() -> None:
         [statement] = ch.statements()
         assert " FINAL" in statement.sql, name
         assert "LIMIT " in statement.sql, name
+
+
+async def test_redacted_text_purge_counts_every_version_then_deletes_them() -> None:
+    """The count reads without FINAL, so it sees the older versions that still hold a
+    reason or quote under the blank current one; the delete waits for every replica, and
+    a count of none submits nothing."""
+    ch = RecordingCH().on("count() AS n FROM loom.memory_suggestions", [{"n": 3}], times=1)
+    assert await store.purge_redacted_text("o", "team", "auth/login", "m-1", "a" * 64, ch=ch) == 3
+    count, delete = ch.statements()
+    assert "FINAL" not in count.sql
+    assert delete.sql.startswith("ALTER TABLE loom.memory_suggestions DELETE")
+    assert delete.sql.endswith("SETTINGS mutations_sync = 2")
+    for statement in (count, delete):
+        assert "(reason != '' OR quote != '')" in statement.sql
+        # The row id binds each end: another identity's row at the key, with the same text
+        # and so the same hash, keeps its suggestions.
+        assert "memory_id = {mid:String} AND memory_sha256 = {sha:String}" in statement.sql
+        assert "target_memory_id = {mid:String} AND target_sha256 = {sha:String}" in statement.sql
+        assert statement.params == {
+            "org": "o",
+            "ns": "team",
+            "key": "auth/login",
+            "mid": "m-1",
+            "sha": "a" * 64,
+        }
+    again = RecordingCH().on("count() AS n FROM loom.memory_suggestions", [{"n": 0}])
+    assert (
+        await store.purge_redacted_text("o", "team", "auth/login", "m-1", "a" * 64, ch=again) == 0
+    )
+    [only] = again.statements()
+    assert only.kind == "query_one"
 
 
 async def test_suggestion_erasure_binds_the_decoded_fingerprint() -> None:

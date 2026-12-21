@@ -21,10 +21,9 @@ import re
 from collections.abc import Iterable, Sequence
 from typing import Any, Final
 
-from server.auth.machines import fleet_at
+from server.auth.machines import fleet_at_cached
 from server.core.ch import get_client
 from server.core.errors import BackendUnavailableError, LoomServerError
-from server.core.ttl_cache import MISS, TtlCache
 from server.memory.app.pipeline_state import WorkflowState
 from server.memory.app.provenance import session_owner
 from server.memory.domain import fact_scope
@@ -35,9 +34,6 @@ from server.memory.domain.forget_requests import is_forget_request
 # The key part of a captured session or branch fact (`scoped_keys`).
 SCOPED_KEY_SUFFIX: Final[dict[str, str]] = {"session": "_this_session", "branch": "_this_branch"}
 _RESERVED_KEY_RE: Final = re.compile(r"_this_(?:session|branch)(?:_[2-4])?(?=_|$)")
-
-# Whether every replica runs `fact_scope.SCOPE_MIGRATION`: one fleet read per 30 s.
-_fleet: TtlCache[str, bool] = TtlCache(30, name="memory.scope_fleet", maxsize=1)
 
 
 def capture_line(state: WorkflowState) -> ServeLine:
@@ -92,11 +88,9 @@ def _is_scoped_label(fact: dict[str, Any]) -> bool:
 
 
 async def _scope_fleet_ready() -> bool:
-    ready = _fleet.get("fleet", MISS)
-    if ready is MISS:
-        ready = await fleet_at(get_client(), fact_scope.SCOPE_MIGRATION)
-        _fleet.put("fleet", ready)
-    return bool(ready)
+    """Whether every replica runs `fact_scope.SCOPE_MIGRATION`: one fleet read per
+    `machines.FLEET_CACHE_S` per process."""
+    return await fleet_at_cached(fact_scope.SCOPE_MIGRATION)
 
 
 async def hold_scoped_until_fleet(state: WorkflowState) -> None:

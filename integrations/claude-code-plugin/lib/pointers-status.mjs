@@ -93,7 +93,9 @@ export async function pointersStatus({ setting, contextOn = true, codePlane = tr
   const { entry, remotes } = await lookupIndexedRepo(root, asked);
   const origin = remotes.find((r) => r.via === "origin");
   const repository = origin?.name || "";
-  if (!remotes.length) return done("PASS", "no pointers here: this checkout has no git remote");
+  if (!remotes.length) {
+    return done("PASS", "no pointers here: this checkout has no git remote that names a repository");
+  }
   if (entry.unresolved) {
     return done("WARN", `${serverUrl} did not answer the repository lookup, so ${NOTHING_SENT} until it does`, {
       repository,

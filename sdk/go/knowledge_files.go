@@ -384,6 +384,10 @@ func (c *clientTransport) fileOnce(
 }
 
 func fileResponseError(op string, resp *http.Response, raw []byte, requestID string) *Error {
+	if redirectStatus(resp.StatusCode) {
+		// Nothing of a redirect's body is read or shown.
+		return errorFromResponse(op, resp.StatusCode, nil, requestID, resp.Header.Get("Retry-After"))
+	}
 	var envelope struct {
 		Detail json.RawMessage `json:"detail"`
 	}
@@ -436,7 +440,7 @@ func fileReadError(op string, resp *http.Response, requestID string, raw []byte,
 	e.Code = "NETWORK"
 	e.Category = CategoryDependency
 	e.Message = cause.Error()
-	if text := snippet(raw, 500); text != "" {
+	if text := snippet(raw, 500); text != "" && !redirectStatus(resp.StatusCode) {
 		e.Message += ": " + text
 	}
 	e.cause = cause

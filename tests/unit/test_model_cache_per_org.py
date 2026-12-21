@@ -11,27 +11,10 @@ import pytest
 
 import server.embedding._cache as ec
 from server.embedding import _provider
-from server.llm import cache as lc
 from server.llm.cache import CachedLLMClient
 from server.llm.client import LLMResult
 from server.observability import genai
-
-
-class _CH:
-    """The two cache tables: rows by (model, key)."""
-
-    def __init__(self) -> None:
-        self.rows: dict[tuple[str, str], dict[str, Any]] = {}
-
-    async def query_one(self, sql: str, params: dict[str, Any] | None = None) -> Any:
-        row = self.rows.get((params["model"], params["key"]))
-        if row is None or ("dim" in params and len(row.get("embedding", [])) != params["dim"]):
-            return None
-        return row
-
-    async def insert(self, table: str, rows: list[dict[str, Any]], settings: Any = None) -> None:
-        for r in rows:
-            self.rows[(r["model"], r["key"])] = r
+from tests.unit.model_cache_fake import CacheTables, settle
 
 
 class _Inner:
@@ -47,20 +30,12 @@ class _Inner:
         )
 
 
-async def _settle() -> None:
-    for _ in range(3):
-        await asyncio.sleep(0)
-    for tasks in (lc._TASKS, ec._SHARED_TASKS):
-        if tasks:
-            await asyncio.gather(*list(tasks), return_exceptions=True)
-
-
 @pytest.fixture
-def ch(monkeypatch: pytest.MonkeyPatch) -> _CH:
+def ch(monkeypatch: pytest.MonkeyPatch) -> CacheTables:
     import server.core.ch as ch_mod
     from server.settings import settings
 
-    fake = _CH()
+    fake = CacheTables()
     monkeypatch.setattr(ch_mod, "get_client", lambda: fake)
     monkeypatch.setattr(settings, "embedding_cache_shared", True)
     monkeypatch.setattr(settings, "embedding_cache_shared_max_chars", 2000)
@@ -74,10 +49,10 @@ def _as(org: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_llm_answer_is_never_served_to_another_org(ch: _CH) -> None:
+async def test_an_llm_answer_is_never_served_to_another_org(ch: CacheTables) -> None:
     inner = _Inner()
     a = await CachedLLMClient(inner, org="acme", ch=ch).complete("s", "the same prompt")
-    await _settle()
+    await settle()
     b = await CachedLLMClient(inner, org="beta", ch=ch).complete("s", "the same prompt")
     again = await CachedLLMClient(inner, org="acme", ch=ch).complete("s", "the same prompt")
     assert (a.from_cache, b.from_cache, again.from_cache) == (False, False, True)
@@ -85,30 +60,30 @@ async def test_an_llm_answer_is_never_served_to_another_org(ch: _CH) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_llm_client_with_no_org_neither_reads_nor_writes(ch: _CH) -> None:
+async def test_an_llm_client_with_no_org_neither_reads_nor_writes(ch: CacheTables) -> None:
     inner = _Inner()
     await CachedLLMClient(inner, org="acme", ch=ch).complete("s", "p")
-    await _settle()
+    await settle()
     rows = dict(ch.rows)
     res = await CachedLLMClient(inner, ch=ch).complete("s", "p")
-    await _settle()
+    await settle()
     assert res.from_cache is False and inner.calls == 2 and ch.rows == rows
 
 
 @pytest.mark.asyncio
-async def test_a_vector_is_never_served_to_another_org(ch: _CH) -> None:
+async def test_a_vector_is_never_served_to_another_org(ch: CacheTables) -> None:
     fetched: list[str] = []
 
     async def fetch(text: str) -> list[float]:
-        fetched.append(genai.request_org())
+        fetched.append(genai.cache_org())
         return [1.0, 0.0]
 
     _as("acme")
     _, hit = await ec.cached_embed("m", "the same query", fetch, dim=2)
-    await _settle()
+    await settle()
     _as("beta")
     _, beta_hit = await ec.cached_embed("m", "the same query", fetch, dim=2)
-    await _settle()
+    await settle()
     ec._cache.clear()  # past the process tier: the shared table
     _, beta_shared = await ec.cached_embed("m", "the same query", fetch, dim=2)
     _as("acme")
@@ -120,12 +95,12 @@ async def test_a_vector_is_never_served_to_another_org(ch: _CH) -> None:
 
 
 @pytest.mark.asyncio
-async def test_two_orgs_never_share_an_in_flight_call(ch: _CH) -> None:
+async def test_two_orgs_never_share_an_in_flight_call(ch: CacheTables) -> None:
     started: list[str] = []
     gate = asyncio.Event()
 
     async def fetch(text: str) -> list[float]:
-        started.append(genai.request_org())
+        started.append(genai.cache_org())
         await gate.wait()
         return [1.0, 0.0]
 
@@ -143,7 +118,7 @@ async def test_two_orgs_never_share_an_in_flight_call(ch: _CH) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_call_outside_a_request_shares_nothing(ch: _CH) -> None:
+async def test_a_call_outside_a_request_shares_nothing(ch: CacheTables) -> None:
     calls = 0
 
     async def fetch(text: str) -> list[float]:
@@ -153,12 +128,12 @@ async def test_a_call_outside_a_request_shares_nothing(ch: _CH) -> None:
 
     _as("acme")
     await ec.cached_embed("m", "q", fetch, dim=2)
-    await _settle()
+    await settle()
     entries = (len(ec._cache), len(ch.rows))
     genai._identity.set(None)
     genai.set_worker_identity("embedding", org="acme")  # a worker's stamp is not a scope
     _, hit = await ec.cached_embed("m", "q", fetch, dim=2)
-    await _settle()
+    await settle()
     assert hit is False and calls == 2 and (len(ec._cache), len(ch.rows)) == entries
 
 
@@ -195,7 +170,7 @@ def _embedding_op(name: str, provider_calls: list[str], **output: Any) -> Any:
 
     async def handler(inp: Any) -> Any:
         async def fetch(text: str) -> list[float]:
-            provider_calls.append(genai.request_org())
+            provider_calls.append(genai.cache_org())
             return [1.0, 0.0]
 
         await ec.cached_embed("m", inp.query, fetch, dim=2)
@@ -204,7 +179,9 @@ def _embedding_op(name: str, provider_calls: list[str], **output: Any) -> Any:
     return dataclasses.replace(op, handler=handler)
 
 
-def test_the_http_transport_scopes_the_cache_by_the_requests_org(ch: _CH, monkeypatch) -> None:
+def test_the_http_transport_scopes_the_cache_by_the_requests_org(
+    ch: CacheTables, monkeypatch
+) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -227,7 +204,7 @@ def test_the_http_transport_scopes_the_cache_by_the_requests_org(ch: _CH, monkey
     assert calls == ["acme", "beta"]  # beta paid its own call; acme's repeat hit
 
 
-def test_the_mcp_transport_scopes_the_cache_by_the_calls_org(ch: _CH, monkeypatch) -> None:
+def test_the_mcp_transport_scopes_the_cache_by_the_calls_org(ch: CacheTables, monkeypatch) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -259,7 +236,7 @@ def test_the_mcp_transport_scopes_the_cache_by_the_calls_org(ch: _CH, monkeypatc
 
 
 def test_an_mcp_entry_whose_identity_fails_keys_no_cache_by_the_last_entrys_org(
-    ch: _CH, monkeypatch
+    ch: CacheTables, monkeypatch
 ) -> None:
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -318,7 +295,7 @@ async def test_query_triples_and_verb_synonyms_are_cached_per_org(monkeypatch) -
 
     class _LLM:
         async def complete(self, system: str, user: str, **kw: Any) -> Any:
-            asked.append(genai.request_org())
+            asked.append(genai.cache_org())
             text = (
                 '[{"s": "alice", "v": "visit", "o": "paris"}]' if "verb" not in user else '["go"]'
             )

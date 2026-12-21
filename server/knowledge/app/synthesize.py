@@ -41,6 +41,7 @@ from server.knowledge.domain import answer_plan as ap
 from server.knowledge.domain import datasets as ds
 from server.knowledge.domain import mark_notes
 from server.knowledge.domain.discussion import CitedSpan
+from server.llm import endpoint_posture
 from server.observability import degradations
 from server.observability.genai import llm_stage
 from server.settings.budgets import llm_max_tokens
@@ -131,8 +132,13 @@ async def _synthesize(
     wins = wins[: input.max_windows]
     note_tokens = max(256, min(2000, input.window_chars // 12))
 
-    notes += await _map_notes(input, generation_llm, wins, note_tokens)
-    answer, rounds = await _reduce(input, generation_llm, notes, note_tokens)
+    # A synthesis routed from memory.ask can read another collection's documents, and a
+    # mirrored copy's chunks are stored in its mirror: each call is judged by those too.
+    with endpoint_posture.carrying(
+        [input.namespace, *(c.stored_at[0] for w in wins for c in w.chunks if c.stored_at)]
+    ):
+        notes += await _map_notes(input, generation_llm, wins, note_tokens)
+        answer, rounds = await _reduce(input, generation_llm, notes, note_tokens)
     if proofs is not None:
         await proofs.check()
     # Grounded before the cut, so removed citations take no room; a kept citation the

@@ -1,5 +1,5 @@
-"""Which memory rows are raw trajectory transcripts: the tags and source traces
-that mark them, as a Python test and as its SQL twin."""
+"""Which memory rows are raw trajectory transcripts: the tags and source traces that
+mark them, as a Python test and as its SQL twin; and the key of a session's hint note."""
 
 from __future__ import annotations
 
@@ -10,6 +10,13 @@ FROM_OBSERVATION_TAG = "from_observation"
 EVENT_SOURCE_TRACE = "observe.extract:event"
 OBSERVATION_RECORD_TRACE = "observe.record"
 RECORD_TAG = "observation"  # server.memory.app.observe.OBSERVATION_TAG
+# A session's hint note (`trajectory_notes.hint_memory_key`): no transcript, but written
+# from the same observations.
+HINT_KEY_PREFIX = "hint:"
+
+
+def is_hint_key(memory_key: Any) -> bool:
+    return str(memory_key or "").startswith(HINT_KEY_PREFIX)
 
 
 def is_transcript_row(tags: Any, source_trace: Any) -> bool:

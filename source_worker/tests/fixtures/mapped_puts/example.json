@@ -1,0 +1,17 @@
+[
+  {
+    "namespace": "team",
+    "name": "wiki",
+    "claim": "w1.1.claim",
+    "document_id": "doc-0001",
+    "revision": "2026-03-01T10:00:00.000Z",
+    "text_sha256": "59e09232970059aaf531adf6871823a3556b086111fa33d1e61e0623d6136822",
+    "title": "Deploy runbook",
+    "source_link": "https://docs.example.test/doc-0001",
+    "mime_type": "text/plain",
+    "modified_at": "2026-03-01T10:00:00.000Z",
+    "tags": [],
+    "payload": "# Deploy runbook\n\nRoll the canary first and watch its error rate for ten minutes.\n\n- Promote when the rate stays under the alert threshold.\n- Roll back to the previous tag otherwise.",
+    "payload_encoding": "identity"
+  }
+]

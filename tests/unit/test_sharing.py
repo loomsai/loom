@@ -131,6 +131,18 @@ def test_descendants_follow_children_down() -> None:
     assert tree.height("a") == 2 and tree.height("c") == 0
 
 
+def test_below_lists_the_collections_inside_level_by_level() -> None:
+    """Fails when a collection deeper down comes before a shallower one, a level is not in
+    name order, or the walk goes past MAX_DEPTH levels or round a cycle."""
+    tree = _tree(top="", z="top", a="top", deep="a", other="", loop="loop2", loop2="loop")
+    assert tree.below("top") == ["a", "z", "deep"]
+    assert tree.below("deep") == [] and tree.below("absent") == []
+    assert tree.below("loop") == ["loop2"]
+    names = [f"c{i:02}" for i in range(12)]
+    chain = _tree(**{n: (names[i - 1] if i else "") for i, n in enumerate(names)})
+    assert chain.below("c00") == names[1 : sharing.MAX_DEPTH + 1]
+
+
 def test_a_collection_cannot_move_under_itself() -> None:
     tree = _tree(a="", b="a", c="b")
     with pytest.raises(Exception, match="cannot hold itself"):
@@ -273,10 +285,15 @@ def test_a_refusal_points_at_the_library_and_confirms_nothing(
         messages.append(str(refused.value).replace(name, "<name>"))
     assert "a grant of at least viewer" in messages[0]
     # No tool route: the gate knows no transport (an assistant connection has no loom_op).
-    assert "collection.list (or the dashboard's Library) lists the ones you can read" in messages[0]
+    assert (
+        "collection.list (or the dashboard's Documents page) lists the ones you can read"
+        in messages[0]
+    )
     assert messages[0] == messages[1], "an existing and a missing collection read the same"
     # It names a collection, from the reserved prefix alone, never a namespace.
-    assert messages[0].startswith("principal 'user:alice' cannot access the collection acme/<name>")
+    assert messages[0].startswith(
+        "principal 'user:alice' cannot access the collection 'acme/<name>'"
+    )
     # Someone else's personal collection takes no grant: no advice to ask for one.
     with pytest.raises(PermissionError) as refused:
         asyncio.run(sharing.check(_user("alice"), Role.VIEWER, ORG, "col-me-0123456789abcdef"))
@@ -421,6 +438,35 @@ def test_a_knowledge_search_reads_up_to_its_own_cap(monkeypatch: pytest.MonkeyPa
     assert {"collection", "personal"} <= set(settings.knowledge_search_fanout_kinds.split(","))
 
 
+def test_namespaces_skipped_names_the_cap_a_knowledge_search_stops_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.codegen.docs_reference import _class_comments
+    from server.knowledge.api.models_knowledge import KnowledgeSearchInput, KnowledgeSearchOutput
+    from server.knowledge.app import knowledge_search
+    from server.settings import settings
+
+    passed: list[tuple[int | None, str | None]] = []
+
+    async def split(
+        org: str, namespace: str, scope: str | None, *, cap: int | None, kinds: str | None
+    ) -> tuple[list[str], list[str]]:
+        passed.append((cap, kinds))
+        return [namespace], []
+
+    monkeypatch.setattr(settings, "knowledge_search_max_namespaces", 40)
+    monkeypatch.setattr(knowledge_search, "namespaces_to_search", split)
+    asyncio.run(
+        knowledge_search.resolve_search(KnowledgeSearchInput(org=ORG, namespace="col-0", query="q"))
+    )
+    assert passed == [(40, settings.knowledge_search_fanout_kinds)], (
+        "an all_mine search sweeps the knowledge kinds up to knowledge_search_max_namespaces"
+    )
+    # The reference page renders this comment as the field's description.
+    described = _class_comments(KnowledgeSearchOutput)["namespaces_skipped"]
+    assert "`knowledge_search_max_namespaces`" in described
+
+
 # ── personal collections, scoped and delegated tokens ─────────────────────
 
 
@@ -520,6 +566,29 @@ def test_a_trusted_caller_cannot_become_a_grant_principal(monkeypatch: pytest.Mo
         with pytest.raises(PermissionError):
             gateway.effective_auth(proxy, header)
     assert gateway.effective_auth(proxy, "bob@acme.io").subject == "bob@acme.io"
+
+
+def test_a_trusted_caller_cannot_act_for_the_sentinel_subject(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a trusted caller that names `-` is acted for under it, or served as
+    itself: `-` stands for no caller, so the header is refused with the subject rule's
+    reason. A name that only holds a hyphen is acted for, and a blank header names no one."""
+    from server.core.principals import RESERVED_SUBJECT
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "trusted_callers", "sa:proxy")
+    proxy = _person(subject="sa:proxy", namespaces=("*",), roles=(Role.WRITER,))
+    for header in ("-", " - "):
+        with pytest.raises(PermissionError, match="which stands for no caller$"):
+            gateway.effective_auth(proxy, header)
+    for header in ("--", "a-b"):
+        acted = gateway.effective_auth(proxy, header)
+        assert (acted.subject, acted.impersonated_by) == (header, "sa:proxy")
+    assert gateway.effective_auth(proxy, "  ") is proxy
+    with pytest.raises(PermissionError) as principal:
+        gateway.effective_auth(proxy, "user:u-1")
+    assert str(principal.value).endswith(RESERVED_SUBJECT)
 
 
 def test_an_end_user_gets_no_directory_self_service() -> None:
@@ -950,6 +1019,7 @@ class _GrantRows:
         self.sticky = sticky
         self.moved: list[list[str]] = []
         self.audited: list[str] = []
+        self.kept: list[bool] = []  # per write: whether it asked for the row's date to be kept
 
     async def live_rows_of(self, org: str, subject: str, **_k: Any) -> list[dict[str, Any]]:
         return [r for r in self.rows.values() if r["subject"] == subject and not r["revoked_at"]]
@@ -962,6 +1032,7 @@ class _GrantRows:
 
     async def insert_row(self, row: dict[str, Any], **_k: Any) -> None:
         self.written.append(row)
+        self.kept.append(bool(_k.get("keep_date")))
         if not self.sticky:
             self.rows[(row["namespace"], row["subject"])] = row
 
@@ -1055,6 +1126,26 @@ def test_an_erased_user_is_blanked_as_the_issuer_of_grants_others_hold(grant_row
     assert row["version"] > 5
 
 
+def test_only_an_erasure_asks_for_the_date_of_a_row_it_rewrites_to_be_kept(
+    grant_rows: Any,
+) -> None:
+    """Fails when a deleted group's revoke keeps the row's date (a writer's write, which
+    the check after a failover counts), or when an erasure's revoke or its blanking of
+    the issuer is dated as a writer's."""
+    from server.identity.app import grants
+
+    store = grant_rows(
+        _grant_row("group:hr"),
+        _grant_row("user:bob"),
+        _grant_row("user:carol", granted_by="user:bob"),
+    )
+    assert asyncio.run(grants.revoke_subject(ORG, "group:hr", actor="ops")) == 1
+    assert asyncio.run(grants.revoke_subject(ORG, "user:bob", actor="ops", erasure=True)) == 1
+    assert asyncio.run(grants.forget_granter(ORG, "user:bob")) == 1
+    wrote = [(row["subject"], kept) for row, kept in zip(store.written, store.kept, strict=True)]
+    assert wrote == [("group:hr", False), ("user:bob", True), ("user:carol", True)]
+
+
 def test_blanking_the_issuer_keeps_a_revoke_that_landed_meanwhile(
     grant_rows: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1124,14 +1215,18 @@ def test_an_unreadable_grant_refuses_with_the_short_words(
     monkeypatch.setattr(sharing, "tree", _broken)
     with pytest.raises(PermissionError) as refused:
         asyncio.run(sharing.check(_user("alice"), Role.WRITER, ORG, "col-hr"))
-    assert str(refused.value) == f"principal 'user:alice' cannot access the collection {ORG}/col-hr"
+    assert (
+        str(refused.value) == f"principal 'user:alice' cannot access the collection '{ORG}/col-hr'"
+    )
 
 
 def test_every_op_an_end_user_reaches_without_a_namespace_is_known() -> None:
     """An op that names no namespace and is not org-level passes the role gate
     on the end user's org membership alone: memory.get_by_id authorizes its
-    row's namespace, and erasure.status is refused by the end user's own-user
-    read scope. A new one must say which it does."""
+    row's namespace, and erasure.status and live.query are refused by the end
+    user's own-user read scope (a live source's rows carry no user). A new one
+    must say which it does."""
+    from server.identity.domain.read_scope import honours_read_scope
     from server.operations.registry import ALL_OPERATIONS
 
     reachable = sorted(
@@ -1141,7 +1236,11 @@ def test_every_op_an_end_user_reaches_without_a_namespace_is_known() -> None:
         and not (o.skip_namespace_authz or o.deployment_scoped)
         and "namespace" not in o.input_model.model_fields
     )
-    assert reachable == ["erasure.status", "memory.get_by_id"], reachable
+    assert reachable == ["erasure.status", "live.query", "memory.get_by_id"], reachable
+    assert [op for op in reachable if not honours_read_scope(op)] == [
+        "erasure.status",
+        "live.query",
+    ]
 
 
 def test_a_collection_whose_create_stopped_short_is_still_deleted(
@@ -1351,7 +1450,13 @@ def test_an_end_user_s_search_reads_its_namespace_unless_it_asks_for_more(
         async def embed(self, text: str) -> list[float]:
             return [0.0]
 
+    async def _collection(org: str, namespace: str) -> Any:
+        scopes.append("this")
+        raise _Read
+
     monkeypatch.setattr(knowledge_search, "namespaces_to_search", _namespaces)
+    # A collection's search under `this` reads the collections inside it too.
+    monkeypatch.setattr(knowledge_search, "_collection_and_inside", _collection)
     monkeypatch.setattr(knowledge_search, "get_embedder", _Embedder)
     scope = {} if asked is None else {"namespace_scope": asked}
     query = KnowledgeSearchInput(org=ORG, namespace="col-team", query="q", **scope)
@@ -1432,6 +1537,57 @@ def test_a_token_with_ns_write_creates_no_collection_outside_it() -> None:
         context.set_current_auth(None)
 
 
+@pytest.mark.parametrize(
+    ("ns_roles", "creates"),
+    [
+        ((("col-x", "writer"),), True),
+        ((("ns-a", "writer"),), False),
+        ((("col-x", "viewer"), ("ns-a", "writer")), False),
+    ],
+    ids=["named-writer", "unnamed", "named-viewer"],
+)
+def test_a_scoped_token_creates_a_collection_only_by_a_name_its_map_writes(
+    monkeypatch: pytest.MonkeyPatch, ns_roles: tuple[tuple[str, str], ...], creates: bool
+) -> None:
+    """A token with a role map is its own ceiling, as `namespace.register` holds it: refused
+    before anything about the name is read, by its own name or one a title derives."""
+    from contextlib import asynccontextmanager
+
+    from server.auth import context
+    from server.core.errors import AuthInsufficientError
+    from server.identity.api.models_collections import CollectionCreateInput
+    from server.identity.app import collections
+    from server.identity.app.collections import handle_collection_create
+
+    class _PastTheToken(Exception):
+        pass
+
+    @asynccontextmanager
+    async def _claimed(*_a: Any) -> Any:
+        raise _PastTheToken
+        yield
+
+    monkeypatch.setattr(collections, "account_change", _claimed)
+    monkeypatch.setattr(collections, "resolve_subject", lambda *_a, **_k: "sa:ci")
+    context.set_current_auth(_person(namespaces=tuple(n for n, _ in ns_roles), ns_roles=ns_roles))
+    # The refusal says what the token's claim must say.
+    bound = r"its role map \(ns_roles\) must name it as writer"
+    try:
+        named = handle_collection_create(CollectionCreateInput(org=ORG, namespace="col-x"))
+        with (
+            pytest.raises(_PastTheToken)
+            if creates
+            else pytest.raises(AuthInsufficientError, match=f"may not write '{ORG}/col-x': {bound}")
+        ):
+            asyncio.run(named)
+        if not creates:
+            titled = CollectionCreateInput(org=ORG, title="Q4 plans", derive_name=True)
+            with pytest.raises(AuthInsufficientError, match=bound):
+                asyncio.run(handle_collection_create(titled))
+    finally:
+        context.set_current_auth(None)
+
+
 @pytest.mark.parametrize("call", ["move", "retire"])
 def test_a_tree_write_whose_reply_is_lost_still_moves_the_watermark(
     monkeypatch: pytest.MonkeyPatch, call: str
@@ -1473,6 +1629,7 @@ def test_a_tree_write_whose_reply_is_lost_still_moves_the_watermark(
     monkeypatch.setattr(collections.collections_repo, "fetch", _fetch)
     monkeypatch.setattr(collections.collections_repo, "children", _children)
     monkeypatch.setattr(collections.collections_repo, "write", _lost)
+    monkeypatch.setattr(collections.collections_repo, "write_rows", _lost)
     monkeypatch.setattr(collections.grant_cache, "changed", _changed)
     with pytest.raises(TimeoutError):
         if call == "move":

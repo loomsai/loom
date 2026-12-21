@@ -127,7 +127,7 @@ describe("MemoryInspector apply everywhere", () => {
   it("offers no apply for a memory that applies everywhere", async () => {
     vi.mocked(getMemory).mockResolvedValue({ ...SCOPED, tags: [], fact_scope: undefined, fact_branch: undefined });
     await open();
-    await screen.findByRole("menuitem", { name: "Copy to…" });
+    await screen.findByRole("menuitem", { name: "Copy live to namespace…" });
     expect(screen.queryByRole("menuitem", { name: "Apply everywhere" })).toBeNull();
   });
 

@@ -24,6 +24,7 @@ on:
       - tests/unit/claims_fake.py
       - tests/unit/clock_fake.py
       - tests/unit/switch_state.py
+      - tests/unit/upstream_budget_fake.py
       - tests/unit/test_provenance.py
       - tests/unit/test_authz_target_validated.py
       - tests/unit/test_llm_request_timeout.py
@@ -45,6 +46,7 @@ on:
       - tests/unit/claims_fake.py
       - tests/unit/clock_fake.py
       - tests/unit/switch_state.py
+      - tests/unit/upstream_budget_fake.py
       - tests/unit/test_provenance.py
       - tests/unit/test_authz_target_validated.py
       - tests/unit/test_llm_request_timeout.py
@@ -100,6 +102,7 @@ jobs:
             /tests/unit/claims_fake.py
             /tests/unit/clock_fake.py
             /tests/unit/switch_state.py
+            /tests/unit/upstream_budget_fake.py
             /tests/unit/test_provenance.py
             /tests/unit/test_authz_target_validated.py
             /tests/unit/test_llm_request_timeout.py

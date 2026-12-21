@@ -6,17 +6,18 @@ in-process buffer; `last_writes` reads them. Where the server has a Keeper, the 
 a namespace's identity decisions last changed is one key of `loom.namespace_write_keys`
 (`identity_keys_within`), and on ClickHouse alone so is its last write, for
 read-your-writes on any replica (`written_within`). Under the Postgres authority a
-search's barrier decides read-your-writes (`pg_validation.admit`), so a write sets no
-such key.
+search's gap read decides read-your-writes (`server.memory.app.search.overlay`), so a
+write sets no such key.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from functools import partial
-from typing import Any
+from typing import Any, Final
 
 from server.core import pg
 from server.core.background import TaskSet
@@ -285,11 +286,13 @@ async def last_writes(
     org: str,
     namespaces: list[str],
     *,
+    planes: Collection[str] = (),
     ch: _CHClient | None = None,
 ) -> dict[str, datetime]:
     """namespace → latest write across its planes, for the namespaces asked
     plus the org-wide sentinel. A namespace absent from the result has no
-    recorded write since the marks began.
+    recorded write since the marks began. With `planes`, only those planes' marks
+    count, and the process-start mark (`RESTART_PLANE`).
 
     This process's unflushed marks are folded in, so it reads its own writes at
     once; another process sees them after the flush (at most
@@ -304,28 +307,61 @@ async def last_writes(
         return {}
     ch = ch or _default_client()
     wanted = sorted({*namespaces, ORG_WIDE})
-    rows = await ch.query_all(
-        f"""
-        SELECT namespace, max(last_write) AS last_write
-        FROM {TABLE}
-        WHERE (org = {{org:String}} AND namespace IN {{nss:Array(String)}})
-           OR (org = '{ORG_WIDE}' AND namespace = '{ORG_WIDE}')
-        GROUP BY namespace
-        """,
-        params={"org": org, "nss": wanted},
-    )
+    params: dict[str, Any] = {"org": org, "nss": wanted}
+    if planes:
+        params["planes"] = sorted(planes)
+    rows = await ch.query_all(_LAST_WRITES_IN_PLANES if planes else _LAST_WRITES, params=params)
     out: dict[str, datetime] = {}
     for r in rows:
         ts = _utc(r.get("last_write"))
         if ts is not None:
             out[str(r.get("namespace") or "")] = ts
     wanted_set = set(wanted)
-    for (p_org, p_ns, _plane), at in _pending.items():
-        if p_org != org or p_ns not in wanted_set:
+    for (p_org, p_ns, p_plane), at in _pending.items():
+        if p_org != org or p_ns not in wanted_set or (planes and p_plane not in planes):
             continue
         ts = _utc(at)
         if ts is not None and (p_ns not in out or ts > out[p_ns]):
             out[p_ns] = ts
+    return out
+
+
+_LAST_WRITES: Final = f"""
+SELECT namespace, max(last_write) AS last_write
+FROM {TABLE}
+WHERE (org = {{org:String}} AND namespace IN {{nss:Array(String)}})
+   OR (org = '{ORG_WIDE}' AND namespace = '{ORG_WIDE}')
+GROUP BY namespace
+"""
+# The disjunction is in parentheses: AND binds tighter than OR, so a bare plane condition
+# would filter only the all-orgs restart row.
+_LAST_WRITES_IN_PLANES: Final = f"""
+SELECT namespace, max(last_write) AS last_write
+FROM {TABLE}
+WHERE ((org = {{org:String}} AND namespace IN {{nss:Array(String)}})
+       OR (org = '{ORG_WIDE}' AND namespace = '{ORG_WIDE}'))
+  AND (plane IN {{planes:Array(String)}} OR plane = '{RESTART_PLANE}')
+GROUP BY namespace
+"""
+
+
+async def raised_marks(
+    org: str,
+    namespaces: list[str],
+    *,
+    planes: Collection[str] = (),
+    ch: _CHClient | None = None,
+) -> dict[str, datetime]:
+    """namespace → its last write (`last_writes`, over `planes` when given), raised to the
+    org-wide mark, which every writing process moves when it starts. A namespace with
+    neither is absent."""
+    got = await last_writes(org, namespaces, planes=planes, ch=ch)
+    floor = got.get(ORG_WIDE)
+    out: dict[str, datetime] = {}
+    for ns in namespaces:
+        times = [t for t in (got.get(ns), floor) if t is not None]
+        if times:
+            out[ns] = max(times)
     return out
 
 

@@ -417,7 +417,7 @@ async def answer_seat_question(loom_agent: Agent, model: Model, user_id: str) ->
 The stock `loom_tools` adapter exposes Loom's `AgentTools`
 ([sessions and tools](../../reference/python-sdk.md#sessions-and-tools)): `loom_remember`
 (`memory.set`), `loom_recall` (`memory.search`), `loom_ask` (`memory.ask`), `loom_offload`
-and `loom_fetch` (`context.offload`, `context.fetch`) and `loom_note`
+and `loom_read_parked` (`context.offload`, `context.fetch`) and `loom_note`
 (`working_memory.append`), with the same schemas and results in both SDKs. `user_id`,
 `session_id` and `run_id` bind every call to one scope; `only=[...]` keeps a subset and
 `max_result_chars` (8,000 by default) caps what a call returns (`loom_recall` leaves out
@@ -1383,7 +1383,8 @@ closes with the agent. For parallel store calls, run the graph with `ainvoke`, u
 | `list_namespaces`                            | derived from the keys under `lg/`                                                                                              |
 
 `LoomStore(agent, tags=[...], search_top_k_cap=50)` also stamps extra tags on every
-write and caps the rows one ranked search asks for.
+write and caps the rows one ranked search asks for. A ranked search ranks the bound
+agent's memories in the agent's namespace, the rows `memory.bulk_get` then reads.
 
 **Limits.** A ranked search asks for at most `search_top_k_cap` (50) rows, so
 `offset + limit` past 50 returns fewer items. A search without a query and

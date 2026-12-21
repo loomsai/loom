@@ -312,6 +312,10 @@ async def test_fork_reports_the_originals_namespace_named_in_the_text(store: Ski
         assert ORIGINAL not in note.message and NAMESPACE not in note.message
         assert "the namespace the skill was forked from" in note.message
         assert f"`{NAMESPACE_TOKEN}` in its place" in note.message
+        assert note.message.endswith(
+            ". Where the word on this line is not the namespace it was forked from, "
+            "nothing needs to change"
+        )
     assert "literal_namespace" not in [n.code for n in out.findings]
 
 

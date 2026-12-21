@@ -487,7 +487,7 @@ async def test_the_guarded_tables_are_erasures_org_tables() -> None:
         }
         assert guarded == (classified & with_org) - cell_triggers.EXCLUDED
         # The memory and knowledge heads above all.
-        assert {"memory_current", "memory_revisions", "knowledge_heads"} <= guarded
+        assert {"memory_current", "memory_journal", "knowledge_heads"} <= guarded
 
 
 def _page_drop_step() -> tuple[str, str, str]:

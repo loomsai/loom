@@ -10,7 +10,7 @@ import { useStore } from "../../lib/state";
 import { resetNamespaceRoleCache } from "../../lib/namespaceRole";
 import { confirmAction } from "../../components/ConfirmDialog";
 import { toast, toastError } from "../../components/Toast";
-import { Blacklist, PrivacyFilters } from "./Blacklist";
+import { Blacklist, ORG_GUARDRAILS_NEED_ORG_ADMIN, PrivacyFilters } from "./Blacklist";
 
 vi.mock("../../components/ConfirmDialog", () => ({ confirmAction: vi.fn(async () => true) }));
 vi.mock("../../components/Toast", () => ({ toast: vi.fn(), toastError: vi.fn(), ToastViewport: () => null }));
@@ -98,16 +98,27 @@ describe("PrivacyFilters sweep", () => {
     expect(guardrails.sweepBlacklistPattern).not.toHaveBeenCalled();
   });
 
-  it("shows the org's guardrails on the page to an org admin claim only", async () => {
-    signIn(["writer"]);
-    render(<Blacklist />);
-    await screen.findByRole("button", { name: "Actions for secret-p1" });
-    expect(screen.queryByRole("heading", { name: "Model calls" })).toBeNull();
-    cleanup();
-
+  // Fails if the never-save patterns get a second home on Guardrails: they are on Settings ›
+  // Memory, where a writer adds one, and the page keeps the org's rules for an org admin.
+  it("points to Settings › Memory for the patterns and keeps the org's rules for an org admin", async () => {
     signIn(["org_admin"]);
     render(<Blacklist />);
     expect(await screen.findByRole("heading", { name: "Model calls" })).toBeInTheDocument();
+    const href = new URL(
+      screen.getByRole("link", { name: "Settings › Memory" }).getAttribute("href") ?? "",
+      "http://x",
+    );
+    expect(href.pathname).toBe("/settings");
+    expect(href.searchParams.get("tab")).toBe("memory");
+    expect(api.listBlacklist).not.toHaveBeenCalled();
+    cleanup();
+
+    signIn(["writer"]);
+    render(<Blacklist />);
+    expect(screen.getByText(ORG_GUARDRAILS_NEED_ORG_ADMIN)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Settings › Memory" })).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Model calls" })).toBeNull();
+    expect(api.listBlacklist).not.toHaveBeenCalled();
   });
 
   it("offers a writer the sweep of a namespace pattern, and an org or global one's unavailable", async () => {

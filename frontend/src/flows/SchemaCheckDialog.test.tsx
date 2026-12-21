@@ -421,7 +421,7 @@ describe("the schema check controls and dialog", () => {
     expect(
       within(dialog).getByText(/^No source is registered for this namespace\. Register one under Query history/),
     ).toBeVisible();
-    expect(within(dialog).getByRole("link", { name: "Open the Library" })).toHaveAttribute(
+    expect(within(dialog).getByRole("link", { name: "Open Documents" })).toHaveAttribute(
       "href",
       "/library?namespace=team",
     );
@@ -433,7 +433,7 @@ describe("the schema check controls and dialog", () => {
     const real = useStore.getState().navigate;
     const navigate = vi.fn();
     useStore.setState({ navigate });
-    const followed = fireEvent.click(within(dialog).getByRole("link", { name: "Open the Library" }));
+    const followed = fireEvent.click(within(dialog).getByRole("link", { name: "Open Documents" }));
     useStore.setState({ navigate: real });
     expect(followed).toBe(false);
     expect(navigate).toHaveBeenCalledWith("knowledge", { query: {}, namespace: "team" });

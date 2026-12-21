@@ -14,9 +14,9 @@ from typing import Any
 
 import pytest
 
-from server.core.vectors.quantized_setting import set_quantized_codes_supported
 from server.memory.app import reinforcement as R
 from server.memory.app.retrieval import vector_search
+from server.settings import settings
 from tests.unit.schema_ddl import column_names
 from tests.unit.test_memory_search_service import StubCH, _q
 
@@ -135,10 +135,8 @@ def _fact_hit(key: str, rank: float) -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
-def _codes_probe_off():
-    set_quantized_codes_supported(False)
-    yield
-    set_quantized_codes_supported(None)
+def _codes_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
 
 
 @pytest.mark.asyncio

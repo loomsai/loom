@@ -218,7 +218,7 @@ describe("EditDocumentMetadataDialog", () => {
     );
     const { onSaved, onReload } = await mount();
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("docs/refunds.md is no longer in the Library. Nothing was saved.");
+    expect(alert).toHaveTextContent("docs/refunds.md is no longer in Documents. Nothing was saved.");
     expect(screen.queryByText(/^Save failed: /)).toBeNull();
     expect(onSaved).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Reload" }));

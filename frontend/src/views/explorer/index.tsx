@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge } from "@clickhouse/click-ui/Badge";
 import { Link } from "@clickhouse/click-ui/Link";
 import {
@@ -23,10 +23,19 @@ import { useAbortableEffect } from "../../lib/hooks";
 import { doneLine } from "../../lib/entityIdentity";
 import { humanizeError } from "../../lib/errorWords";
 import { isRecord } from "../../lib/guards";
+import { notApplied } from "../../lib/notApplied";
 import { useIdentity } from "../../lib/state";
 import { Bar } from "./Bar";
 import { Canvas, HOP_COLORS, HOP_EMPHASIS, type LabelMode } from "./Canvas";
 import { Facets } from "./Facets";
+import {
+  CANNOT_FOLLOW,
+  closureCommand,
+  closureResult,
+  FollowRelation,
+  StoppedLine,
+  type ClosureDirection,
+} from "./FollowRelation";
 import { HiddenNameNotice } from "./IdentitySection";
 import { Inspector } from "./Inspector";
 import { Outline } from "./Outline";
@@ -38,6 +47,7 @@ import {
   childrenIndex,
   emptyFilters,
   expandModel,
+  fromClosure,
   fromPath,
   fromTraverse,
   hasEdgeFilters,
@@ -297,6 +307,17 @@ export function Explorer() {
   const [patterns, setPatterns] = useState<boolean>(initial.patterns);
   const patternsQuery = useRef<PatternsQuery>(initial.pq);
   const expandCtl = useRef<AbortController | null>(null);
+  // Follow one relation: the relation whose read runs, what the last Follow said beside its
+  // result, and the walk Back to the walk restores.
+  const [following, setFollowing] = useState<string | null>(null);
+  const [followStatus, setFollowStatus] = useState<ReactNode>(null);
+  const followCtl = useRef<AbortController | null>(null);
+  const beforeFollow = useRef<{
+    model: WalkModel | null;
+    selection: Selection;
+    pinned: Set<string>;
+    collapsed: Set<string>;
+  } | null>(null);
   // Chips ride the NEXT walk (relations[] / labeled); changing one does not
   // re-walk, so the walk reads them through a ref.
   const filtersRef = useRef(filters);
@@ -417,6 +438,18 @@ export function Explorer() {
     [cancelExpand],
   );
 
+  // A walk or a path replaces a closure: its Follow read and its way back go when the read
+  // starts and again when it lands, since a Follow clicked before the page shows the read
+  // as running would draw the old seed's closure over the new walk.
+  const dropFollow = useCallback(() => {
+    followCtl.current?.abort();
+    followCtl.current = null;
+    beforeFollow.current = null;
+    setFollowing(null);
+    setFollowStatus(null);
+  }, []);
+  useEffect(() => () => followCtl.current?.abort(), []);
+
   const resetViewState = useCallback(() => {
     setPinned(new Set());
     setCollapsed(new Set());
@@ -443,6 +476,7 @@ export function Explorer() {
   useAbortableEffect(
     async (signal, live) => {
       cancelExpand();
+      dropFollow();
       if (mode !== "walk") return;
       if (!seed) {
         replaceModel(null);
@@ -480,7 +514,10 @@ export function Explorer() {
         setError(humanizeError(e, { read: true }));
         replaceModel(null);
       } finally {
-        if (live()) setLoading(false);
+        if (live()) {
+          dropFollow();
+          setLoading(false);
+        }
       }
     },
     [mode, seed, hops, perHop, typed, asOf, identity.org, identity.namespace, reread],
@@ -512,6 +549,7 @@ export function Explorer() {
   useAbortableEffect(
     async (signal, live) => {
       cancelExpand();
+      dropFollow();
       if (mode !== "path" || !pathQuery) {
         setPathRes(null);
         return;
@@ -542,7 +580,10 @@ export function Explorer() {
         replaceModel(null);
         setPathRes(null);
       } finally {
-        if (live()) setLoading(false);
+        if (live()) {
+          dropFollow();
+          setLoading(false);
+        }
       }
     },
     [mode, pathQuery?.[0], pathQuery?.[1], hops, perHop, typed, asOf, identity.org, identity.namespace, reread],
@@ -584,6 +625,72 @@ export function Explorer() {
     },
     [patterns, resetViewState],
   );
+
+  // Follow one relation from the walked seed: the closure replaces the picture until Back
+  // to the walk; an error or an older server leaves the picture as it was.
+  const follow = useCallback(
+    async (relation: string, direction: ClosureDirection) => {
+      if (!model) return;
+      followCtl.current?.abort();
+      const ctl = new AbortController();
+      followCtl.current = ctl;
+      setFollowing(relation);
+      setFollowStatus(null);
+      try {
+        const r = await traverseFacts({ org: identity.org, namespace: identity.namespace }, model.seed, {
+          relations: [relation],
+          closure: direction,
+          as_of: asOfInstant(asOf),
+          max_nodes: NODE_CAP,
+          signal: ctl.signal,
+        });
+        if (ctl.signal.aborted) return;
+        // A server a release behind answers a plain walk and names `closure` as ignored.
+        if (notApplied(r, ["closure"]).length) {
+          setFollowStatus(CANNOT_FOLLOW);
+          return;
+        }
+        // Back to the walk goes to the walk before the first Follow.
+        if (!model.closure) beforeFollow.current = { model, selection, pinned, collapsed };
+        const m = fromClosure(r, relation, direction);
+        replaceModel(m);
+        setSelection(null);
+        setPinned(new Set());
+        setCollapsed(new Set());
+        setNotice(null);
+        if (m.truncated) {
+          const command = closureCommand(r.seed, relation, direction, identity.namespace);
+          setFollowStatus(<StoppedLine reached={m.nodes.size} command={command} />);
+        }
+      } catch (e) {
+        if (!ctl.signal.aborted) setFollowStatus(humanizeError(e, { read: true }));
+      } finally {
+        if (followCtl.current === ctl) {
+          followCtl.current = null;
+          setFollowing(null);
+        }
+      }
+    },
+    [model, selection, pinned, collapsed, identity.org, identity.namespace, asOf, replaceModel],
+  );
+
+  // The graph, the selection and the pins from before Follow; the focus on the node that
+  // was selected, else on Follow.
+  const backToWalk = useCallback(() => {
+    const prev = beforeFollow.current;
+    dropFollow();
+    replaceModel(prev?.model ?? null);
+    setSelection(prev?.selection ?? null);
+    setPinned(prev?.pinned ?? new Set());
+    setCollapsed(prev?.collapsed ?? new Set());
+    const entity = prev?.selection?.kind === "node" ? prev.selection.entity : null;
+    window.setTimeout(() => {
+      const row = entity
+        ? document.querySelector<HTMLElement>(`[role="treeitem"][data-entity="${CSS.escape(entity)}"]`)
+        : null;
+      (row ?? document.getElementById("graph-follow"))?.focus();
+    }, 0);
+  }, [dropFollow, replaceModel]);
 
   const pathToHere = useCallback(
     (entity: string) => {
@@ -703,11 +810,22 @@ export function Explorer() {
   }, [model]);
   const hubsNote = hubsHeld ? `; ${hubsHeld} hub${hubsHeld === 1 ? "" : "s"} held` : "";
 
+  // Counts what the closure reached: a node expanded in place came by co-mention.
+  const closureLine = model?.closure
+    ? closureResult(
+        model.seed,
+        model.closure.relation,
+        model.closure.direction,
+        [...model.nodes.values()].filter((n) => n.origin === "walk").length,
+      )
+    : null;
   const summary =
     model && visible
-      ? mode === "path" && pathRes
-        ? `Path from ${pathRes.entity_a} to ${pathRes.entity_b}: ${pathRes.hops} hop${pathRes.hops === 1 ? "" : "s"}${pathRes.truncated ? " (search trimmed on the way)" : ""}.`
-        : `${visible.nodes.length} entit${visible.nodes.length === 1 ? "y" : "ies"} within ${hops} hop${hops === 1 ? "" : "s"} of ${model.seed}${hopCounts.map(([h, c]) => `; hop ${h}: ${c}`).join("")}${model.truncated ? `; strongest ${NODE_CAP} kept` : ""}${hubsNote}.`
+      ? closureLine
+        ? closureLine
+        : mode === "path" && pathRes
+          ? `Path from ${pathRes.entity_a} to ${pathRes.entity_b}: ${pathRes.hops} hop${pathRes.hops === 1 ? "" : "s"}${pathRes.truncated ? " (search trimmed on the way)" : ""}.`
+          : `${visible.nodes.length} entit${visible.nodes.length === 1 ? "y" : "ies"} within ${hops} hop${hops === 1 ? "" : "s"} of ${model.seed}${hopCounts.map(([h, c]) => `; hop ${h}: ${c}`).join("")}${model.truncated ? `; strongest ${NODE_CAP} kept` : ""}${hubsNote}.`
       : "";
 
   return (
@@ -728,6 +846,20 @@ export function Explorer() {
         patternsAvailable={hasPatterns || patterns}
         patterns={inPatterns || needsSource}
         onPatterns={togglePatterns}
+        follow={
+          mode === "walk" && !inPatterns && !needsSource && !bindingPending && model ? (
+            <FollowRelation
+              identity={identity}
+              seed={model.seed}
+              following={following}
+              drawn={Boolean(model.closure)}
+              status={followStatus}
+              disabled={loading}
+              onFollow={follow}
+              onBack={backToWalk}
+            />
+          ) : null
+        }
       />
 
       <DecisionHost />
@@ -789,7 +921,9 @@ export function Explorer() {
               {model && visible && !loading && !error && (
                 <>
                   <span className="truncate">
-                    {mode === "path" && pathRes ? (
+                    {closureLine ? (
+                      closureLine
+                    ) : mode === "path" && pathRes ? (
                       <>
                         path <span className="font-mono text-text">{pathRes.entity_a}</span> →{" "}
                         <span className="font-mono text-text">{pathRes.entity_b}</span>:{" "}
@@ -888,6 +1022,11 @@ export function Explorer() {
               onSelect={setSelection}
               onExpand={expand}
               onUncollapse={(e) => setCollapse(e, false)}
+              emptyNote={
+                closureLine
+                  ? { title: closureLine, description: "Back to the walk returns to the graph you followed from." }
+                  : null
+              }
             />
             {model && visible && !loading && !error && visible.nodes.length > 0 && (
               <Outline

@@ -15,6 +15,7 @@ from server.knowledge.app import reports as reports_app
 from server.knowledge.app.readable import readable_namespaces
 from server.memory.app import receipt_reads
 from server.memory.domain.read_receipts import RevisionCounts, RunTally
+from server.settings import settings
 from server.tasks.api.models_revision import (
     RunRevisionRunsFlag,
     RunRevisionRunsInput,
@@ -241,7 +242,7 @@ async def handle_run_revision_runs(input: RunRevisionRunsInput) -> RunRevisionRu
     # Each named run namespace is checked as a read of its own before any read, so a
     # refusal does not depend on what the record holds, or on the report.
     run_namespaces = await readable_namespaces(input.org, input.namespace, input.run_namespaces)
-    window = window_of(input.since, input.until, _now())
+    window = window_of(input.since, input.until, _now(), settings.retention_read_receipts_days)
     if isinstance(window, str):
         raise ValidationError(window)
     report: dict[str, Any] | None = None

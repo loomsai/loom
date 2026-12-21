@@ -18,7 +18,7 @@ import contextlib
 import contextvars
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, NamedTuple
@@ -35,7 +35,7 @@ from server.core.hashing import hash_text
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.insights.domain.audit_verify import REQUEUE_EVENT
 from server.memory.domain.record_kinds import KINDS
-from server.memory.store import pg_memory, review_gate
+from server.memory.store import pg_memory, pg_records, review_gate
 from server.memory.store.inserts import insert_memory_versions
 from server.memory.store.pg_memory import (
     AUDIT_ROW,
@@ -45,9 +45,7 @@ from server.memory.store.pg_memory import (
     AdmissionMoved,
     Committed,
 )
-from server.memory.store.records import tombstone_kind_records
-from server.memory.store.rows import identity_key, next_version
-from server.memory.store.sql import _SEQUENTIAL
+from server.memory.store.rows import identity_key
 from server.observability import pg_pipeline
 from server.settings import settings
 
@@ -232,9 +230,11 @@ async def publish(committed: Committed, *, wait: bool = True) -> None:
     if not wait:
         _own_write.set((list(committed.seqs), committed.deadline))
         return
-    # No lane claims a delivery before it is due: the first read waits until then.
-    due_s = pg_memory.DUE_AFTER_S
-    if not await _published(list(committed.seqs), committed.deadline, after_s=due_s):
+    # A lane claims a delivery once it is due, DUE_AFTER_S after its transaction began,
+    # and only then sends it, so a read at the due time finds it still owed: the first
+    # read comes one POLL_S after the due time, or after the return of a slower commit.
+    after_s = max(committed.due - time.monotonic(), 0.0) + POLL_S
+    if not await _published(list(committed.seqs), committed.deadline, after_s=after_s):
         raise pg_lease.PublicationPending()
 
 
@@ -346,15 +346,18 @@ class OwedRecord(NamedTuple):
 
 
 async def retire_kind_records(
-    owing: Sequence[OwedRecord], *, deadline: float, ch: _CHClient
+    owing: Sequence[OwedRecord], *, send: Callable[[jobs.Job], Awaitable[None]]
 ) -> BaseException | None:
     """Retire the records of the deleted kind rows these deliveries owe, a namespace and
-    kind at a time (a kind's records are its type's schema), and clear each group's target
-    as it lands. Here the delete is committed, whatever its writer's answer was; the
-    retirement keeps a record whose writer the authority holds live, or written since. A
-    group that fails stays owed and the rest go on, but a Postgres outage stops the rest
-    (they stay owed); the first error is returned: the lane counts a refusal, and
-    releases its claims on an outage."""
+    kind at a time (a kind's records are its type's schema): in one transaction each, under
+    the keys' record locks, the heads whose writer has no live row of the kind deleted, their
+    retired versions in a held `record.publish` job, and the group's targets cleared
+    (`pg_records.retire`); then the job's `send`, whose failure leaves it to the publish
+    loop. Here the delete is committed, whatever its writer's answer was; the retirement
+    keeps a record whose writer the authority holds live, or written since. A group that
+    fails stays owed and the rest go on, but a Postgres outage stops the rest (they stay
+    owed); the first error is returned: the lane counts a refusal, and releases its claims
+    on an outage."""
     groups: dict[tuple[str, str, str], list[OwedRecord]] = {}
     for owed in owing:
         org, namespace, _ = owed.delivery
@@ -362,31 +365,18 @@ async def retire_kind_records(
     first: BaseException | None = None
     for (org, namespace, kind), group in groups.items():
         keys = sorted({str(o.row["memory_key"]) for o in group})
-        try:
-            # Drawn before the live read: a record written after it is above it, within
-            # the hosts' clock skew, as every `next_version` is.
-            version = next_version()
-            # Read durably: a writer's absence retires its record. A lease spent before the
-            # read counts as the send's; one the standby wait ended is an outage.
-            pg_lease.check_lease(deadline)
-            live = await pg_memory.live_kind_writers(
-                org, namespace, keys, memory_type=kind, durable=True
-            )
-            pg_lease.check_lease_after_durable_read(deadline)
-            with pg_lease.leased(deadline):
-                await tombstone_kind_records(
-                    org,
-                    namespace,
-                    keys,
-                    schema=KINDS[kind].schema,
-                    version=version,
-                    ch=ch,
-                    live=live,
-                )
-            await pg_memory.complete(
+
+        async def clear(conn: Any, group: list[OwedRecord] = group) -> None:
+            await pg_memory.complete_in(
+                conn,
                 [o.delivery for o in group],
                 pg_memory.DECISION_RECORD,
                 tokens=[o.token for o in group],
+            )
+
+        try:
+            job = await pg_records.retire(
+                org, namespace, kind=kind, schema_name=KINDS[kind].schema, keys=keys, then=clear
             )
         except Exception as e:  # noqa: BLE001 — the rows stand; the record stays owed
             log.warning(
@@ -398,7 +388,12 @@ async def retire_kind_records(
             )
             first = first or e
             if isinstance(e, pg.PostgresUnavailableError):
-                break  # each namespace's durable read would wait out the same outage
+                break  # each namespace's transaction would wait out the same outage
+            continue
+        if job is not None:
+            # Committed with the cleared target: a send that fails is the loop's to make.
+            with contextlib.suppress(pg_lease.PublicationPending):
+                await send(job)
     return first
 
 
@@ -419,29 +414,32 @@ async def insert_audit_rows(
     if start_by is not None and time.monotonic() > start_by:
         raise ClaimExpired
     if retried and rows:
+        from server.core.ch import sequential_reads
+
         # Bounded by the rows' own namespaces and times, so the read stays a few granules;
         # what another publisher landed, read from a replica that has it.
-        have = await ch.query_all(
-            "SELECT row_hash FROM loom.audit_log "
-            "WHERE org IN {orgs:Array(String)} AND namespace IN {nss:Array(String)} "
-            "AND event_type = 'memory.revision' "
-            "AND ts BETWEEN {first:DateTime64(3)} AND {last:DateTime64(3)} "
-            "AND row_hash IN {hashes:Array(String)} " + _SEQUENTIAL,
-            params={
-                "orgs": sorted({str(r["org"]) for r in rows}),
-                "nss": sorted({str(r["namespace"]) for r in rows}),
-                "first": min(r["ts"] for r in rows),
-                "last": max(r["ts"] for r in rows),
-                "hashes": [r["row_hash"] for r in rows],
-            },
-        )
+        with sequential_reads():
+            have = await ch.query_all(
+                "SELECT row_hash FROM loom.audit_log "
+                "WHERE org IN {orgs:Array(String)} AND namespace IN {nss:Array(String)} "
+                "AND event_type = 'memory.revision' "
+                "AND ts BETWEEN {first:DateTime64(3)} AND {last:DateTime64(3)} "
+                "AND row_hash IN {hashes:Array(String)}",
+                params={
+                    "orgs": sorted({str(r["org"]) for r in rows}),
+                    "nss": sorted({str(r["namespace"]) for r in rows}),
+                    "first": min(r["ts"] for r in rows),
+                    "last": max(r["ts"] for r in rows),
+                    "hashes": [r["row_hash"] for r in rows],
+                },
+            )
         stored = {hash_text(h["row_hash"]) for h in have}
         rows = [r for r in rows if r["row_hash"] not in stored]
     if not rows:
         return
     if start_by is not None and time.monotonic() > start_by:
         raise ClaimExpired
-    await _queue_late_windows(rows, ch)
+    await queue_late_windows([r["ts"] for r in rows], ch)
     if start_by is not None and time.monotonic() > start_by:
         raise ClaimExpired
     # Durable in Postgres already: ClickHouse's copy shares a flush with other writes,
@@ -452,18 +450,18 @@ async def insert_audit_rows(
         pg_pipeline.record_insert("audit_log", len(rows))
 
 
-async def _queue_late_windows(rows: Sequence[Mapping[str, Any]], ch: _CHClient) -> None:
-    """Queue the windows of rows that land after the audit verifier may have verified
-    them (a parked row retried by hand, a restore's row published again with the ts of
-    its first commit) for it to verify again. Written before the rows: until they land,
-    Postgres owes them, which keeps the verifier off their windows."""
+async def queue_late_windows(times: Iterable[datetime], ch: _CHClient) -> None:
+    """Queue the windows of audit rows of these `ts` that land after the audit verifier
+    may have verified them (a parked row retried by hand, a restore's row published again
+    with the ts of its first commit) for it to verify again. Written before the rows:
+    until they land, Postgres owes them, which keeps the verifier off their windows."""
     from server.observability.audit import emit_strict
 
     window = int(settings.audit_checkpoint_window_seconds)
     closed_by = time.time() - settings.audit_checkpoint_grace_seconds
     starts = set()
-    for r in rows:
-        ts = r["ts"] if r["ts"].tzinfo else r["ts"].replace(tzinfo=UTC)
+    for at in times:
+        ts = at if at.tzinfo else at.replace(tzinfo=UTC)
         start = int(ts.timestamp()) // window * window
         if start + window <= closed_by:
             starts.add(start)
@@ -503,21 +501,23 @@ async def held_document_keys(
     slice of keys at a time, from a replica that has them."""
     if not keys:
         return {}
-    rows = await query_all_sliced(
-        ch,
-        "SELECT org, namespace, agent, user_id, session_id, memory_key, version, "
-        "embedding_model FROM loom.memory_embeddings "
-        "WHERE org IN {orgs:Array(String)} AND namespace IN {nss:Array(String)} "
-        "AND (org, namespace, agent, user_id, session_id, memory_key, version) IN "
-        "{keys:Array(Tuple(String, String, String, String, String, String, UInt64))} "
-        + _SEQUENTIAL,
-        {
-            "orgs": sorted({str(k[0]) for k in keys}),
-            "nss": sorted({str(k[1]) for k in keys}),
-            "keys": list(keys),
-        },
-        "keys",
-    )
+    from server.core.ch import sequential_reads
+
+    with sequential_reads():
+        rows = await query_all_sliced(
+            ch,
+            "SELECT org, namespace, agent, user_id, session_id, memory_key, version, "
+            "embedding_model FROM loom.memory_embeddings "
+            "WHERE org IN {orgs:Array(String)} AND namespace IN {nss:Array(String)} "
+            "AND (org, namespace, agent, user_id, session_id, memory_key, version) IN "
+            "{keys:Array(Tuple(String, String, String, String, String, String, UInt64))}",
+            {
+                "orgs": sorted({str(k[0]) for k in keys}),
+                "nss": sorted({str(k[1]) for k in keys}),
+                "keys": list(keys),
+            },
+            "keys",
+        )
     return {document_key(r): str(r["embedding_model"]) for r in rows}
 
 

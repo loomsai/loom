@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from typing import Any
 
 from server.core import request_work
-from server.core.errors import ModelCallRefused, error_kind
+from server.core.errors import EgressRefused, ModelCallRefused, error_kind
 
 _lock = threading.Lock()
 # Set while a candidate configuration is probed: its outcome says nothing about
@@ -84,14 +84,15 @@ def recording(provider: str) -> Iterator[None]:
     normal exit is a success, an `Exception` a failure (re-raised unchanged).
     A cancellation (the caller's deadline, a client gone) is not the
     provider's failure and records nothing, nor is the gateway's refusal of
-    one identity (`ModelCallRefused`), which says nothing of the provider.
+    one identity (`ModelCallRefused`) or the outbound host allowlist's refusal
+    of a host (`EgressRefused`), which say nothing of the provider.
     Every provider client wraps its call in this, so a configured provider
     that keeps failing reads degraded, and the block's time is the request's
     provider wait, which its budget leaves out (`request_work.provider_wait`)."""
     try:
         with request_work.provider_wait():
             yield
-    except ModelCallRefused:
+    except (ModelCallRefused, EgressRefused):
         raise
     except Exception as exc:
         record_failure(provider, exc)

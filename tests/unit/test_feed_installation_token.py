@@ -325,13 +325,11 @@ async def test_a_missing_key_file_fails_before_any_request_and_hides_nothing(
     """Fails when a run with a missing key file or id connects, sends a request or
     writes the repository's row."""
     from server.core import ch
-    from server.settings import settings
 
     await _seed(env)
     for name in ("APP_ID", "INSTALLATION_ID", "APP_KEY_FILE"):
         monkeypatch.delenv(f"LOOM_TRACKER_FEED_{name}", raising=False)
     connect = AsyncMock()
-    monkeypatch.setattr(settings, "tracker_org", "team")
     monkeypatch.setattr(ch, "get_client", connect)
     values = dict(app_id="app-7", installation_id="42", app_key_file=str(env.key_file)) | changes
     if values["app_key_file"] == "missing.pem":
@@ -405,11 +403,11 @@ async def test_a_record_ahead_of_the_build_is_refused(env):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("version", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("version", [1, 2, 3, 4, 5, 6, 7])
 async def test_initialize_upgrades_a_version_2_record(env, monkeypatch, version):
     """Fails when `init` leaves an older record's version, writes the marker before a
     table, or rewrites a record that is current."""
-    assert app.SCHEMA_VERSION == 5
+    assert app.SCHEMA_VERSION == 7
     env.version = version
     events = []
 
@@ -429,11 +427,12 @@ async def test_initialize_upgrades_a_version_2_record(env, monkeypatch, version)
     )
     monkeypatch.setattr(app.store, "database_uuid", AsyncMock(return_value=TARGET))
     monkeypatch.setattr(app.store, "owner", lambda ch: _owner(env))
+    monkeypatch.setattr(app.store, "repositories", AsyncMock(return_value=[]))
     await app.initialize(ch, "team", OWNER)
-    marker = ("feed_owner", 5)
-    assert events.count(marker) == int(version != 5)
-    assert env.version == 5 and await app.require_owner(ch, "team", OWNER) == 5
-    if version != 5:
+    marker = ("feed_owner", 7)
+    assert events.count(marker) == int(version != 7)
+    assert env.version == 7 and await app.require_owner(ch, "team", OWNER) == 7
+    if version != 7:
         assert events[-1] == marker and len(events) == len(app.store.statements()) + 1
 
 

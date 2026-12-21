@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-import re
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from typing import Any, NamedTuple
 
@@ -23,9 +22,16 @@ from server.code.app.common import require_code_intel
 from server.code.app.index_status import _repo_status_cached, _s, _status_cache
 from server.code.app.spans import set_code_span_attributes
 from server.code.domain.index import repo_documents
-from server.code.domain.index.remote import PUBLIC_HOST, repo_key, stated_repo_key
+from server.code.domain.index.remote import (
+    PUBLIC_HOST,
+    remote_parts,
+    repo_key,
+    stated_repo_key,
+    without_user_info,
+)
 from server.code.domain.index.state import STAGE_KEY, shown_detail
 from server.code.store.index import CodeRepo
+from server.core import pg, pg_registry
 from server.core.errors import IdentityIncompleteError
 from server.core.grant_sql import LIVE_GRANT
 from server.identity.domain.join_policy import effective_join_policy, listed_when_restricted
@@ -47,15 +53,25 @@ CODE_REPOS_ALWAYS: frozenset[str] = frozenset(
 
 
 def repo_slug(value: str) -> str:
-    """`owner/name`, lowercased, from a repository name or URL — the same reduction the
-    plugin's shunt applies to `git remote get-url origin` (`repoSlug` in lib/code-shunt.mjs), so
-    the two sides agree on the key; the plugin applies it to the remote without its user
-    info. '' when the value has no owner/name."""
-    v = str(value or "").strip().rstrip("/")
-    if v.endswith(".git"):
-        v = v[:-4]
-    parts = [x for x in re.split(r"[:/]", v) if x]
-    return f"{parts[-2]}/{parts[-1]}".lower() if len(parts) >= 2 else ""
+    """The key `code.repos` matches a candidate and a configured entry by: the last two
+    parts of `remote_parts` of a repository name or URL. A value with no `:` before its
+    first `/` is a path, as git reads it, and never a remote: nothing in it is a login,
+    so an `@` in the owner of an owner/name stays. For any other reference with a
+    repository identity (`identity_parts`), and for a path with no `@` in its first
+    part, the key holds no `@` and is the owner/name the Python client names a checkout
+    by (`owner_name` in loom/_checkout.py); a value with no identity, which a registry
+    entry can hold, is keyed by the same two parts. A key whose owner holds no `:`
+    outside a host in brackets, that does not end in `.git`, written with an `i` or with
+    a dotless one (U+0131), and that has no white space at either end is its own key, so
+    it names the entry it is the key of: a `:` in the name stays there, and one in the
+    owner of a key has no host before it, so that key reads as a host and a path. ''
+    when the value has fewer than two parts: a bare name, or a URL with a host alone,
+    one that ends with its port included."""
+    read = without_user_info(value or "")
+    # The reduction reads a login only where a value starts, and a path starts with `/`.
+    is_path = ":" not in read.partition("/")[0]
+    parts = remote_parts(f"/{read}" if is_path else value)
+    return "/".join(parts[-2:]) if len(parts) >= 2 else ""
 
 
 async def handle_code_repos(input: CodeReposInput) -> CodeReposOutput:
@@ -167,6 +183,7 @@ async def _code_repo_rows(input: CodeReposInput, wanted: set[str] | None) -> lis
     await refresh_db_repos()
     auth = current_auth()
     out: list[CodeRepoSummary] = []
+    switched: list[_Switched] = []  # the rows that carry their trunk's PR decision switches
     # input.org is the transport's authz identity, not a filter: a code plane
     # is a deployment-level asset, and a caller whose own org differs (dev
     # mode's "dev", a federated login) may still hold a grant on it. Every
@@ -188,41 +205,12 @@ async def _code_repo_rows(input: CodeReposInput, wanted: set[str] | None) -> lis
         if readable is not None:
             gated.append((cfg, readable))
     readable_entries = [c for c, readable in gated if readable]
-    # Warm every readable entry's status concurrently (cache misses
-    # only), and beside them its mirror's default branch; the loop below then
-    # reads both without a round trip each.
-    # Every namespace's state — the shared counts
-    # row included — in one statement, handed to each status computation,
-    # so a cold listing issues one read for the table instead of two per
-    # namespace (74 statements → a handful).
-    cold = [c for c in readable_entries if (c.org, c.namespace) not in _status_cache]
-    states: dict[tuple[str, str], dict[str, Any]] = {}
-    if cold:
-        try:
-            states = await CodeRepo().all_state_many([(c.org, c.namespace) for c in cold])
-        except Exception as e:  # noqa: BLE001 — each status then reads its own state
-            logger.debug("code.repos: batched state read failed, per-namespace reads follow: %s", e)
-    # The rows below read the warmed statuses from here, not the cache: a listing of more
-    # entries than the cache holds would otherwise miss every one of them again, in order. A
-    # warm-up that raised leaves none, and its row asks again.
-    statuses: dict[tuple[str, str], CodeIndexStatusOutput] = {}
-
-    async def warm(c: Any) -> None:
-        key = (c.org, c.namespace)
-        statuses[key] = await _repo_status_cached(c, state=states.get(key), listing=True)
-
-    async def status_of(c: Any) -> CodeIndexStatusOutput:
-        st = statuses.get((c.org, c.namespace))
-        return st if st is not None else await _repo_status_cached(c)
-
-    _, branches = await asyncio.gather(
-        asyncio.gather(*(warm(c) for c in readable_entries), return_exceptions=True),
-        _default_branches(readable_entries),
-    )
+    status_of, branches = await _warm_statuses(readable_entries)
     every = list(configured_repos())  # every entry, not only the listed ones
     readable_keys = {(c.org, c.namespace) for c in readable_entries}
     bound = await _bound_trackers()
     can_enable = _enable_checks(auth, state)
+    reads_collection = _collection_checks()
     for cfg, readable in gated:
         key = (cfg.org, cfg.namespace)
         # the class rides every row (readable or not): the view's pill and
@@ -247,55 +235,54 @@ async def _code_repo_rows(input: CodeReposInput, wanted: set[str] | None) -> lis
             )
             my_role = _my_role(auth, state, key, readable=True)
             maintains = trunk_state is not None and await can_enable((cfg.org, trunk_ns))
-            out.append(
-                CodeRepoSummary(
-                    org=st.org,
-                    namespace=st.namespace,
-                    repo=st.repo,
-                    repo_key=repo_key(cfg.repo, cfg.git_remote),
-                    branch=st.branch,
-                    default_branch=branches.get(key, ""),
-                    git_head=st.git_head,
-                    clone_head=st.clone_head,
-                    clone_fetched_at=str(getattr(st, "clone_fetched_at", "") or ""),
-                    fetch_overdue=bool(getattr(st, "fetch_overdue", False)),
-                    fast_tier_lag=st.fast_tier_lag,
-                    scip_lag=st.scip_lag,
-                    scip_py_lag=st.scip_py_lag,
-                    scip_producer=str(getattr(st, "scip_producer", "") or ""),
-                    tier_health=list(st.tier_health),
-                    indexed_at=(st.state.get("git_head") or {}).get("updated_at", ""),
-                    last_refresh_at=st.last_refresh_at,
-                    counts=st.counts,
-                    join_policy=state.policies.get(key, "approval"),
-                    classification="restricted" if restricted else "standard",
-                    my_status=_my_status(auth, state, key),
-                    my_role=my_role,
-                    source=cfg.source,
-                    indexer=cfg.indexer,
-                    stage=_s(stage.get("value")),
-                    stage_detail=shown_detail(STAGE_KEY, _s(stage.get("detail"))),
-                    chunks_total=st.chunks_total,
-                    chunks_embedded=st.chunks_embedded,
-                    embedding_coverage=st.embedding_coverage,
-                    searchable=is_searchable(st.embedding_coverage),
-                    has_maintainer=has_maintainer,
-                    docs_namespace=trunk_ns,
-                    primary_namespace=trunk_ns,
-                    documents=_documents(
-                        trunk_ns,
-                        trunk_state,
-                        repo_id=repo_documents.repo_id(cfg.git_remote, cfg.repo),
-                        can_enable=maintains,
-                    ),
-                    # The links as they are, said only to the maintainer
-                    bound_trackers=bound(cfg.org, cfg.namespace) if my_role == "admin" else None,
-                    # The trunk's switches, only to whoever may set them
-                    pr_decisions=_pr_decisions(members[0], trunk_ns, trunk_state)
-                    if maintains and trunk_state is not None
-                    else None,
-                )
+            row = CodeRepoSummary(
+                org=st.org,
+                namespace=st.namespace,
+                repo=st.repo,
+                repo_key=repo_key(cfg.repo, cfg.git_remote),
+                branch=st.branch,
+                default_branch=branches.get(key, ""),
+                git_head=st.git_head,
+                clone_head=st.clone_head,
+                clone_fetched_at=str(getattr(st, "clone_fetched_at", "") or ""),
+                fetch_overdue=bool(getattr(st, "fetch_overdue", False)),
+                fast_tier_lag=st.fast_tier_lag,
+                scip_lag=st.scip_lag,
+                scip_py_lag=st.scip_py_lag,
+                scip_producer=str(getattr(st, "scip_producer", "") or ""),
+                tier_health=list(st.tier_health),
+                indexed_at=(st.state.get("git_head") or {}).get("updated_at", ""),
+                last_refresh_at=st.last_refresh_at,
+                counts=st.counts,
+                join_policy=state.policies.get(key, "approval"),
+                classification="restricted" if restricted else "standard",
+                my_status=_my_status(auth, state, key),
+                my_role=my_role,
+                source=cfg.source,
+                indexer=cfg.indexer,
+                stage=_s(stage.get("value")),
+                stage_detail=shown_detail(STAGE_KEY, _s(stage.get("detail"))),
+                chunks_total=st.chunks_total,
+                chunks_embedded=st.chunks_embedded,
+                embedding_coverage=st.embedding_coverage,
+                searchable=is_searchable(st.embedding_coverage),
+                has_maintainer=has_maintainer,
+                docs_namespace=trunk_ns,
+                primary_namespace=trunk_ns,
+                documents=await _documents(
+                    (cfg.org, trunk_ns),
+                    trunk_state,
+                    repo_id=repo_documents.repo_id(cfg.git_remote, cfg.repo),
+                    can_enable=maintains,
+                    reads=reads_collection,
+                ),
+                # The links as they are, said only to the maintainer
+                bound_trackers=bound(cfg.org, cfg.namespace) if my_role == "admin" else None,
             )
+            # The trunk's switches, only to whoever may set them
+            if maintains and trunk_state is not None:
+                switched.append((row, members[0], trunk_ns, trunk_state))
+            out.append(row)
         else:
             out.append(
                 CodeRepoSummary(
@@ -318,15 +305,71 @@ async def _code_repo_rows(input: CodeReposInput, wanted: set[str] | None) -> lis
                     else _unreadable_reason(auth, cfg, restricted, state.roles.get(key, "")),
                 )
             )
+    await _fill_pr_decisions(switched)
     await _count_undecided(out)
     return out
 
 
-def _pr_decisions(trunk_cfg: Any, trunk: str, state: Mapping[str, Any]) -> CodeRepoPrDecisions:
-    """The trunk's PR decision switches as the listing read its state rows; `undecided`
+_StatusOf = Callable[[Any], Awaitable[CodeIndexStatusOutput]]
+
+
+async def _warm_statuses(entries: list[Any]) -> tuple[_StatusOf, dict[tuple[str, str], str]]:
+    """Every entry's status warmed concurrently (cache misses only), and beside them its
+    mirror's default branch, so the listing's rows read both without a round trip each:
+    (the reader of an entry's status, the default branches by (org, namespace)). Every
+    namespace's state, the shared counts row included, is read in one statement, handed to
+    each status computation, so a cold listing issues one read for the table instead of two
+    per namespace (74 statements → a handful)."""
+    cold = [c for c in entries if (c.org, c.namespace) not in _status_cache]
+    states: dict[tuple[str, str], dict[str, Any]] = {}
+    if cold:
+        try:
+            states = await CodeRepo().all_state_many([(c.org, c.namespace) for c in cold])
+        except Exception as e:  # noqa: BLE001 — each status then reads its own state
+            logger.debug("code.repos: batched state read failed, per-namespace reads follow: %s", e)
+    # The rows read the warmed statuses from here, not the cache: a listing of more entries
+    # than the cache holds would otherwise miss every one of them again, in order. A warm-up
+    # that raised leaves none, and its row asks again.
+    statuses: dict[tuple[str, str], CodeIndexStatusOutput] = {}
+
+    async def warm(c: Any) -> None:
+        key = (c.org, c.namespace)
+        statuses[key] = await _repo_status_cached(c, state=states.get(key), listing=True)
+
+    async def status_of(c: Any) -> CodeIndexStatusOutput:
+        st = statuses.get((c.org, c.namespace))
+        return st if st is not None else await _repo_status_cached(c)
+
+    _, branches = await asyncio.gather(
+        asyncio.gather(*(warm(c) for c in entries), return_exceptions=True),
+        _default_branches(entries),
+    )
+    return status_of, branches
+
+
+_Switched = tuple[CodeRepoSummary, Any, str, Mapping[str, Any]]
+
+
+async def _fill_pr_decisions(rows: list[_Switched]) -> None:
+    """The PR decision switches of each maintained trunk, as the listing read its state
+    rows, on the trunk's row and its branches' rows: one view per trunk, whose cost cap
+    read runs a few trunks at a time."""
+    trunks = {(row.org, ns): (cfg, ns, state) for row, cfg, ns, state in rows}
+    views = dict(
+        zip(trunks, await _a_few_at_a_time(_pr_decisions, list(trunks.values())), strict=True)
+    )
+    for row, _cfg, ns, _state in rows:
+        row.pr_decisions = views[(row.org, ns)]
+
+
+async def _pr_decisions(trunk: tuple[Any, str, Mapping[str, Any]]) -> CodeRepoPrDecisions:
+    """The trunk's switches (`trunk`: its entry, namespace and state rows); `undecided`
     stays None until `_count_undecided` reads it."""
+    cfg, ns, state = trunk
     switch = pr_decisions_state.switches_of(state.get(pr_decisions_state.STATE_KEY))
-    return pr_decisions_state.view(trunk_cfg, trunk, switch, undecided=None)
+    return await pr_decisions_state.view(
+        cfg, ns, switch, has_head=pr_decisions_state.has_head(state), undecided=None
+    )
 
 
 async def _count_undecided(rows: list[CodeRepoSummary]) -> None:
@@ -367,29 +410,48 @@ async def _default_branches(entries: list[Any]) -> dict[tuple[str, str], str]:
     }
 
 
-def _documents(
-    namespace: str, state: Any, *, repo_id: str, can_enable: bool
+async def _documents(
+    trunk: tuple[str, str],
+    state: Any,
+    *,
+    repo_id: str,
+    can_enable: bool,
+    reads: Callable[[tuple[str, str]], Awaitable[bool]],
 ) -> CodeRepoDocuments | None:
     """The repository's file documents block from its trunk's state rows (None: the
-    caller does not read the trunk): the option, what the last pass that brought the
-    tree over left, whether the caller can turn it on, and the person's text on turning
-    it on, which names the trunk, the name `loom docs enable --repo` takes. No notice
-    offers it for a repository whose files would have no address (`repo_id` ''), which
-    `code.repo.set_documents` refuses to turn on."""
+    caller does not read the trunk): the option, where the documents are and what the
+    last pass that brought the tree over left, whether the caller can turn it on, and the
+    person's text on turning it on, which names the trunk, the name `loom docs enable
+    --repo` takes. No notice offers it for a repository whose files would have no
+    address (`repo_id` ''), which `code.repo.set_documents` refuses to turn on. A reader
+    who cannot read the collection the option names, or the one that holds the
+    documents, is told neither name nor count (`reads`); a maintainer is (`can_enable`):
+    `code.repo.set_documents`, which they may call, answers the option's collection
+    anyway. What turning them on does names the readers the documents reach: the
+    trunk's, or the collection's, named as the block names it."""
     if state is None:
         return None
-    options = (
-        repo_documents.parse(_s((state.get(repo_documents.STATE_KEY) or {}).get("detail")))
-        or repo_documents.Options()
-    )
-    row = state.get(repo_documents.HEAD_KEY) or {}
-    was = repo_documents.brought(_s(row.get("value")), _s(row.get("detail")))
+    namespace = trunk[1]
+    options, was = repo_documents.option_and_head(state)
+    options = options or repo_documents.Options()
+    target = options.collection if options.enabled else ""
+    hidden = False
+    for collection in sorted({options.collection, was.namespace} - {""}):
+        hidden = hidden or not (can_enable or await reads((trunk[0], collection)))
+    rules = options.link_rules
     return CodeRepoDocuments(
         enabled=options.enabled,
         paths=list(options.paths),
         link_template=options.link_template,
-        namespace=namespace,
-        count=was.count,
+        namespace="" if hidden else was.namespace or namespace,
+        collection="" if hidden else options.collection,
+        link_strip_prefix=rules.strip_prefix,
+        link_extension=rules.extension,
+        link_index_names=list(rules.index_names),
+        path_tag_segments=options.path_tag_segments,
+        unavailable=was.unavailable,
+        leaving=bool(was.leaving) or bool(was.namespace and was.namespace != target),
+        count=0 if hidden else was.count,
         head=was.head,
         left_out=was.left_out,
         auto_anchors=options.auto_anchors,
@@ -399,9 +461,29 @@ def _documents(
         can_enable=can_enable,
         notice=""
         if options.enabled or not repo_id
-        else mark_notes.documents_off_notice(namespace, can_enable=can_enable),
-        enable_effects=mark_notes.documents_enable_effects(namespace),
+        else mark_notes.documents_off_notice(
+            namespace, can_enable=can_enable, collection=options.collection, named=not hidden
+        ),
+        enable_effects=mark_notes.documents_enable_effects(
+            namespace, collection=options.collection, named=not hidden
+        ),
     )
+
+
+def _collection_checks() -> Callable[[tuple[str, str]], Awaitable[bool]]:
+    """Whether the caller reads a collection, asked once per listing: every repository
+    whose documents are in one asks the same check. A check that could not be verified
+    says no."""
+    from server.auth.authz import row_reach
+
+    known: dict[tuple[str, str], bool] = {}
+
+    async def reads(collection: tuple[str, str]) -> bool:
+        if collection not in known:
+            known[collection] = bool(await row_reach(*collection, Role.VIEWER))
+        return known[collection]
+
+    return reads
 
 
 def _enable_checks(
@@ -562,6 +644,10 @@ async def _listing_gate(auth: Any, cfg: Any, state: _DirectoryState) -> bool | N
             # a refusal is the answer; a check that could not run (a failed grant or
             # SCIM read) lists the entry request-only without knowing
             degradations.partial("identity", "listing_gate_unchecked", exc)
+        elif getattr(exc, "unverified", False):
+            # A refusal made without a read the check needed (`fail_closed`). Its text
+            # names the entry, which this listing may hide, so the note gives no reason.
+            degradations.partial("identity", "listing_gate_unchecked")
         # A caller of another org sees nothing, nor does anyone where the rule is unread:
         # with no directory row the join takes nothing there, and after a failed read the
         # rule is unknown.
@@ -649,7 +735,8 @@ async def _repo_directory_state(
     restricted one off approval) is left out, as for a stranger, rather than confirmed on
     a guess; a failed account-row read reads as no inheritance, as the gate's own does.
     The listing fails on none of them; a failed policies, maintainers, grants or
-    grant-map read is noted as `directory_state_unread`."""
+    grant-map read is noted as `directory_state_unread`, a failed account-row read as
+    `account_row_unread`."""
     from server.auth.default_namespace import auth_off_subject
     from server.code.domain.index.repos import configured_repos
     from server.core.ch import get_client
@@ -703,18 +790,7 @@ async def _repo_directory_state(
         # caller's aliases); a delegated token's own aliases follow, and the grants
         # read waits on both.
         rows, maintained_now, subs = await asyncio.gather(
-            ch.query_all(
-                """
-                SELECT org, namespace, toString(visibility) AS visibility, requires_approval,
-                       ifNull(kind, 'memory') AS kind, toString(join_policy) AS join_policy,
-                       toString(classification) AS classification
-                FROM loom.namespaces FINAL
-                WHERE (org, namespace) IN {keys:Array(Tuple(String, String))} AND active
-                """,
-                params={"keys": keys},
-            ),
-            _maintained_entries(ch, keys),
-            _spellings(subject),
+            _policy_rows(ch, keys), _maintained_entries(ch, keys), _spellings(subject)
         )
         # After the creator's, so the alias reads stay a few at a time.
         own_subs = subs if same else await _spellings(own_subject)
@@ -725,17 +801,7 @@ async def _repo_directory_state(
             if str(r["classification"]) == "restricted":
                 restricted_rows.add(key)
         if subs or own_subs:
-            grants = await ch.query_all(
-                """
-                SELECT org, namespace, status, toString(role) AS role,
-                       lower(subject) AS spelling
-                FROM loom.namespace_grants FINAL
-                WHERE (org, lower(subject)) IN {subs:Array(Tuple(String, String))}
-                  AND revoked_at IS NULL
-                  AND (org, namespace) IN {keys:Array(Tuple(String, String))}
-                """,
-                params={"subs": list(dict.fromkeys(subs + own_subs)), "keys": keys},
-            )
+            grants = await _keyed_grants(ch, list(dict.fromkeys(subs + own_subs)), keys)
             # A delegated token's gate reads its creator's rows; a row under both spellings
             # counts for both (a token minted for its creator's own subject).
             theirs, mine = set(subs), set(own_subs)
@@ -799,23 +865,37 @@ async def _inherited_roles(
     restricted_rows: _KeySet,
 ) -> _Keyed:
     """The role a service account that inherits its creator's grants
-    (`service_accounts.inheriting_creator`) holds through its creator's live grant on each
-    entry the token's `org` reaches (every configured org for an org-wide `*` token) and
-    not in `own`, the entries where it holds an active grant of its own. As the gate
-    (`authz._lookup_grant`), it reads the account row in the entry's org; as the other
+    (`service_accounts.read_inheriting_creator`) holds through its creator's live grant on
+    each entry the token's `org` reaches (every configured org for an org-wide `*` token)
+    and not in `own`, the entries where it holds an active grant of its own. As the gate
+    (`authz._lookup_grant`), it reads the account row in the entry's org, and an org whose
+    row cannot be read inherits nothing, noted once as `account_row_unread`; as the other
     listings' gate (`CachedGate`), it reads the creator's cached grant map, where the
     gate's own read (`grant_role_for`) reads the creator's grant row fresh. Not on a
     restricted entry (`_is_restricted`), whose check reads no inheritance
     (`authz._check_restricted`). The caller's standing is left to its own rows: the
     dashboard reads a `member` or `pending` status as a row of the subject's, which caps
     a token naming the namespace, as `authz.claim_cap` does."""
-    from server.auth.service_accounts import inheriting_creator
+    from server.auth.service_accounts import RegistryUnreadable, read_inheriting_creator
     from server.core import grant_cache
+
+    unread: list[RegistryUnreadable] = []
+
+    async def _creator(o: str) -> str | None:
+        # Caught per org: an unread row costs that org's inheritance and leaves the
+        # grants this listing read standing.
+        try:
+            return await read_inheriting_creator(o, subject)
+        except RegistryUnreadable as err:
+            unread.append(err)
+            return None
 
     # For an org-wide token every org but the account's is an uncached miss, so the
     # account rows are read side by side, a few at a time.
     orgs = sorted({k[0] for k in keys if org in ("*", k[0])})
-    creators = await _a_few_at_a_time(lambda o: inheriting_creator(o, subject), orgs)
+    creators = await _a_few_at_a_time(_creator, orgs)
+    if unread:
+        degradations.partial("identity", "account_row_unread", unread[0])
     found = [(o, c) for o, c in zip(orgs, creators, strict=True) if c is not None]
     creator_maps = await _a_few_at_a_time(lambda oc: grant_cache.grant_map(*oc), found)
     maps = {o: m for (o, _), m in zip(found, creator_maps, strict=True)}
@@ -845,12 +925,84 @@ async def _a_few_at_a_time[A, T](read: Callable[[A], Awaitable[T]], args: list[A
     return out
 
 
+# The directory columns the gate reads of an entry.
+_POLICY_COLUMNS = (
+    "org",
+    "namespace",
+    "visibility",
+    "requires_approval",
+    "kind",
+    "join_policy",
+    "classification",
+)
+
+
+async def _policy_rows(ch: Any, keys: list[tuple[str, str]]) -> list[dict[str, Any]]:
+    """The directory's active rows of `keys`, with what the gate reads of each: from the
+    registry's head under the Postgres authority."""
+    if pg.enabled():
+        return await pg_registry.keyed(_POLICY_COLUMNS, keys, "active")
+    rows: list[dict[str, Any]] = await ch.query_all(
+        """
+        SELECT org, namespace, toString(visibility) AS visibility, requires_approval,
+               ifNull(kind, 'memory') AS kind, toString(join_policy) AS join_policy,
+               toString(classification) AS classification
+        FROM loom.namespaces FINAL
+        WHERE (org, namespace) IN {keys:Array(Tuple(String, String))} AND active
+        """,
+        params={"keys": keys},
+    )
+    return rows
+
+
+async def _keyed_grants(
+    ch: Any, subs: list[tuple[str, str]], keys: list[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    """The rows not revoked on `keys` under any of `subs`, (org, lowered spelling) pairs."""
+    if pg.enabled():
+        return await pg.fetch_rows(
+            """
+            SELECT org, namespace, status, role, lower(subject) AS spelling
+            FROM loom.namespace_grants
+            WHERE (org, lower(subject)) IN (SELECT * FROM unnest($1::text[], $2::text[]))
+              AND revoked_at IS NULL
+              AND (org, namespace) IN (SELECT * FROM unnest($3::text[], $4::text[]))
+            """,
+            [o for o, _ in subs],
+            [s for _, s in subs],
+            [o for o, _ in keys],
+            [n for _, n in keys],
+        )
+    return list(
+        await ch.query_all(
+            """
+                SELECT org, namespace, status, toString(role) AS role,
+                       lower(subject) AS spelling
+                FROM loom.namespace_grants FINAL
+                WHERE (org, lower(subject)) IN {subs:Array(Tuple(String, String))}
+                  AND revoked_at IS NULL
+                  AND (org, namespace) IN {keys:Array(Tuple(String, String))}
+                """,
+            params={"subs": subs, "keys": keys},
+        )
+    )
+
+
 async def _maintained_entries(ch: Any, keys: list[tuple[str, str]]) -> _KeySet:
     """The configured entries on which ANY subject holds an
     active admin grant — one grouped statement over the grants table for all
     keys, the same predicate `grant_role_for` applies to one subject. Not
     the caller's grants: the question is "does anyone maintain it", so the
     page offers adopt only on a truly ownerless entry."""
+    if pg.enabled():
+        found = await pg.fetch_rows(
+            "SELECT DISTINCT org, namespace FROM loom.namespace_grants"
+            f" WHERE role = 'admin' AND {LIVE_GRANT}"
+            " AND (org, namespace) IN (SELECT * FROM unnest($1::text[], $2::text[]))",
+            [o for o, _ in keys],
+            [n for _, n in keys],
+        )
+        return {(str(r["org"]), str(r["namespace"])) for r in found}
     rows = await ch.query_all(
         """
         SELECT org, namespace

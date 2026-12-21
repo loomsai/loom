@@ -557,7 +557,8 @@ async def overridden(org: str, namespace: str, read: Lookback) -> Overridden:
     decision, says the opposite: an acceptance of `does_not_fit`, a rejection of
     `fits`. An `unclear` verdict, an opinion on other content, one stored after the
     decision and a decision by anything that is not a person count as none; the
-    guide's revision is not compared.
+    guide's revision is not compared, and a rejection a later reopen undid counts as
+    none.
 
     The rows read are whole from `since_s` (`Lookback.whole_from_s`): an earlier
     decision is not counted, and neither is a later one whose opinion is in a row that
@@ -591,11 +592,13 @@ async def overridden(org: str, namespace: str, read: Lookback) -> Overridden:
     )
     if len(decisions) > codes.OVERRIDE_DECISION_ROWS:
         return Overridden(unavailable=codes.TOO_LARGE)
+    # A rejection a reopen undid is no decision, as in the counts beside this one.
+    standing = codes.standing_decisions(decisions)
     # The keyed prefix cannot be computed in a statement: the key never leaves the
     # process. One hash a distinct content, whatever the number of decisions on it.
-    prefixes = {sha: hash_prefix(sha) for sha in {d["content_sha256"] for d in decisions}}
+    prefixes = {sha: hash_prefix(sha) for sha in {d["content_sha256"] for d in standing}}
     count = 0
-    for decision in decisions:
+    for decision in standing:
         stored = judged.get((decision["id"], prefixes[decision["content_sha256"]]), ())
         said = next((v for started_s, v in stored if started_s * 1000 < decision["decided_ms"]), "")
         count += said == codes.OVERRIDDEN_BY[decision["event_type"]]

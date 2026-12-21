@@ -27,7 +27,7 @@ from server.code.domain.git_blob import blob_sha
 from server.code.domain.rename import assemble, limits
 from server.code.domain.rename.index_facts import Def, Family
 from server.code.domain.rename.plan import Edit, FilePlan, Plan, TargetInfo
-from server.code.domain.units import MCP_REPLY_MAX_CHARS, reply_chars
+from server.code.domain.units import reply_chars, reply_max_chars
 from server.core.errors import LoomServerError, NotFoundError, OverloadedError, ValidationError
 from server.observability import invocation
 
@@ -298,7 +298,7 @@ def test_a_module_rename_is_complete_and_applies(world: World) -> None:
     assert out.causes == ["mentions_unlisted"] and set(out.next_steps) == {"mentions_unlisted"}
     assert out.patch_command.startswith("loom rename-plan Foo Account --org o --namespace n")
     assert out.local_check and world.head in out.local_check
-    assert reply_chars(out.model_dump(mode="json")) <= MCP_REPLY_MAX_CHARS
+    assert reply_chars(out.model_dump(mode="json")) <= reply_max_chars()
     (row,) = world.traces
     assert row["op"] == "code.rename_plan" and row["route"] == "rename_plan"
     assert row["query"] == "Foo -> Account" and row["verdict"] == "complete"
@@ -1935,7 +1935,7 @@ def test_page_one_with_full_lists_stays_under_the_reply_size() -> None:
         mentions_count=200,
     )
     out = _page(plan, {})
-    assert reply_chars(out.model_dump(mode="json")) <= MCP_REPLY_MAX_CHARS
+    assert reply_chars(out.model_dump(mode="json")) <= reply_max_chars()
 
 
 def test_page_one_with_sites_and_a_diff_stays_under_the_reply_size() -> None:
@@ -1953,7 +1953,7 @@ def test_page_one_with_sites_and_a_diff_stays_under_the_reply_size() -> None:
     )
     out = _page(plan, {k: v for b in blobs for k, v in b.items()})
     assert out.files and out.diff and out.next_offset is not None
-    assert reply_chars(out.model_dump(mode="json")) <= MCP_REPLY_MAX_CHARS
+    assert reply_chars(out.model_dump(mode="json")) <= reply_max_chars()
 
 
 def test_one_file_over_the_reply_size_is_listed_without_its_diff() -> None:
@@ -1969,7 +1969,7 @@ def test_one_file_over_the_reply_size_is_listed_without_its_diff() -> None:
     out = _page(plan, blobs)
     assert out.diff == "" and [f.path for f in out.files] == ["pkg/big.py"]
     assert out.files[0].edits == 2_000 and "diff_over_reply_size" in out.causes
-    assert reply_chars(out.model_dump(mode="json")) <= MCP_REPLY_MAX_CHARS
+    assert reply_chars(out.model_dump(mode="json")) <= reply_max_chars()
 
 
 def test_a_later_page_of_many_small_files_stays_under_the_reply_size() -> None:
@@ -1984,7 +1984,7 @@ def test_a_later_page_of_many_small_files_stays_under_the_reply_size() -> None:
     )
     out = _page(plan, {k: v for b in blobs for k, v in b.items()}, offset=100)
     assert out.files and out.next_offset is not None
-    assert reply_chars(out.model_dump(mode="json")) <= MCP_REPLY_MAX_CHARS
+    assert reply_chars(out.model_dump(mode="json")) <= reply_max_chars()
 
 
 def test_next_steps_hold_one_entry_per_cause() -> None:

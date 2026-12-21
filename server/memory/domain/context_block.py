@@ -40,6 +40,7 @@ from typing import Any
 
 from server.memory.domain import code_change
 from server.memory.domain.memory_kinds import served_by_its_head
+from server.memory.domain.transcript_rows import is_hint_key
 
 # Token budget for the verbatim-chunk tail. A module constant, NOT a wire knob —
 # context.pack threads its per-section budget down via max_block_tokens. The
@@ -452,7 +453,10 @@ def assemble_context_block(
          carries no unique number/date/proper-name (the sole-carrier guard /
          recall-safe floor — a sole carrier survives past budget).
       6. Exact-duplicate excerpts collapse (keep the higher-ranked); a row seated as
-         its key's newest (step 7) stays beside the row it repeats.
+         its key's newest (step 7) stays beside the row it repeats. A session's hint
+         note (`hint:<session>`, several claims), whatever its source, is otherwise
+         admitted like a dense row and charges neither its words nor its tokens to the
+         dedup and budget of step 5.
       7. With ``per_key_cap`` > 0, at most that many tier-1 rows share one
          (namespace, memory_key); the rest of the key's rows yield their slot to the
          next key in rank order. Above a cap of 1 the key's newest row is one of those
@@ -556,6 +560,12 @@ def assemble_context_block(
         seated = _holds_newest_seat(h)
         # An exact-duplicate excerpt collapses (constraint #3 carve-out).
         if exact and exact in seen_exact and not seated:
+            continue
+        # A hint note is admitted without charging its words or tokens to the rows after
+        # it; an exact repeat still collapses.
+        if is_hint_key(getattr(h, "memory_key", "")):
+            kept.append(h)
+            seen_exact.add(exact)
             continue
 
         # A summary served by its head (`summary_chars`, 0 = off) is judged and charged by

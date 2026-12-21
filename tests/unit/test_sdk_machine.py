@@ -328,6 +328,74 @@ def signed(monkeypatch) -> list[dict[str, str]]:
     return sent
 
 
+_NO_USERINFO = "MachineLogin: server must be an http(s) URL without user:password@"
+_NO_HOST = "MachineLogin: server must be an http(s) URL with a host"
+
+
+@pytest.mark.parametrize(
+    ("server", "said"),
+    [
+        ("https://ci:made-up@loom.example", _NO_USERINFO),
+        ("https://loom.example/a@b", f"{_NO_USERINFO}; an @ in its path is written %40"),
+        ("https://ci%40loom.example", f"{_NO_USERINFO}; an @ in its path is written %40"),
+        ("loom.example", _NO_HOST),
+        ("ci:made-up@loom.example", _NO_HOST),
+    ],
+    ids=["user information", "an @ in the path", "%40 in the host part", "no scheme", "no host"],
+)
+def test_a_bot_login_is_not_built_for_an_address_the_client_does_not_send_to(
+    signed, monkeypatch, server: str, said: str
+) -> None:
+    """Fails when a bot login is built on a server address the transport refuses, where
+    its token request and its metadata read would go; when the refusal is another text,
+    class or retryable flag than the transport's under the login's own subject; or when
+    a login is no longer built on an address whose path writes an `@` as `%40`."""
+
+    def sent(*args: Any, **kwargs: Any) -> httpx.Response:
+        raise AssertionError("a request was built for an address the client does not send to")
+
+    monkeypatch.setattr(machine.httpx, "post", sent)
+    monkeypatch.setattr(machine.httpx, "get", sent)
+    monkeypatch.setenv("LOOM_CLIENT_KEY", "example-key")
+    for build in (
+        lambda: machine.MachineLogin(server, "triage"),
+        lambda: machine.machine_login(server),
+    ):
+        with pytest.raises(LoomError) as refused:
+            build()
+        assert type(refused.value) is LoomError and str(refused.value) == said
+        assert (refused.value.category, refused.value.retryable) == ("input", False)
+    taken = machine.MachineLogin("https://loom.example/a%40b/", "triage")
+    assert taken.server == "https://loom.example/a%40b"
+
+
+@pytest.mark.parametrize("named_by", ["base_url", "LOOM_BASE_URL"])
+def test_an_agent_on_an_address_the_transport_refuses_looks_up_no_credential(
+    signed, monkeypatch, named_by: str
+) -> None:
+    """Fails when an agent whose server address the transport refuses builds the bot
+    login `LOOM_CLIENT_ID` describes, looks up a stored session or reads the token file
+    before it raises the transport's refusal."""
+    import loom.transport as tmod
+    from loom import Agent
+
+    def looked_up(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("a credential was looked up for an address no request goes to")
+
+    for name in ("machine_login", "stored_login", "token_from_file"):
+        monkeypatch.setattr(tmod, name, looked_up)
+    monkeypatch.delenv("LOOM_API_KEY", raising=False)
+    monkeypatch.setenv("LOOM_CLIENT_KEY", "example-key")
+    address = "https://ci:made-up@loom.example"
+    monkeypatch.setenv("LOOM_BASE_URL", address if named_by == "LOOM_BASE_URL" else "")
+    given = {"base_url": address} if named_by == "base_url" else {}
+    with pytest.raises(LoomError) as refused:
+        Agent("acme", "team", "a", **given)
+    assert str(refused.value) == "Transport: base_url must be an http(s) URL without user:password@"
+    assert (refused.value.category, refused.value.retryable) == ("input", False)
+    assert signed == []
+
+
 def _verified(form: dict[str, str], public: bytes) -> dict[str, Any]:
     import jwt as pyjwt
 

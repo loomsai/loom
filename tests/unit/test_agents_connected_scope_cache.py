@@ -18,7 +18,7 @@ import pytest
 import server.insights.app.agents as agents_mod
 from server.auth import context
 from server.auth.jwt import AuthInfo
-from server.insights.api.models_agents import AgentsConnectedInput
+from server.insights.api.models_agents import AgentsConnectedInput, AgentsConnectedOutput
 from server.operations.base import Role
 
 ORG = "acme"
@@ -100,4 +100,80 @@ def test_admin_and_member_with_equal_lists_get_separate_cache_entries(
     assert member == [RESTRICTED], "the member did not get the admin's cached rows"
     assert admin_again == admin
     assert len(calls) == 2, "each scope reads once, then serves its own cache entry"
+    assert len(agents_mod._connected_cache) == 2
+
+
+def test_a_kept_key_holds_a_digest_of_the_scope_and_two_hidden_lists_keep_separate_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a cache key holds the names its scope leaves out, so its size follows
+    theirs, or when two scopes that differ in one hidden name share an entry."""
+    # More names than one parameter carries: the scope binds them in two.
+    names = [f"{i:04d}".ljust(64, "r") for i in range(1100)]
+
+    async def hidden(org: str) -> list[str]:
+        return list(names)
+
+    monkeypatch.setattr(context, "restricted_namespaces_hidden_from", hidden)
+    reads: list[dict[str, Any]] = []
+
+    class _FakeCH:
+        async def query_all(
+            self, sql: str, params: dict[str, Any] | None = None
+        ) -> list[dict[str, Any]]:
+            reads.append(dict(params or {}))
+            return []
+
+    monkeypatch.setattr(agents_mod, "get_client", lambda: _FakeCH())
+
+    async def run() -> None:
+        _as(Role.ORG_ADMIN)
+        await agents_mod.handle_agents_connected(AgentsConnectedInput(org=ORG))
+        names[-1] = "zzzz".ljust(64, "r")  # one name differs, in the last parameter
+        await agents_mod.handle_agents_connected(AgentsConnectedInput(org=ORG))
+        await agents_mod.handle_agents_connected(AgentsConnectedInput(org=ORG))
+
+    asyncio.run(run())
+    assert len(reads) == 2, "each hidden list reads once, then serves its own cache entry"
+    assert all({"ns_hidden", "ns_hidden_1"} <= set(params) for params in reads)
+    assert reads[0]["ns_hidden"] == reads[1]["ns_hidden"]
+    assert reads[0]["ns_hidden_1"] != reads[1]["ns_hidden_1"]
+    keys = list(agents_mod._connected_cache._items)
+    assert len(keys) == 2
+    assert all(len(repr(key)) < 128 for key in keys)
+
+
+def test_the_count_and_the_rows_of_one_scope_keep_separate_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when the count-only answer and the row answer of one scope share an entry:
+    the form asked second would be served the answer of the form asked first."""
+    reads: list[str] = []
+
+    class _FakeCH:
+        async def query_all(
+            self, sql: str, params: dict[str, Any] | None = None
+        ) -> list[dict[str, Any]]:
+            reads.append("rows")
+            return []
+
+        async def query_one(self, sql: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+            reads.append("count")
+            return {"n": 3}
+
+    monkeypatch.setattr(agents_mod, "get_client", lambda: _FakeCH())
+
+    async def ask(count_only: bool) -> AgentsConnectedOutput:
+        _as(Role.ORG_ADMIN)
+        return await agents_mod.handle_agents_connected(
+            AgentsConnectedInput(org=ORG, count_only=count_only)
+        )
+
+    async def run() -> list[AgentsConnectedOutput]:
+        return [await ask(False), await ask(True), await ask(False), await ask(True)]
+
+    rows, count, rows_again, count_again = asyncio.run(run())
+    assert reads == ["rows", "count"], "each form reads once, then serves its own entry"
+    assert count.new_count == 3 and rows.new_count is None
+    assert rows_again is rows and count_again is count
     assert len(agents_mod._connected_cache) == 2

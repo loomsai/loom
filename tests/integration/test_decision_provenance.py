@@ -229,7 +229,7 @@ async def test_a_schema_an_older_build_registered_gains_the_provenance_fields(
 
     org, ns = people["org"], TEAM
     old = [f for f in SCHEMA_FIELDS if f["name"] not in PROVENANCE]
-    assert len(old) == 10
+    assert len(old) == len(SCHEMA_FIELDS) - len(PROVENANCE)  # each one is a schema field
     scope = {"org": org, "namespace": ns}
     await _call(
         control_plane_url,

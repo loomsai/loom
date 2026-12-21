@@ -20,6 +20,7 @@ from server.core.ch import sequential_reads_active
 from server.core.errors import ValidationError
 from server.core.hashing import canonical_document_text, sha256_text
 from server.core.ratelimit import DEFAULT_LIMITS, op_class_for
+from server.identity.app import restricted_access
 from server.knowledge.api.models_citations import (
     MAX_CITATIONS,
     MAX_QUOTE_CHARS,
@@ -1275,7 +1276,7 @@ async def test_one_audit_row_for_each_restricted_namespace_named(
         noted.append((op, namespace, transport))
         return True
 
-    monkeypatch.setattr(app, "note_restricted_access", note)
+    monkeypatch.setattr(restricted_access, "note_restricted_access", note)
     request_work.begin().admitted = (ORG, NS)
     assert await _check(_cite(), _cite(namespace="team")) == [FOUND] * 2
     assert noted == [(OP, "team", "citation")]

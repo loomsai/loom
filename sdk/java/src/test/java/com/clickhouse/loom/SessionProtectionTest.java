@@ -328,7 +328,12 @@ class SessionProtectionTest {
   }
 
   private static LoomClient.Builder builder(String baseUrl) {
-    return LoomClient.builder().baseUrl(baseUrl).org("dev").namespace("local").agent("java-test");
+    return LoomClient.builder()
+        .baseUrl(baseUrl)
+        .token("")
+        .org("dev")
+        .namespace("local")
+        .agent("java-test");
   }
 
   private LoomClient withStore(RecordingStore store) {
@@ -550,7 +555,7 @@ class SessionProtectionTest {
     // Refused before the base URL and the identity are read.
     assertThrows(
         IllegalStateException.class,
-        () -> LoomClient.builder().declareSessionProtection(true).build());
+        () -> LoomClient.builder().token("").declareSessionProtection(true).build());
     assertTrue(seen.isEmpty());
 
     builder(url()).declareSessionProtection(false).build().get("k");

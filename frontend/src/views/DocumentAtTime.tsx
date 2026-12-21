@@ -13,7 +13,7 @@ import { ListTime } from "../components/ui/ListTime";
 import { humanizeError } from "../lib/errorWords";
 
 /** Why the Library's writes are off while it shows a past time. */
-export const PAST_READ_ONLY = 'The Library shows a past time. Clear "As recorded at" to change documents.';
+export const PAST_READ_ONLY = 'The Documents page shows a past time. Clear "As recorded at" to change documents.';
 
 /** Said for a list of revisions the server did not answer. */
 export const REVISIONS_NOT_READ = "The revisions of this document could not be read.";

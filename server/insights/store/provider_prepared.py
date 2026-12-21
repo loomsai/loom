@@ -13,7 +13,6 @@ from server.core.repo_base import _CHClient, _default_client
 from server.core.schema.vector_codec_ddl import (
     CODEC_SETTING,
     CODEC_SETTINGS_SQL,
-    EXPERIMENTAL_CODEC_SETTING,
     CodecSettings,
 )
 from server.insights.domain.provider_prepared_ddl import PreparedDDL, prepared_ddl
@@ -111,13 +110,11 @@ async def _create_candidate(plan: PreparedDDL, client: _CHClient) -> None:
         await client.execute(plan.sql)
         return
     codec = CodecSettings.from_rows(await client.query_all(CODEC_SETTINGS_SQL))
-    # 26.8+ gates the codec with enable_quantized_codec, 26.7 with allow_experimental_codecs.
-    gate = CODEC_SETTING if codec.listed(CODEC_SETTING) else EXPERIMENTAL_CODEC_SETTING
-    if not codec.usable(gate):
+    if not codec.usable(CODEC_SETTING):
         raise ValueError("Quantized codec setting is unavailable")
     sql, options = codec.statement(plan.sql)
-    if codec.settable(gate):
-        options[gate] = 1
+    if codec.settable(CODEC_SETTING):
+        options[CODEC_SETTING] = 1
     await client.execute(sql, settings=options)
 
 

@@ -259,6 +259,9 @@ def attach_stage(hit: _MemorySearchHit, row: dict[str, Any]) -> None:
 
 # The trust fields a search hit serves; no quote, so no cited document is read.
 _HIT_TRUST = declared_trust_fields(_MemorySearchHit)
+# The same with the outcome quote, which reads the quoted documents' facts: search.query's
+# memory section serves where a decision's quote was said.
+_QUOTED_HIT_TRUST = _HIT_TRUST | {"quote"}
 
 
 def hit_trust_row(hit: _MemorySearchHit, namespace: str, index: int) -> dict[str, Any] | None:
@@ -282,16 +285,35 @@ def hit_trust_row(hit: _MemorySearchHit, namespace: str, index: int) -> dict[str
 
 
 async def _hit_trust(
-    input: MemorySearchInput, hits: list[_MemorySearchHit], denied: set[int], timeout_s: float
+    input: MemorySearchInput,
+    hits: list[_MemorySearchHit],
+    denied: set[int],
+    timeout_s: float,
+    *,
+    parked: bool,
 ) -> dict[int, TrustFields]:
-    """hit index -> the trust fields of each decision hit served, under `timeout_s`."""
+    """hit index -> the trust fields of each decision hit served, under `timeout_s`. Under
+    the input's `_serve_quotes` each one's quote too, with the facts of the documents they
+    quote, kept on the hit (`_quote`): search.query's memory section serves where the
+    quote was said from it. A parked page reads no quote: its hits' `memory.get` does."""
     rows = {
         i: row
         for i, hit in enumerate(hits)
         if i not in denied and (row := hit_trust_row(hit, input.namespace, i))
     }
-    trust = await trust_fields(input.org, list(rows.values()), want=_HIT_TRUST, timeout_s=timeout_s)
-    return {i: trust[mid] for i, r in rows.items() if (mid := str(r["memory_id"])) in trust}
+    quotes = input._serve_quotes and not parked
+    trust = await trust_fields(
+        input.org,
+        list(rows.values()),
+        with_links=quotes,
+        want=_QUOTED_HIT_TRUST if quotes else _HIT_TRUST,
+        timeout_s=timeout_s,
+    )
+    by_hit = {i: trust[mid] for i, r in rows.items() if (mid := str(r["memory_id"])) in trust}
+    if quotes:
+        for i, t in by_hit.items():
+            hits[i]._quote = t
+    return by_hit
 
 
 async def attach_search_guidance(
@@ -375,7 +397,7 @@ async def attach_search_guidance(
     )
     # Never raises: an early exit leaves no failure unread.
     contradicted = asyncio.create_task(read_contradicted(input, timeout_s))
-    trusting = asyncio.create_task(_hit_trust(input, hits, denied, timeout_s))
+    trusting = asyncio.create_task(_hit_trust(input, hits, denied, timeout_s, parked=parked))
     if usable:
         eligible = list(usable.values())
         # The event read bounds and catches itself: it never fails the others.

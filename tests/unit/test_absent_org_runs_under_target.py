@@ -22,7 +22,7 @@ _SEEN: list[tuple[str, str, str]] = []
 
 
 async def _record(inp: Any) -> Any:
-    _SEEN.append((type(inp).__name__, inp.org, inp.namespace))
+    _SEEN.append((type(inp).__name__, inp.org, getattr(inp, "namespace", "")))
     raise RuntimeError("recorded; the handler's answer is not under test")
 
 
@@ -47,15 +47,28 @@ def _resolved(op: Any, body: dict[str, Any]) -> dict[str, Any]:
     return resolved
 
 
-def _post(op: str, body: dict[str, Any], role: str = "viewer") -> Any:
+def _post(
+    op: str, body: dict[str, Any], role: str = "viewer", *, token: str = "", host: str = ""
+) -> Any:
+    """POST `body` with `token` (else a `role` token of org globex), on the org host
+    of `host` where one is named."""
+    from server.auth import org_host
     from server.transport.http import build_router
 
     app = FastAPI()
     app.include_router(build_router())
-    tok = mint_token(
+
+    async def on_host(scope: Any, receive: Any, send: Any) -> None:
+        bound = org_host.bind(host)
+        try:
+            await app(scope, receive, send)
+        finally:
+            org_host.unbind(bound)
+
+    tok = token or mint_token(
         subject="probe", org="globex", namespaces=["ns1"], roles=[role], ttl_seconds=300
     )
-    return TestClient(app, raise_server_exceptions=False).post(
+    return TestClient(on_host if host else app, raise_server_exceptions=False).post(
         f"/v1/{op}", json=body, headers={"Authorization": f"Bearer {tok}"}
     )
 
@@ -150,20 +163,27 @@ def test_a_code_admin_write_with_a_dash_org_takes_the_code_org(
     assert (out.org, out.namespace) == ("code-org", "repo@main")
 
 
-def test_a_tracker_read_with_an_absent_org_takes_the_tracker_org(
+def test_a_tracker_read_with_an_absent_org_takes_the_tokens_org(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(settings, "tracker_org", "trackers")
+    """A tracker namespace belongs to one org: a "-" org is the token's own, as on any op
+    but a code one, never the code plane's."""
+    monkeypatch.setattr(settings, "code_org", "code-org")
     from server.operations.registry import OPERATIONS_BY_NAME
     from server.tracker.api.models import TrackerItemInput
     from server.transport.gates import authz_target, with_target
 
+    auth = verify_token(
+        mint_token(
+            subject="probe", org="globex", namespaces=["qa-team"], roles=["viewer"], ttl_seconds=300
+        )
+    )
     op = OPERATIONS_BY_NAME["tracker.item"]
     body = {"org": "-", "namespace": "qa-team", "numbers": [1]}
     inp = TrackerItemInput.model_validate(_resolved(op, body))
-    target = authz_target(op, org=inp.org, namespace=inp.namespace, auth=None)
+    target = authz_target(op, org=inp.org, namespace=inp.namespace, auth=auth)
     out = with_target(op, inp, target)
-    assert (out.org, out.namespace) == ("trackers", "qa-team")
+    assert (out.org, out.namespace) == ("globex", "qa-team")
     # A tracker namespace has no plane default: a "-" one is missing, for validation to name.
     assert "namespace" not in _resolved(op, {**body, "namespace": "-"})
 
@@ -427,6 +447,123 @@ def test_an_mcp_dash_org_takes_the_callers_default_org(monkeypatch: pytest.Monke
         args = {"org": org, "agent": "a", "memory_key": "k"}
         asyncio.run(mcp_call._call_tool(1, {"name": tool, "arguments": args}, auth=auth))
     assert calls == ["acme", "acme"]
+
+
+def test_an_http_call_that_leaves_out_org_runs_under_the_tokens_org(
+    seen: list[tuple[str, str, str]],
+) -> None:
+    """A body with no `org` key reads as one that sends "-": the token names its org."""
+    _post("memory.get", {"namespace": "ns1", "agent": "a", "memory_key": "k"})
+    body = {"namespace": "ns1", "agent": "a", "memory_key": "k", "value": "v"}
+    _post("memory.set", body, role="writer")
+    assert seen == [("MemoryGetInput", "globex", "ns1"), ("MemorySetInput", "globex", "ns1")]
+
+
+def _org_wide() -> str:
+    return mint_token(subject="ops", org="*", namespaces=["*"], roles=["admin"], ttl_seconds=300)
+
+
+def _missing(response: Any) -> set[str]:
+    assert response.status_code == 422, response.text
+    return _named(response.json()["detail"])
+
+
+def _named(detail: dict[str, Any]) -> set[str]:
+    return {e["loc"][-1] for e in detail["errors"]}
+
+
+def test_an_org_wide_token_that_leaves_out_org_is_refused_for_it(
+    seen: list[tuple[str, str, str]],
+) -> None:
+    """A `*` token names no org of its own, so its call names one: validation names
+    `org` rather than the call running anywhere."""
+    body = {"namespace": "ns1", "agent": "a", "memory_key": "k"}
+    assert _missing(_post("memory.get", body, token=_org_wide())) == {"org"}
+    assert seen == []
+
+
+def test_on_an_org_host_an_org_wide_token_that_leaves_out_org_runs_in_the_hosts_org(
+    seen: list[tuple[str, str, str]],
+) -> None:
+    body = {"namespace": "ns1", "agent": "a", "memory_key": "k"}
+    _post("memory.get", body, token=_org_wide(), host="acme")
+    assert seen == [("MemoryGetInput", "acme", "ns1")]
+
+
+def test_on_an_org_host_a_call_naming_another_org_is_told_the_hosts_org(
+    seen: list[tuple[str, str, str]],
+) -> None:
+    tok = mint_token(subject="p", org="acme", namespaces=["ns1"], roles=["viewer"], ttl_seconds=300)
+    body = {"org": "beta", "namespace": "ns1", "agent": "a", "memory_key": "k"}
+    response = _post("memory.get", body, token=tok, host="acme")
+    assert response.status_code == 403, response.text
+    said = "token is for another org: this host serves org 'acme'"
+    assert response.json()["detail"]["message"] == said
+    assert seen == []
+
+
+@pytest.mark.parametrize(
+    ("key", "close"),
+    [
+        ("orgg", True),
+        ("Org", False),
+        ("ORG", False),
+        ("orgId", False),
+        ("organization", False),
+        ("tenant_org", True),
+        ("target-org-name", False),
+    ],
+)
+def test_a_key_that_names_an_org_is_not_filled(
+    seen: list[tuple[str, str, str]], key: str, close: bool
+) -> None:
+    """A key the op does not read that names an org means the call meant one:
+    validation names `org` rather than the call running in the token's org, so a
+    platform admin's `organization` never acts in its home org. A write refuses a key
+    close to one of its fields first (UNKNOWN_ARGUMENT)."""
+    body = {key: "acme", "namespace": "ns1", "agent": "a", "memory_key": "k"}
+    assert _missing(_post("memory.get", body)) == {"org"}
+    write = _post("memory.set", {**body, "value": "v"}, role="writer")
+    assert write.status_code == 422, write.text
+    detail = write.json()["detail"]
+    if close:
+        assert (detail["code"], detail["did_you_mean"]) == ("UNKNOWN_ARGUMENT", {key: "org"})
+    else:
+        assert (detail["code"], _named(detail)) == ("VALIDATION_FAILED", {"org"})
+    assert seen == []
+
+
+@pytest.mark.parametrize("key", ["forget_after", "georgia", "reorg"])
+def test_a_key_that_only_holds_the_letters_org_is_filled(
+    seen: list[tuple[str, str, str]], key: str
+) -> None:
+    """Only a word of the key that starts with "org" names an org: these leave the
+    missing org to be filled, and the key is ignored as any unread one is."""
+    _post("memory.get", {key: "x", "namespace": "ns1", "agent": "a", "memory_key": "k"})
+    assert seen == [("MemoryGetInput", "globex", "ns1")]
+
+
+def test_a_write_whose_org_is_optional_keeps_its_default(
+    seen: list[tuple[str, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only a required org is filled before validation. A write whose org is optional
+    keeps its default, as `with_target` leaves a write's org, so its replay hash is the
+    one the previous build computes."""
+    monkeypatch.setattr(settings, "code_org", "")
+    monkeypatch.setattr(settings, "code_namespace", "ns1")
+    _post("code.outcome", {"action": "ignored", "trace_run_id": "r"}, role="writer")
+    assert seen == [("CodeOutcomeInput", "", "ns1")]
+
+
+def test_an_http_tracker_call_with_a_token_that_leaves_out_org_runs_where_a_dash_does(
+    seen: list[tuple[str, str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracker op whose org is required takes the token's own, as a "-" one does, and
+    never the code plane's."""
+    monkeypatch.setattr(settings, "code_org", "code-org")
+    _post("tracker.source.list", {}, role="admin")
+    _post("tracker.source.list", {"org": "-"}, role="admin")
+    assert seen == [("TrackerSourceListInput", "globex", "")] * 2
 
 
 @pytest.mark.parametrize("org", [None, 0, []])

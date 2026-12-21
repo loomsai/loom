@@ -12,8 +12,9 @@ from datetime import UTC, datetime
 from typing import Any
 
 from server.core import usage_counters, write_deadline
-from server.core.datetimes import naive_utc_now
-from server.core.errors import RequestDeadlineError, ValidationError
+from server.core.ch import own_write_reads
+from server.core.datetimes import end_of_second, naive_utc_now
+from server.core.errors import RequestDeadlineError, SelfLinkError, ValidationError
 from server.core.naming import named
 from server.embedding.documents import document_vectors
 from server.identity.app.request_scope import request_scope
@@ -42,13 +43,16 @@ from server.memory.api.models_temporal import (
     MemoryOutcomeRunInput,
     MemoryOutcomeRunOutput,
 )
-from server.memory.app.provenance import label_actor
+from server.memory.app.provenance import label_actor, writer_actor
 from server.memory.domain.lock import refuses_retirement
-from server.memory.store import ReindexPosition, categories
+from server.memory.store import ReindexPosition, categories, operator_edges
 from server.memory.store.lifecycle import reject_by_identity
 from server.memory.store.pg_memory import AdmissionContendedError
+from server.memory.store.reads import kind_heads
 from server.memory.store.rows import identity_key
 from server.memory.store.usage import rejection_count
+from server.observability import metrics
+from server.observability.budget_shape import note_budget_shape
 from server.observability.run_context import current_ledger_run, ledger_run_for
 
 log = logging.getLogger(__name__)
@@ -412,7 +416,7 @@ async def _page_vectors(
         keyed = [i for i, (_e, _t, key) in enumerate(part) if key]
         try:
             got = await document_vectors(
-                embedder, [t for _e, t, _k in part] + [part[i][2] for i in keyed]
+                embedder, [t for _e, t, _k in part] + [part[i][2] for i in keyed], path="memory"
             )
         except Exception as e:  # only a refused text is split out; anything else fails the call
             if not (why := _refused_text(e)):
@@ -421,7 +425,7 @@ async def _page_vectors(
             if not probed and not isinstance(e, EmbedderInputTooLarge):
                 probed = True
                 word = "".join(secrets.choice(string.ascii_lowercase) for _ in range(8))
-                await document_vectors(embedder, [word])
+                await document_vectors(embedder, [word], path="memory")
             if len(part) == 1:
                 out.append(None)
                 return
@@ -671,8 +675,9 @@ def edge_row(
     input: MemoryLinkInput, from_key: str, to_key: str, relation: str, author: str
 ) -> dict[str, Any]:
     """The `loom.operator_edges` row a call's own fields make, declared now. A write of a
-    live `depends_on` or `derived_from` edge keeps the stored `declared_at` instead
-    (`upstream_settle.plan_link`, `kind_edges.link_structural`)."""
+    live `depends_on`, `derived_from` or evidence edge keeps the stored `declared_at`
+    instead (`upstream_settle.plan_link`, `kind_edges.link_structural`,
+    `handle_memory_link`), except a rerun's restated outcome (`experiment.record`)."""
     now = naive_utc_now()
     return {
         "org": input.org,
@@ -700,13 +705,26 @@ def edge_row(
 
 
 async def handle_memory_link(input: MemoryLinkInput) -> MemoryLinkOutput:
-    """Insert one row into loom.operator_edges, carrying its justification
-    (explanation / evidence / confidence / run_id) and a canonical verb; a
-    `contradicts` edge between two memories also opens a conflict. A watched edge
+    """Insert the caller's row of an edge into loom.operator_edges, carrying its
+    justification (explanation / evidence / confidence / run_id) and a canonical verb; a
+    `contradicts` edge between two memories also opens a conflict. A key never links to
+    itself (422 SELF_LINK, counted); a tombstone retracts the caller's row alone and
+    answers how many other authors still hold the edge (`other_authors`). A watched edge
     (`depends_on`, `derived_from`) and a re-affirm read the stored edges and the keys' rows
-    first, to answer what the write settles (`upstream_settle`)."""
-    from server.memory.app import upstream_settle
+    first, to answer what the write settles (`upstream_settle`). An evidence edge
+    (`supports`, `validates`, `refutes`, `tests`) written or removed sets the status of the
+    hypothesis it points at (`kind_status.recompute`), once every replica keeps it, and a
+    re-link of a live one keeps its `declared_at`; an outcome edge from an experiment
+    whose readable rows are all planned is refused."""
+    from server.memory.app import kind_status, upstream_settle
+    from server.memory.app.kind_records import kinds_open
     from server.memory.domain.edge_relations import canonical_edge
+    from server.memory.domain.record_kinds import (
+        EVIDENCE_RELATIONS,
+        OUTCOME_RELATIONS,
+        PLANNED_HAS_OUTCOME,
+        planned_experiment,
+    )
     from server.memory.domain.upstream import watches_upstream
 
     # An edge without a verb is a co-occurrence, which loom.entity_edges already records, and
@@ -716,12 +734,34 @@ async def handle_memory_link(input: MemoryLinkInput) -> MemoryLinkOutput:
         input.from_key, input.to_key, input.relation
     )
     successor_key = input.successor_key or None
+    if not input.tombstone and from_key in (to_key, successor_key):
+        # After the verb's direction, before any read. A tombstone of a self link stored
+        # before this refusal is accepted, so its writer can still retract it.
+        metrics.record_links_refused({"self_link": 1})
+        field = "to_key" if from_key == to_key else "successor_key"
+        raise SelfLinkError(
+            f"memory.link joins {from_key!r} to itself through {field}; link two different keys",
+            field=field,
+        )
     upstream_settle.refuse_fields(
         reaffirm=input.reaffirm,
         tombstone=input.tombstone,
         to_key=to_key,
         successor_key=successor_key,
     )
+    evidence = relation in EVIDENCE_RELATIONS
+    gate = evidence and await kinds_open()
+    if gate and relation in OUTCOME_RELATIONS and not input.tombstone:
+        # Only the rows the caller can read: a refusal never tells of another's row. Read
+        # sequentially: a lagging replica could still show an experiment just recorded done
+        # as planned.
+        with own_write_reads():
+            heads = await kind_heads(input.org, input.namespace, [from_key], scope=request_scope())
+        rows = [h for h in heads if h.memory_type == "experiment"]
+        if rows and all(planned_experiment(h.memory_type, h.tags) for h in rows):
+            raise ValidationError(
+                PLANNED_HAS_OUTCOME, reason="planned_has_outcome", field="relation"
+            )
     row = edge_row(input, from_key, to_key, relation, edge_author())
     out = MemoryLinkOutput(
         linked=not input.tombstone,
@@ -737,13 +777,53 @@ async def handle_memory_link(input: MemoryLinkInput) -> MemoryLinkOutput:
         )
         for written in plan.writes:
             await link_edge(written)
+        if input.tombstone:
+            out.other_authors = await _other_authors(row)
+        # No evidence edge takes this path: a re-affirm of one is refused before any write.
         return plan.answer(out)
+    if evidence and not input.tombstone:
+        # A re-link of a live evidence edge keeps the time the status dates its assessment
+        # by: the same edge again is no new evidence. An edge declared before the column
+        # (NULL) is dated at the end of its write's second (`kind_status._winners`), never
+        # at this write's. Read sequentially: a lagging replica could miss the edge a retry
+        # repeats.
+        with own_write_reads():
+            stored = await operator_edges.edge_rows_out(
+                input.org, input.namespace, [from_key], relations=[relation]
+            )
+        for r in stored:
+            if r["to_key"] == to_key and r["tombstoned_at"] is None:
+                row["declared_at"] = r["declared_at"] or end_of_second(r["created_at"])
     await link_edge(row)
-    if relation == "contradicts" and not input.tombstone and from_key != to_key:
+    if input.tombstone:
+        out.other_authors = await _other_authors(row)
+    if relation == "contradicts" and not input.tombstone:
         out.conflict_opened = await _open_conflict_for_edge(
             input.org, input.namespace, from_key, to_key
         )
+    if evidence:
+        note_budget_shape("evidence")
+        if gate:
+            out.status_set = await kind_status.recompute(
+                input.org, input.namespace, [to_key], actor=writer_actor()
+            )
+        else:
+            out.status_deferred = True
     return out
+
+
+async def _other_authors(row: dict[str, Any]) -> int:
+    """How many other authors still hold the edge of the tombstone `row` just written live.
+    Read sequentially, so a lagging replica does not miss another author's recent row."""
+    with own_write_reads():
+        return await operator_edges.other_authors(
+            row["org"],
+            row["namespace"],
+            row["from_key"],
+            row["to_key"],
+            row["relation"],
+            row["author"],
+        )
 
 
 async def handle_memory_assign_category(

@@ -1,0 +1,7 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- reads a Drive source's spreadsheet, .xlsx, Markdown, text, CSV and HTML file kinds and
+-- its `include_comments` option (`GDRIVE_FORMATS_MIGRATION` in
+-- server/knowledge/domain/sources.py). knowledge.source.add and knowledge.source.update
+-- store one of those kinds in a source's `include` or a filter's `kinds`, or the option,
+-- only once every live process runs this version (`machines.fleet_at`): an older build's
+-- listing fails on a kind it does not know, and its writes leave the comments out.

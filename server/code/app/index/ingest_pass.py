@@ -40,7 +40,7 @@ from server.code.app.index.pass_fetch import _publish_clone_head, fetch_entry, p
 from server.code.app.index.pass_stream import ingest_round_robin
 from server.code.domain.index.repo_documents import STATE_KEY as REPO_DOCUMENTS_KEY
 from server.code.store.index.repair_evidence import RetiredRow, capture_repair
-from server.core import leases, org_registry, pg
+from server.core import governance_journal, leases, org_registry, pg, pg_registry
 from server.core.errors import caller_text
 from server.llm import customer
 from server.settings import settings
@@ -60,7 +60,7 @@ async def run_pass(org: str = "", namespace: str = "") -> CodeIngestResult:
     from server.code.domain.index.repos import derived_once
 
     result = CodeIngestResult()
-    with record_pass("code_ingest") as rec:
+    with record_pass("code_ingest") as rec, governance_journal.not_journalled("code.reindex"):
         with derived_once():  # each entry is asked whether it is restricted
             await _run(result, org, namespace)
         # Only when the pass ran to its end: a cancelled pass may have lost its lease. In
@@ -98,6 +98,7 @@ def pass_outcome(result: CodeIngestResult) -> dict[str, Any]:
         "files_indexed": result.files_indexed,
         "files_errored": result.files_errored,
         "files_excluded": result.files_excluded,
+        "repo_documents_deferred": result.repo_documents_deferred,
         "chunks_new": result.chunks_new,
         "embedded": result.embedded,
         "packs_built": result.packs_built,
@@ -530,13 +531,16 @@ async def _inactive_namespaces() -> set[tuple[str, str]]:
     if not keys:
         return set()
     try:
-        rows = await get_client().query_all(
-            """
-            SELECT org, namespace FROM loom.namespaces FINAL
-            WHERE (org, namespace) IN {keys:Array(Tuple(String, String))} AND active = false
-            """,
-            params={"keys": keys},
-        )
+        if pg.enabled():
+            rows = await pg_registry.keyed(("org", "namespace"), keys, "NOT active")
+        else:
+            rows = await get_client().query_all(
+                """
+                SELECT org, namespace FROM loom.namespaces FINAL
+                WHERE (org, namespace) IN {keys:Array(Tuple(String, String))} AND active = false
+                """,
+                params={"keys": keys},
+            )
     except Exception:  # noqa: BLE001 — a directory outage must not stop indexing
         return set()
     return {(str(r["org"]), str(r["namespace"])) for r in rows}

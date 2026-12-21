@@ -1,5 +1,5 @@
 """The dashboard's document-check codes are the server's: `DOCUMENT_CHECK_CODES` in
-frontend/src/api/knowledge.ts lists `check_rules.CODES` in the same order, so Library ›
+frontend/src/api/knowledge.ts lists `check_rules.CODES` in the same order, so Documents ›
 Checks files every code the report runs and says a missing one is not checked."""
 
 from __future__ import annotations

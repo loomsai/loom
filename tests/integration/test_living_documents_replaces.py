@@ -10,7 +10,7 @@ opens on a replaced document; a get or a hit on a replaced document without
 links nothing without a warning, or a parse record that keeps the warning of an entry a
 later save linked; a link that outlives its declaration or its replacer;
 `exclude_replaced` that keeps a replaced document or drops another; a refusal whose text
-says whether the document exists.
+says whether the document exists; a list longer than its setting that writes anything.
 
 Skips without LOOM_BASE_URL.
 """
@@ -331,3 +331,16 @@ def test_a_missing_and_an_unreachable_document_are_refused_alike(loom: _Loom) ->
     assert refusals[0] == refusals[1]
     assert refusals[0]["detail"]["reason"] == "replaces_unknown"
     assert loom.get(NEW)["found"] is False
+
+
+def test_a_list_past_its_setting_is_refused_and_writes_nothing(loom: _Loom) -> None:
+    loom.write(OLD, OLD_TEXT)
+    names = [OLD, *[f"adr/{i:04d}.md" for i in range(100, 110)]]
+    body = {"source_uri": NEW, "content": NEW_TEXT}
+    refused = loom.post("knowledge.upsert", {**body, "replaces": names}, status=422)["detail"]
+    assert (refused["reason"], refused["count"], refused["limit"]) == ("replaces_limit", 11, 10)
+    assert "setting knowledge_replaces_max" in refused["message"]
+    sources = [{"source_uri": f"kb/{i}.md", "revision": 1} for i in range(51)]
+    refused = loom.post("knowledge.upsert", {**body, "derived_from": sources}, status=422)["detail"]
+    assert (refused["reason"], refused["count"], refused["limit"]) == ("derived_from_limit", 51, 50)
+    assert loom.get(NEW)["found"] is False and loom.replacer(OLD) is None

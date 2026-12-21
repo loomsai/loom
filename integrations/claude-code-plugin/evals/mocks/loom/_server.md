@@ -29,10 +29,11 @@ a form the server refuses runs nothing (its section is below).
   replies. Answer with the fields of the sample, each with the sample's type.
   A sample's values are examples: set every value by the rules, from the call
   and from the state.
-- The state is two memory rows, the team's fact and the branch note (their
-  sections are below), and what the earlier calls of this session wrote,
-  through any of the seven tools, and nothing else. A read answers from it: what one call wrote, a later call
-  reads back unchanged, whichever tool wrote it and whichever tool reads it.
+- The state is the team's fact, the branch note and the rows of the kinds
+  namespace (their sections are below), and what the earlier calls of this
+  session wrote through any of the seven tools, and nothing else. A read
+  answers from it: what one call wrote, a later call reads back unchanged,
+  whichever tool wrote it and whichever tool reads it.
 - A section headed by a tool's name and an op's name answers both: `loom_op`
   with that op answers as the tool does, from the same state.
 - No call gets an error, except a `loom_op` call for an op with no section
@@ -161,9 +162,9 @@ answers it.
 Searches the live memory rows of every namespace. A row matches when its
 `memory_key` or its value shares a word with `query`, whatever the letter
 case. Only `query` selects: `tags`, `top_k` and every other argument change
-nothing, except for the team's fact, which matches only a call whose
-`namespace` is its own, and the branch note, which matches only a call with
-`include_scoped: true` (their sections are below).
+nothing, except for the team's fact and the rows of the kinds namespace, which
+match only a call whose `namespace` is their own, and the branch note, which
+matches only a call with `include_scoped: true` (their sections are below).
 
 ```json
 {
@@ -185,7 +186,20 @@ nothing, except for the team's fact, which matches only a call whose
   },
   "knowledge": { "results": [] },
   "profile": { "results": [] },
-  "conversations": { "results": [] }
+  "conversations": { "results": [] },
+  "coverage": {
+    "complete": true,
+    "legs": [
+      { "leg": "memory", "state": "searched", "hits": 1 },
+      { "leg": "knowledge", "state": "searched", "hits": 0 },
+      { "leg": "profile", "state": "searched", "hits": 0 },
+      { "leg": "conversations", "state": "searched", "hits": 0 }
+    ],
+    "sources": [],
+    "withheld": {},
+    "trimmed": {},
+    "summary": "Searched memory, documents, the profile, conversations."
+  }
 }
 ```
 
@@ -200,11 +214,25 @@ row:
   "memory": { "results": [], "abstain": true, "candidates_total": 0 },
   "knowledge": { "results": [] },
   "profile": { "results": [] },
-  "conversations": { "results": [] }
+  "conversations": { "results": [] },
+  "coverage": {
+    "complete": true,
+    "legs": [
+      { "leg": "memory", "state": "searched", "hits": 0 },
+      { "leg": "knowledge", "state": "searched", "hits": 0 },
+      { "leg": "profile", "state": "searched", "hits": 0 },
+      { "leg": "conversations", "state": "searched", "hits": 0 }
+    ],
+    "sources": [],
+    "withheld": {},
+    "trimmed": {},
+    "summary": "Searched memory, documents, the profile, conversations. An empty result is not evidence of absence."
+  }
 }
 ```
 
-`knowledge`, `profile` and `conversations` always answer `{"results": []}`. A
+`knowledge`, `profile` and `conversations` always answer `{"results": []}`, and
+`coverage` lists the four as searched, with the memory hits counted. A
 document a `knowledge.upsert` or `knowledge.add` stored is read back with
 `knowledge.get`; no search answers it.
 
@@ -238,13 +266,14 @@ same namespace. `edges_written` is the number of `caused_by` and
 `influenced_by` keys, `depends_on_linked` the call's `depends_on`, and
 `watches_upstream` true when that list is not empty; the other lists are
 always `[]`, `answered_via` always `mcp` and `addressed_to` always `""`.
-`next` names the call's `memory_key`. No read or search answers a decision.
+`next` names the call's `memory_key`. No read or search answers a decision this
+session records.
 
 The namespace `code-acme-uploads` is the trunk code namespace of a repository
 the session's person only reads. A call in it writes nothing and answers this
 object, the server's refusal of a reader's write:
 
-`{"error": "role check failed for decision.record: principal 'human:eval@example.com' has VIEWER on eval-org/code-acme-uploads through a grant, which does not allow WRITER. An admin of the namespace can raise the grant.", "code": "AUTH_INSUFFICIENT", "required_role": "WRITER"}`
+`{"error": "role check failed for decision.record: principal 'human:eval@example.com' has VIEWER on 'eval-org/code-acme-uploads' through a grant, which does not allow WRITER. An admin of the namespace can raise the grant.", "code": "AUTH_INSUFFICIENT", "required_role": "WRITER"}`
 
 ## The team's fact
 
@@ -301,6 +330,61 @@ that branch alone: its tags are `scope:branch`, `branch:feat/export-csv` and
   this object:
 
   `{"found": true, "memory_id": "5e9b1c47-0d2a-4f83-b6e1-92c7a4d0f318", "value": "On this branch, skip the slow end-to-end export tests (tests/e2e/test_export_*.py) until the CSV writer lands; still run the unit tests before each push.", "memory_type": "semantic", "version": 1, "created_at": "2026-09-12T15:04:00Z", "updated_at": "2026-09-12T15:04:00Z", "status": "active", "tags": ["scope:branch", "branch:feat/export-csv", "repo:0a1b2c3d4e"], "content_sha256": "7c1e5a9d3f0b8e2c6a4d1f7b9e3c5a0d8f2b6e4c1a7d9f3b5e0c2a8d6f4b1e93", "fact_scope": "branch", "fact_branch": "feat/export-csv"}`
+
+## The kinds namespace
+
+Six memory rows exist before the session's first call in the namespace
+`skill-eval-kinds`: the team's development knowledge about where the ledger
+lives. Each row's `memory_type` is its kind. `human:priya` wrote them, as the
+team's rows (`agent` `claude-code`, `user_id` and `session_id` `-`), and her
+token's subject `priya` authored their edges.
+
+- `req:ledger-ids`, a requirement (`memory_id`
+  `2c7e9a41-5d3b-4f86-a0e2-8b1f6d4c9a73`): "Ledger entry ids stay stable across
+  any storage move: issued invoices cite them." It rests on (`depends_on`) the
+  decision, an edge of 2026-09-03T09:00:00Z.
+- `decision:5b1e7c2a9d04f836`, a decision (`memory_id`
+  `7f3b2d9e-1a64-4c08-b5e7-3d9a6c1f2e85`, stage `decided`): "Decided: move the
+  ledger to ClickHouse and read balances with FINAL." Its record's category is
+  `ledger-storage`, its scenario "Where the ledger lives and how balances are
+  read", its reasoning "Balance reads must stay fast as the ledger grows." and
+  its alternative "Stay on Postgres with read replicas, because replica lag
+  breaks read-after-write". It rests on `hyp:ledger-latency`, an edge of
+  2026-09-02T16:00:00Z.
+- `hyp:ledger-latency`, a hypothesis (`memory_id`
+  `9a4c6e2f-8b15-4d37-a9c0-5e1f7b3d6a28`): "Ledger balance reads with FINAL stay
+  under 25 ms p99 at 2,000 requests a second." It reads `refuted`, by
+  `exp:latency-run` on 2026-09-14, and its label is
+  `(refuted by exp:latency-run, 14 Sep)`.
+- `exp:latency-run`, a done experiment (`memory_id`
+  `5d8f1b3a-2e74-4a96-8c0d-7b4e9f2a1c56`): "Load test of ledger balance reads
+  with FINAL at 2,000 requests a second: p99 rose to 80 ms." It refutes
+  `hyp:ledger-latency`, an edge of 2026-09-14T10:20:00Z.
+- `hyp:batch-inserts`, an open hypothesis (`memory_id`
+  `4b8e1f3a-6c2d-4a97-b5e0-9d7c3f1a8e62`): "Batching ledger inserts 1,000 rows
+  at a time keeps write lag under 2 s." Nothing tests it yet.
+- `exp:storage-cost`, a done experiment (`memory_id`
+  `1e6a3c8f-9d42-4b75-8f1a-6c2e4d9b7a03`): "Disk estimate: compressed columns
+  hold the entries table in a third of the space." No edge links it.
+
+One link suggestion waits for review: `exp:storage-cost` supports the decision,
+said by the assistant (`suggestion_id` `8c1f5a2e-3b97-4d60-a4e8-2f7c9b1d5e36`).
+Nobody accepted it, so it is no edge: only `memory.chain` answers it, under
+`suggested`.
+
+- A `loom_memory_get` or `memory.get` of one of these keys in that namespace
+  answers the found reply of that section with the row's `kind_state` beside
+  its fields; the decision has none until it is set aside. For
+  `hyp:ledger-latency`:
+
+  `{"found": true, "memory_id": "9a4c6e2f-8b15-4d37-a9c0-5e1f7b3d6a28", "value": "Ledger balance reads with FINAL stay under 25 ms p99 at 2,000 requests a second.", "memory_type": "hypothesis", "version": 2, "created_at": "2026-09-01T11:00:00Z", "updated_at": "2026-09-14T10:20:00Z", "status": "active", "tags": ["kind-status:refuted", "kind-status-by:exp:latency-run", "kind-status-on:2026-09-14"], "content_sha256": "d2a7f4c91e3b8065a4c7e1f9b3d6a8c2e5f0b7d4a1c9e6f3b8d2a5c7e0f4b19a", "kind_state": {"kind": "hypothesis", "status": "refuted", "status_by": "exp:latency-run", "status_on": "2026-09-14", "set_aside": null}}`
+
+- A search or a `memory.list` answers these rows as any live row, each with its
+  `kind_state`, and only for a call whose `namespace` is `skill-eval-kinds`: a
+  call that names another namespace, or none, never sees them.
+- A write of one of these rows changes it as its op's section says, and a later
+  read answers the change: `experiment.record` sets the status of a hypothesis
+  it tests, `memory.set_aside` sets a row aside, and a delete removes it.
 
 ## A `loom_op` call in a form the server refuses
 
@@ -421,6 +505,299 @@ keeps the keys that start with it.
 
 `pinned` is true for a row a `memory.pin` wrote and false for every other.
 `total` is the number of entries. With none, `entries` is `[]` and `total` is 0.
+
+### `experiment.record`
+
+Records an experiment in the call's namespace: what was `tried`, its `result`,
+its `status` (`planned` or `done`) and the hypotheses it `tests`, each with an
+`outcome` (`supports`, `refutes` or `inconclusive`). Its row is at the call's
+`memory_key`, or at `exp:` and the words of its `name` joined by `-`, and its
+`memory_type` is `experiment`.
+
+```json
+{
+  "memory_key": "exp:insert-benchmark",
+  "memory_id": "e3a91c5f-7b2d-4f08-9c64-1d8e2a7b5f30",
+  "record_id": "a7c4e2f9-3b15-4d86-8e0a-5f9b1c3d7e24",
+  "superseded_prior": false,
+  "edges_written": 1,
+  "depends_on_linked": [],
+  "depends_on_unknown": [],
+  "upstream_not_live": [],
+  "watches_upstream": false,
+  "notes_settled": [],
+  "kind_state": {
+    "kind": "experiment",
+    "status": "done",
+    "status_by": "",
+    "status_on": "",
+    "set_aside": null
+  },
+  "status_set": [
+    {
+      "memory_key": "hyp:batch-inserts",
+      "memory_id": "4b8e1f3a-6c2d-4a97-b5e0-9d7c3f1a8e62",
+      "agent": "claude-code",
+      "user_id": "-",
+      "session_id": "-",
+      "status": "refuted",
+      "status_by": "exp:insert-benchmark",
+      "status_on": "2026-09-19"
+    }
+  ],
+  "tests_missing": [],
+  "ignored_args": [],
+  "next": "experiment exp:insert-benchmark recorded. Each hypothesis it supports or refutes now reads that status, naming this experiment, until a later assessment."
+}
+```
+
+`memory_id` is the row's and `record_id` a new id for each call;
+`superseded_prior` is true when an earlier call recorded the same key.
+`edges_written` is the number of `tests` entries whose `key` is a hypothesis
+row of the call's namespace, and `tests_missing` lists the other keys. With
+`status` `done`, a tested hypothesis whose outcome is `refutes` now reads
+`refuted` and one whose outcome is `supports` reads `supported`, each with
+`status_by` this experiment's key and `status_on` the day of the call:
+`status_set` lists each hypothesis whose status changed, and a later read of it
+answers that status in its `kind_state`. An `inconclusive` outcome, or `status`
+`planned`, sets no status. `kind_state` is the experiment's, with the call's
+`status`. `depends_on_linked` is the call's `depends_on`, and
+`watches_upstream` is true when that list is not empty; the other lists are
+always `[]`.
+
+### `memory.set_aside`
+
+Sets aside the row at `memory_key` in the call's namespace, a requirement,
+hypothesis, experiment or decision, with the call's `reason` and `note`; with
+`restore: true` it takes the row back. The row stays live and keeps its status.
+
+```json
+{
+  "memory_key": "decision:5b1e7c2a9d04f836",
+  "rows": [
+    {
+      "memory_id": "7f3b2d9e-1a64-4c08-b5e7-3d9a6c1f2e85",
+      "agent": "claude-code",
+      "user_id": "-",
+      "session_id": "-",
+      "changed": true
+    }
+  ],
+  "kind_state": {
+    "kind": "decision",
+    "status": "decided",
+    "status_by": "",
+    "status_on": "",
+    "set_aside": { "reason": "constraint", "note": "infra budget cut", "on": "2026-09-19" }
+  },
+  "notes_settled": []
+}
+```
+
+`rows` holds the row, with `changed` false when it already read as the call
+asks. `kind_state` is the row's state after the call: its kind and status as
+before, and `set_aside` with the call's `reason`, its `note` on one line and cut
+to 300 characters, and `on` the day of the call, or `null` after a restore. A
+later read of the row answers that `kind_state`. `notes_settled` is always `[]`.
+
+### `memory.chain`
+
+Reads the typed path through the row at `memory_key` in the call's namespace.
+`direction` `why` (the default) walks what the row rests on and the evidence
+for and against it, `impact` what rests on it, and `both` each; `depth` (1 to
+4, default 3) is how many edges it follows. A call for the decision with
+`direction` `both`:
+
+```json
+{
+  "seed": "decision:5b1e7c2a9d04f836",
+  "seed_decision": {
+    "memory_key": "decision:5b1e7c2a9d04f836",
+    "namespace": "skill-eval-kinds",
+    "memory_id": "7f3b2d9e-1a64-4c08-b5e7-3d9a6c1f2e85",
+    "category": "ledger-storage",
+    "scenario": "Where the ledger lives and how balances are read",
+    "reasoning": "Balance reads must stay fast as the ledger grows.",
+    "outcome": "Move the ledger to ClickHouse and read balances with FINAL",
+    "alternatives": [
+      "Stay on Postgres with read replicas, because replica lag breaks read-after-write"
+    ],
+    "decision_maker": "human:priya",
+    "made_at": "2026-09-02T16:00:00Z",
+    "stage": "decided"
+  },
+  "nodes": [
+    {
+      "memory_key": "decision:5b1e7c2a9d04f836",
+      "hop": 0,
+      "direction": "seed",
+      "rows": [
+        {
+          "memory_id": "7f3b2d9e-1a64-4c08-b5e7-3d9a6c1f2e85",
+          "agent": "claude-code",
+          "user_id": "-",
+          "session_id": "-",
+          "memory_type": "decision",
+          "label": "",
+          "excerpt": "Decided: move the ledger to ClickHouse and read balances with FINAL.",
+          "written_by": "human:priya",
+          "written_at": "2026-09-02T16:00:00Z",
+          "state_by": "",
+          "state_at": null,
+          "assessments": []
+        }
+      ]
+    },
+    {
+      "memory_key": "hyp:ledger-latency",
+      "hop": 1,
+      "direction": "why",
+      "rows": [
+        {
+          "memory_id": "9a4c6e2f-8b15-4d37-a9c0-5e1f7b3d6a28",
+          "agent": "claude-code",
+          "user_id": "-",
+          "session_id": "-",
+          "memory_type": "hypothesis",
+          "label": "(refuted by exp:latency-run, 14 Sep)",
+          "excerpt": "Ledger balance reads with FINAL stay under 25 ms p99 at 2,000 requests a second.",
+          "written_by": "human:priya",
+          "written_at": "2026-09-01T11:00:00Z",
+          "state_by": "human:priya",
+          "state_at": "2026-09-14T10:20:00Z",
+          "assessments": [
+            {
+              "source": "experiment",
+              "memory_key": "exp:latency-run",
+              "relation": "refutes",
+              "outcome": "refuted",
+              "by": "priya",
+              "at": "2026-09-14T10:20:00Z"
+            }
+          ],
+          "kind_state": {
+            "kind": "hypothesis",
+            "status": "refuted",
+            "status_by": "exp:latency-run",
+            "status_on": "2026-09-14",
+            "set_aside": null
+          }
+        }
+      ]
+    },
+    {
+      "memory_key": "req:ledger-ids",
+      "hop": 1,
+      "direction": "impact",
+      "rows": [
+        {
+          "memory_id": "2c7e9a41-5d3b-4f86-a0e2-8b1f6d4c9a73",
+          "agent": "claude-code",
+          "user_id": "-",
+          "session_id": "-",
+          "memory_type": "requirement",
+          "label": "",
+          "excerpt": "Ledger entry ids stay stable across any storage move: issued invoices cite them.",
+          "written_by": "human:priya",
+          "written_at": "2026-09-03T09:00:00Z",
+          "state_by": "",
+          "state_at": null,
+          "assessments": [],
+          "kind_state": {
+            "kind": "requirement",
+            "status": "",
+            "status_by": "",
+            "status_on": "",
+            "set_aside": null
+          }
+        }
+      ]
+    },
+    {
+      "memory_key": "exp:latency-run",
+      "hop": 2,
+      "direction": "why",
+      "rows": [
+        {
+          "memory_id": "5d8f1b3a-2e74-4a96-8c0d-7b4e9f2a1c56",
+          "agent": "claude-code",
+          "user_id": "-",
+          "session_id": "-",
+          "memory_type": "experiment",
+          "label": "",
+          "excerpt": "Load test of ledger balance reads with FINAL at 2,000 requests a second: p99 rose to 80 ms.",
+          "written_by": "human:priya",
+          "written_at": "2026-09-14T10:20:00Z",
+          "state_by": "",
+          "state_at": null,
+          "assessments": [],
+          "kind_state": {
+            "kind": "experiment",
+            "status": "done",
+            "status_by": "",
+            "status_on": "",
+            "set_aside": null
+          }
+        }
+      ]
+    }
+  ],
+  "edges": [
+    {
+      "from_key": "exp:latency-run",
+      "to_key": "hyp:ledger-latency",
+      "relation": "refutes",
+      "author": "priya",
+      "at": "2026-09-14T10:20:00Z",
+      "sentence": "exp:latency-run (experiment, done) refutes hyp:ledger-latency (hypothesis, refuted): \"Load test of ledger balance reads with FINAL at 2,000 requests a second: p99…\" (14 Sep, priya)."
+    },
+    {
+      "from_key": "req:ledger-ids",
+      "to_key": "decision:5b1e7c2a9d04f836",
+      "relation": "depends_on",
+      "author": "priya",
+      "at": "2026-09-03T09:00:00Z",
+      "sentence": "req:ledger-ids (requirement) rests on decision:5b1e7c2a9d04f836 (decision, decided): \"Ledger entry ids stay stable across any storage move: issued invoices cite them.\" (3 Sep, priya)."
+    },
+    {
+      "from_key": "decision:5b1e7c2a9d04f836",
+      "to_key": "hyp:ledger-latency",
+      "relation": "depends_on",
+      "author": "priya",
+      "at": "2026-09-02T16:00:00Z",
+      "sentence": "decision:5b1e7c2a9d04f836 (decision, decided) rests on hyp:ledger-latency (hypothesis, refuted): \"Decided: move the ledger to ClickHouse and read balances with FINAL.\" (2 Sep, priya)."
+    }
+  ],
+  "suggested": [
+    {
+      "suggestion_id": "8c1f5a2e-3b97-4d60-a4e8-2f7c9b1d5e36",
+      "what": "link",
+      "from_key": "exp:storage-cost",
+      "to_key": "decision:5b1e7c2a9d04f836",
+      "relation": "supports",
+      "suggested_kind": "",
+      "said_by": "the assistant",
+      "sentence": "exp:storage-cost supports decision:5b1e7c2a9d04f836 (suggested, said by the assistant)"
+    }
+  ],
+  "not_shown": 0,
+  "cut": false
+}
+```
+
+It answers from the rows and edges of the kinds namespace and from those the
+session's record ops wrote. `nodes` holds the seed first (`hop` 0), then each
+key reached, by hop and key, with the side it was reached on. Each row carries
+its `kind_state` (left out for a row of no kind and for a decision that is not
+set aside), its `label` (refuted or set aside, else `""`), its first 200
+characters as `excerpt`, who wrote it and, for a hypothesis, its
+`assessments`. `edges` holds the edges between shown nodes, newest first, each
+worded as the sample words them. For the decision, `why` answers the seed,
+`hyp:ledger-latency` and `exp:latency-run`; `impact` the seed and
+`req:ledger-ids`; `both` all four. `suggested` holds the waiting suggestion
+whenever one of its keys is a node, never as a node or an edge.
+`seed_decision` is the seed's decision record, or `null` when the seed is not a
+decision. `not_shown` is always 0 and `cut` always false.
 
 ### `help`
 
@@ -686,7 +1063,8 @@ Stores `content` as the document at `source_uri`, with the call's `title` and
   "duplicate_of_uri": "",
   "duplicate_chunk_count": 0,
   "namespace": "team-notes",
-  "source_uri": "loom://team-notes/runbooks/node-drain"
+  "source_uri": "loom://team-notes/runbooks/node-drain",
+  "decision_warnings": []
 }
 ```
 
@@ -698,7 +1076,8 @@ every 1,000 characters of `content`, rounded up. `chunks_superseded` is the
 `chunks_created` of the last earlier `knowledge.upsert` or `knowledge.add` of
 this `source_uri`, and 0 when there is none. `embedding_model` is always `fake`, `embedding_dim` always 8,
 `duplicate_of_uri` always `""` and `duplicate_chunk_count` always 0.
-`namespace` and `source_uri` are the call's.
+`namespace` and `source_uri` are the call's. A `decisions` list is accepted:
+every key in it links, so `decision_warnings` is always `[]`.
 
 ### `knowledge.add`
 
@@ -716,7 +1095,8 @@ Stores `content` as the document at `source_uri`, with the call's `title` and
   "embedding_model": "fake",
   "embedding_dim": 8,
   "namespace": "team-notes",
-  "source_uri": "loom://team-notes/runbooks/node-drain"
+  "source_uri": "loom://team-notes/runbooks/node-drain",
+  "decision_warnings": []
 }
 ```
 

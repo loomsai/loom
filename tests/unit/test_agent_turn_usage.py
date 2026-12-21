@@ -288,3 +288,111 @@ def test_agent_summary_groups_and_totals_from_the_ledger() -> None:
     assert out.total_turns == 14 and out.unpriced_turns == 2
     assert out.total_cost_usd == pytest.approx(0.445)
     assert out.rows[0].cache_write_tokens == 16146 and out.rows[0].namespace is None
+
+
+def test_a_well_formed_prompt_id_is_kept() -> None:
+    from server.insights.api.models_cost import TurnUsage
+
+    assert TurnUsage(message_id="m", model="m", prompt_id="p-1").prompt_id == "p-1"
+
+
+@pytest.mark.parametrize("value", ["x" * 129, "a b", 7, None])
+def test_a_malformed_prompt_id_is_dropped_not_refused(value: Any) -> None:
+    from server.insights.api.models_cost import TurnUsage
+
+    assert TurnUsage(message_id="m", model="m", prompt_id=value).prompt_id == ""
+
+
+def test_reasoning_over_the_output_is_stored_as_zero_and_counted() -> None:
+    from server.insights.api.models_cost import CostRecordTurnsInput
+    from server.insights.app import cost as h
+    from server.insights.store.cost import TURN_USAGE_COLUMNS
+
+    fake = _FakeCH()
+
+    class _Client:
+        client = fake
+
+    at = "2026-10-15T13:00:00Z"
+    inp = CostRecordTurnsInput(
+        org="o",
+        namespace="n",
+        session_id="s1",
+        turns=[
+            {
+                "message_id": "m1",
+                "model": "claude-opus-5-5",
+                "output_tokens": 4,
+                "reasoning_tokens": 5,
+                "prompt_id": "p-1",
+                "turn_at": at,
+            },
+            {
+                "message_id": "m2",
+                "model": "claude-opus-5-5",
+                "output_tokens": 5,
+                "reasoning_tokens": 5,
+                "prompt_id": "p-1",
+                "turn_at": at,
+            },
+            {"message_id": "m3", "model": "claude-opus-5-5", "output_tokens": 9, "turn_at": at},
+        ],
+    )
+    with patch.object(h, "get_client", return_value=_Client()):
+        out = asyncio.run(h.handle_cost_record_turns(inp))
+    assert (out.recorded, out.reasoning_dropped) == (3, 1)
+    assert fake.cols == list(TURN_USAGE_COLUMNS) and fake.cols[-2:] == [
+        "prompt_id",
+        "reasoning_tokens",
+    ]
+    stored = [row[-2:] for row in fake.rows]
+    assert stored == [["p-1", 0], ["p-1", 5], ["", 0]]
+    # The output tokens and the price stay as sent: reasoning is inside them.
+    by = dict(zip(fake.cols, fake.rows[0], strict=True))
+    assert by["output_tokens"] == 4
+    assert by["cost_usd"] == round(
+        turn_cost_usd("claude-opus-5-5", input_tokens=0, output_tokens=4), 6
+    )
+
+
+def _summary(group_by: list[str], rows: list[dict[str, Any]]) -> tuple[str, Any]:
+    from datetime import date
+
+    from server.insights.api.models_cost import CostAgentSummaryInput
+    from server.insights.app import cost as h
+
+    captured: dict[str, str] = {}
+
+    class _CH:
+        async def query_all(self, sql, params=None):
+            captured["sql"] = sql
+            return rows
+
+    inp = CostAgentSummaryInput(
+        org="o",
+        namespace="n",
+        from_date=date(2026, 9, 1),
+        to_date=date(2026, 9, 11),
+        group_by=group_by,
+    )
+    with patch.object(h, "get_client", return_value=_CH()):
+        out = asyncio.run(h.handle_cost_agent_summary(inp))
+    return captured["sql"], out
+
+
+def test_agent_summary_groups_by_the_prompt_with_undeclared_ids_folded() -> None:
+    row = {"turn_prompt": "p-1", "turns": 2, "sessions": 1, "reasoning_tokens": 7}
+    sql, out = _summary(["prompt_id", "model"], [{**row, "model": "claude-opus-5-5"}])
+    assert "if(prompt_id IN ('', '-'), '', prompt_id) AS turn_prompt" in sql
+    assert "GROUP BY turn_prompt, model" in sql
+    assert "FROM loom.agent_turn_usage FINAL" in sql
+    assert "sum(toUInt64(reasoning_tokens))" in sql
+    assert [(r.prompt_id, r.model, r.turns, r.reasoning_tokens) for r in out.rows] == [
+        ("p-1", "claude-opus-5-5", 2, 7)
+    ]
+
+
+def test_agent_summary_names_the_prompt_only_when_grouped_by_it() -> None:
+    sql, out = _summary(["model"], [{"model": "m", "turn_prompt": "p-1", "turns": 1}])
+    assert "turn_prompt" not in sql and "GROUP BY model" in sql
+    assert out.rows[0].prompt_id is None and out.rows[0].reasoning_tokens == 0

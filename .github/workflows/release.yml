@@ -1,6 +1,6 @@
 name: release
 
-# A `v*` tag publishes both images, the signed GitHub Release, the SDKs, and
+# A `v*` tag publishes the images, the signed GitHub Release, the SDKs, and
 # the MCP Registry listing. The installer and signatures must pass the outside
 # check before registries publish. A dispatch on the same tag resumes
 # publication, reusing the tag's images when they are out and building them
@@ -12,13 +12,13 @@ name: release
 # installer bundle names, migrated and schema-checked) -> build -> verify
 # (inspect the exact files) -> docker (build and scan each image on each
 # architecture's own runner) -> docker-tag -> sign (keyless, the indexes
-# docker-tag made; every run verifies both images' X.Y.Z tag) and
+# docker-tag made; every run verifies each image's X.Y.Z tag) and
 # docker-smoke (the quickstart and the installer rehearsal), with rust-package
 # (the verified crate) -> github-release
 # -> sign-files (keyless, each file the release serves) -> attach-signatures
 # -> release-check -> pypi, npm, crates-io, mcp-registry -> sdk-check; and lite
 # (lite.yml: Loom Lite's wheels, built, scanned and smoke-tested) -> pypi-lite
-# (both wheels, a final only) -> pypi (a final's SDK runs that Lite).
+# (both wheels, a final only) -> pypi and npm-lite (both run that Lite).
 # A re-run after a partial publish is safe: the stack bundle keeps the
 # ClickHouse release it was first published with, the release is updated in
 # place, PyPI skips files it already has (pypi-lite reads lite's kept wheels),
@@ -68,7 +68,7 @@ permissions:
 
 env:
   # Every image the docker matrix builds (a unit test keeps the two equal).
-  IMAGES: ghcr.io/clickhouse/loom ghcr.io/clickhouse/loom-extractor
+  IMAGES: ghcr.io/clickhouse/loom ghcr.io/clickhouse/loom-extractor ghcr.io/clickhouse/loom-transcriber
   PYTHON_VERSION: "3.12"
   NODE_VERSION: "22"
   UV_VERSION: "0.12.19"
@@ -224,6 +224,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
+          enable-cache: false
       - name: Install Loom from uv.lock (no extras)
         env:
           PYTHON_PATH: ${{ steps.python.outputs.python-path }}
@@ -527,8 +528,9 @@ jobs:
           retention-days: 30
 
   docker:
-    # The server's image, and the document extractor service's (extractor/), which
-    # the compose stack and the chart run beside it at the same version. Each
+    # The server's image, the document extractor service's (extractor/), which
+    # the compose stack and the chart run beside it at the same version, and the
+    # transcriber's (the same Dockerfile's stt target), which the chart runs. Each
     # architecture builds on its own runner, is pushed by digest and scanned;
     # docker-tag joins the two. None is built when the version's are published.
     # A dry run exports each image to an artifact instead of pushing it, without
@@ -540,7 +542,7 @@ jobs:
       # A dry run reports every image's failure; a release stops at the first.
       fail-fast: ${{ !inputs.dry_run }}
       matrix:
-        artifact: [server, extractor]
+        artifact: [server, extractor, transcriber]
         arch: [amd64, arm64]
         include:
           - artifact: server
@@ -558,6 +560,15 @@ jobs:
               org.opencontainers.image.title=loom-extractor
               org.opencontainers.image.description=Loom's document extractor service, which parses originals apart from the server
               org.opencontainers.image.documentation=https://loom.clickhouse.com/docs/
+          - artifact: transcriber
+            image: ghcr.io/clickhouse/loom-transcriber
+            file: extractor/Dockerfile
+            target: stt
+            pin: transcriber.image.digest
+            labels: |
+              org.opencontainers.image.title=loom-transcriber
+              org.opencontainers.image.description=Loom's transcriber, which turns audio and video into timed transcripts apart from the server
+              org.opencontainers.image.documentation=https://loom.clickhouse.com/docs/
           - arch: amd64
             runner: ubuntu-latest
           - arch: arm64
@@ -574,6 +585,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
       - name: Log in to ghcr.io
         if: ${{ !inputs.dry_run }}
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -586,8 +599,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ matrix.image }}
-          # Added to metadata-action's defaults: the extractor's own title and description,
-          # and both images' documentation link.
+          # Added to metadata-action's defaults: the extractor's and the transcriber's own
+          # title and description, and every image's documentation link.
           labels: ${{ matrix.labels }}
           # docker-tag adds `:latest` when this is the highest final version;
           # metadata-action would add it to any final version.
@@ -602,6 +615,8 @@ jobs:
         with:
           context: .
           file: ${{ matrix.file }}
+          # Empty, the Dockerfile's last stage, for the server and the extractor.
+          target: ${{ matrix.target }}
           platforms: linux/${{ matrix.arch }}
           # By digest only: docker-tag adds the version tags once every image has scanned.
           # A dry run's goes to a file instead, which docker-smoke loads.
@@ -625,6 +640,7 @@ jobs:
           severity: CRITICAL
           ignore-unfixed: true
           exit-code: "1"
+          cache: false
       # Tagged by docker-tag, which waits for every image to scan.
       - name: Record the scanned image, digest and tags
         env:
@@ -672,6 +688,8 @@ jobs:
           latest=$(python3 scripts/release/make_latest.py "$VERSION")
           echo "latest=$latest" >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cache-binary: false
       - name: Log in to ghcr.io
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -683,7 +701,7 @@ jobs:
           pattern: scanned-*
       # No image is tagged until every one has scanned: each image's tags name
       # one index of its amd64 and arm64 digests. A failure here can leave one
-      # image tagged and not the other; re-running this job tags both again.
+      # image tagged and not another; re-running this job tags each again.
       - name: Tag the scanned images
         id: tag
         env:
@@ -691,8 +709,8 @@ jobs:
         run: |
           digests=()
           set -- scanned-*/
-          [ "$#" = 4 ] || { echo "::error::expected the server's and the extractor's scans on amd64 and arm64, got: $*"; exit 1; }
-          for artifact in server extractor; do
+          [ "$#" = 6 ] || { echo "::error::expected the server's, the extractor's and the transcriber's scans on amd64 and arm64, got: $*"; exit 1; }
+          for artifact in server extractor transcriber; do
             set -- scanned-"$artifact"-*/
             image=$(cat "$1image") pin=$(cat "$1pin")
             version_tag=$(head -n 1 "$1tags")
@@ -713,7 +731,7 @@ jobs:
   # verifies the signature users check, so a wrong identity, or an image tag
   # moved since, is refused. The GitHub Release and the registries wait for it.
   sign:
-    name: Sign and verify both images
+    name: Sign and verify every image
     if: ${{ !cancelled() && !inputs.dry_run && (needs.docker-tag.result == 'success' || needs.preflight.outputs.images_published == 'true') }}
     needs: [version, preflight, docker-tag]
     runs-on: ubuntu-latest
@@ -743,7 +761,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # one argument per image
           for ref in $DIGESTS; do cosign sign --yes "$ref"; done
-      - name: Verify both images' signatures
+      - name: Verify every image's signature
         id: verify
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -789,11 +807,12 @@ jobs:
         run: |
           npm ci --no-audit --no-fund
           npx playwright install --with-deps chromium
+      # The two images the smoke runs; the transcriber's, with its models, is not one.
       - name: Load this run's images (dry run)
         if: ${{ inputs.dry_run }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: scanned-*-${{ matrix.arch }}
+          pattern: scanned-{server,extractor}-${{ matrix.arch }}
       - name: Load this run's images into Docker (dry run)
         if: ${{ inputs.dry_run }}
         run: for tar in scanned-*/image.tar; do docker load -i "$tar"; done
@@ -1037,7 +1056,7 @@ jobs:
         run: |
           ls "dist/clickhouse_loom_server-$VERSION-py3-none-any.whl" \
             "dist/clickhouse_loom_lite-$VERSION-py3-none-any.whl"
-          rm dist/lite-requirements.txt
+          rm dist/lite-requirements.txt dist/windows-service.txt
       - name: Publish (trusted publishing)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
@@ -1133,6 +1152,59 @@ jobs:
             TAG="release-${VERSION%.*}"
           fi
           npm publish "release/npm/clickhouse-loom-$VERSION.tgz" --provenance --access public --tag "$TAG"
+
+  npm-lite:
+    name: npm (@clickhouse/loom-lite)
+    # The launcher installs its own version of clickhouse-loom-lite from PyPI.
+    if: >-
+      ${{ !cancelled() && needs.release-check.result == 'success'
+      && needs.pypi-lite.result == 'success' }}
+    needs: [version, release-check, pypi-lite]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@clickhouse/loom-lite
+    permissions:
+      contents: read
+      id-token: write # npm trusted publishing (OIDC) and provenance
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lite-npm
+          path: dist
+      - name: Is this the highest final version
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(python3 scripts/release/make_latest.py "$VERSION")
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+      - name: Publish the verified tarball (provenance)
+        id: publish
+        env:
+          LATEST: ${{ steps.latest.outputs.latest }}
+        run: |
+          if npm view "@clickhouse/loom-lite@$VERSION" version >/dev/null 2>&1; then
+            echo "@clickhouse/loom-lite@$VERSION is already published"
+            exit 0
+          fi
+          if [ "$LATEST" = true ]; then
+            TAG=latest
+          else
+            TAG="release-${VERSION%.*}"
+          fi
+          npm publish "dist/clickhouse-loom-lite-$VERSION.tgz" --provenance --access public --tag "$TAG"
 
   crates-io:
     name: crates.io (clickhouse-loom)

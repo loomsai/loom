@@ -55,6 +55,8 @@ async def test_lost_provider_proof_rebuilds_the_whole_ordinary_search_reply(
 
     plan = SimpleNamespace(
         org="acme",
+        discovery_sources={},
+        searched_sources={},
         marked=True,
         failed=False,
         unread=False,
@@ -84,7 +86,7 @@ async def test_lost_provider_proof_rebuilds_the_whole_ordinary_search_reply(
     async def recheck(_plan, pools):
         return pools if state["allowed"] else {}
 
-    def factory(_input, embedder, vector, _pool, _dropped, *, checked, after):
+    def factory(_input, embedder, vector, _pool, _dropped, *, checked, **_kw):
         async def search(namespaces):
             await checked.collect(
                 HybridSearchQuery("acme", tuple(namespaces), embedder.model_name, vector, 3),
@@ -164,6 +166,9 @@ async def test_lost_provider_proof_rebuilds_the_whole_ordinary_search_reply(
         assert late is concurrent and await checked.current() is late
     state["allowed"] = state["revoke"] = False
     initial = await app.handle_knowledge_search(request)
+    if boundary != "provider":
+        # A render carries no coverage block: the op's handler adds it to the answer.
+        initial = initial.model_copy(update={"coverage": None})
     assert late.model_dump() == initial.model_dump()
     assert {hit.source_uri for hit in late.results} == {"ordinary:0", "ordinary:1"}
     assert not late.reranked_by

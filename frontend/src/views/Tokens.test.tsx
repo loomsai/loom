@@ -40,11 +40,12 @@ vi.mock("../api", async (importOriginal) => {
     listBlacklist: vi.fn(async () => ({ rows: [] })),
     createToken: vi.fn(async () => created()),
     isAuthDisabled: vi.fn(() => false),
+    storedToken: vi.fn(() => null),
     registerNamespace: vi.fn(async () => ({ registered: true })),
     listCollections: vi.fn(async () => ({ collections: [], next_cursor: null })),
   };
 });
-import { createToken, isAuthDisabled, listCodeRepos, listCollections, listMine, listTokens } from "../api";
+import { createToken, isAuthDisabled, listCodeRepos, listCollections, listMine, listTokens, storedToken } from "../api";
 
 const ORG = "dev";
 function row(namespace: string, over: Partial<MyNamespaceEntry> = {}): MyNamespaceEntry {
@@ -109,6 +110,7 @@ describe("the token form", () => {
     invalidateShared();
     vi.mocked(listMine).mockResolvedValue(ROWS);
     vi.mocked(isAuthDisabled).mockReturnValue(false);
+    vi.mocked(storedToken).mockReturnValue(null);
     vi.mocked(listCodeRepos).mockResolvedValue(REPOS);
     vi.mocked(listCollections).mockResolvedValue({ collections: [], next_cursor: null });
     vi.stubGlobal(
@@ -908,9 +910,9 @@ describe("the token form", () => {
     const group = screen.getByText("Collections", { selector: ".section-label" }).parentElement as HTMLElement;
     expect(within(group).getByText("Research")).toBeInTheDocument();
     // Its place is where it sits, its own title shown once, beside it.
-    await waitFor(() => expect(group).toHaveTextContent("Library / Papers"), WAIT);
+    await waitFor(() => expect(group).toHaveTextContent("Documents / Papers"), WAIT);
     // The place describes the checkbox, so two collections of one title differ by ear too.
-    expect(box).toHaveAccessibleDescription("Library / Papers");
+    expect(box).toHaveAccessibleDescription("Documents / Papers");
     expect(within(group).getAllByText(/Research/)).toHaveLength(1);
     // Never under the namespaces, never by its address, and none it reads only through a parent.
     expect(screen.queryByRole("checkbox", { name: "Read col-r" })).toBeNull();
@@ -1190,6 +1192,25 @@ describe("the token form", () => {
     await screen.findByRole("region", { name: "New token" }, WAIT);
     expect(screen.queryByRole("radio", { name: "My coding agent (acts as you)" })).toBeNull();
     expect(screen.getByRole("radio", { name: "Standard token" })).toBeChecked();
+  });
+
+  it("my coding agent needs a sign-in for a token opened from a link", async () => {
+    // A token minted for the person and opened from a /me#token= link: no sign-in session.
+    const payload = btoa(JSON.stringify({ sub: "alice", org: ORG })).replace(/=+$/, "");
+    vi.mocked(storedToken).mockReturnValue(`h.${payload}.s`);
+    render(<QuickConnect onMinted={() => {}} onClose={() => {}} />);
+    await screen.findByRole("region", { name: "New token" }, WAIT);
+    const personal = screen.getByRole("radio", { name: "My coding agent (acts as you)" });
+    expect(personal).toHaveAttribute("aria-disabled", "true");
+    expect(personal).toHaveAccessibleDescription("Sign in with your password or SSO to connect your own agent.");
+    expect(screen.getByRole("radio", { name: "Standard token" })).toBeChecked();
+    // A sign-in session of the dashboard carries both claims and makes one.
+    cleanup();
+    const signedIn = btoa(JSON.stringify({ sub: "alice", org: ORG, sid: "s1", fps: true })).replace(/=+$/, "");
+    vi.mocked(storedToken).mockReturnValue(`h.${signedIn}.s`);
+    render(<QuickConnect onMinted={() => {}} onClose={() => {}} />);
+    await screen.findByRole("region", { name: "New token" }, WAIT);
+    expect(screen.getByRole("radio", { name: "My coding agent (acts as you)" })).toBeChecked();
   });
 
   it("my coding agent hidden with auth off", async () => {

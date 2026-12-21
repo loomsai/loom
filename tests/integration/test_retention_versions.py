@@ -286,11 +286,21 @@ async def test_override_per_namespace(me, ch_client, apply_windows) -> None:
 async def test_not_applied_under_postgres(me, ch_client, apply_windows, monkeypatch) -> None:
     """Under the Postgres authority no clause is composed for the history, from the
     deployment window or a namespace's, and a pass removes one the table carries."""
-    from server.core import pg
+    from server.core import instances, pg, pg_org_retention
+
+    async def no_older_build(ch: Any, migration: int) -> tuple[int, bool]:
+        return int(time.time() * 1000), False
+
+    async def no_org_defaults() -> dict[str, int]:
+        return {}
 
     await apply_windows([_override(me)], retention_memory_days=DEPLOYMENT_DAYS)
     assert _ttl(ch_client)
     monkeypatch.setattr(pg, "enabled", lambda: True)
+    # What the pass then reads from Postgres, which this run has none of: no process of an
+    # older build, and no org default.
+    monkeypatch.setattr(instances, "read_below", no_older_build)
+    monkeypatch.setattr(pg_org_retention, "defaults", no_org_defaults)
     planned = await apply_windows([_override(me)], retention_memory_days=DEPLOYMENT_DAYS)
     assert planned is None
     assert _ttl(ch_client) == ""

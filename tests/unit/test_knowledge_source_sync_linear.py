@@ -17,10 +17,16 @@ import pytest
 from server.clients import linear
 from server.core.secrets_at_rest import seal
 from server.knowledge.app import source_sync
-from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, items_from_config
+from server.knowledge.domain.sources import (
+    BUDGET_UNAVAILABLE,
+    SYNC_WORKER_ACTOR,
+    items_from_config,
+)
+from server.knowledge.store import sources as source_store
 from server.settings import settings
 from tests.unit.test_knowledge_source_sync import _detail, _source, _World
 from tests.unit.test_knowledge_source_sync import world as world  # the fixture
+from tests.unit.upstream_budget_fake import FakeBudgets
 
 PROJECT = "0b6d7a52-1c1e-4c2b-9a4e-5d0f3b1e2a01"
 OTHER = "7e3f9c10-8a2b-4d5e-b6f7-0123456789ab"
@@ -162,7 +168,7 @@ def test_a_turn_writes_every_project_s_documents_across_pages(
     assert actor == SYNC_WORKER_ACTOR and inp.source_class == "imported"
     assert inp.source_uri == "https://tracker.example.com/acme/document/design-1-1"
     assert inp.title == "Design 1" and inp.description == "We keep the hash join."
-    assert inp.tags == ["source-kind:design_doc", "repo:abc", "source:decks"]
+    assert inp.tags == ["source-kind:design_doc", "source:decks", "repo:abc"]
     assert inp.metadata == {
         "source_kind": "linear",
         "source_name": "decks",
@@ -174,6 +180,23 @@ def test_a_turn_writes_every_project_s_documents_across_pages(
     detail = _detail(world)
     assert detail["status"] == "ok" and detail["documents_seen"] == 4
     assert world.states["decks"]["state_value"] == "2026-01-04T00:00:00.000Z"
+
+
+def test_a_document_carries_its_creation_time_and_creator(world: _World, tracker: _Tracker) -> None:
+    created = {"createdAt": "2025-12-01T10:00:00.000Z"}
+    tracker.projects[PROJECT] = [
+        {**_node(1, "2026-01-01T00:00:00.000Z"), **created, "creator": {"displayName": "Ann"}},
+        # A deleted or integration creator comes as null.
+        {**_node(2, "2026-01-02T00:00:00.000Z"), **created, "creator": None},
+    ]
+    _sync()
+    by_uri = {inp.source_uri: inp.metadata for inp, _ in world.upserts}
+    first = by_uri["https://tracker.example.com/acme/document/design-1-1"]
+    assert first["source_created_at"] == "2025-12-01T10:00:00+00:00"
+    assert first["source_author"] == "Ann"
+    second = by_uri["https://tracker.example.com/acme/document/design-2-2"]
+    assert second["source_created_at"] == "2025-12-01T10:00:00+00:00"
+    assert "source_author" not in second
 
 
 def test_an_unchanged_document_is_not_fetched_and_a_changed_one_is(
@@ -598,3 +621,17 @@ def test_a_quiet_turn_sends_the_stated_number_of_requests(world: _World, tracker
     quiet = _sync()
     assert (quiet.changed, quiet.removed, world.upserts) == (0, 0, [])
     assert len(tracker.requests) == by_name("linear").requests
+
+
+def test_a_turn_whose_budget_store_is_down_sends_nothing(
+    world: _World, tracker: _Tracker, upstream_budgets: FakeBudgets
+) -> None:
+    """The store-down case of each kind's turn lives beside its fixture, as its quiet turn
+    does: the first page's draw raises, and the turn ends with that reason."""
+    tracker.projects[PROJECT] = [_node(1, "2026-01-01T00:00:00.000Z")]
+    upstream_budgets.down = True
+    _sync()
+    assert tracker.requests == [] and world.upserts == []
+    detail = _detail(world)
+    assert (detail["status"], detail["paused_until"]) == (BUDGET_UNAVAILABLE, "")
+    assert detail["status"] in source_store.PASSED_STATUSES  # the failing-sources read skips it

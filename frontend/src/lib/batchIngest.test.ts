@@ -44,6 +44,8 @@ const FORMATS: KnowledgeFormats = {
     { format: "pdf", extensions: ["pdf"], media_types: ["application/pdf"], available: true },
     { format: "markdown", extensions: ["md"], media_types: [], available: true },
     { format: "transcript", extensions: ["transcript.json", "vtt"], media_types: ["text/vtt"], available: true },
+    { format: "audio", extensions: ["m4a"], media_types: [], available: true },
+    { format: "video", extensions: ["mp4"], media_types: [], available: true },
   ],
   max_upload_bytes: 1_000_000,
   refused_extensions: ["doc"],
@@ -289,6 +291,26 @@ describe("runBatch", () => {
     const [replaced] = await run(there);
     expect(replaced).toMatchObject({ state: "done", line: "Revision 2" });
     expect(vi.mocked(ingestKnowledge).mock.calls[0][1]).not.toHaveProperty("expected_revision");
+  });
+
+  // Fails when a video, whose transcript never carries the picture, is counted as a file
+  // read only in part.
+  it("counts a transcribed recording done, naming what its transcript does not carry", async () => {
+    vi.mocked(ingestKnowledge).mockImplementation(async (_id, o) => ({
+      ingestion_id: o.source_uri,
+      state: "pending",
+      source_uri: o.source_uri,
+    }));
+    vi.mocked(knowledgeIngestStatus).mockImplementation(async (_id, job) =>
+      job === "demo.mp4"
+        ? status("partial", { format: "video", coverage: { lost: ["visual"] } })
+        : status("ready", { format: "audio" }),
+    );
+    const rows = await run(plan(["demo.mp4", "call.m4a"]));
+    expect(rows.map((r) => [r.state, r.line])).toEqual([
+      ["done", "Revision 1, transcribed; not in the transcript: the video's picture (audio only)"],
+      ["done", "Revision 1, transcribed"],
+    ]);
   });
 
   it("keeps a replaced document's title, description and tags, adding the batch's", async () => {

@@ -13,7 +13,7 @@ from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import ReadOnlyCredentials
 
-from server.clients import bedrock
+from server.clients import _retry, bedrock
 from server.llm import customer
 from server.settings import settings
 
@@ -150,7 +150,8 @@ async def test_outgoing_profile_arn_request_retains_its_sdk_signature(
             },
             customer.Customer(),
             request_timeout_s=1,
-            attempts=1,
+            total_s=60,
+            upstream="bedrock",
         )
     assert len(requests) == 1
     assert "%2F" in str(requests[0].url)
@@ -178,7 +179,12 @@ async def test_auth_errors_are_sanitized_without_retry(monkeypatch):
     async with client:
         with pytest.raises(httpx.HTTPStatusError) as caught:
             await bedrock.call(
-                "converse", {"modelId": "m"}, customer.Customer(), request_timeout_s=1, attempts=3
+                "converse",
+                {"modelId": "m"},
+                customer.Customer(),
+                request_timeout_s=1,
+                total_s=60,
+                upstream="bedrock",
             )
     assert len(requests) == 1
     assert caught.value.response.json() == {"error": {"code": "ExpiredTokenException"}}
@@ -189,6 +195,7 @@ async def test_auth_errors_are_sanitized_without_retry(monkeypatch):
 @pytest.mark.asyncio
 async def test_retryable_failure_signs_each_attempt(monkeypatch):
     monkeypatch.setattr(settings, "bedrock_region", "us-west-2")
+    monkeypatch.setattr(_retry, "_sleep", AsyncMock())  # the backoff waits no time
     responses = iter([httpx.Response(503), httpx.Response(200, json={"ok": True})])
     client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: next(responses)))
     sign = Mock(return_value=("https://bedrock.example/model/m/converse", b"{}", {}))
@@ -201,8 +208,8 @@ async def test_retryable_failure_signs_each_attempt(monkeypatch):
             {"modelId": "m"},
             customer.Customer(),
             request_timeout_s=1,
-            attempts=2,
-            max_wait_s=0,
+            total_s=60,
+            upstream="bedrock",
             on_attempt=note,
         )
     assert result == {"ok": True}
@@ -279,7 +286,12 @@ async def test_deadline_covers_pending_credential_resolution(monkeypatch):
     monkeypatch.setattr(bedrock, "_post", post)
     with pytest.raises(TimeoutError):
         await bedrock.call(
-            "converse", {"modelId": "m"}, customer.Customer(), request_timeout_s=0.02, attempts=1
+            "converse",
+            {"modelId": "m"},
+            customer.Customer(),
+            request_timeout_s=0.02,
+            total_s=60,
+            upstream="bedrock",
         )
     post.assert_not_awaited()
 
@@ -299,7 +311,12 @@ async def test_deadline_covers_retries_and_backoff(monkeypatch):
     monkeypatch.setattr(bedrock, "_post", post)
     with pytest.raises(TimeoutError):
         await bedrock.call(
-            "converse", {"modelId": "m"}, customer.Customer(), request_timeout_s=0.02, attempts=3
+            "converse",
+            {"modelId": "m"},
+            customer.Customer(),
+            request_timeout_s=0.02,
+            total_s=60,
+            upstream="bedrock",
         )
     assert post.await_count == 1
 
@@ -342,7 +359,8 @@ async def test_deadline_closes_a_response_that_keeps_making_progress(monkeypatch
                 {"modelId": "m"},
                 customer.Customer(),
                 request_timeout_s=0.05,
-                attempts=1,
+                total_s=60,
+                upstream="bedrock",
             )
     assert chunks
     assert closed.is_set()
@@ -366,7 +384,12 @@ async def test_cancelled_pending_signer_cannot_send_model_content(monkeypatch):
     monkeypatch.setattr(bedrock, "_post", post)
     task = asyncio.create_task(
         bedrock.call(
-            "converse", {"modelId": "m"}, customer.Customer(), request_timeout_s=30, attempts=1
+            "converse",
+            {"modelId": "m"},
+            customer.Customer(),
+            request_timeout_s=30,
+            total_s=60,
+            upstream="bedrock",
         )
     )
     try:
@@ -388,6 +411,11 @@ async def test_native_request_deadline_must_be_positive_and_finite(monkeypatch, 
     monkeypatch.setattr(bedrock.asyncio, "to_thread", signer)
     with pytest.raises(ValueError, match="positive finite timeout"):
         await bedrock.call(
-            "converse", {"modelId": "m"}, customer.Customer(), request_timeout_s=budget, attempts=1
+            "converse",
+            {"modelId": "m"},
+            customer.Customer(),
+            request_timeout_s=budget,
+            total_s=60,
+            upstream="bedrock",
         )
     signer.assert_not_called()

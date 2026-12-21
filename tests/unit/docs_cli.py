@@ -15,9 +15,24 @@ import httpx
 import pytest
 from loom import cli
 from loom.ops import OPS
+from loom.token import decode_token_claims
 
 Reply = dict[str, Any] | tuple[int, dict[str, Any]]
 BASE_URL = "http://example.invalid"
+# Where the server says a call from the token that names no namespace lands.
+DEFAULT_ROUTE = "/v1/me/default-namespace"
+
+
+def default_namespace_reply(request: httpx.Request) -> httpx.Response:
+    """What `DEFAULT_ROUTE` answers for the request's bearer: its first named claim, as the
+    server picks for a list token that may write there, else none."""
+    bearer = request.headers.get("Authorization", "").removeprefix("Bearer ")
+    claims = decode_token_claims(bearer)
+    named = [ns for ns in (claims.namespaces if claims else ()) if ns != "*"]
+    org = (claims.org if claims else None) or ""
+    return httpx.Response(
+        200, json={"org": org, "namespace": named[0] if named else "", "readable": []}
+    )
 
 
 class ScriptedServer:
@@ -32,6 +47,8 @@ class ScriptedServer:
         self.bodies: dict[str, list[dict[str, Any]]] = {}
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == DEFAULT_ROUTE:
+            return default_namespace_reply(request)
         op = request.url.path.removeprefix("/v1/")
         body = json.loads(request.content)
         self.bodies.setdefault(op, []).append(body)

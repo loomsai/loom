@@ -77,8 +77,9 @@ async def test_a_drain_publishes_every_staged_revision_through_the_real_lanes(
         "missing": {"memory": 0, "memory_embeddings": 0}
     }
     tally, _, _ = drain.clickhouse_window(ch_client, *run["t"])
-    sends = sum(p["sends"] for p in passes)
-    assert tally["fence_statements"] / sends > 0
+    # The window holds the sends' inserts. A send takes no KeeperMap fence under
+    # Postgres, so a fence statement in the window is some other process's.
+    assert tally["by_table"]["Insert loom.memory"]["statements"] > 0
 
 
 async def test_a_cut_pass_drains_once_the_audit_rows_it_deferred_are_published(

@@ -6,12 +6,12 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, Final, NamedTuple
 
 from fastapi import HTTPException
 
 from server.core.repo_base import _CHClient, _default_client
-from server.memory.domain.record_values import FIELD_RE
+from server.memory.domain.record_values import FIELD_RE, TRUE_TOKENS
 
 
 def _live_record(alias: str = "") -> str:
@@ -42,7 +42,7 @@ def _build_record_query(input: Any) -> tuple[str, dict[str, Any]]:
         "schema": input.schema_name,
         "lim": input.limit + 1,
     }
-    having = _predicate_terms(input, params)
+    having = _row_terms(_predicate_terms(input, params))
     if not having:
         # Zero predicates: plain record scan, no JOIN / GROUP BY needed.
         sql = (
@@ -69,27 +69,72 @@ def _build_record_query(input: Any) -> tuple[str, dict[str, Any]]:
     return sql, params
 
 
-def _predicate_terms(input: Any, params: dict[str, Any]) -> list[str]:
-    """One `sumIf(...) > 0` HAVING term for each filter and predicate of `input` over
-    the field rows `f`, with their values bound into `params`. A `ne` predicate requires
-    the field to be present with a concrete value that differs from the target
-    (absent/unknown does not satisfy `ne`)."""
-    having: list[str] = []
+class _Term(NamedTuple):
+    """One filter or predicate: the parameter naming its field, and its test over the
+    field's value, written over `{state}`, `{text}`, `{number}` and `{flag}`."""
+
+    field: str
+    test: str
+
+
+# A term's value columns over the field rows `f`.
+_ROW_COLUMNS: Final = {
+    "state": "f.value_state",
+    "text": "f.value_string",
+    "number": "f.value_number",
+    "flag": "f.value_bool",
+}
+
+
+def _row_terms(terms: Sequence[_Term]) -> list[str]:
+    """One `sumIf(...) > 0` HAVING term for each term over the field rows `f`."""
+    return [
+        f"sumIf(1, f.field_name = {{{t.field}:String}} "
+        f"AND f.tombstoned_at IS NULL AND {t.test.format(**_ROW_COLUMNS)}) > 0"
+        for t in terms
+    ]
+
+
+# The write path's true tokens as a SQL tuple: each is a fixed lowercase word or digit.
+_TRUE_SQL: Final = "({})".format(", ".join(f"'{t}'" for t in sorted(TRUE_TOKENS)))
+
+
+def _json_terms(terms: Sequence[_Term], record_json: str) -> list[str]:
+    """Each term over the record JSON `record_json`, which holds a field's value as it was
+    written and not its typed row: its text is a string's value, else the JSON text of a
+    number or boolean; its number and boolean are read from that text (a boolean's tokens
+    as the write path takes them); an empty field is `absent`, since the JSON keeps no
+    `unknown` or `rejected` state."""
+    out = []
+    for t in terms:
+        key = f"{record_json}, {{{t.field}:String}}"
+        text = (
+            f"multiIf(JSONType({key}) = 'String', JSONExtractString({key}), "
+            f"JSONType({key}) = 'Null', '', JSONExtractRaw({key}))"
+        )
+        columns = {
+            "state": f"if(trimBoth({text}) = '', 'absent', 'value')",
+            "text": text,
+            "number": f"toFloat64OrZero({text})",
+            "flag": f"lower(trimBoth({text})) IN {_TRUE_SQL}",
+        }
+        out.append(f"({t.test.format(**columns)})")
+    return out
+
+
+def _predicate_terms(input: Any, params: dict[str, Any]) -> list[_Term]:
+    """One term for each filter and predicate of `input`, with their values bound into
+    `params`. A `ne` predicate requires the field to be present with a concrete value
+    that differs from the target (absent/unknown does not satisfy `ne`)."""
+    terms: list[_Term] = []
 
     def _add_positive(field_param: str, value_clause: str) -> None:
-        having.append(
-            f"sumIf(1, f.field_name = {{{field_param}:String}} "
-            f"AND f.tombstoned_at IS NULL AND {value_clause}) > 0"
-        )
+        terms.append(_Term(field_param, value_clause))
 
     def _add_negative(field_param: str, ne_clause: str) -> None:
         # `ne` only matches a field present with a concrete value that differs
         # from the target — an absent/unknown field does NOT satisfy it.
-        having.append(
-            f"sumIf(1, f.field_name = {{{field_param}:String}} "
-            f"AND f.tombstoned_at IS NULL AND f.value_state = 'value' "
-            f"AND {ne_clause}) > 0"
-        )
+        terms.append(_Term(field_param, f"{{state}} = 'value' AND {ne_clause}"))
 
     i = 0
     # Exact-string filters: field == value, value_state='value'.
@@ -105,7 +150,7 @@ def _predicate_terms(input: Any, params: dict[str, Any]) -> list[str]:
         fn, vp = f"fn{i}", f"v{i}"
         params[fn] = field_name
         params[vp] = str(value)
-        _add_positive(fn, f"f.value_state = 'value' AND f.value_string = {{{vp}:String}}")
+        _add_positive(fn, f"{{state}} = 'value' AND {{text}} = {{{{{vp}:String}}}}")
         i += 1
 
     # Typed predicates: numeric/bool/string comparisons + state/negative queries.
@@ -125,32 +170,26 @@ def _predicate_terms(input: Any, params: dict[str, Any]) -> list[str]:
             vp = f"v{i}"
             params[vp] = float(pred.number)
             if pred.op == "ne":
-                _add_negative(fn, f"f.value_number != {{{vp}:Float64}}")
+                _add_negative(fn, f"{{number}} != {{{{{vp}:Float64}}}}")
             else:
-                _add_positive(
-                    fn,
-                    f"f.value_state = 'value' AND f.value_number {op} {{{vp}:Float64}}",
-                )
+                _add_positive(fn, f"{{state}} = 'value' AND {{number}} {op} {{{{{vp}:Float64}}}}")
         elif pred.boolean is not None:
             vp = f"v{i}"
             params[vp] = bool(pred.boolean)
             if pred.op == "ne":
-                _add_negative(fn, f"f.value_bool != {{{vp}:Bool}}")
+                _add_negative(fn, f"{{flag}} != {{{{{vp}:Bool}}}}")
             else:
-                _add_positive(fn, f"f.value_state = 'value' AND f.value_bool {op} {{{vp}:Bool}}")
+                _add_positive(fn, f"{{state}} = 'value' AND {{flag}} {op} {{{{{vp}:Bool}}}}")
         elif pred.string is not None:
             vp = f"v{i}"
             params[vp] = str(pred.string)
             if pred.op == "ne":
-                _add_negative(fn, f"f.value_string != {{{vp}:String}}")
+                _add_negative(fn, f"{{text}} != {{{{{vp}:String}}}}")
             else:
-                _add_positive(
-                    fn,
-                    f"f.value_state = 'value' AND f.value_string {op} {{{vp}:String}}",
-                )
+                _add_positive(fn, f"{{state}} = 'value' AND {{text}} {op} {{{{{vp}:String}}}}")
         elif pred.value_state is not None:
             # Safe to inline: value_state is constrained by the Literal type.
-            _add_positive(fn, f"f.value_state = '{pred.value_state}'")
+            _add_positive(fn, f"{{state}} = '{pred.value_state}'")
         else:
             raise HTTPException(
                 status_code=400,
@@ -160,7 +199,7 @@ def _predicate_terms(input: Any, params: dict[str, Any]) -> list[str]:
                 },
             )
         i += 1
-    return having
+    return terms
 
 
 # Each record of a schema as it stood at the record bound `k`: `s` is its newest row at
@@ -171,6 +210,7 @@ _AS_OF_SOURCE = """
     SELECT memory_key, record_id,
            argMaxIf(tuple(memory_id, record_json, status, valid_at, valid_to, tombstoned_at,
                           created_at, version, user_id), version, version <= {k:UInt64}) AS s,
+           argMax(cityHash64(record_json), version) AS latest_hash,
            min(version) AS first_version,
            minIf(version, version > {k:UInt64}) AS next_version,
            argMax(tombstoned_at IS NOT NULL, version) AS retired_now
@@ -182,7 +222,8 @@ _AS_OF_SOURCE = """
 _AT_K = f"""
     SELECT memory_key, record_id, s.1 AS memory_id, s.2 AS record_json, s.3 AS status,
            s.4 AS valid_at, s.5 AS valid_to, s.6 AS tombstoned_at, s.7 AS created_at,
-           s.8 AS version, s.9 AS user_id, first_version, next_version, retired_now
+           s.8 AS version, s.9 AS user_id, latest_hash, first_version, next_version,
+           retired_now
     FROM ({_AS_OF_SOURCE})"""
 
 # The record that applied at the world time `as_of`, one a logical key: among the records
@@ -204,8 +245,11 @@ _SERVED_AS_OF = (
     "AND (r.valid_to IS NULL OR r.valid_to > {as_of:DateTime})"
 )
 
-# The records whose field rows pass every term. A record's field rows are written once,
-# with it, and only an erasure removes them.
+# The records whose field rows pass every term. A record's field rows are written with it
+# and again by each rewrite in place (`records.restamp_records`), and FINAL serves the
+# latest, which hold the served row's values while its JSON is the record's latest. A
+# record whose JSON a rewrite changed after the bound is judged by the JSON it served
+# (`_json_terms`): the field rows it had then are gone.
 _FIELDS_PASS = """r.record_id IN (
         SELECT f.record_id FROM loom.memory_record_fields AS f FINAL
         WHERE f.org = {org:String} AND f.namespace = {ns:String}
@@ -237,8 +281,12 @@ def _build_record_query_at(
         source, served = _DECIDERS, _SERVED_AS_OF
         basis = "if(r.valid_at IS NULL, 'first_write', 'stated')"
         params["as_of"] = world
-    having = _predicate_terms(input, params)
-    fields = f" AND {_FIELDS_PASS}{' AND '.join(having)})" if having else ""
+    terms = _predicate_terms(input, params)
+    fields = ""
+    if terms:
+        rows = f"{_FIELDS_PASS}{' AND '.join(_row_terms(terms))})"
+        held = " AND ".join(_json_terms(terms, "r.record_json"))
+        fields = f" AND if(cityHash64(r.record_json) = r.latest_hash, {rows}, {held})"
     sql = (
         "SELECT toString(r.record_id) AS rid, r.memory_key AS memory_key, "
         "ifNull(toString(r.memory_id), '') AS mid, r.record_json AS record_json, "

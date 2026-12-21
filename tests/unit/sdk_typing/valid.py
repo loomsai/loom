@@ -49,6 +49,11 @@ async def main() -> None:
     got = await agent.memory.get("k", fields=["value"])
     if got is not None:
         _value: object = got.get("value")
+    written = await agent.memory.set("k3", "v")
+    _version: int = written["version"]
+    _coalesced: bool = written.get("coalesced", False)
+    listed = await agent.memory.list(prefix="k", fields=["memory_key"])
+    _keys: list[str] = [entry["memory_key"] for entry in listed["entries"]]
     hits = await agent.memory.search("deploy window", top_k=3, tags=["ops"])
     pack = Datapack("acme", "support", api_key="k")
     bot = pack.agent("bot")

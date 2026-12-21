@@ -16,7 +16,6 @@ Handlers run in-process; skips without LOOM_CH_HOST (house rule).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import time
 from collections.abc import AsyncIterator
@@ -27,6 +26,7 @@ import pytest
 
 from tests.integration._anchored_repo import Anchored, anchored_repo, episodes
 from tests.integration._resources import unique_org
+from tests.integration._versions_kept import versions_kept
 
 pytestmark = pytest.mark.asyncio
 
@@ -67,40 +67,6 @@ async def indexed(
     monkeypatch.setattr(anchor_reconcile, "_orgs", this_org)
     async with anchored_repo(ORG, tmp_path, monkeypatch, {BILLING: CHARGE}) as env:
         yield env
-
-
-@contextlib.asynccontextmanager
-async def _versions_kept() -> AsyncIterator[None]:
-    """Merges of VERSIONED paused for the block, so every version a write left is still a
-    row when the erasure reads them (a merge keeps only a key's newest). A table's merges
-    resume once a delete of this org is pending on it: a paused table never applies the
-    mutation, which by then covers every version the erasure read."""
-    from server.core.ch import get_client
-
-    ch = get_client()
-    paused = set(VERSIONED)
-    for table in paused:
-        await ch.execute(f"SYSTEM STOP MERGES {table}")
-
-    async def resume_each_on_its_delete() -> None:
-        while paused:
-            pending = await ch.query_all(
-                "SELECT DISTINCT database || '.' || table AS t FROM system.mutations"
-                " WHERE NOT is_done AND position(command, {org:String}) > 0",
-                {"org": f"'{ORG}'"},
-            )
-            for table in {str(r["t"]) for r in pending} & paused:
-                await ch.execute(f"SYSTEM START MERGES {table}")
-                paused.discard(table)
-            await asyncio.sleep(0.05)
-
-    resumer = asyncio.create_task(resume_each_on_its_delete())
-    try:
-        yield
-    finally:
-        resumer.cancel()
-        for table in paused:
-            await ch.execute(f"SYSTEM START MERGES {table}")
 
 
 def _live_anchors(ch_client: Any, env: Anchored) -> set[str]:
@@ -162,7 +128,7 @@ async def test_erasing_one_writer_reopens_nothing(indexed: Anchored, ch_client: 
     automatically; Ada writes again. Erasing Bob brings back neither the closed mark nor
     the anchor, and the reconcile rebuilds the record from Ada's text."""
     env = indexed
-    async with _versions_kept():
+    async with versions_kept(ORG, *VERSIONED):
         await env.write(TEXT, user=ADA)
         await env.follow()
         changed = CHARGE.replace("amount + 1", "amount + 2").replace(
@@ -198,7 +164,7 @@ async def test_an_erased_open_key_leaves_no_open_episode(indexed: Anchored) -> N
     goes whole, and E2 with it: history serves no open episode, and the reconcile's
     parse of the text that stays opens none."""
     env = indexed
-    async with _versions_kept():
+    async with versions_kept(ORG, *VERSIONED):
         await env.write(TEXT, user=BOB)
         await env.follow()
         await env.commit({BILLING: CHARGE.replace("amount + 1", "amount + 2")})

@@ -328,20 +328,16 @@ def served_state(lock: Lock, row: Mapping[str, Any] | None) -> str:
 def _address(server: str) -> str:
     """`server` as a lock records it: scheme, host, port and path, with no
     `user:password@`, query or fragment, where a credential can ride."""
+    url: httpx.URL | None
     try:
         url = httpx.URL(server)
-    except httpx.InvalidURL as e:
-        raise PullError("the server's address is not a URL") from e
+    except httpx.InvalidURL:
+        url = None
+    if url is None:  # raised outside the `except`, so no other error rides it
+        raise PullError("the server's address is not a URL")
     if url.scheme not in ("http", "https") or not url.host:
         raise PullError("the server's address is not an http(s) URL with a host")
     return str(url.copy_with(userinfo=b"", query=None, fragment=None)).rstrip("/")
-
-
-def _same_server(a: str, b: str) -> bool:
-    try:
-        return same_server(a, b)
-    except (httpx.InvalidURL, ValueError):
-        return False
 
 
 def _answered_files(answer: Mapping[str, Any]) -> list[dict[str, str]]:
@@ -382,7 +378,7 @@ def _check_place(target: Path, paths: Sequence[str], lock: Lock, force: bool) ->
         return
     if held is None:
         raise PullError(f"{target}: holds no {LOCK_FILE}, so no pull wrote it; `force` replaces it")
-    if (held.namespace, held.name) != (lock.namespace, lock.name) or not _same_server(
+    if (held.namespace, held.name) != (lock.namespace, lock.name) or not same_server(
         held.server, lock.server
     ):
         raise PullError(

@@ -1,0 +1,8 @@
+{
+  "words": ["identities"],
+  "identities": {
+    "users": ["ana@example.com", "ben@example.com"],
+    "groups": ["platform"],
+    "memberships": [["ana@example.com", "platform"]]
+  }
+}

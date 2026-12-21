@@ -100,7 +100,7 @@ async function library(page: Page, readable: boolean) {
       },
     });
   });
-  await page.goto("/library");
+  await page.goto("/documents");
   await expect(page.getByRole("button", { name: "Preview Setup", exact: true })).toBeVisible();
   return { lists, confirms };
 }

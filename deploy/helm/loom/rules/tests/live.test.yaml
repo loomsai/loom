@@ -1,0 +1,144 @@
+# promtool tests for rules/live.rules.yaml, run by `make check-alerts` against the
+# rendered rules (scripts/gates/alerts_promtool.py). Every series carries the job a
+# release named loom in namespace loom exports under, and every attribute its
+# instrument records.
+rule_files:
+  - alerts.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: half of the native legs fail upstream
+    interval: 1m
+    input_series:
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="unavailable",reason="upstream_error"}
+        values: 0+3x60
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="searched"}
+        values: 0+3x60
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LoomLiveLegFailing
+        exp_alerts: []
+      - eval_time: 35m
+        alertname: LoomLiveLegFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              kind: native
+            exp_annotations:
+              summary: 50% of native live legs fail upstream
+              description: "Live legs of this kind, a registration's engine or a fresh read's source kind, end unavailable: upstream_error. The live.leg audit rows name the registrations, and their live.breaker rows show which breakers opened."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlivelegfailing
+  - name: one leg in ten failing fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="unavailable",reason="upstream_error"}
+        values: 0+1x60
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="searched"}
+        values: 0+9x60
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: LoomLiveLegFailing
+        exp_alerts: []
+  - name: half of too few legs failing fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="unavailable",reason="upstream_error"}
+        values: 0+0.2x60
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="searched"}
+        values: 0+0.2x60
+    alert_rule_test:
+      - eval_time: 50m
+        alertname: LoomLiveLegFailing
+        exp_alerts: []
+  - name: a third of the legs stop at the byte bound
+    interval: 1m
+    input_series:
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="cut_off",reason="bytes"}
+        values: 0+2x120
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="searched"}
+        values: 0+4x120
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomLiveCeilingHits
+        exp_alerts: []
+      - eval_time: 90m
+        alertname: LoomLiveCeilingHits
+        exp_alerts:
+          - exp_labels:
+              severity: info
+              job: loom/loom.loom
+              reason: bytes
+            exp_annotations:
+              summary: 33.33% of live legs stop at their bytes bound
+              description: "Live legs end cut_off for this reason: the deadline, or a bound the engine holds one leg's answer to (bytes, hits or series). The runbook names the bound behind each reason."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomliveceilinghits
+  - name: one leg in twenty at the byte bound fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="cut_off",reason="bytes"}
+        values: 0+1x120
+      - series: loom_live_legs_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="searched"}
+        values: 0+19x120
+    alert_rule_test:
+      - eval_time: 90m
+        alertname: LoomLiveCeilingHits
+        exp_alerts: []
+  - name: a breaker that opens every minute
+    interval: 1m
+    input_series:
+      - series: loom_live_breaker_transitions_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="open"}
+        values: 0+1x40
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: LoomLiveBreakerOpen
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LoomLiveBreakerOpen
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+              kind: native
+            exp_annotations:
+              summary: native live breakers opened 15 times in 15 minutes
+              description: "A live registration keeps failing its upstream, so its breaker keeps opening and its legs read unavailable: breaker_open. The live.breaker audit rows name the registration."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomlivebreakeropen
+  - name: a single opening fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_live_breaker_transitions_total{job="loom/loom.loom",instance="loom-web-1:12",kind="native",state="open"}
+        values: 0 0 1x38
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomLiveBreakerOpen
+        exp_alerts: []
+  - name: two live sources refused or stale for a quarter of an hour
+    interval: 1m
+    input_series:
+      - series: loom_live_registrations_unsafe{job="loom/loom.loom",instance="loom-workers-0:12"}
+        values: 2x30
+      - series: loom_live_registrations_unsafe{job="loom/loom.loom",instance="loom-web-1:12"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: LoomRemoteRegistrationUnsafe
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: LoomRemoteRegistrationUnsafe
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: loom/loom.loom
+            exp_annotations:
+              summary: 2 live sources are refused or past their check age
+              description: "A live source's last checklist run refused it, or no run passed within live_registration_check_max_age_s; its calls read unavailable. live.source.list shows it with serving refused or stale."
+              runbook_url: https://loom.clickhouse.com/docs/operations/alerts#loomremoteregistrationunsafe
+  - name: every live source serving fires nothing
+    interval: 1m
+    input_series:
+      - series: loom_live_registrations_unsafe{job="loom/loom.loom",instance="loom-workers-0:12"}
+        values: 0x30
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: LoomRemoteRegistrationUnsafe
+        exp_alerts: []

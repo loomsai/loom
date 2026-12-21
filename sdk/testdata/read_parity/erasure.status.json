@@ -1,0 +1,40 @@
+{
+  "op": "erasure.status",
+  "request": {
+    "erasure_id": "00000000-0000-4000-8000-000000000000"
+  },
+  "answer": {
+    "found": false,
+    "erasure_id": "00000000-0000-4000-8000-000000000000",
+    "org": null,
+    "scope_type": null,
+    "scope_value": null,
+    "requester": null,
+    "status": null,
+    "current_step": null,
+    "requested_at": null,
+    "completed_at": null,
+    "failure_reason": null,
+    "residue_count": 0,
+    "residue": {},
+    "verified_at": null,
+    "census": null,
+    "storage_clear_at": null,
+    "purge": false,
+    "sources_without_reader": [],
+    "sources_without_reader_truncated": false,
+    "memories_written_left": [],
+    "memories_written_left_truncated": false,
+    "reference": "",
+    "documents_rewritten": null,
+    "turns_removed": null,
+    "titles_rewritten": null,
+    "titles_kept": null,
+    "decisions_purged": null,
+    "decisions_outside_scope": null,
+    "found_after_preview": null,
+    "name_only_not_erased": null,
+    "deleted_documents_purged": null
+  },
+  "volatile": []
+}

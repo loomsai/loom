@@ -1,5 +1,5 @@
 """A repository's reader on its trunk code namespace, over HTTP on a server that requires a
-token, against a real ClickHouse: the reads the dashboard's Memories page and Library make
+token, against a real ClickHouse: the reads the dashboard's Memories and Documents pages make
 there answer, and the writes answer as the dashboard shows them. A reader edits and deletes
 the rows they wrote (the code member rule); pinning, judging and changing another member's
 row need the repository's maintainer.
@@ -142,8 +142,9 @@ async def trunk(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Trunk]:
 
 async def test_viewer_reads_on_a_trunk(trunk: Trunk) -> None:
     """Fails when a reader of the trunk is refused a read the Memories page, its drawer or
-    the Library's review makes, or when a draft the reader may not read is anything but an
-    unknown one (`draft: null`), which the review words as gone or for maintainers only."""
+    the Documents page's review makes, or when a draft the reader may not read is anything
+    but an unknown one (`draft: null`), which the review words as gone or for maintainers
+    only."""
     await trunk.remember(trunk.maintainer, "rule/retries")
     await trunk.ok(
         trunk.maintainer,

@@ -16,6 +16,7 @@ import pytest
 from server.knowledge.app import lexical_leg
 from server.knowledge.app.search import ChunkHit, HybridSearchQuery, lexical_search
 from server.knowledge.domain import ranked_page
+from server.knowledge.store import lexical
 
 Key = tuple[str, str, int, int]
 Row = tuple[Key, float, float]  # key, score, distance
@@ -42,12 +43,17 @@ class Chunks:
         self.rows = rows
         self.retired = retired or set()
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
+        self.settings: list[dict[str, Any]] = []
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         params = dict(params or {})
         sql = " ".join(sql.split())
+        self.settings.append(dict(settings or {}))
         if "{keys:Array(Tuple(" in sql:
             self.calls.append(("rows", sql, params))
             wanted = {tuple(key) for key in params["keys"]}
@@ -140,16 +146,19 @@ async def test_the_ranking_statement_names_neither_embedding_nor_content() -> No
     assert params["idfs"] == [1.5] and params["avgdl"] == 120.0
 
 
-async def test_the_statement_carries_no_text_index_function_and_no_direct_read_setting() -> None:
-    """Fails when the ranking names a text-index function, whose tokens are not the
-    score's, or still sends the setting that only such a function needs."""
-    ch = Chunks([(_key(0), 1.0, 0.5)])
-    await lexical_search(_q(), ch=ch)
-    sql = ch.calls[0][1]
-    for name in ("hasAnyTokens", "hasAllTokens", "hasToken", "searchAny", "searchAll"):
-        assert name not in sql
-    assert "query_plan_direct_read_from_text_index" not in sql and "SETTINGS" not in sql
-    assert "PREWHERE" not in sql
+async def test_the_ranking_and_the_group_carry_the_token_guard_with_direct_read_off() -> None:
+    """Fails when the ranking or the group statement lacks the guard the text indexes
+    skip by, lets the guard decide in place of the score's candidate test, or reads
+    from the text index directly, which can drop rows under `ORDER BY ... LIMIT`."""
+    ch = Chunks([(_key(i), 1.0, 0.5) for i in range(12)])
+    await lexical_search(_q(top_k=3), ch=ch)
+    assert ch.sent() == ["ranking", "group", "rows"]
+    for (_kind, sql, params), settings in zip(ch.calls[:2], ch.settings[:2], strict=True):
+        assert lexical.TOKEN_GUARD in sql and lexical.CANDIDATE in sql
+        assert params["itoks"] == ["deploy"]
+        assert settings == {"query_plan_direct_read_from_text_index": 0}
+        for name in ("hasAllTokens", "hasToken", "searchAny", "searchAll", "PREWHERE"):
+            assert name not in sql
 
 
 def test_the_plan_names_the_tie_group_and_its_places() -> None:

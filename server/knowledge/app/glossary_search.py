@@ -28,6 +28,7 @@ from collections.abc import Awaitable, Callable
 from server.core.background import create_deferred_task
 from server.core.error_summary import error_summary
 from server.core.hashing import query_text
+from server.core.read_envelope import CoverageNotes
 from server.knowledge.api.models_knowledge import (
     GlossaryDefinition,
     GlossaryResult,
@@ -166,7 +167,7 @@ async def with_glossary(
     free, weak = _room_on_page(input.top_k, output.results)
     room = min(glossary_room(input.top_k), free + len(weak))
     try:
-        added = await _added(input, output, names, room) if names and room else []
+        added, notes = await _added(input, output, names, room) if names and room else ([], None)
     except Exception as e:  # noqa: BLE001 — the glossary's pass never fails the ordinary answer
         _withheld(e)
         log.warning("glossary pass failed, nothing added: %s", error_summary(e))
@@ -175,7 +176,7 @@ async def with_glossary(
     # no lexical or exact-key leg matched.
     dropped = {id(h) for h in weak[: max(0, len(added) - free)]}
     kept_hits = [h for h in output.results if id(h) not in dropped]
-    return _answered(output, "expanded", receipts, [*kept_hits, *added])
+    return _answered(output, "expanded", receipts, [*kept_hits, *added], notes)
 
 
 def _first_copy(m: NamedDefinitions, sha256: str) -> SharedDefinition | None:
@@ -215,19 +216,26 @@ def _answered(
     status: GlossaryStatus,
     receipts: list[GlossaryDefinition] | None = None,
     results: list[_SearchHit] | None = None,
+    notes: CoverageNotes | None = None,
 ) -> KnowledgeSearchOutput:
+    """`output` with the `glossary` block of `status`, serving `results` when the glossary
+    changed them, with the coverage `notes` of the pass whose passages they add."""
     glossary = GlossaryResult(status=status, definitions=receipts or [])
     if results is None:
         return output.model_copy(update={"glossary": glossary})
     # The note speaks of the hits served: an added passage may name code, a dropped one
     # may have been the only one that did.
-    return output.model_copy(
+    answer = output.model_copy(
         update={
             "results": results,
             "glossary": glossary,
             "code_note": mark_notes.once_per_reply(results),
         }
     )
+    if notes is not None:
+        # In a new slot: the copy shares the ordinary output's, which keeps its own notes.
+        answer._coverage_notes = CoverageNotes.joined(output._coverage_notes, notes)
+    return answer
 
 
 def other_names(query: str, names: list[str]) -> list[str]:
@@ -248,11 +256,11 @@ def other_names(query: str, names: list[str]) -> list[str]:
 
 async def _added(
     input: KnowledgeSearchInput, output: KnowledgeSearchOutput, names: list[str], room: int
-) -> list[_SearchHit]:
+) -> tuple[list[_SearchHit], CoverageNotes | None]:
     """The passages of one lexical pass over `names` that hold a whole name and that no
-    hit of `output` holds, at most `room`, each marked with its name. The pass ranks by
-    the names' words and takes the ordinary search's query vector for its distances, so
-    it calls no embedder."""
+    hit of `output` holds, at most `room`, each marked with its name, and the pass's
+    coverage notes, None when it adds none. The pass ranks by the names' words and takes
+    the ordinary search's query vector for its distances, so it calls no embedder."""
     served = output.results
     extra = input.model_copy(
         update={
@@ -286,9 +294,9 @@ async def _added(
     # The pass's documents are evidence of the answer only when one of its hits is served.
     if added:
         source_publication.retain(checked.proofs)
-    else:
-        checked.discard()  # nothing of the pass is served: neither its proofs nor its notes
-    return added
+        return added, checked.output._coverage_notes
+    checked.discard()  # nothing of the pass is served: neither its proofs nor its notes
+    return added, None
 
 
 def _passage(hit: _SearchHit, collapse: bool) -> tuple[str, str, str]:

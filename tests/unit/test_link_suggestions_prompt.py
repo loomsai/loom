@@ -33,6 +33,8 @@ _UNSET: dict[str, Any] = {
     "user_id": "-",
     "session_id": "-",
     "held": False,
+    "stage": "",
+    "key_shared": False,
 }
 
 
@@ -192,6 +194,14 @@ def test_prompt_states_the_planned_rule() -> None:
         "A planned experiment has no verdict yet: link it to a hypothesis with tests only."
         in ls.PROMPT
     )
+
+
+def test_prompt_states_the_supersedes_rule() -> None:
+    assert (
+        "- supersedes: decision A replaces decision B, which is no longer the team's choice.\n"
+        in ls.PROMPT
+    )
+    assert "Use supersedes only when A's text says B is replaced or no longer chosen." in ls.PROMPT
 
 
 def test_prompt_states_the_caps() -> None:
@@ -374,7 +384,9 @@ def test_a_reason_is_cut_to_one_line_and_a_quote_kept_in_the_rows_words() -> Non
         ("tests", "experiment", "hypothesis", True),
         ("tests", "hypothesis", "hypothesis", False),
         ("tests", "experiment", "decision", False),
-        ("supersedes", "decision", "decision", False),
+        ("supersedes", "decision", "decision", True),
+        ("supersedes", "decision", "", False),
+        ("supersedes", "requirement", "decision", False),
     ],
 )
 def test_relation_table(relation: str, from_kind: str, to_kind: str, allowed: bool) -> None:
@@ -390,10 +402,17 @@ def test_order_for_accept() -> None:
         ("e", "kind", ""),
         ("f", "link", "derived_from"),
         ("g", "link", "supports"),
+        ("h", "link", "supersedes"),
+        ("i", "kind", ""),
     ]
     ordered = ls.order_for_accept(items, lambda item: (item[1], item[2]))
-    assert [name for name, _, _ in ordered] == ["b", "e", "c", "f", "a", "d", "g"]
+    assert [name for name, _, _ in ordered] == ["b", "e", "i", "c", "f", "a", "d", "g", "h"]
     assert [
         ls.accept_group(t, r)
-        for t, r in (("kind", ""), ("link", "derived_from"), ("link", "tests"))
-    ] == [0, 1, 2]
+        for t, r in (
+            ("kind", ""),
+            ("link", "derived_from"),
+            ("link", "tests"),
+            ("link", "supersedes"),
+        )
+    ] == [0, 1, 2, 3]

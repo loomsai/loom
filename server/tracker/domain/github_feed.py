@@ -6,7 +6,7 @@ from __future__ import annotations
 import hashlib
 import uuid
 from datetime import UTC, datetime
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit
 
 from server.core.github_values import PAGE_SIZE
@@ -14,12 +14,17 @@ from server.core.github_values import FeedInputError as FeedInputError
 from server.core.github_values import positive_id as positive_id
 from server.core.github_values import repository as repository
 from server.core.github_values import since_parameter as since_parameter
+from server.knowledge.domain.kinds.issues import (
+    IgnoreLists,
+    IssueComment,
+    IssueRecord,
+    compose_issue,
+)
 from server.tracker.domain.columns import COLUMNS_READ
+from server.tracker.domain.item_ids import item_id
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 SECRET_PURPOSE = "tracker-github-feed"
-# not a setting: a document's text stays under the document upload bound of 4,000,000 bytes.
-DOCUMENT_MAX_BYTES = 3_900_000
 
 
 class Scan(NamedTuple):
@@ -35,14 +40,16 @@ class FeedCapacityError(RuntimeError):
     """The bounded scan cannot complete its current timestamp boundary."""
 
 
-FILTER_KINDS = ("label", "login")
+FILTER_KINDS = ("label", "login", "comment_login")
 
 
 class Filters(NamedTuple):
-    """The feed's two ignore lists, as the composer applies them."""
+    """The feed's three ignore lists: issues with a label, issues and comments by a login,
+    and comments alone by a comment login."""
 
     labels: frozenset[str] = frozenset()
     logins: frozenset[str] = frozenset()
+    comment_logins: frozenset[str] = frozenset()
 
 
 def filter_changes(
@@ -73,7 +80,17 @@ def writer_grants(lines: list[str], database: str) -> None:
         for name in ("columns", "tables", "databases")
         for table in (name, f"`{name}`")
     }
-    allowed = {"SELECT", "INSERT", "CREATE TABLE", "CREATE VIEW", "SHOW TABLES", "SHOW COLUMNS"}
+    # `init` adds a column an older record's item tables lack and replaces its views
+    allowed = {
+        "SELECT",
+        "INSERT",
+        "CREATE TABLE",
+        "CREATE VIEW",
+        "ALTER ADD COLUMN",
+        "DROP VIEW",
+        "SHOW TABLES",
+        "SHOW COLUMNS",
+    }
     if not lines:
         raise FeedInputError("writer grants could not be verified")
     for line in lines:
@@ -143,12 +160,15 @@ def names(value: Any, key: str) -> list[str]:
 def item_row(repo: str, data: dict[str, Any], *, is_pr: bool) -> dict[str, Any]:
     repo = repository(repo)
     number = positive_id(data.get("number"))
-    kind = "github_pr" if is_pr else "github_issue"
-    row = {name: column_default(family) for name, family in COLUMNS_READ[kind + "s"].items()}
+    table = "github_prs" if is_pr else "github_issues"
+    row = {name: column_default(family) for name, family in COLUMNS_READ[table].items()}
     source_id = f"{repo}#{number}"
+    # the host's global node id, which a transfer or a visibility change keeps
+    upstream_id = str(data.get("node_id") or "")[:128]
     user = data.get("user") or {}
     row.update(
-        id=uuid.uuid5(uuid.NAMESPACE_DNS, f"{kind}:{source_id}"),
+        id=item_id("change" if is_pr else "issue", upstream_id or source_id),
+        upstream_id=upstream_id,
         source_id=source_id,
         number=number,
         url=f"https://github.com/{repo}/{'pull' if is_pr else 'issues'}/{number}",
@@ -217,77 +237,88 @@ def utc(value: datetime) -> datetime:
     return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
-def _omitted(count: int) -> str:
-    return f"{count} earlier comment{' is' if count == 1 else 's are'} not included."
-
-
 def document_row(
     issue: dict[str, Any],
     comments: list[dict[str, Any]],
     *,
+    repo: str,
+    container_label: Literal["Repository", "Team"],
     private: bool,
     observed: datetime,
     ignored: Filters,
 ) -> dict[str, Any]:
-    """One issue as one document, from its stored row and its stored comments: the title,
-    a line of state and labels, the whole body, then every comment under its author and
-    time, oldest first. Over `DOCUMENT_MAX_BYTES` the earliest comments are left out and
-    one line says how many. An issue whose stored row holds no title, body or author was
-    retracted upstream: its document is empty and marked deleted. So is the document of
-    an issue that carries a label of `ignored` or whose author is one of its logins, and
-    a comment by one of those logins is left out of the text."""
-    gone = (
-        not (issue["title"] or issue["body"] or issue["author"])
-        or issue["author"] in ignored.logins
-        or not ignored.labels.isdisjoint(issue["labels"])
-    )
+    """One issue as one document, from its stored row and its stored comments, composed by
+    the shared issue composer (`compose_issue`). An issue whose stored row holds no title,
+    body or author was retracted upstream: its document is empty and marked deleted. So is
+    the document of an issue that carries a label of `ignored` or whose author is one of
+    its logins. A comment by one of its logins or comment logins is left out of the text.
+    Every row's labels start with `repository:<repo>`, so a reader that keeps only a row's
+    first tags keeps it whatever the labels."""
     state = "open" if utc(issue["closed_at"]) == EPOCH else "closed"
-    said = sorted(
-        (
-            comment
-            for comment in comments
-            if (comment["body"] or comment["author"]) and comment["author"] not in ignored.logins
-        ),
+    # Stored order is not time order: comments of one time keep their id order.
+    listed = sorted(
+        (comment for comment in comments if comment["body"] or comment["author"]),
         key=lambda comment: (utc(comment["created_at"]), comment["comment_id"]),
     )
-    text, omitted = "", 0
-    if not gone:
-        reason = f" ({issue['state_reason']})" if issue["state_reason"] else ""
-        labels = f" Labels: {', '.join(issue['labels'])}." if issue["labels"] else ""
-        head = f"{issue['title']}\nState: {state}{reason}.{labels}"
-        if issue["body"]:
-            head += "\n\n" + issue["body"]
-        blocks = [
-            f"{comment['author'] or 'unknown'} commented at "
-            f"{utc(comment['created_at']).strftime('%Y-%m-%dT%H:%M:%SZ')}:\n{comment['body']}"
-            for comment in said
-        ]
-        # Each part after the head costs its text and the blank line before it. The line
-        # that counts the comments left out is paid for only when one is left out.
-        costs = [len(block.encode()) + 2 for block in blocks]
-        room = DOCUMENT_MAX_BYTES - len(head.encode())
-        if sum(costs) > room:
-            room -= len(_omitted(len(blocks)).encode()) + 2
-            while costs and room >= costs[-1]:
-                room -= costs.pop()
-            omitted = len(costs)
-        text = "\n\n".join([head, *([_omitted(omitted)] if omitted else []), *blocks[omitted:]])
+    lists = IgnoreLists(
+        labels=ignored.labels,
+        issue_authors=ignored.logins,
+        comment_authors=ignored.logins | ignored.comment_logins,
+    )
+    composed = None
+    if issue["title"] or issue["body"] or issue["author"]:
+        number = issue["number"]
+        composed = compose_issue(
+            IssueRecord(
+                number=(
+                    f"{repo.partition('/')[2]}-{number}"
+                    if container_label == "Team"
+                    else f"#{number}"
+                ),
+                title=issue["title"],
+                url=issue["url"],
+                container_label=container_label,
+                container=repo,
+                state=state + (f" ({issue['state_reason']})" if issue["state_reason"] else ""),
+                labels=tuple(issue["labels"]),
+                author=issue["author"],
+                author_id=issue["author"],
+                author_non_human=issue["author"].endswith("[bot]"),
+                opened_at=utc(issue["created_at"]),
+                body=issue["body"],
+                comments=tuple(
+                    IssueComment(
+                        author=comment["author"],
+                        author_id=comment["author"],
+                        non_human=comment["author"].endswith("[bot]"),
+                        created_at=utc(comment["created_at"]),
+                        url="",
+                        body=comment["body"],
+                        hidden=False,
+                    )
+                    for comment in listed
+                ),
+            ),
+            lists,
+        )
+    text = composed.text if composed else ""
+    kept = [comment for comment in listed if comment["author"] not in lists.comment_authors]
     return dict(
         number=issue["number"],
         item_id=issue["source_id"],
-        title="" if gone else issue["title"],
+        title=issue["title"] if composed else "",
         body=text,
         link=issue["url"],
-        labels=[] if gone else list(issue["labels"]),
+        labels=[f"repository:{repo}", *(issue["labels"] if composed else [])],
         state=state,
         created_at=utc(issue["created_at"]),
-        updated_at=max(utc(row["updated_at"]) for row in (issue, *said)),
+        updated_at=max(utc(row["updated_at"]) for row in (issue, *kept)),
         content_sha256=hashlib.sha256(text.encode()).hexdigest(),
-        comments_omitted=omitted,
+        comments_omitted=composed.cut_comments if composed else 0,
         # The most restrictive classification of the observation, the issue and its comments.
         is_private=int(
             private or int(issue["is_private"]) or any(int(c["is_private"]) for c in comments)
         ),
         visibility_checked_at=observed.replace(microsecond=0),
-        deleted=int(gone),
+        deleted=int(composed is None),
     )

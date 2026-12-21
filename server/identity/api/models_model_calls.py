@@ -10,8 +10,11 @@ back on.
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Annotated
 
 from pydantic import BaseModel, Field
+
+from server.core.content_tag import CONTENT
 
 
 class OrgSetModelCallsInput(BaseModel):
@@ -34,7 +37,7 @@ class OrgModelCallsOutput(BaseModel):
     # Whether the org's data may go to a model; true when it was never set.
     enabled: bool
     # The note given with the last change; "" when none.
-    reason: str = ""
+    reason: Annotated[str, CONTENT] = ""
     # Who made the last change; "" when it was never set.
     updated_by: str = ""
     # When the setting last changed (UTC), None when it was never set; while off,

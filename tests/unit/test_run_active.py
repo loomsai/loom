@@ -41,13 +41,14 @@ CODE_NS = "code-acme-api"
 class _Grants:
     """Ana's grants: viewer on every namespace but those in `unread`, admin on those in
     `admin`; the namespaces in `restricted` are restricted; the code registry holds
-    `acme/api` (`REPO_ID`) unless it cannot be read."""
+    `REPO_ID` under `repo_name` (`acme/api`) unless it cannot be read."""
 
     def __init__(self) -> None:
         self.unread = {"secret", "other"}
         self.admin: set[str] = set()
         self.restricted: set[str] = set()
         self.registry_unread = False
+        self.repo_name = "acme/api"
         self.asked: list[tuple[str, Role]] = []
 
     async def reach(self, org: str, ns: str, role: Role) -> bool:
@@ -60,7 +61,7 @@ class _Grants:
     def registry(self, org: str) -> dict[str, Repository]:
         if self.registry_unread:
             raise RegistryUnread("o")
-        return {REPO_ID: Repository(REPO_ID, "acme/api", CODE_NS)}
+        return {REPO_ID: Repository(REPO_ID, self.repo_name, CODE_NS)}
 
 
 @pytest.fixture(autouse=True)
@@ -1254,6 +1255,37 @@ async def test_my_repos_asks_for_the_repositories_of_the_callers_active_runs(
     (read,) = ch.statements("presence = 'on'")
     assert read.params["repo_ids"] == [REPO_ID]
     assert "ben-run" in {r.run_id for r in out.runs}
+
+
+@pytest.mark.asyncio
+async def test_a_stored_repository_name_with_an_at_sign_is_answered_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a run's stored name that holds an `@` is answered as its `repo`, or as
+    the name of a repository `my_repos` asks for: the repository is named by its id."""
+    unheld = "3333333333"  # the registry holds no repository of this id
+    rows = [_state("mine", repo_id=unheld, repo_name="ci/made-up@git.example")]
+    _install(monkeypatch, rows)
+    out = await _active(my_repos=True)
+    assert [(r.run_id, r.repo, r.repo_id) for r in out.runs] == [("mine", "", unheld)]
+    assert [(r.repo, r.repo_id) for r in out.repos_read] == [("", unheld)]
+
+
+@pytest.mark.asyncio
+async def test_a_registry_name_with_an_at_sign_names_the_repository_in_repos_read_alone(
+    monkeypatch: pytest.MonkeyPatch, grants: _Grants
+) -> None:
+    """Fails when a run stored under the registry's name `team/name@v2` is answered with
+    that name as its `repo`, or when the `repos_read` row of a caller who reads the
+    repository takes the run's empty name over the registry's."""
+    grants.admin = {CODE_NS}
+    grants.repo_name = "team/name@v2"
+    _install(monkeypatch, [_state("mine", repo_name="team/name@v2")], presence=[])
+    out = await _active(my_repos=True)
+    assert [(r.run_id, r.repo, r.repo_id) for r in out.runs] == [("mine", "", REPO_ID)]
+    assert [(r.repo, r.repo_id, r.audience) for r in out.repos_read] == [
+        ("team/name@v2", REPO_ID, "maintainer")
+    ]
 
 
 @pytest.mark.asyncio

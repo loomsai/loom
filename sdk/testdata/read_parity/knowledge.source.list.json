@@ -1,0 +1,20 @@
+{
+  "op": "knowledge.source.list",
+  "request": {
+    "org": "acme",
+    "namespace": "team"
+  },
+  "answer": {
+    "sources": [],
+    "copy_counts": {
+      "expired_sources_week": 0,
+      "silent_sources": 0,
+      "withheld_sources": 0
+    },
+    "enabled": false,
+    "accepts_sources": true,
+    "self_service": true,
+    "slack_private_channels": false
+  },
+  "volatile": []
+}

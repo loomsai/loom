@@ -2,7 +2,7 @@
 // in that view's chunk and the shell evaluates only the functions it calls. Importers
 // still import from `api.ts`.
 import { LONG_CALL_MS, post } from "../api";
-import type { GrantRole, RequestOpts } from "../api";
+import type { AttributionPreview, GrantRole, OptOutEntry, RequestOpts, SharedSettingsFields } from "../api";
 import type { DocumentRulesOut } from "./knowledge";
 import { COLLECTIONS_PAGE } from "../lib/collections";
 
@@ -44,6 +44,34 @@ export interface CollectionEntry {
   /** Its rules for its documents; null when it holds none or they were not read, absent
    *  from a server a release behind. */
   document_rules?: DocumentRulesOut | null;
+  /** The date it is archived from, the namespaces that replace it (only those the caller
+   *  reaches) and its down-rank factor; absent from a server a release behind. */
+  archived_on?: string | null;
+  preferred_namespaces?: string[];
+  archived_down_rank_factor?: number | null;
+  /** Its attribution opt-out list, oldest first; null unless the caller administers it. */
+  attribution_opt_out?: OptOutEntry[] | null;
+}
+
+/** `collection.settings_set`'s answer: the archive as stored, and the count of the call's
+ *  change to the attribution opt-out list (null for none). */
+export interface CollectionSettingsResult {
+  namespace: string;
+  changed: boolean;
+  archived_on: string | null;
+  preferred_namespaces: string[];
+  archived_down_rank_factor: number | null;
+  attribution_preview?: AttributionPreview | null;
+  ignored_args?: string[];
+}
+
+/** POST /v1/collection.settings_set (ADMIN on the collection): change only the settings sent. */
+export async function setCollectionSettings(
+  org: string,
+  namespace: string,
+  values: SharedSettingsFields,
+): Promise<CollectionSettingsResult> {
+  return post("/v1/collection.settings_set", { ...values, org, namespace });
 }
 
 export interface CollectionListPage {

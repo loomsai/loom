@@ -82,7 +82,7 @@ from bench.agent_arms import (
     McpDispatcher,
     McpError,
     McpSession,
-    ShippedDispatcher,
+    SearchedDispatcher,
     _loc_fields,
     arm_tools,
     canonical_json,
@@ -517,7 +517,7 @@ def plan_hashes(adapter: Adapter, arms: Sequence[str]) -> dict[str, Any]:
             "memory.search": forced_args("memory.search", "<Question.date_iso>"),
             "conversation.search": forced_args("conversation.search", ""),
         },
-        "limits": _limits_dict(limits),
+        "limits": limits.budgets(),
         "effort": limits.effort,
         "arms": entries,
     }
@@ -689,17 +689,6 @@ def schedule_line(stage: str, title: str, sizes: Sequence[int], concurrency: int
         f"stage {stage} ({title}): {plural(len(sizes), 'chat')}, longest "
         f"{max(sizes, default=0):,} groups, ETA {eta_text(eta)} at {concurrency} chats"
     )
-
-
-def _limits_dict(limits: LoopLimits) -> dict[str, int]:
-    """The loop's budgets as the plan holds them (`effort` is held beside them)."""
-    return {
-        "tool_calls": limits.tool_calls,
-        "tool_search_calls": limits.tool_search_calls,
-        "model_turns": limits.model_turns,
-        "result_chars": limits.result_chars,
-        "max_tokens": limits.max_tokens,
-    }
 
 
 def plan_limits(plan: Mapping[str, Any]) -> LoopLimits:
@@ -2197,7 +2186,7 @@ class ShippedStart:
 
     hooks: dict[str, HookOutput]
     context: dict[str, Any]
-    dispatcher: ShippedDispatcher
+    dispatcher: SearchedDispatcher
     mcp: McpDispatcher
 
 
@@ -2239,7 +2228,7 @@ async def start_shipped(
     return ShippedStart(
         hooks={"SessionStart": primer, "UserPromptSubmit": recall},
         context=context_message(primer=primer.text, listing=listing, recall=recall.text),
-        dispatcher=ShippedDispatcher(mcp, listing),
+        dispatcher=SearchedDispatcher(mcp, listing.deferred()),
         mcp=mcp,
     )
 

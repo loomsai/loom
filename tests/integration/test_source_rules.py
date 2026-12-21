@@ -3,8 +3,10 @@ rule is previewed, refused without the source's name or with a stale hash, confi
 a pending change a viewer sees without the rule's value, cancelled (which removes the
 rule), confirmed again and applied by the governance pass, which deletes the series'
 transcripts for good and leaves the rest; removing the rule needs the name; a `document`
-rule deletes its copy at once. What a sync turn keeps out before a fetch is
-tests/unit/test_source_gate.py's.
+rule deletes its copy at once; a profile row in the rules table is no rule, moves no
+rules version and blocks no sync. A `document` rule records its reason and requester,
+and the purge then deletes every version of its copy. What a sync turn keeps out before a
+fetch is tests/unit/test_source_gate.py's.
 The transcripts are written in-process as the sync worker writes them, and the pass runs
 in-process (`knowledge_source_governance`'s `run_pass`)."""
 
@@ -242,6 +244,75 @@ async def test_a_document_rule_deletes_its_copy_at_once(
     assert _live(url, admin, ns, kept)
     [rule] = _post(url, admin, "knowledge.source.inspect", at).json()["rules"]
     assert (rule["kind"], rule["note"]) == ("document", "Board prep")
+    # The rule records why and who asked: privacy and the caller, as none was sent.
+    [(reason, requester)] = ch_client.query(
+        "SELECT reason, requester FROM loom.knowledge_source_rules FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND rule_id = {id:String}",
+        parameters={"org": ORG, "ns": ns, "id": rule["rule_id"]},
+    ).result_rows
+    assert reason == "privacy" and requester.endswith("ana@acme.com")
+
+    # The purge then deletes every version of the copy, and a restore answers it is gone.
+    from server.knowledge.app import document_removals
+    from server.knowledge.workers import document_purge
+
+    records = await document_removals.removals_where(ORG, ns, state="removed", limit=100)
+    assert [(r.source_uri, r.kind, r.cause) for r in records] == [(uri, "privacy", "rule")]
+    assert await document_purge._purge_batch(ORG, ns, records, "p_rules") == (1, 0, 0)
+    [(versions,)] = ch_client.query(
+        "SELECT count() FROM loom.documents WHERE org = {org:String} "
+        "AND namespace = {ns:String} AND source_uri = {uri:String}",
+        parameters={"org": ORG, "ns": ns, "uri": uri},
+    ).result_rows
+    assert versions == 0
+    back = _post(url, admin, "knowledge.restore", {"org": ORG, "namespace": ns, "source_uri": uri})
+    assert (back.json()["reason"], back.json()["purge_cause"]) == ("purged", "rule")
+
+
+@pytest.mark.asyncio
+async def test_a_profile_row_is_no_rule_and_blocks_no_sync(
+    control_plane_url: str, ch_client: Any, mint_test_token: Any
+) -> None:
+    os.environ.get("LOOM_CH_HOST") or pytest.skip("LOOM_CH_HOST not set")
+    from server.core.ch import get_client
+    from server.knowledge.app import source_gate, source_rules
+    from server.knowledge.domain.source_rules import Rule
+    from server.knowledge.store import source_rules as rules_store
+    from server.knowledge.store import sources as store
+
+    ns = f"srr-{uuid.uuid4().hex[:8]}"
+    url = control_plane_url
+    admin = mint_test_token(org=ORG, namespaces=[ns], roles=["admin"], subject="ana@acme.com")
+    at = {"org": ORG, "namespace": ns, "name": NAME}
+    _seed(ch_client, ns, str(uuid.uuid4()))
+    await get_client().connect()
+    add = [{"kind": "title_contains", "value": {"text": "budget"}}]
+    saved = _post(url, admin, OP, {**at, "add": add})  # no stored match: no confirm
+    assert saved.status_code == 200, saved.text[:300]
+    src = await store.get_source(ORG, ns, NAME)
+    assert src is not None
+    version = await source_rules.rules_version(src)
+
+    # A profile row, as the rules table stores one: a JSON value and no match keys.
+    profile = Rule(
+        "p_reference_x", "reference", {"pattern": "ACME-[0-9]+"}, (), "", "", datetime.now(UTC)
+    )
+    next_version = await rules_store.rules_next_version(ORG, ns, NAME)
+    await rules_store.insert(
+        [rules_store.rule_row(src, profile, actor="human:ana@acme.com", version=next_version)]
+    )
+
+    assert await source_rules.rules_version(src) == version
+    gate = await source_gate.open_gate(src, {})  # raises Blocked on a row it cannot decode
+    assert gate.rules is not None and [r.rule_id for r in gate.rules.rules] == ["r_1"]
+    shown = _post(url, admin, "knowledge.source.inspect", at).json()
+    assert [r["rule_id"] for r in shown["rules"]] == ["r_1"]
+    listed = _post(url, admin, "knowledge.source.list", {"org": ORG, "namespace": ns}).json()
+    [seen] = [s for s in listed["sources"] if s["name"] == NAME]
+    assert seen["rule_counts"] == {"title_contains": 1}
+    missing = _post(url, admin, OP, {**at, "remove": ["p_reference_x"], "confirm": NAME})
+    assert missing.status_code == 404, missing.text[:300]
+    assert missing.json()["detail"]["reason"] == "rule_not_found"
 
 
 def test_another_orgs_admin_changes_no_rule(control_plane_url: str, mint_test_token: Any) -> None:

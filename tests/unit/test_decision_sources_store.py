@@ -5,6 +5,7 @@ form field."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import replace
 from typing import Any
@@ -135,6 +136,8 @@ async def test_scrub_text_empties_the_quotes_and_flags_only() -> None:
     )
     outer = _outer_list(ch.statements()[0].sql)
     assert "'[]'" in outer and outer.count("'[]'") == 2
+    # The speaker and its person keys go with the quotes.
+    assert outer.count("''") == 1 and ", [], " in outer
     for column in ("section", "source_uri", "doc_user_id", "outcome_quote_sha256"):
         assert re.search(rf"(^|, ){column}(,|$)", outer.strip()), column
     ch = RecordingCH().on("SELECT namespace, agent", _plain_answer)
@@ -156,7 +159,8 @@ async def test_the_deleted_form_writes_the_address_less_row_then_deletes_the_rea
     assert n == 1
     insert, delete, back = ch.statements()
     outer = _outer_list(insert.sql)
-    assert outer.count("'[]'") == 2 and outer.count("''") == 3
+    # quotes, check flags; section, address, uploader and speaker; speaker keys
+    assert outer.count("'[]'") == 2 and outer.count("''") == 4 and ", [], " in outer
     assert delete.sql.lstrip().startswith("DELETE FROM loom.decision_sources")
     assert "version <= arrayElement({vers:Array(UInt64)}" in delete.sql
     assert back.params["keys"] == [store.edge_key(edge)]
@@ -174,6 +178,57 @@ async def test_the_erasure_form_deletes_the_keys_then_reads_what_is_left() -> No
     assert delete.sql.lstrip().startswith("DELETE FROM loom.decision_sources")
     assert "version <= {now:UInt64}" in delete.sql and delete.params["keys"] == ["decision:k"]
     assert "FINAL" not in read.sql
+
+
+def _said(text: str, record_id: str = "") -> Quote:
+    return Quote(text, None, "", None, None, None, "", record_id=record_id)
+
+
+def _stamped(edge: LineageEdge, ids: list[str], active: str | None = None) -> Any:
+    """The quotes' texts and the speaker a version stamp leaves, None when untouched."""
+    values = store._unstamped(edge, ids, active, "redact")
+    if values is None:
+        return None
+    quotes, _flags, speaker, keys, _cause = values
+    return [q["text"] for q in json.loads(quotes)], speaker, keys
+
+
+def test_a_version_stamp_takes_each_quote_whose_versions_it_names_all_of() -> None:
+    """Fails when a stamp keeps a quote that supports only stamped versions (an untagged
+    one included), takes one another version still holds, keeps the speaker once no
+    quote is left or no other version is supported, or rewrites an edge it changes
+    nothing on."""
+    tagged = _edge(
+        quotes=(_said("two", "v1"), _said("one", "v2")),
+        record_ids=("v1", "v2"),
+        speaker="Ben",
+        speaker_keys=("k-ben",),
+    )
+    assert _stamped(tagged, ["v1"]) == (["one"], "Ben", ["k-ben"])
+    once = replace(tagged, quotes=(_said("one", "v2"),))
+    # One version at a time: once no quote is left, the speaker goes too.
+    assert _stamped(once, ["v2"]) == ([], "", [])
+    assert _stamped(tagged, ["v3"]) is None
+
+    # An untagged quote supports the edge's versions: it goes with the last of them.
+    shared = replace(tagged, quotes=(_said("both"),))
+    assert _stamped(shared, ["v1"]) is None
+    assert _stamped(shared, ["v1", "v2"]) == ([], "", [])
+    # Every quote another version holds and the speaker kept: nothing to rewrite.
+    other = replace(tagged, quotes=(_said("one", "v2"), _said("two", "v2")))
+    assert _stamped(other, ["v1"]) is None
+    # A speaker no quote is left to label goes; an edge with neither is left alone.
+    bare = replace(tagged, quotes=())
+    assert _stamped(bare, ["v1"]) == ([], "", [])
+    assert _stamped(replace(bare, speaker="", speaker_keys=()), ["v1"]) is None
+    alone = replace(tagged, quotes=(_said("only"),), record_ids=("v1",))
+    assert _stamped(alone, ["v1"]) == ([], "", [])
+
+    # An edge naming no version supports the key's active one.
+    early = _edge(quotes=(_said("ship it"),), speaker="Ana", speaker_keys=("k-ana",))
+    assert _stamped(early, ["v9"], active="v9") == ([], "", [])
+    assert _stamped(early, ["v9"], active="v8") is None
+    assert _stamped(early, ["v9"]) is None
 
 
 async def test_rewrite_edges_is_one_statement_and_one_read_back_a_slice() -> None:

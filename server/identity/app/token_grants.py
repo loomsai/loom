@@ -26,8 +26,11 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
+from server.auth import pg_service_accounts
 from server.auth.aliases import lowered
+from server.core import pg
 from server.core.datetimes import naive_utc_now_seconds
+from server.core.listed_names import quoted_name
 from server.identity.app import me_callers, namespace_classification
 from server.identity.store import grants as grants_repo
 from server.operations.base import grant_rank
@@ -89,7 +92,10 @@ async def restricted_roles(
                 continue
             raise HTTPException(
                 status_code=403,
-                detail={"code": "AUTH_INSUFFICIENT", "message": f"cannot delegate access on {ns}"},
+                detail={
+                    "code": "AUTH_INSUFFICIENT",
+                    "message": f"cannot delegate access on {quoted_name(ns)}",
+                },
             )
         token_role = (delegated.ns_roles or {}).get(ns) or delegated.roles[0]
         out[ns] = min(held, token_role, key=grant_rank)
@@ -181,6 +187,15 @@ async def grant_restricted_to_token(
 async def _live_grants(
     ch: Any, org: str, subject: str, namespace: str | None
 ) -> list[dict[str, Any]]:
+    if pg.enabled():
+        return await pg.fetch_rows(
+            "SELECT namespace, role, status, granted_at, granted_by FROM loom.namespace_grants"
+            " WHERE org = $1 AND subject = $2 AND revoked_at IS NULL"
+            " AND ($3::text IS NULL OR namespace = $3)",
+            org,
+            subject,
+            namespace,
+        )
     sql = """
         SELECT namespace, role, status, granted_at, granted_by
         FROM loom.namespace_grants FINAL
@@ -207,6 +222,23 @@ async def revoke_token_grants(
     now = naive_utc_now_seconds()
     await grants_repo.insert_rows([revoked_grant_row(org, sa_subject, r, now) for r in rows])
     return len(rows)
+
+
+async def _unrevoked_tokens_of(org: str, creators: list[str], *, ch: Any) -> list[str]:
+    """The subjects of the unrevoked tokens any of `creators` made in `org`, matched in
+    any case, as the token list matches its maker."""
+    if pg.enabled():
+        return await pg_service_accounts.unrevoked_of(org, lowered(creators))
+    sa_rows = await ch.query_all(
+        """
+        SELECT DISTINCT sa_subject FROM loom.service_accounts FINAL
+        WHERE org = {org:String} AND lower(created_by) IN {subs:Array(String)}
+          AND revoked_at IS NULL
+        """,
+        # Any case, as the token list matches its maker.
+        params={"org": org, "subs": lowered(creators)},
+    )
+    return [str(r.get("sa_subject") or "") for r in sa_rows]
 
 
 async def cascade_revoke_to_created_tokens(
@@ -255,18 +287,8 @@ async def cascade_revoke_to_created_tokens(
         log.warning("token grant cascade: spellings of %r unread: %s", subject, e)
         creators = [subject]
     creators = list(dict.fromkeys([*taken, *creators]))
-    sa_rows = await ch.query_all(
-        """
-        SELECT DISTINCT sa_subject FROM loom.service_accounts FINAL
-        WHERE org = {org:String} AND lower(created_by) IN {subs:Array(String)}
-          AND revoked_at IS NULL
-        """,
-        # Any case, as the token list matches its maker.
-        params={"org": org, "subs": lowered(creators)},
-    )
     touched = 0
-    for r in sa_rows:
-        sa = str(r.get("sa_subject") or "")
+    for sa in await _unrevoked_tokens_of(org, creators, ch=ch):
         if sa and await revoke_token_grants(org, sa, namespace=namespace, ch=ch):
             touched += 1
     return touched

@@ -23,10 +23,10 @@ import { useNewDialogs } from "../lib/newDialogs";
 import { invalidateShared } from "../lib/sharedReads";
 import { generatedOpsText } from "../test/opNames";
 import { type View, useStore } from "../lib/state";
-import { Agents } from "./admin/Agents";
 import { Audit } from "./admin/Audit";
 import { Documents } from "./Documents";
 import { Health } from "./admin/Health";
+import { ClientsPanel } from "./admin/Clients";
 import { Spending } from "./admin/Spending";
 import { Setup } from "./Setup";
 
@@ -196,20 +196,21 @@ describe("with no namespace picked", () => {
     // The org's rules stay; the namespace's need a namespace.
     expect(await screen.findAllByLabelText(/^Rules for/)).toHaveLength(1);
     expect(screen.getByLabelText("Rules for the org")).toBeInTheDocument();
-    expect(screen.getByText(NO_NAMESPACE_PICKED)).toBeInTheDocument();
     await settle();
     // The org's rules name no namespace by design: `namespace` is ignored for scope `org`.
     expect(blank().filter((p) => !(p.op === "extraction_policy.get" && p.body.scope === "org"))).toEqual([]);
     expect(posts.some((p) => p.op === "org.model_calls")).toBe(true);
   });
 
-  it("Health reads no namespace's consolidations or health, and its Namespace and Repairs tabs say why", async () => {
+  it("Health reads no namespace's consolidations or health, and its namespace and repairs sections say why", async () => {
     const user = userEvent.setup();
     render(<Health />);
-    await user.click(await screen.findByRole("tab", { name: /Namespace/ }));
-    expect(await screen.findByText(NO_NAMESPACE_PICKED)).toBeInTheDocument();
-    // Repairs says it above its controls and on each unavailable one.
-    await user.click(screen.getByRole("tab", { name: /Repairs/ }));
+    // An admin claim opens on Is it good, where the namespace's section is.
+    const section = await screen.findByRole("region", { name: "This namespace's memory" });
+    expect(within(section).getByText(NO_NAMESPACE_PICKED)).toBeInTheDocument();
+    // The repairs say it above their controls and on each unavailable one.
+    await user.click(screen.getByRole("tab", { name: "Is it working" }));
+    await user.click(screen.getByRole("button", { name: "Repairs" }));
     expect((await screen.findAllByText(NO_NAMESPACE_PICKED)).length).toBeGreaterThan(0);
     await settle();
     expect(blank()).toEqual([]);
@@ -234,7 +235,7 @@ describe("with no namespace picked", () => {
     };
     const user = userEvent.setup();
     render(<Health />);
-    await user.click(await screen.findByRole("tab", { name: /Operation mix/ }));
+    await user.click(await screen.findByRole("tab", { name: "Is it good" }));
     expect(await screen.findByText("org · acme")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "This namespace" })).toBeNull();
     await settle();
@@ -258,8 +259,8 @@ describe("with no namespace picked", () => {
     };
     answers = { "ops.projection_failures.list": { rows: [failure] } };
     const user = userEvent.setup();
+    // An org admin opens on Is it working, where the projection failures are.
     render(<Health />);
-    await user.click(await screen.findByRole("tab", { name: /Projection failures/ }));
     // The org is the scope: badged, each row's namespace named, and Retry says how far it reaches.
     const table = await screen.findByRole("table", { name: "Projection failures" });
     expect(screen.getByText("organization")).toBeInTheDocument();
@@ -305,10 +306,9 @@ describe("with no namespace picked", () => {
       whoami: { authenticated: true, subject: "alice", org: "acme", roles: ["org_admin"], namespaces: [] },
     });
     answers = { "ops.projection_failures.list": { rows: [] } };
-    const user = userEvent.setup();
     render(<Health />);
-    await user.click(await screen.findByRole("tab", { name: /Projection failures/ }));
     expect(await screen.findByText("No write in the org is waiting on a projection.")).toBeInTheDocument();
+    expect(screen.getByText("organization")).toHaveTextContent("organization acme");
   });
 
   it("Usage reads an org admin's usage by namespace across the org, the one breakdown it offers", async () => {
@@ -332,15 +332,25 @@ describe("with no namespace picked", () => {
     expect(blank()).toEqual([]);
   });
 
-  it("the Audit log's Erasures offer no namespace to erase or export, and say why", async () => {
+  // Erasures are the org's: the page opens with no namespace, its Legal holds tab says why
+  // it reads nothing, and its Erasures tab offers no namespace to erase or export.
+  it("Holds and erasures reads no hold, and its Erasures offer no namespace to erase or export, and say why", async () => {
     const user = userEvent.setup();
-    render(<Audit />);
-    await user.click(await screen.findByRole("tab", { name: /Erasures/ }));
+    useStore.setState({ view: "admin:legal_holds" });
+    render(
+      <Suspense fallback={null}>
+        <ViewSwitch view="admin:legal_holds" />
+      </Suspense>,
+    );
+    expect(await screen.findByText(NO_NAMESPACE_PICKED)).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: /Erasures/ }));
     for (const name of ["Export data", "Erase data"]) {
       const button = await screen.findByRole("button", { name });
       expect(button).toHaveAttribute("aria-disabled", "true");
       expect(button).toHaveAccessibleDescription(NO_NAMESPACE_PICKED);
     }
+    await settle();
+    expect(blank()).toEqual([]);
   });
 
   it("the Audit log's Exposure tab reads nothing and says why", async () => {
@@ -433,7 +443,7 @@ describe("with no namespace picked", () => {
     expect(useNewDialogs.getState()).toMatchObject({ memory: false, document: false });
   });
 
-  it("Agents' Forget is unavailable and says why, and clears nothing", async () => {
+  it("Usage's Clients: Forget is unavailable and says why, and clears nothing", async () => {
     answers = {
       "agents.connected": {
         window_hours: 24,
@@ -450,7 +460,7 @@ describe("with no namespace picked", () => {
       },
     };
     const user = userEvent.setup();
-    render(<Agents />);
+    render(<ClientsPanel />);
     await user.click(await screen.findByRole("button", { name: "Actions for claude-code" }));
     const forget = await screen.findByRole("menuitem", { name: /Forget its memories/ });
     await user.click(forget);

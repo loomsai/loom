@@ -35,6 +35,7 @@ from tests.unit.docs_cli import (
     terminal,
     wiring,
 )
+from tests.unit.test_checkout import SENT, reads_alike
 
 COMMIT = "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0"
 OTHER = "b" * 40
@@ -700,13 +701,21 @@ def test_a_refusal_names_the_listing_command_of_its_run(
 def test_a_refusal_names_its_server_without_a_credential(
     wired: Wire, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Fails when the listing command a refusal names holds the `user:password@` of the
-    `--server` the run was given."""
+    """Fails when the listing command a refusal names holds the fragment of the
+    `--server` the run was given, where a credential can ride, or when a run given a
+    `--server` with a `user:password@` sends a call or prints part of it."""
     server = wired(ScriptedServer())
-    given = ["--server", "http://ci:made-up@example.invalid"]
+    given = ["--server", f"{BASE_URL}#made-up"]
     code, out, err = docs(capsys, "confirm", "--row", "1", "--note", "x", *given)
     assert code == 2
     assert session_of(err.split("`")[1]) == ("acme", BASE_URL, None)
+    assert not holds_user_info(server, out, err)
+    sent = len(server.bodies)
+    given = ["--server", "http://ci:made-up@example.invalid"]
+    code, out, err = docs(capsys, "confirm", "--row", "1", "--note", "x", *given)
+    assert (code, out, len(server.bodies)) == (2, "", sent)
+    refusal = "Transport: base_url must be an http(s) URL without user:password@"
+    assert err == f"loom docs confirm: {refusal} (INTERNAL_ERROR)\n"
     assert not holds_user_info(server, out, err)
 
 
@@ -897,53 +906,149 @@ def test_commit_of_an_unknown_repository_exits_2(
     assert docs(capsys, "confirm", *args, "--json") == (2, "", note + "\n")
 
 
-@pytest.mark.parametrize(
-    ("origin", "named"),
-    [
-        ("https://ci:made-up@git.example/acme/widgets.git", "https://git.example/acme/widgets.git"),
-        ("git@git.example:acme/widgets.git", "git@git.example:acme/widgets.git"),
-    ],
-    ids=["url-with-user-info", "login-at-host"],
-)
-def test_commit_asks_for_and_names_the_checkouts_repository_without_its_origins_user_info(
+# A reference that holds `://` or an `@` and names `git.example/acme/api`: a URL whose user
+# info the reader cuts, and two forms it keeps as written.
+WITH_A_LOGIN = [
+    "https://ci:made-up@git.example/acme/api.git",
+    "ci:made-up@git.example/acme/api",
+    "ci@git.example:acme/api.git",
+]
+# One that holds `://`, an `@`, a `?` or a `#` and names no `host/owner/name`.
+NOT_NAMED = [
+    "https://made/up@git.example/acme/api.git",
+    "ci:made-up@git.example/api",
+    "https://git.example/acme/api.git?name=made-up",
+    "git.example/acme/api#made-up",
+]
+
+
+@pytest.mark.parametrize("reference", WITH_A_LOGIN)
+@pytest.mark.parametrize("named", ["origin", "--repo"])
+def test_commit_asks_for_and_names_a_repository_with_a_login_by_its_name_alone(
     wired: Wire,
     capsys: pytest.CaptureFixture[str],
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    origin: str,
+    reference: str,
     named: str,
 ) -> None:
-    """With no `--repo`, the checkout's origin names the repository. Fails when the
-    `repo` sent to `knowledge.list` or `code.repos`, or the note printed for a repository
-    the server does not know, holds the user info of the origin's URL, or when an origin
-    in the `user@host:path` form is not sent as git prints it."""
-    checkout(tmp_path / "widgets", origin, {"a.md": "# A\n"})
-    monkeypatch.chdir(tmp_path / "widgets")
+    """`confirm --commit` with a `--repo`, or in a checkout with an origin, that holds a
+    login. Fails when `knowledge.list` is sent a `repo` other than its `host/owner/name`
+    alone, when `code.repos` is asked for more than that, or when the note printed for
+    a repository the server does not know holds another part of the value."""
+    if named == "origin":
+        checkout(tmp_path / "api", reference, {"a.md": "# A\n"})
+        monkeypatch.chdir(tmp_path / "api")
     server = wired(NoRepository())
-    note = f"{named}: not checked: unknown to this server, or you cannot read it"
-    code, out, err = docs(capsys, "confirm", "--commit", COMMIT, "--moved", "--note", "x")
-    assert [b["repo"] for b in server.sent("knowledge.list")] == [named]
-    assert [b["repo"] for b in server.sent("code.repos")] == [named]
+    note = "git.example/acme/api: not checked: unknown to this server, or you cannot read it"
+    typed = ("--repo", reference) if named == "--repo" else ()
+    code, out, err = docs(capsys, "confirm", "--commit", COMMIT, "--moved", "--note", "x", *typed)
+    assert [b["repo"] for b in server.sent("knowledge.list")] == ["git.example/acme/api"]
+    assert [b["repo"] for b in server.sent("code.repos")] == ["git.example/acme/api"]
     assert (code, out, err) == (2, note + "\n", "")
     assert not holds_user_info(server, out, err)
 
 
-def test_commit_asks_for_and_names_a_typed_repo_without_the_user_info_of_its_url(
-    wired: Wire, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("named", ["origin", "--repo"])
+@pytest.mark.parametrize("option", [(), ("--json",)], ids=("text", "json"))
+def test_commit_names_a_repository_whose_path_has_more_than_two_parts_by_every_part(
+    wired: Wire,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    named: str,
+    option: tuple[str, ...],
 ) -> None:
-    """Fails when the `repo` that `confirm --commit` with `--repo <url>` sends to
-    `knowledge.list` or `code.repos`, or the note it prints for a repository the server
-    does not know, holds the user info of the URL."""
+    """`confirm --commit` with a `--repo`, or in a checkout with an origin, whose path has
+    more than two parts. Fails when `knowledge.list` is sent a `repo` without a part of
+    the path (the server matches a name by its last two parts), when `code.repos` is
+    asked for another text than that host and path, or when the note for a repository
+    the server does not know, on standard output or under `--json` on standard error,
+    names it otherwise or holds a part of the login."""
+    reference = "https://ci:made-up@git.example/acme/platform/api.git"
+    if named == "origin":
+        checkout(tmp_path / "api", reference, {"a.md": "# A\n"})
+        monkeypatch.chdir(tmp_path / "api")
     server = wired(NoRepository())
-    named = "https://github.com/acme/widgets.git"
-    args = ["--commit", COMMIT, "--moved", "--note", "x"]
-    typed = "https://ci:made-up@github.com/acme/widgets.git"
-    code, out, err = docs(capsys, "confirm", *args, "--repo", typed)
-    assert [b["repo"] for b in server.sent("knowledge.list")] == [named]
-    assert [b["repo"] for b in server.sent("code.repos")] == [named]
-    note = f"{named}: not checked: unknown to this server, or you cannot read it"
-    assert (code, out, err) == (2, note + "\n", "")
+    nested = "git.example/acme/platform/api"
+    note = f"{nested}: not checked: unknown to this server, or you cannot read it\n"
+    typed = ("--repo", reference) if named == "--repo" else ()
+    args = ["--commit", COMMIT, "--moved", "--note", "x", *typed, *option]
+    code, out, err = docs(capsys, "confirm", *args)
+    assert [b["repo"] for b in server.sent("knowledge.list")] == [nested]
+    assert [b["repo"] for b in server.sent("code.repos")] == [nested]
+    assert (code, out, err) == ((2, "", note) if option else (2, note, ""))
     assert not holds_user_info(server, out, err)
+
+
+@pytest.mark.parametrize("reference", NOT_NAMED)
+@pytest.mark.parametrize("named", ["origin", "--repo"])
+@pytest.mark.parametrize("option", [(), ("--json",)], ids=("text", "json"))
+def test_commit_sends_and_prints_nothing_of_a_reference_that_names_no_host_owner_and_name(
+    wired: Wire,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reference: str,
+    named: str,
+    option: tuple[str, ...],
+) -> None:
+    """Fails when `confirm --commit`, for a `--repo` or an origin that holds `://`, an
+    `@`, a `?` or a `#` and names no `host/owner/name`, sends a request, prints a part
+    of the value on standard output, on standard error or under `--json`, or ends
+    otherwise than with exit 2 and the line that names what `--repo` takes."""
+    if named == "origin":
+        checkout(tmp_path / "api", reference, {"a.md": "# A\n"})
+        monkeypatch.chdir(tmp_path / "api")
+    server = wired(NoRepository())
+    typed = ("--repo", reference) if named == "--repo" else ()
+    args = ["--commit", COMMIT, "--moved", "--note", "x", *typed, *option]
+    assert docs(capsys, "confirm", *args) == (
+        2,
+        "",
+        "loom docs confirm: --repo, or without it the origin of this checkout, names no "
+        "repository; pass --repo with the host and path of the repository (no @, ? or #), "
+        "its repo:<id> or its code namespace\n",
+    )
+    assert server.bodies == {}
+
+
+@pytest.mark.parametrize(("reference", "sent"), SENT)
+@pytest.mark.parametrize("named", ["origin", "--repo"])
+def test_commit_lists_a_repository_by_a_text_both_builds_read_as_the_one_given(
+    wired: Wire,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    reference: str,
+    sent: str | None,
+    named: str,
+) -> None:
+    """Fails when `confirm --commit`, for a `--repo` or an origin written `host:path`
+    whose path holds a `:`, sends `knowledge.list` its host and path, a text the two
+    builds that serve during an upgrade read as two repositories, so the sections it
+    confirms are those of the repository each reads in the value; or when the note for
+    a repository the server does not know names it otherwise than as it was sent. Such
+    a value goes as read, and one that holds an `@` is sent nowhere and ends the
+    command with the line that names what `--repo` takes."""
+    if named == "origin":
+        checkout(tmp_path / "api", reference, {"a.md": "# A\n"})
+        monkeypatch.chdir(tmp_path / "api")
+    server = wired(NoRepository())
+    typed = ("--repo", reference) if named == "--repo" else ()
+    code, out, err = docs(capsys, "confirm", "--commit", COMMIT, "--moved", "--note", "x", *typed)
+    if sent is None:
+        line = (
+            "loom docs confirm: --repo, or without it the origin of this checkout, names no "
+            "repository; pass --repo with the host and path of the repository (no @, ? or "
+            "#), its repo:<id> or its code namespace\n"
+        )
+        assert (code, out, err) == (2, "", line) and server.bodies == {}
+        return
+    assert [b["repo"] for b in server.sent("knowledge.list")] == [sent]
+    assert reads_alike(reference, sent)
+    note = f"{sent}: not checked: unknown to this server, or you cannot read it\n"
+    assert (code, out, err) == (2, note, "")
 
 
 def test_outputs_are_catalogue_keys(

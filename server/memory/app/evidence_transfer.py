@@ -70,7 +70,7 @@ def _text(v: Any) -> str:
 
 async def _embed_all(embedder: Any, texts: list[str]) -> list[list[float]]:
     """One validated document vector for each imported text."""
-    return await document_vectors(embedder, texts)
+    return await document_vectors(embedder, texts, path="memory")
 
 
 def _iso(v: Any) -> str:
@@ -94,8 +94,8 @@ def _decode_edge_cursor(cursor: str) -> tuple[str, str, str] | None:
 
 
 async def _export_edges(input: MemoryExportEvidenceInput) -> MemoryExportEvidenceOutput:
-    """`kind: edges`: the namespace's live typed links, paged by the table key
-    `(from_key, to_key, relation)`."""
+    """`kind: edges`: the namespace's live typed links, one per edge whatever its authors,
+    paged by edge `(from_key, to_key, relation)`."""
     from server.memory.store import operator_edges as operator_edges_repo
 
     rows = await operator_edges_repo.list_live(

@@ -1,0 +1,56 @@
+{
+  "about": "An approach dropped for cost while it still worked: set aside, never refuted.",
+  "synthetic": true,
+  "negative": false,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "479519d1e4c26c81beee76d430286578f1cfd266ca4f3894be871e4873a95716",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "kafka_dropped",
+      "value": "We dropped Kafka ingestion because the infra budget was cut, though it kept up with load.",
+      "tags": [
+        "source_role:user"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "dec:kafka-ingestion",
+      "value": "Ingest events through Kafka.",
+      "kind": "decision",
+      "status": "proposed"
+    },
+    {
+      "label": "S2",
+      "key": "hyp:kafka-throughput",
+      "value": "Kafka keeps up with the peak ingest rate.",
+      "kind": "hypothesis",
+      "status": "open"
+    }
+  ],
+  "reply": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "decision",
+        "status": "",
+        "reason": "The team chose to stop using Kafka."
+      }
+    ],
+    "links": []
+  },
+  "gold": {
+    "kinds": [
+      {
+        "row": "N1",
+        "kind": "decision",
+        "status": ""
+      }
+    ],
+    "links": []
+  }
+}

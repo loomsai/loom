@@ -20,8 +20,16 @@ Contract:
 Stages wired: extract.parse, extract.judge, extract.truncate, extract.verify, extract.scope
 (a scoped fact held until the whole fleet keeps scopes apart, `fleet_not_ready`, or with
 no free key of its own, `no_free_key`), write, entity.extract, consolidate.merge,
-records.field, chunk.split, learnings.file, restates.mark, and the `op` of a written
-'high' row whose fence failed or ran with its commit's outcome unknown (`high_fence`).
+records.field, chunk.split, learnings.file, restates.mark, the `op` of a written
+'high' row whose fence failed or ran with its commit's outcome unknown (`high_fence`), and
+link_suggestions: a coding capture that writes no suggestion job (`imported`,
+`no_session`, `fleet`, `no_model`, `switched_off`, `scope_refused`), a new row left out of
+the prompt for its readers (`audience`), a suggestion the reply's validation leaves out
+(`shape`, `bad_ref`, `kind`, `has_kind`, `two_kinds`, `status`, `self_link`,
+`no_new_end`, `relation`, `planned_outcome`, `direction`, `not_decision_key`,
+`not_retirable`, `undecided`, `shared_key`, `quote`, `ungrounded`, `no_reason`,
+`duplicate`, `row_cap`, `reply_cap`), and one the pass's filters leave out (`blacklisted`,
+`forgotten`, `rejected_before`, `accepted_before`, `edge_exists`).
 """
 
 from __future__ import annotations

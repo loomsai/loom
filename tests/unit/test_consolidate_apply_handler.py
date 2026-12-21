@@ -32,6 +32,7 @@ from server.memory.app.consolidate_apply import (
     handle_memory_consolidate_apply,
 )
 from server.memory.domain.consolidate_hash import cluster_hash
+from server.memory.domain.delete_marks import set_aside_trace
 from server.memory.store import MemoryRow
 from tests.unit.clock_fake import ManualClock
 from tests.unit.test_memory_consolidate_handler import (
@@ -349,6 +350,22 @@ async def test_a_replay_says_already_applied_and_writes_nothing(
     assert len(world.ch.inserts) == sent and world.embedder.calls == 1
     # The members that are gone are read in one read, not one for each.
     assert [sorted(ids) for ids in world.id_reads] == [[_NAME_ID, _FOOD_ID]]
+
+
+@pytest.mark.asyncio
+async def test_a_replay_over_a_summary_set_aside_since_says_already_applied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A set-aside keeps the summary's text and stores its trace behind a prefix.
+    world = _World(monkeypatch, _two_row_cluster())
+    (cluster,) = await _previewed(world, _LLM(_DOG))
+    assert _outcomes(await _apply([cluster])) == [("applied", "")]
+    world.settle()
+    (summary,) = world.summaries()
+    summary["source_trace"] = set_aside_trace(summary["source_trace"])
+    sent = len(world.ch.inserts)
+    assert _outcomes(await _apply([cluster])) == [("already_applied", "")]
+    assert len(world.ch.inserts) == sent
 
 
 @pytest.mark.asyncio

@@ -492,9 +492,9 @@ describe("what a preview and a run say", () => {
   });
 });
 
-// What a rule's schedule and its last unattended run say.
+// What a rule's schedule and its last run say.
 
-/** The outcome and reason pairs an unattended run is recorded with, read from the server's
+/** The outcome and reason pairs a run is recorded with, read from the server's
  *  source. Null in a frontend-only checkout. */
 async function serverRunReasons(): Promise<[string, string][] | null> {
   const domain = await repositoryText("server", "memory/domain/copy_rules.py");

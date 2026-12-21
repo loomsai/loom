@@ -1,59 +1,57 @@
 """Pure, ClickHouse-free temporal-visibility oracles shared by the
 bi-temporal benches (`fama_forgetting.py`, `fact_consolidation.py`,
-`mutation_sequence.py`).
+`mutation_sequence.py`, `temporal_adr_e2e.py`).
 
-These mirror — byte-for-byte in intent — the as-of WHERE clauses the
-server already ships, so a bench can decide *locally* whether a row
-SHOULD have surfaced at a given event-time before it ever asserts what
-Loom actually returned. Keeping the oracle here (not inline in each
-harness) means the boundary semantics are unit-testable without a live
-CH, and every harness agrees on what "visible as-of T" means.
+A bench decides locally whether a row should have surfaced at a given
+world instant before it asserts what Loom returned, so the boundary
+semantics are unit-testable without a server and every harness agrees on
+what "visible as of T" means.
 
-Two as-of shapes exist in Loom and they are NOT the same:
+Both planes read a half-open interval `[valid_from, valid_to)`: a row is
+visible at `valid_from` and gone at `valid_to`, so a decision that closes
+at the instant its successor opens never overlaps it and leaves no gap.
 
-  • Triple / facts plane (`facts.list`, `loom.entity_triples`) is a true
-    interval test against `(valid_from, valid_to)`:
-        (valid_from IS NULL OR valid_from <= as_of)
-        AND (valid_to IS NULL OR valid_to >= as_of)
-    — see server/memory/app/facts.py (handle_facts_list). BOTH bounds
-    are inclusive, so at exactly as_of == valid_to the closed interval
-    is still considered visible (the closing fact's valid_from == the
-    closed fact's valid_to). Forgetting must therefore be asserted
-    *strictly after* the close instant, which `forgetting_violation`
-    enforces by construction.
+  * The facts plane (`facts.list`, `facts.traverse`, `facts.path`) tests
+    `valid_from <= as_of AND (valid_to IS NULL OR valid_to > as_of)`
+    against each triple or edge. It takes `as_of` only: a `known_as_of`
+    is refused with `PAST_TIME_UNSUPPORTED`.
 
-  • Memory plane (`memory.search` / `memory.get` / `memory.list`) only
-    has a lower bound: `coalesce(valid_at, temporal_anchor, created_at)
-    <= as_of` under the default valid_time basis (the event date beats the
-    ingest clock; see server/server/memory/domain/temporal_sql.py), or
-    `created_at <= as_of AND (invalid_at IS NULL OR invalid_at > as_of)`
-    under knowledge_time — see MemorySearchInput.as_of. There is no
-    upper-bound `valid_to` on the memory row, so "invalidated never
-    resurfaces" is a *triple-plane* invariant; on the memory plane the
-    disambiguator is supersession + recency, not interval exclusion.
+  * The memory plane (`memory.get`, `memory.search`, `memory.list`) holds
+    versions of a key. Each version carries `valid_at` / `valid_to` (world
+    time) and a record stamp (when Loom committed it). `as_of` asks what
+    held in the world; `known_as_of` asks what Loom had recorded by then.
+    A read counts the versions recorded at or before `known_as_of` (every
+    version when it is absent) and walks them newest first, skipping each
+    that starts after `as_of`; the first one left answers, unless it has
+    ended by `as_of`: `memory_version_as_of`.
+
+Record time is the server's clock; a writer cannot set it.
 """
 
 from __future__ import annotations
 
-from datetime import datetime
+from collections.abc import Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
 
 
 def _as_dt(value: datetime | str | None) -> datetime | None:
     """Coerce an ISO-8601 string (or datetime, or None) to a naive UTC
     datetime, matching how the server normalizes its DateTime params.
-    Loom stores naive-UTC; a trailing 'Z' or offset is stripped to
-    naive so comparisons never mix aware/naive (which would raise)."""
+    Loom stores naive-UTC; an offset is converted to UTC before it is
+    dropped, so two spellings of one instant compare equal and
+    comparisons never mix aware/naive (which would raise)."""
     if value is None:
         return None
     if isinstance(value, datetime):
-        return value.replace(tzinfo=None) if value.tzinfo else value
+        return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo else value
     text = str(value).strip()
     if not text:
         return None
     if "T" in text or " " in text:
         text = text.replace("Z", "+00:00").replace(" ", "T", 1)
         dt = datetime.fromisoformat(text)
-        return dt.replace(tzinfo=None) if dt.tzinfo else dt
+        return dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo else dt
     # Date-only: anchor to start-of-day, matching the server's
     # date-only normalization for valid_from.
     return datetime.fromisoformat(text)
@@ -64,21 +62,57 @@ def triple_visible_as_of(
     valid_to: datetime | str | None,
     as_of: datetime | str,
 ) -> bool:
-    """The triple/facts-plane interval oracle.
+    """The interval oracle: True iff `[valid_from, valid_to)` holds `as_of`.
 
-    Returns True iff a triple with the given (valid_from, valid_to)
-    interval is visible at `as_of`, replicating the inclusive-both-ends
-    predicate in handle_facts_list / handle_memory_record_query. NULL
-    bounds mean open (always-true on that side)."""
+    `valid_from` is inclusive and `valid_to` exclusive, as the facts plane
+    reads them. NULL bounds mean open on that side."""
     vf = _as_dt(valid_from)
     vt = _as_dt(valid_to)
     at = _as_dt(as_of)
     assert at is not None, "as_of must be a concrete instant"
     if vf is not None and vf > at:
         return False
-    if vt is not None and vt < at:
+    if vt is not None and vt <= at:
         return False
     return True
+
+
+@dataclass(frozen=True)
+class MemoryVersion:
+    """One recorded version of a memory key: its record stamp (the `version`
+    the write answers with, epoch nanoseconds) and its world-time interval."""
+
+    recorded_at: int
+    valid_at: datetime | str | None = None
+    valid_to: datetime | str | None = None
+
+
+def memory_version_as_of[V: MemoryVersion](
+    versions: Iterable[V],
+    as_of: datetime | str,
+    known_as_of: int | None = None,
+) -> V | None:
+    """The version a memory-plane read sees, or None, as the server's `decide` picks it.
+
+    Counts the versions recorded at or before `known_as_of` (an epoch-nanosecond
+    stamp; every version when None) and walks them newest first, skipping each
+    that starts after `as_of`, so an older version still answers for an earlier
+    date. The first version left answers, unless it has ended by `as_of`: a key
+    whose answering version has ended is not answered by an older one. A
+    `valid_at` of None is read as open from the start; the server starts such a
+    version at its anchor or first write, which this oracle does not model. It covers
+    versions with no delete, expiry, status change or `amend:` correction, which the
+    server's `decide` also weighs."""
+    at = _as_dt(as_of)
+    assert at is not None, "as_of must be a concrete instant"
+    counted = [v for v in versions if known_as_of is None or v.recorded_at <= known_as_of]
+    for version in sorted(counted, key=lambda v: v.recorded_at, reverse=True):
+        start = _as_dt(version.valid_at)
+        if start is not None and start > at:
+            continue
+        end = _as_dt(version.valid_to)
+        return None if end is not None and end <= at else version
+    return None
 
 
 def forgetting_violation(
@@ -91,7 +125,8 @@ def forgetting_violation(
     """FAMA core: a *violation* is surfacing a memory whose validity
     interval does NOT contain `as_of` — i.e. retrieval relied on an
     invalidated fact. Returns True when the harness saw the row but the
-    oracle says the interval is closed before `as_of`.
+    oracle says the interval is closed at or before `as_of`; a fact that
+    surfaces at its own close instant is a violation.
 
     The symmetric case (oracle says visible but the row was missing) is
     a recall miss, not a forgetting violation; callers score that

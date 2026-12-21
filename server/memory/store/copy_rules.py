@@ -27,7 +27,7 @@ from server.memory.domain.copy_rules import (
     served_since,
     updated_since,
 )
-from server.memory.domain.delete_marks import copy_rule_trace
+from server.memory.domain.delete_marks import TRACE_BODY_SQL, copy_rule_trace
 from server.memory.domain.trust import HUMAN_PREFIX
 from server.memory.store.receipt_reads import READER, SERVED_TO_NARROW
 from server.memory.store.rows import MemoryRow, _hydrate
@@ -170,8 +170,9 @@ async def due(
     The one read of copy rules outside an `(org, namespace)` range: the worker serves
     every namespace. It returns no rule's content, and it is not sequentially
     consistent: a run decides again from the two point reads under the rule's claim.
-    The `refused` orgs (`org_registry.work_refused`) have none due: a rule they cannot
-    run never moves its due time, so it would hold the head of the order."""
+    The `refused` orgs (`org_registry.work_refused`) have none due, nor does a rule whose
+    destination is `*`, where no write lands: a rule that cannot run never moves its due
+    time, so it would hold the head of the order."""
     params: dict[str, Any] = {
         "now": now,
         "lim": limit,
@@ -194,7 +195,7 @@ async def due(
                 FROM {TABLE} FINAL
                 WHERE schedule_hours > 0 AND schedule_revision = revision
                   AND schedule_consented_at IS NOT NULL
-                  AND enabled AND tombstoned_at IS NULL{left_out}
+                  AND enabled AND tombstoned_at IS NULL AND namespace != '*'{left_out}
             ) AS rule
             LEFT JOIN (
                 SELECT org, namespace, rule_id, started_at, outcome
@@ -314,12 +315,12 @@ async def copies(
 ) -> dict[str, Any]:
     """What `namespace` holds of the copies the runs of `rule_id` proposed from
     `from_namespace`, in one aggregate over the identity a copy is filed under: the live
-    rows whose `source_trace` names the rule and whose lineage names the source
-    namespace. `pending` counts the undecided ones. `stopped` counts the accepted ones
-    whose source memory is not in `candidate_ids`, the ids one evaluation selected, and
-    `stopped_rows` lists the first `listed` of them by key as `(memory_key, memory_id,
-    source memory id)`. Sequentially consistent: a run's bound is judged from `pending`.
-    ClickHouse's rows under either authority."""
+    rows whose trace, as its writer stored it (`TRACE_BODY_SQL`), names the rule and whose
+    lineage names the source namespace. `pending` counts the undecided ones. `stopped`
+    counts the accepted ones whose source memory is not in `candidate_ids`, the ids one
+    evaluation selected, and `stopped_rows` lists the first `listed` of them by key as
+    `(memory_key, memory_id, source memory id)`. Sequentially consistent: a run's bound
+    is judged from `pending`. ClickHouse's rows under either authority."""
     with sequential_reads():
         row = await (ch or _default_client()).query_one(
             f"""
@@ -338,7 +339,7 @@ async def copies(
                 WHERE {_AT}
                   AND agent = '-' AND user_id = '-' AND session_id = '-'
                   AND tombstoned_at IS NULL
-                  AND startsWith(source_trace, {{trace:String}})
+                  AND startsWith({TRACE_BODY_SQL}, {{trace:String}})
                   AND cross_promoted_from_namespace = {{source:String}}
             )
             """,

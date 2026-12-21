@@ -21,6 +21,14 @@ REGISTRAR_NAME_RE = r"^(REGISTER_[A-Z0-9_]+|register[A-Z]\w*)$"
 
 # not a setting: the ids one caller_counts statement binds; callers batch past it
 CALLER_COUNT_IDS_MAX = 800
+# not a setting: the ids one use_counts statement binds, CALLER_COUNT_IDS_MAX's size for
+# the same reason; callers batch past it
+USE_COUNT_IDS_MAX = 800
+# not a setting: how long one use_counts statement may run
+USE_COUNT_READ_S = 10
+# The edges by which one definition uses another: the use edges a rename reads
+# (`rename/index_reads.py`) and `inherits`, without `fixture_use`, a test's own edge.
+_USE_EDGE_KINDS = ("calls", "uses_type", "inherits", "reads", "writes")
 
 # not a setting: the classes one `inherits_written_since` page returns
 INHERITS_WRITTEN_PAGE = 100_000
@@ -743,6 +751,47 @@ class EdgesMixin(CodeRepoBase):
             }
             for r in rows
         }
+
+    async def use_counts(
+        self, org: str, ns: str, ids: Sequence[str], *, excluded_paths: str
+    ) -> dict[str, int]:
+        """symbol id -> how many definitions outside the paths the regular expression
+        `excluded_paths` matches use it: live tree-sitter `calls`, `uses_type`, `inherits`,
+        `reads` and `writes` edges into it, one per using definition. A type is used more
+        than called, so `code_symbol_stats.fan_in_nontest`, which counts calls, would leave
+        out an enum, a model or a table. Keyed on the table's (org, namespace, tier,
+        to_symbol_id) prefix; an id no live edge reaches is absent. Reads the first
+        USE_COUNT_IDS_MAX ids in one statement."""
+        ids = [i for i in ids if i][:USE_COUNT_IDS_MAX]
+        if not ids:
+            return {}
+        rows = await self._ch.query_all(
+            """
+            SELECT to_symbol_id, uniqExact(from_symbol_id) AS uses
+            FROM (
+                SELECT to_symbol_id, edge_kind, from_symbol_id, path, line,
+                       argMax(tombstoned_at IS NULL, version) AS is_live
+                FROM loom.code_edges
+                WHERE org = {org:String} AND namespace = {ns:String} AND tier = 'treesitter'
+                  AND to_symbol_id IN {ids:Array(String)}
+                  AND edge_kind IN {kinds:Array(String)}
+                  AND from_symbol_id != to_symbol_id
+                  AND NOT match(path, {excluded:String})
+                GROUP BY to_symbol_id, edge_kind, from_symbol_id, path, line
+                HAVING is_live = 1
+            )
+            GROUP BY to_symbol_id
+            """,
+            {
+                "org": org,
+                "ns": ns,
+                "ids": ids,
+                "kinds": list(_USE_EDGE_KINDS),
+                "excluded": excluded_paths,
+            },
+            settings={"max_execution_time": USE_COUNT_READ_S},
+        )
+        return {str(r["to_symbol_id"]): int(r["uses"]) for r in rows}
 
     async def callee_site_counts(
         self, org: str, ns: str, source_ids: list[str], *, min_confidence: float, limit: int

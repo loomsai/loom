@@ -8,6 +8,7 @@ import {
   edgeSource,
   relationLabel,
   shorten,
+  viaText,
   type Selection,
   type VisibleTree,
   type WalkModel,
@@ -17,7 +18,8 @@ import {
 /**
  * Outline — the walk as a tree a keyboard can read. One row per drawn node in tree order,
  * the seed as the root; each row is one line of name and one of metadata (hop, the edge
- * that reached it, the community when known). Roving tabindex: Up / Down move, Right expands
+ * that reached it, or for a closure `via:` and the chain of facts, the community when
+ * known). Roving tabindex: Up / Down move, Right expands
  * a collapsed row or moves into its children, Left collapses or moves to the parent, Home /
  * End jump to the ends, Enter or Space selects. A click on the row selects its node; the
  * edge that reached it has its own button at the row's end, clear of the name and the
@@ -193,6 +195,8 @@ export function Outline({
           const relation = typedEdge
             ? `${relationLabel(n.via_relation)} (${directionWord(n.via_direction)})`
             : `co-mentioned ${n.via_co_occur}×`;
+          // A closure node names the chain of facts behind it in place of the edge.
+          const via = model.closure && n.chain ? `via: ${viaText(n, model.closure)}` : null;
           return (
             <div
               key={n.entity}
@@ -206,7 +210,7 @@ export function Outline({
               aria-selected={isSelected}
               data-edge-selected={edgeSelected || undefined}
               aria-expanded={hasKids ? !isCollapsed : undefined}
-              aria-label={`${n.entity} · hop ${n.hop}${n.parent ? ` · ${relation}` : ""}${pinned.has(n.entity) ? " · pinned" : ""}${hidden ? ` · ${hidden} hidden` : ""}`}
+              aria-label={`${n.entity} · hop ${n.hop}${n.parent ? ` · ${via ?? relation}` : ""}${pinned.has(n.entity) ? " · pinned" : ""}${hidden ? ` · ${hidden} hidden` : ""}`}
               tabIndex={active === n.entity ? 0 : -1}
               onFocus={() => setActive(n.entity)}
               onKeyDown={(e) => onKey(e, n, i)}
@@ -239,7 +243,11 @@ export function Outline({
                 </div>
                 {/* Line 2, muted 12 px: "hop 1 · co-mentioned 20× with logical". */}
                 <div className="text-xs text-text-muted flex items-center gap-1.5 min-w-0">
-                  {parent ? (
+                  {parent && via ? (
+                    <span className={`truncate ${edgeSelected ? "text-text" : ""}`}>
+                      hop {n.hop} · {via}
+                    </span>
+                  ) : parent ? (
                     <span className={`truncate ${edgeSelected ? "text-text" : ""}`}>
                       hop {n.hop} ·{" "}
                       {typedEdge ? (

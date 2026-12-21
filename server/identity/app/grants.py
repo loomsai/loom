@@ -10,9 +10,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from server.auth.grant_claims import admins_change, grant_change, group_change
-from server.core import grant_cache
+from server.core import grant_cache, pg, pg_grants, pg_registry
 from server.core.cursors import decode_bound_cursor, encode_bound_cursor
 from server.core.errors import GrantBusyError, ValidationError
+from server.core.listed_names import quoted_name
 from server.identity.api.models_grants import (
     GrantsApproveInput,
     GrantsApproveOutput,
@@ -27,6 +28,7 @@ from server.identity.api.models_grants import (
     _GrantEntry,
     _PendingForMeEntry,
 )
+from server.identity.app.namespace_autoregister import refuse_new_name
 from server.identity.domain.grants import GrantState, PendingGrant
 from server.identity.store import grants as grants_repo
 from server.operations.base import Role, grant_rank
@@ -90,13 +92,17 @@ async def _enforce_code_ceiling(org: str, namespace: str, role: str) -> None:
 
     if role == _jp.CODE_MEMBER_ROLE:
         return
-    row = await get_client().query_one(
-        """
-        SELECT ifNull(kind, 'memory') AS kind FROM loom.namespaces FINAL
-        WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1
-        """,
-        params={"org": org, "ns": namespace},
-    )
+    if pg.enabled():
+        rows = await pg_registry.select(("kind",), "org = $1 AND namespace = $2", org, namespace)
+        row = rows[0] if rows else None
+    else:
+        row = await get_client().query_one(
+            """
+            SELECT ifNull(kind, 'memory') AS kind FROM loom.namespaces FINAL
+            WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1
+            """,
+            params={"org": org, "ns": namespace},
+        )
     kind = str((row or {}).get("kind") or "memory")
     ceiling = _jp.code_role_ceiling_violation(kind, role)
     if ceiling:
@@ -180,7 +186,7 @@ async def _group_held(org: str, subject: str) -> AsyncIterator[None]:
         return
     async with group_change(org, group_id):
         if await fetch_group(org, group_id) is None:
-            raise ValidationError(f"no group {group_id!r} in {org}")
+            raise ValidationError(f"no group {group_id!r} in {quoted_name(org)}")
         yield
 
 
@@ -214,7 +220,8 @@ async def store_grant(
     issuer: str | None = None,
 ) -> tuple[datetime, str]:
     """`grants.create`'s checks and write: the code-namespace role ceiling, the principal
-    target and a group's claim, then the row under the subject's canonical spelling.
+    target, a new name of another alphabet (`refuse_new_name`) and a group's claim, then
+    the row under the subject's canonical spelling.
     Returns when it was granted and the subject the row is stored under, which
     `grants.create` does not answer. `issuer` is stamped as `granted_by` in place of the
     caller: the maker of an invitation the caller accepts. A row stored under an email,
@@ -224,6 +231,9 @@ async def store_grant(
 
     await _enforce_code_ceiling(input.org, input.namespace, input.role)
     enforce_principal_target(input.namespace, input.subject)
+    # A grant names a namespace without storing anything in it, so it never starts one of
+    # another alphabet than the rule's.
+    await refuse_new_name(input.org, input.namespace)
     async with _group_held(input.org, input.subject):
         granted, subject = await _create_grant(input, may_replace, issuer)
     if "@" in subject:
@@ -359,10 +369,11 @@ async def handle_grants_pending_for_me(
 ) -> GrantsPendingForMeOutput:
     """The pending requests the caller can decide, newest first.
 
-    Up to `limit` of them: those in the namespaces they administer and, for an org admin
-    on a token with no per-namespace roles, those on a namespace with no admin where the
-    gate admits them as its admin. `grants_repo.pending_to_decide` reads both, a window at
-    a time (`_decidable`). The caller is the request's principal (all spellings); their
+    Up to `limit` of them: those in the namespaces they administer and, for a token with
+    no per-namespace roles holding admin or above (a flat admin token, an org admin), those
+    on a namespace with no admin where the gate admits them as its admin, as
+    `grants.approve` does. `grants_repo.pending_to_decide` reads both, a window at a time
+    (`_decidable`). The caller is the request's principal (all spellings); their
     own requests are not approvals."""
     from server.auth.aliases import subject_aliases
     from server.auth.context import current_auth
@@ -371,8 +382,8 @@ async def handle_grants_pending_for_me(
     if auth is None or not auth.subject:
         return GrantsPendingForMeOutput(rows=[])
     subjects = await subject_aliases(input.org, auth.subject)
-    org_admin = auth.has_role(Role.ORG_ADMIN) and not auth.has_ns_roles()
-    claim = _claim_names(auth, input.org) if org_admin else []
+    flat_admin = auth.has_role(Role.ADMIN) and not auth.has_ns_roles()
+    claim = _claim_names(auth, input.org) if flat_admin else []
     rows = await _decidable(auth, input.org, subjects, claim=claim, limit=input.limit)
     return GrantsPendingForMeOutput(rows=[_pending_entry(r) for r in rows])
 
@@ -392,14 +403,14 @@ def _pending_entry(r: PendingGrant) -> _PendingForMeEntry:
 def _claim_names(auth: AuthInfo, org: str) -> list[str] | None:
     """The namespaces of `org` with no admin a flat token's claim reaches at admin, as the
     gate's `can_write` reads it (`write_namespaces`, else `namespaces`): None (every one)
-    for a claim of `*`, and for a token whose platform authority reaches past its claim
-    (`authz.platform_reach`) unless it names `write_namespaces`, which hold even that
+    for a claim of `*`, and for a token whose platform or org admin authority reaches past
+    its claim (`authz.own_reach`) unless it names `write_namespaces`, which hold even that
     authority; [] for a claim of no namespace, or a token of another org that no such
     authority carries, which admit nothing. The statement then reads no namespace the
     gate would refuse for the claim alone."""
     from server.auth import authz
 
-    platform = not auth.write_namespaces and authz.platform_reach(auth, org)
+    platform = not auth.write_namespaces and authz.own_reach(auth, org)
     if auth.org not in ("*", org) and not platform:
         return []
     names = list(auth.write_namespaces or auth.namespaces)
@@ -416,10 +427,11 @@ async def _decidable(
 ) -> list[PendingGrant]:
     """The requests the caller decides: those in the namespaces they administer, and those
     on the namespaces with no admin that `claim` reaches (`_claim_names`). One on a
-    namespace with no admin waits on the org's admins, whom `namespace.adopt` also
-    admits: it is kept only where the gate admits the caller as the namespace's admin,
-    the check `grants.approve` makes, so a restricted namespace, which no org authority
-    reaches, is never named to them. The gate runs after the read, so windows are read
+    namespace with no admin waits on whoever the gate admits as its admin (the org's
+    admins, whom `namespace.adopt` also admits, and a flat admin token whose claim covers
+    it): it is kept only where the gate admits the caller as the namespace's admin, the
+    check `grants.approve` makes, so a restricted namespace, which no org authority or
+    claim of `*` reaches, is never named to them. The gate runs after the read, so windows are read
     until `limit` rows pass, the rows run out or `_MAX_WINDOWS` were read; then one more
     read takes the requests in the caller's own namespaces, which need no gate. One
     `CachedGate` hands every check the caller's grants from the cached grant map, and one
@@ -559,13 +571,19 @@ async def _invitation_gone(org: str, email: str) -> None:
     if not identity_index.on():
         return
     try:
-        with own_write_reads():
-            grant = await get_client().query_one(
-                "SELECT 1 AS x FROM loom.namespace_grants FINAL WHERE org = {org:String} "
-                f"AND lower(subject) = {{email:String}} AND {LIVE_GRANT} LIMIT 1",
-                params={"org": org, "email": email.strip().lower()},
+        if pg.enabled():
+            granted = await pg_grants.exists(
+                f"org = $1 AND lower(subject) = $2 AND {LIVE_GRANT}", org, email.strip().lower()
             )
-        if grant is None:
+        else:
+            with own_write_reads():
+                grant = await get_client().query_one(
+                    "SELECT 1 AS x FROM loom.namespace_grants FINAL WHERE org = {org:String} "
+                    f"AND lower(subject) = {{email:String}} AND {LIVE_GRANT} LIMIT 1",
+                    params={"org": org, "email": email.strip().lower()},
+                )
+            granted = grant is not None
+        if not granted:
             await identity_index.account_gone(email, org)
     except Exception as e:  # noqa: BLE001 — the revoke stands; the reconcile repairs
         log.warning("grants: the index row of a revoked email grant was left: %s", e)
@@ -865,13 +883,18 @@ async def _decide_request(input: GrantsApproveInput) -> GrantsApproveOutput:
     )
 
 
-async def revoke_subject(org: str, subject: str, *, actor: str) -> int:
+async def revoke_subject(org: str, subject: str, *, actor: str, erasure: bool = False) -> int:
     """Revoke every live grant naming `subject` in `org` (a deleted group, an
     erased user), each under its grant's claim and audited as `grants.revoke`,
     from the row read under that claim and versioned above it whatever this
-    host's clock says. Reads again until none is live: a grant written
-    meanwhile is revoked too, and one that still stands fails the call (503)
-    for its caller to retry. Moves the watermark once. Returns how many."""
+    host's clock says. With `erasure` (a user erasure's revoke) the Postgres
+    head keeps each row's date: one version above the row, never the clock; a
+    deleted group's revoke is a writer's and is dated by the clock. Reads
+    again until none is live: a grant written meanwhile is revoked too, and
+    one that still stands fails the call (503) for its caller to retry. Under
+    ClickHouse-only it moves the watermark once; under Postgres each revoke
+    is its own transaction, with its own generation and policy bump (the lock
+    every memory commit of the org waits on) and notice. Returns how many."""
     from server.core.errors import BackendUnavailableError
     from server.observability import audit
 
@@ -890,7 +913,9 @@ async def revoke_subject(org: str, subject: str, *, actor: str) -> int:
                     attempted = True
                     try:
                         await grants_repo.insert_row(
-                            {**row, "revoked_at": _now(), "version": _above(row)}, announce=False
+                            {**row, "revoked_at": _now(), "version": _above(row)},
+                            announce=False,
+                            keep_date=erasure,
                         )
                     finally:
                         # Audited even when the reply is lost: the row may have
@@ -910,16 +935,20 @@ async def revoke_subject(org: str, subject: str, *, actor: str) -> int:
             operation="grants.revoke",
         )
     finally:
-        if attempted:
+        # Under Postgres each revoke moved it in its own transaction.
+        if attempted and not pg.enabled():
             await grant_cache.changed(org, [subject])
 
 
 async def forget_granter(org: str, granter: str) -> int:
     """Blank `granter` as the issuer of the grants it gave others (an erased
     user), each under its grant's claim from the row read there (a revoke or a
-    downgrade that landed meanwhile is kept) and versioned above it. The grants
-    themselves stay: they are the grantees'. Moves the watermark once. Returns
-    how many rows it rewrote."""
+    downgrade that landed meanwhile is kept) and versioned above it: in the
+    Postgres head one version above the row, never the clock, so the row keeps
+    the date of its last writer. The grants themselves stay: they are the
+    grantees'. Under ClickHouse-only it moves the watermark once; under
+    Postgres each rewrite is its own transaction, with its own generation and
+    policy bump and notice. Returns how many rows it rewrote."""
     rewritten = 0
     attempted: set[str] = set()  # announced even when a write's reply was lost
     try:
@@ -931,11 +960,13 @@ async def forget_granter(org: str, granter: str) -> int:
                     continue  # rewritten meanwhile by someone else's grant
                 attempted.add(subject)
                 await grants_repo.insert_row(
-                    {**row, "granted_by": "", "version": _above(row)}, announce=False
+                    {**row, "granted_by": "", "version": _above(row)},
+                    announce=False,
+                    keep_date=True,
                 )
             rewritten += 1
     finally:
-        if attempted:
+        if attempted and not pg.enabled():
             await grant_cache.changed(org, sorted(attempted))
     return rewritten
 

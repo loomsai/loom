@@ -1,0 +1,5 @@
+{
+  "about": "A reply cut inside its second link, as a provider returns it at its output cap.",
+  "stop_reason": "length",
+  "text": "{\n  \"kinds\": [],\n  \"links\": [\n    {\n      \"from\": \"N1\",\n      \"to\": \"S1\",\n      \"quote\": \"reads every row id from the ledger\",\n      \"reason\": \"The export works only if the ledger holds every row id it reads.\",\n      \"relation\": \"supports\"\n    },\n    {\n      \"from\": \"N2\",\n      \"to\": \"S2\",\n      \"quote\": \"must finish within one"
+}

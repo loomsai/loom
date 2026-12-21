@@ -1,0 +1,21 @@
+{
+  "case": "supersedes runs only from a new decision to a stored one: a stored decision replacing a new one, and one new decision replacing another, are left out.",
+  "new_rows": [
+    {"label": "N1", "key": "decision:7c1e0f9a2b4d6e83", "value": "Export from the event stream, not the nightly ledger dump.", "tags": ["source_role:user"], "kind": "decision", "status": "decided", "stage": "decided"},
+    {"label": "N2", "key": "decision:5d2b8e0c4a6f1937", "value": "Keep the export job on one worker; the event stream export replaces the sharded job.", "tags": ["source_role:user"], "kind": "decision", "status": "decided", "stage": "decided"}
+  ],
+  "candidates": [
+    {"label": "S1", "key": "decision:3f9a1c7e5b2d8046", "value": "Export from a nightly dump of the ledger.", "kind": "decision", "status": "decided"}
+  ],
+  "reply": {
+    "kinds": [],
+    "links": [
+      {"from": "S1", "to": "N1", "quote": "not the nightly ledger dump", "reason": "The two decisions name the same export.", "relation": "supersedes"},
+      {"from": "N2", "to": "N1", "quote": "the event stream export replaces the sharded job", "reason": "It names the event stream export.", "relation": "supersedes"}
+    ]
+  },
+  "expect": {
+    "kept": [],
+    "drops": {"direction": 2}
+  }
+}

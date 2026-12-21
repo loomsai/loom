@@ -16,6 +16,11 @@ another lifetime (`expires_in`) up to that maximum:
 Disabling one (`loom bot disable`) refuses every later proof and revokes the
 tokens it already has. One registered `--platform-admin` names no namespace:
 each of its tokens holds the platform_admin role, which spans every org.
+
+Under the Postgres authority the bots are rows of the Postgres table
+(`server.auth.pg_machines`, schemas/pg_migrations/090_service_accounts.sql), copied
+from ClickHouse at the upgrade's boot (`copy_step`); ClickHouse-only keeps the
+ClickHouse table.
 """
 
 from __future__ import annotations
@@ -31,9 +36,13 @@ from typing import Any, TypedDict
 import httpx
 import jwt
 
+from server.auth import pg_machines
 from server.auth.keyring import MIN_RSA_BITS
+from server.core import governance_journal, mode_steps, pg, pg_registry, star_patterns
 from server.core.ch import get_client, own_write_reads
-from server.core.errors import GrantBusyError
+from server.core.errors import GrantBusyError, OverloadedError
+from server.core.repo_base import _CHClient
+from server.core.ttl_cache import MISS, TtlCache
 from server.core.versions import next_version
 
 log = logging.getLogger(__name__)
@@ -91,16 +100,55 @@ async def access_token_maximum_ready(ch: Any) -> bool:
     return await fleet_at(ch, ACCESS_TOKEN_MIGRATION)
 
 
+# The text of every refusal with reason `rollout_incomplete`: a write that waits for
+# `fleet_at`, retried after 30 seconds.
+ROLLOUT_INCOMPLETE = "not every Loom server runs this version yet; try again in a minute"
+
+
 async def fleet_at(ch: Any, migration: int) -> bool:
-    """Every live replica, in every deployment, runs `migration` or later."""
+    """Every live replica, in every deployment, runs `migration` or later. An unread
+    fleet answers False, so what it gates refuses."""
+    return await fleet_state(ch, migration) is True
+
+
+async def fleet_state(ch: Any, migration: int) -> bool | None:
+    """Whether every live replica, in every deployment, runs `migration` or later; None
+    when the heartbeats cannot be read or name no live replica. For a caller that must
+    tell a fleet that cannot be read from one that is behind: one that decides what to
+    retire."""
     from server.core import instances
 
     try:
         live = await instances.read_live(ch, all_deployments=True)
-        return bool(live) and all(int(row["schema_version"] or 0) >= migration for row in live)
-    except Exception as e:  # noqa: BLE001 — an unread fleet refuses what it gates
+        return all(int(row["schema_version"] or 0) >= migration for row in live) if live else None
+    except Exception as e:  # noqa: BLE001 — an unread fleet is an answer, never a failure
         log.warning("fleet check for migration %d failed: %s", migration, type(e).__name__)
-        return False
+        return None
+
+
+# How long a process keeps the fleet's answer for one migration: a gate asked on every
+# request reads the heartbeats once per period.
+FLEET_CACHE_S = 30.0  # not a setting: how long a process may lag the end of a rollout
+_fleet: TtlCache[int, bool] = TtlCache(FLEET_CACHE_S, name="auth.fleet_at", maxsize=64)
+
+
+async def fleet_at_cached(migration: int) -> bool:
+    """`fleet_at`, kept `FLEET_CACHE_S` per migration in this process. A fleet that cannot
+    be read answers False and is kept for no later call."""
+    ready = _fleet.get(migration, MISS)
+    if ready is MISS:
+        ready = await fleet_state(get_client(), migration)
+        if ready is None:
+            return False
+        _fleet.put(migration, ready)
+    return bool(ready)
+
+
+async def require_fleet(ch: Any, migration: int) -> None:
+    """Refuse a write, 503 `rollout_incomplete` with `ROLLOUT_INCOMPLETE`, until every
+    live replica runs `migration` (`fleet_at`); an unread fleet refuses."""
+    if not await fleet_at(ch, migration):
+        raise OverloadedError(ROLLOUT_INCOMPLETE, retry_after_s=30, reason="rollout_incomplete")
 
 
 class Refused(Exception):
@@ -125,13 +173,22 @@ async def get(name: str, *, active_only: bool = True, ch: Any = None) -> Machine
     """The machine identity `name` (only an active one, unless `active_only` is
     off for an operator finishing a disable), read as of every write that
     landed: a replica a moment behind must not mint for a bot just disabled."""
+    row = await _stored(name, active_only=active_only, ch=ch)
+    return _machine(row) if row is not None else None
+
+
+async def _stored(name: str, *, active_only: bool, ch: Any = None) -> dict[str, Any] | None:
+    """The row saved for `name`, every column, as of every write that landed (only an
+    active one when `active_only`)."""
+    if pg.enabled():
+        return await pg_machines.get(name, active_only=active_only)
     active = " AND active = 1" if active_only else ""
     with own_write_reads():
-        row = await (ch or get_client()).query_one(
+        row: dict[str, Any] | None = await (ch or get_client()).query_one(
             f"SELECT * FROM {TABLE} FINAL WHERE name = {{name:String}}{active}",
             params={"name": name},
         )
-    return _machine(row) if row is not None else None
+    return row
 
 
 def _machine(row: dict[str, Any]) -> Machine:
@@ -185,6 +242,11 @@ async def active_namespaces(org: str, names: list[str]) -> set[str]:
     """Those of `names` that are active namespaces of `org`."""
     if not names:
         return set()
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("namespace",), "org = $1 AND namespace = ANY($2::text[]) AND active", org, names
+        )
+        return {r["namespace"] for r in rows}
     with own_write_reads():  # "register it, then the bot" may have used another replica
         rows = await get_client().query_all(
             "SELECT namespace FROM loom.namespaces FINAL WHERE org = {org:String} "
@@ -194,37 +256,58 @@ async def active_namespaces(org: str, names: list[str]) -> set[str]:
     return {r["namespace"] for r in rows}
 
 
-async def naming(org: str, namespace: str, *, ch: Any = None) -> list[str]:
-    """The active bots naming (org, namespace)."""
+async def naming(
+    org: str, namespace: str, *, active_only: bool = True, ch: Any = None
+) -> list[str]:
+    """The bots naming (org, namespace): the active ones, or with `active_only` off the
+    disabled ones too."""
+    if pg.enabled():
+        return await pg_machines.naming(org, namespace, active_only=active_only)
     ch = ch or get_client()
+    active = " AND active = 1" if active_only else ""
     with own_write_reads():
         rows = await ch.query_all(
-            f"SELECT name FROM {TABLE} FINAL WHERE org = {{org:String}} AND active = 1 "
+            f"SELECT name FROM {TABLE} FINAL WHERE org = {{org:String}}{active} "
             "AND arrayExists(r -> r.1 = {ns:String}, ns_roles)",
             params={"org": org, "ns": namespace},
         )
     return [str(r["name"]) for r in rows]
 
 
-async def forget_namespace(org: str, namespace: str, by: str, *, ch: Any = None) -> list[str]:
-    """Drop (org, namespace) from every active bot naming it: it was released,
-    and a next holder of the name is not who the bot was made for. Returns the
+async def forget_namespace(org: str, namespace: str, *, ch: Any = None) -> list[str]:
+    """Drop (org, namespace) from every bot of `org` registered on it, a disabled one
+    included: it was released, and a next holder of the name is not who the bot was made
+    for. A bot keeps its state and its `updated_by`, which a registration, a replace or a
+    disable sets to the operator who made it. A release cut off in a bot's save keeps the
+    claims it holds until that save has answered; a save that is itself cut off, at the
+    claims' end or by a stop that does not wait for it, leaves them to expire. Returns the
     bots changed."""
     ch = ch or get_client()
-    from server.auth.grant_claims import bot_change
+    from server.auth.grant_claims import bot_change, to_its_end_within_claims
 
     changed = []
-    for name in await naming(org, namespace, ch=ch):
+    for name in await naming(org, namespace, active_only=False, ch=ch):
         async with bot_change(name):  # read again under it: a disable or replace may land
-            m = await get(name, ch=ch)
-            if m is not None:
-                m["ns_roles"] = [(ns, role) for ns, role in m["ns_roles"] if ns != namespace]
-                await save(m, by=by, ch=ch)
-                changed.append(m["name"])
+            row = await _stored(name, active_only=False, ch=ch)
+            if row is None or row["org"] != org:
+                continue  # a replace moved it: a pair it holds is another org's
+            m = _machine(row)
+            kept = [(ns, role) for ns, role in m["ns_roles"] if ns != namespace]
+            if len(kept) == len(m["ns_roles"]):
+                continue
+            m["ns_roles"] = kept
+            # To its end, so a cut-off cannot release the bot while its row is in flight.
+            await to_its_end_within_claims(
+                save(m, by=row["updated_by"], active=bool(row["active"]), ch=ch),
+                name=f"bot-release-save {name}",
+            )
+            changed.append(name)
     return changed
 
 
 async def listed() -> list[dict[str, Any]]:
+    if pg.enabled():
+        return await pg_machines.listed()
     with own_write_reads():  # a trust another replica saved a moment ago counts
         return await get_client().query_all(
             f"SELECT name, org, ns_roles, public_keys != '' AS has_key, issuer, audience, claims, "
@@ -234,30 +317,47 @@ async def listed() -> list[dict[str, Any]]:
         )
 
 
-async def save(m: Machine, *, by: str, active: bool = True, ch: Any = None) -> None:
+async def save(m: Machine, *, by: str, active: bool, ch: Any = None) -> None:
+    row = {
+        **m,
+        "platform_admin": int(m.get("platform_admin", False)),
+        "active": int(active),
+        "updated_by": by,
+        "updated_at": datetime.now(UTC),
+    }
+    if pg.enabled():
+        # Before governed_write records a narrowing that never commits.
+        pg_machines.refuse(row)
+    await governance_journal.governed_write(
+        TABLE,
+        [row],
+        lambda: _save(row, ch=ch),
+        # Postgres keys a name's row by its org too.
+        stored=lambda: governance_journal.one_row(_stored(m["name"], active_only=False, ch=ch)),
+    )
+
+
+async def _save(row: dict[str, Any], *, ch: Any) -> None:
     from server.auth.authz import forget_ended
 
+    name = row["name"]
+    if pg.enabled():
+        # In place, the name's row in another org deleted with it.
+        forget_ended("bot", name)
+        try:
+            await pg_machines.save(row)
+        finally:  # a write that raised may have landed
+            forget_ended("bot", name)
+        return
     # Past the name's newest row, whichever replica's clock wrote it: under
     # FINAL a later change with a lower version would be lost.
     ch = ch or get_client()
-    version = await next_version(ch, TABLE, {"name": m["name"]})
-    forget_ended("bot", m["name"])
+    version = await next_version(ch, TABLE, {"name": name})
+    forget_ended("bot", name)
     try:
-        await ch.insert(
-            TABLE,
-            [
-                {
-                    **m,
-                    "platform_admin": int(m.get("platform_admin", False)),
-                    "active": int(active),
-                    "updated_by": by,
-                    "updated_at": datetime.now(UTC),
-                    "version": version,
-                }
-            ],
-        )
+        await ch.insert(TABLE, [{**row, "version": version}])
     finally:  # a write that raised may have landed
-        forget_ended("bot", m["name"])
+        forget_ended("bot", name)
 
 
 async def verify_assertion(
@@ -323,12 +423,15 @@ async def verify_any_workload(token: str) -> tuple[Machine, dict[str, Any]]:
     aud = unverified.get("aud")
     # Read before the signature is: anything but strings is no audience.
     auds = {a for a in (aud if isinstance(aud, list) else [aud]) if isinstance(a, str)}
-    with own_write_reads():
-        rows = await get_client().query_all(
-            f"SELECT * FROM {TABLE} FINAL WHERE issuer = {{iss:String}} AND active = 1 "
-            "ORDER BY name",
-            params={"iss": str(unverified.get("iss", ""))},
-        )
+    if pg.enabled():
+        rows = await pg_machines.of_issuer(str(unverified.get("iss", "")))
+    else:
+        with own_write_reads():
+            rows = await get_client().query_all(
+                f"SELECT * FROM {TABLE} FINAL WHERE issuer = {{iss:String}} AND active = 1 "
+                "ORDER BY name",
+                params={"iss": str(unverified.get("iss", ""))},
+            )
     trusts = [m for m in map(_machine, rows) if m["claims"] and m["audience"] in auds]
     signed: dict[tuple[str, str], dict[str, Any] | Refused] = {}
     met: list[tuple[Machine, dict[str, Any]]] = []
@@ -425,15 +528,8 @@ def _meets(m: Machine, claims: dict[str, Any]) -> None:
     if int(claims["exp"]) - int(claims["iat"]) > m["max_token_s"]:
         raise Refused("invalid_grant", f"the subject token may live at most {m['max_token_s']} s")
     for claim, want in m["claims"].items():
-        if not matches(str(claims.get(claim, "")), want):
+        if not star_patterns.matches(want, str(claims.get(claim, ""))):
             raise Refused("invalid_grant", f"claim {claim!r} does not match the trust")
-
-
-def matches(value: str, want: str) -> bool:
-    """A trust's claim condition: exact, or a prefix when it ends in `*`."""
-    if want.endswith("*"):
-        return value.startswith(want[:-1])
-    return value == want
 
 
 class _Undiscovered(Exception):
@@ -467,6 +563,39 @@ async def _jwks_uri(issuer: str) -> str:
         raise Refused("invalid_client", "the trust's issuer names no https jwks_uri")
     _discovered[issuer] = (jwks_uri, time.monotonic())
     return jwks_uri
+
+
+# -- the one-time step of the upgrade's boot (`boot.MODE_STEPS`) ---------------------------
+
+STEP = pg_machines.STEP
+_COPY_PAGE = 5000  # not a setting: one read and one transaction of a step run once
+
+
+def copy_step(ch: _CHClient) -> mode_steps.Step:
+    """The one-time step that copies every bot from ClickHouse into Postgres, a page of names
+    at a time from the last name copied. No erasure reaches a bot, which holds no memory
+    content, so it leaves no saga's scope out; an org's deletion, which runs after the boot,
+    deletes the copied rows. It clears nothing: no build reads ClickHouse's rows under the
+    Postgres authority."""
+
+    async def page(after: str | None) -> mode_steps.Page:
+        rows = await _copy_page(ch, after, _COPY_PAGE)
+        if not rows:
+            return mode_steps.Page(None, None)
+        last = rows[-1]["name"] if len(rows) == _COPY_PAGE else None
+        return mode_steps.Page(lambda conn: pg_machines.copy_rows(conn, rows), last)
+
+    return mode_steps.Step(page)
+
+
+async def _copy_page(ch: _CHClient, after: str | None, limit: int) -> list[dict[str, Any]]:
+    """The next `limit` bots after the name `after`, in name order: every row, a disabled
+    one too, since none lapses."""
+    return await ch.query_all(
+        f"SELECT * FROM {TABLE} FINAL WHERE name > {{after:String}} "
+        "ORDER BY name LIMIT {limit:UInt32}",
+        params={"after": after or "", "limit": limit},
+    )
 
 
 # The members an RFC 7638 thumbprint hashes, per key type.

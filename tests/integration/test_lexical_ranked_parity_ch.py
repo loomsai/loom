@@ -10,7 +10,7 @@ import math
 import os
 import secrets
 from collections import Counter
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -44,29 +44,22 @@ async def ch() -> AsyncIterator[Any]:
 
 
 @pytest.fixture
-def exact_group_order() -> Iterator[None]:
-    """The statement that orders a tie group runs as a plain scan, as on a server whose
-    ClickHouse has no compact-code read: its order is exact, so a page has one right
-    answer whatever the group's size."""
-    from server.core.vectors import quantized_setting
+def exact_group_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The statement that orders a tie group runs as a plain scan, as on a deployment
+    with the compact-code read off: its order is exact, so a page has one right answer
+    whatever the group's size."""
+    from server.settings import settings
 
-    before = quantized_setting.quantized_codes_state()
-    quantized_setting.set_quantized_codes_supported(False)
-    yield
-    quantized_setting.set_quantized_codes_supported(before)
+    monkeypatch.setattr(settings, "vector_search_quantized_codes", False)
 
 
 @pytest.fixture
-async def server_group_order(ch: Any) -> AsyncIterator[None]:
+async def server_group_order(ch: Any) -> None:
     """The statement that orders a tie group runs as a started server sends it: with
-    the compact-code read where this ClickHouse has one and the vector column is coded."""
-    from server.core.vectors import codes_state, quantized_setting
+    the compact-code read where the vector column is coded."""
+    from server.core.vectors import codes_state
 
-    before = quantized_setting.quantized_codes_state()
-    await quantized_setting.probe_vector_search_settings(ch)
     await codes_state.probe(ch)
-    yield
-    quantized_setting.set_quantized_codes_supported(before)
 
 
 @pytest.fixture
@@ -177,30 +170,33 @@ async def test_pages_equal_the_reference_on_tied_synthetic_text(
         assert page.hits == await lexical_reference.page(q, ch=ch), top_k
 
 
-def _real_pages() -> list[tuple[str, str]]:
-    """`(address, text)` of `REAL_PAGES` pages of `docs/`, spread over its folders."""
+def _real_pages(pages: int = REAL_PAGES) -> list[tuple[str, str]]:
+    """`(address, text)` of `pages` pages of `docs/`, spread over its folders."""
     paths = sorted(p for p in (ROOT / "docs").rglob("*.md") if p.stat().st_size > 2000)
-    step = max(len(paths) // REAL_PAGES, 1)
-    return [(str(p.relative_to(ROOT)), p.read_text()) for p in paths[::step][:REAL_PAGES]]
+    step = max(len(paths) // pages, 1)
+    return [(str(p.relative_to(ROOT)), p.read_text()) for p in paths[::step][:pages]]
 
 
-def _real_rows(org: str, model: str) -> tuple[list[dict[str, Any]], list[str]]:
-    """The pages' chunks as a write stores them: the product's chunker, context, row
-    builder and fake embedder. Also every heading of the pages."""
+def _real_rows(
+    org: str, model: str, *, pages: int = REAL_PAGES, chunks_kept: int = REAL_CHUNKS, dim: int = DIM
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """The chunks of `pages` pages, `chunks_kept` at most, as a write stores them: the
+    product's chunker, context, row builder and fake embedder at `dim`. Also every
+    heading of the pages."""
     from server.embedding.fake import FakeNGramEmbedder
-    from server.knowledge.domain.chunking import chunk_context, chunk_document, embedding_text
+    from server.knowledge.app.writes import chunk_text
+    from server.knowledge.domain.chunking import TextShape, embedding_text
     from server.knowledge.store.chunks import build_chunk_rows
-    from server.settings import settings
 
-    embedder = FakeNGramEmbedder(dim=DIM)
+    embedder = FakeNGramEmbedder(dim=dim)
     rows: list[dict[str, Any]] = []
     headings: list[str] = []
-    for uri, text in _real_pages():
+    for uri, text in _real_pages(pages):
         title = uri.rsplit("/", 1)[-1].removesuffix(".md")
-        chunks = chunk_document(
-            text, size=settings.knowledge_chunk_size, stride=settings.knowledge_chunk_stride
-        )[: max(REAL_CHUNKS - len(rows), 0)]
-        contexts = [chunk_context(title, "", c.breadcrumb) for c in chunks]
+        chunks = chunk_text(text, shape=TextShape(title=title, name=uri), counter=embedder)[
+            : max(chunks_kept - len(rows), 0)
+        ]
+        contexts = [c.context for c in chunks]
         headings += [c.section_path[-1] for c in chunks if c.section_path]
         rows += build_chunk_rows(
             org=org,
@@ -219,7 +215,7 @@ def _real_rows(org: str, model: str) -> tuple[list[dict[str, Any]], list[str]]:
             revision=1,
             doc_format="markdown",
             embedding_model=model,
-            embedding_dim=DIM,
+            embedding_dim=dim,
             now=datetime.now(UTC).replace(microsecond=0, tzinfo=None),
             author={"agent": "-", "user_id": "-", "session_id": "-", "source_class": ""},
         )
@@ -468,8 +464,8 @@ async def test_the_ranking_reads_no_vector_column(
             columns = _chunk_columns(statement)
             assert not columns & {"embedding", "content", "context", "chunk_metadata", "tags"}
             assert {"content_lc", "context_lc", "source_uri", "chunk_idx"} <= columns
-            # By the rows read: a granule at the namespace's edge holds its neighbours'.
-            assert int(statement["read_rows"]) >= MEASURED_CHUNKS
+            # By the rows read: a granule at the namespace's edge holds its neighbours',
+            # and the token guard lets the text indexes skip one that holds no query token.
             assert int(statement["read_bytes"]) / int(statement["read_rows"]) <= 2000
         assert all("embedding" in _chunk_columns(statement) for statement in [*group, *rows])
         print(

@@ -195,7 +195,10 @@ async def test_a_rejection_without_a_hash_is_not_applied(bench: _Bench) -> None:
             "hash_required",
             "",
         )
-        assert out.reason == "send the content hash of the text you read for this key"
+        assert out.reason == (
+            "send this key's content_sha256 in approved_sha256, as memory.get_by_id or "
+            "memory.proposals served it for the text you read"
+        )
     assert await bench.table() == before and before[("p1", _id(1))] == ("proposed", 1)
     assert len(bench.audits) == 1 and bench.mirrored == ["sentinel"]
 
@@ -497,13 +500,13 @@ async def test_a_row_replaced_between_the_two_reads_answers_what_it_holds_now(
 @pytest.mark.parametrize(
     ("newer", "answer"),
     [
-        # Another reviewer accepted the named row, which is now the key's newest.
-        ({"status": "active"}, ("not_proposed", "active", _id(1))),
+        # Another reviewer accepted the named row: the other identity's row still waits.
+        ({"status": "active"}, ("changed", "proposed", _id(2))),
         # The named row was deleted: the other identity's row of the key still waits.
         ({"deleted": True}, ("changed", "proposed", _id(2))),
     ],
 )
-async def test_a_replaced_row_of_a_shared_key_is_answered_in_the_one_newest_row_read(
+async def test_a_replaced_row_of_a_shared_key_answers_the_row_that_still_waits(
     bench: _Bench,
     monkeypatch: pytest.MonkeyPatch,
     newer: dict[str, Any],
@@ -511,8 +514,8 @@ async def test_a_replaced_row_of_a_shared_key_is_answered_in_the_one_newest_row_
 ) -> None:
     """Two identities hold `twin` as pending proposals, and the row the hash names is
     replaced between the two reads, in a batch with a key that is decided and a key no
-    row holds. Fails when `twin` names no row, `other` is not decided and audited alone,
-    or the newest rows of `twin` and `absent` are read in two calls."""
+    row holds. Fails when `twin` does not name the row that still waits, `other` is not
+    decided and audited alone, or the served row of `twin`, which waits, is read."""
     from server.memory import store as memory_repo
 
     await bench.seed(
@@ -539,7 +542,7 @@ async def test_a_replaced_row_of_a_shared_key_is_answered_in_the_one_newest_row_
         ("other", True, "", "rejected", _id(3)),
         ("absent", False, "not_found", "", ""),
     ]
-    assert read == [["twin", "absent"]]
+    assert read == [["absent"]]
     assert [[s["memory_key"] for s in batch] for batch in bench.audits] == [["sentinel"], ["other"]]
     assert bench.mirrored == ["sentinel", "other"]
 
@@ -585,6 +588,51 @@ async def test_a_result_names_the_row_it_judged(bench: _Bench) -> None:
         ("absent", False, "", "not_found", "", "no memory holds this key"),
     ]
     assert bench.mirrored == ["decided"]
+
+
+@needs_clickhouse
+async def test_a_proposal_rewritten_before_its_whole_read_answers_changed(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The proposal at `k` is located, then another write replaces its version before the
+    whole read, while another user's live row holds `k`. Fails when the decision answers
+    from that live row (`not_proposed`) instead of `changed` for the located proposal."""
+    from server.memory import store as memory_repo
+
+    async def replaced(*_a: Any, **_k: Any) -> dict[str, Any]:
+        return {}
+
+    await bench.seed(
+        _row(1, "k", "proposed text"), _row(2, "k", "live text", status="active", user="u2")
+    )
+    monkeypatch.setattr(memory_repo, "whole_rows", replaced)
+    [out] = await bench.decide("reject", {"k": sha256_value("proposed text")})
+    assert (out.decided, out.code, out.status, out.memory_id) == (
+        False,
+        triage.CHANGED,
+        "proposed",
+        _id(1),
+    )
+
+
+@needs_clickhouse
+async def test_a_replaced_key_answers_as_the_same_decision_sent_afterwards(bench: _Bench) -> None:
+    """Two rows still wait at `twin` after the picked one was replaced, and neither is a
+    capture the deciding writer wrote. Fails when a decision limited to that writer's
+    captures answers anything but `not_writer`, or another decision names one of the two
+    rows that wait."""
+    await bench.seed(
+        _row(1, "twin", "one text", user="u1"), _row(2, "twin", "other text", user="u2")
+    )
+    for writer, code in (("human:writer", triage.NOT_WRITER), ("", triage.CHANGED)):
+        out = await p._not_pending(
+            "o", "n", ["twin"], want="proposed", ch=bench.ch, replaced=["twin"], writer=writer
+        )
+        assert (out["twin"].code, out["twin"].status, out["twin"].memory_id) == (
+            code,
+            "proposed",
+            "",
+        )
 
 
 @needs_clickhouse
@@ -773,3 +821,152 @@ async def test_a_requirement_published_during_an_accept_answers_per_key(
     with pytest.raises(ChecksRequiredError):
         await p._write_unrefused(rows, heads, "accept", again, ch=None)
     assert inserts == [["held", "free"], ["free"]]
+
+
+async def test_an_accept_held_midway_by_drift_words_the_repin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an accept held at the commit because a pinned item changed during the
+    call words its reason without the drift: it would ask for results, which cannot
+    clear drift, instead of the re-pin."""
+    from server.core.errors import ChecksRequiredError
+    from server.memory import store as memory_repo
+    from server.memory.domain.suite_gate import Held
+    from tests.unit.test_memory_verify import _row as head
+
+    heads = [head(memory_key="held", status="proposed", requires_review=True)]
+    rows = [memory_repo.build_memory_version_row(heads[0], status="active", version=101)]
+    out = [p.DecideResult("held", True, "active")]
+    identity = memory_repo.identity_key(rows[0])
+    held = Held("held", "deploys", 4, "missing", 1, 0, 0, "c" * 64, False, identity, drifted=2)
+    refusal = ChecksRequiredError([held])
+    inserts: list[int] = []
+
+    async def insert(batch: list[dict[str, Any]], _heads: Any, **_k: Any) -> None:
+        inserts.append(len(batch))
+        if len(inserts) == 1:
+            raise refusal
+
+    monkeypatch.setattr(memory_repo, "insert_versions_over_heads", insert)
+    assert await p._write_unrefused(rows, heads, "accept", out, ch=None) == ([], [])
+    assert (out[0].decided, out[0].code) == (False, "checks_required")
+    assert out[0].reason == triage.checks_reason("deploys", 4, "missing", 0, 0, drifted=2)
+    assert "2 cases drifted" in out[0].reason
+
+
+class _Rule:
+    """The namespace's review rule as `review_routes.rule_on` reads it, and each read."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from server.auth import context
+        from server.memory.app import review_routes
+        from tests.unit.principals import principal
+
+        self.on = False
+        self.fails = False
+        self.asked = 0
+
+        async def rule_on(org: str, namespace: str) -> bool:
+            self.asked += 1
+            if self.fails:
+                from server.core.errors import OverloadedError
+
+                raise OverloadedError("the namespace's review rule could not be read")
+            return self.on
+
+        monkeypatch.setattr(review_routes, "rule_on", rule_on)
+        # A person's own token, so the call over HTTP is their own.
+        person = principal("admin", subject="t", namespaces=("n",), org="o", service_account=False)
+        monkeypatch.setattr(context, "current_auth", lambda: person)
+
+
+_MINE = "a fact I proposed"
+_THEIRS = "a fact an agent proposed"
+_BOTH = {"mine": sha256_value(_MINE), "theirs": sha256_value(_THEIRS)}
+
+
+async def _accept_both(bench: _Bench, *, http: bool = True) -> list[p.DecideResult]:
+    from tests.unit.principals import over_http
+
+    await bench.seed(_row(1, "mine", _MINE, actor=_REVIEWER), _row(2, "theirs", _THEIRS))
+    with over_http(http):
+        return await bench.decide("accept", _BOTH)
+
+
+@needs_clickhouse
+async def test_the_proposer_accepts_their_own_proposal_where_the_rule_is_off(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when an administrator cannot accept a proposal they made on their own call
+    while the namespace's review rule is off; when that acceptance records them as its
+    verifier, or its result and audit row do not say `self_accepted`; or when the rule
+    is read more than once for the batch."""
+    rule = _Rule(monkeypatch)
+    out = await _accept_both(bench)
+    assert [(r.memory_key, r.decided, r.status, r.self_accepted) for r in out] == [
+        ("mine", True, "active", True),
+        ("theirs", True, "active", False),
+    ]
+    rows = await bench.ch.query_all(
+        "SELECT memory_key, verified_by FROM loom.memory FINAL ORDER BY memory_key"
+    )
+    assert [(r["memory_key"], r["verified_by"]) for r in rows] == [
+        ("mine", ""),
+        ("theirs", _REVIEWER),
+    ]
+    [batch] = bench.audits
+    assert [(s["memory_key"], s.get("self_accepted")) for s in batch] == [
+        ("mine", True),
+        ("theirs", None),
+    ]
+    assert rule.asked == 1
+
+
+@needs_clickhouse
+async def test_the_proposer_is_refused_where_review_is_required(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when, under the namespace's review rule, an administrator accepts a
+    proposal they made, or the rule refuses a proposal another wrote."""
+    rule = _Rule(monkeypatch)
+    rule.on = True
+    out = await _accept_both(bench)
+    assert [(r.memory_key, r.decided, r.code) for r in out] == [
+        ("mine", False, triage.NOT_INDEPENDENT),
+        ("theirs", True, ""),
+    ]
+
+
+@needs_clickhouse
+async def test_the_proposer_is_refused_over_an_agents_tool_connection(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a proposer accepts their own proposal over MCP while the rule is off,
+    or when such a call reads the rule."""
+    rule = _Rule(monkeypatch)
+    out = await _accept_both(bench, http=False)
+    assert [(r.memory_key, r.decided, r.code) for r in out] == [
+        ("mine", False, triage.NOT_INDEPENDENT),
+        ("theirs", True, ""),
+    ]
+    assert rule.asked == 0
+
+
+@needs_clickhouse
+async def test_an_unread_rule_refuses_the_proposers_batch(
+    bench: _Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a batch holding the proposer's own proposal passes on a review rule
+    that could not be read, or writes any row of it; or when a batch with none of their
+    proposals reads the rule."""
+    from server.core.errors import OverloadedError
+    from tests.unit.principals import over_http
+
+    rule = _Rule(monkeypatch)
+    rule.fails = True
+    with pytest.raises(OverloadedError):
+        await _accept_both(bench)
+    assert {status for status, _ in (await bench.table()).values()} == {"proposed"}
+    with over_http():
+        [theirs] = await bench.decide("accept", {"theirs": _BOTH["theirs"]})
+    assert theirs.decided and rule.asked == 1

@@ -6,15 +6,15 @@ read and write.
 A result set records, for one exact content of a memory key, the outcome of every case
 of one suite revision with the candidate and, when sent, on the published state. The
 state is derived from the newest set's counts on every read and is never stored. No
-evidence is no verdict: a case that could not run and an absent set read `missing`,
-never `satisfied`."""
+evidence is no verdict: a case that could not run, a case whose pinned evidence drifted
+and an absent set read `missing`, never `satisfied`."""
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 from server.core.errors import ValidationError
 
@@ -31,22 +31,49 @@ _NAMED = 5
 
 @dataclass(frozen=True)
 class Counts:
-    """Cases of one result set by their outcome with the candidate."""
+    """Cases of one result set by their outcome with the candidate; a case whose pinned
+    evidence drifted is counted in `drifted` alone."""
 
     passed: int
     failed: int
     unavailable: int
+    drifted: int = 0
 
 
-def counts(candidate: Sequence[str]) -> Counts:
-    return Counts(candidate.count("pass"), candidate.count("fail"), candidate.count("unavailable"))
+def counts_excluding(
+    case_ids: Sequence[str], candidate: Sequence[str], drifted: Collection[str]
+) -> Counts:
+    """The counts of one set whose cases are `case_ids` with the outcomes `candidate`,
+    each case of `drifted` counted only in `drifted`."""
+    kept = [
+        outcome
+        for case_id, outcome in zip(case_ids, candidate, strict=True)
+        if case_id not in drifted
+    ]
+    return Counts(
+        kept.count("pass"),
+        kept.count("fail"),
+        kept.count("unavailable"),
+        len(candidate) - len(kept),
+    )
+
+
+def deciding_counts(row: Mapping[str, Any], drifted: Collection[str]) -> Counts:
+    """The counts of one stored set: its stored `passed`, `failed` and `unavailable`, or,
+    when a case drifted, a recount of its `case_ids` and `candidate` with each case of
+    `drifted` counted only in `drifted`. `results` and the checks both count a set with
+    it, so the two agree."""
+    if drifted:
+        return counts_excluding(row["case_ids"], row["candidate"], drifted)
+    return Counts(int(row["passed"]), int(row["failed"]), int(row["unavailable"]))
 
 
 def set_state(of: Counts) -> SetState:
-    """What one result set says about the content it ran."""
+    """What one result set says about the content it ran. A drifted case is no evidence,
+    as one that could not run: it never lets a set read `satisfied`."""
     if of.failed:
         return "failed"
-    if of.unavailable:
+    if of.unavailable or of.drifted:
         return "missing"
     return "satisfied"
 

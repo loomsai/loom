@@ -22,7 +22,7 @@ verdict:
   delta it qualifies.
 * `paired_gate` — run health first, then the paired, cluster-resampled
   bootstrap (`bench.bootstrap`) over the majority labels of two arms. Four
-  verdicts:
+  verdicts, the `Verdict` every judged gate gives:
     withheld    an arm has an item with no result, or its share of broken
                 runs is above `failure_limit`: a `WithheldResult`, with the
                 health counts and no accuracy, delta or bound
@@ -33,6 +33,8 @@ verdict:
                 not a null result; outside it the run is under-powered (more
                 n). Under `DEFAULT_BAND_PP` the reason says the band was not
                 measured for the run and sorts the distance as neither.
+  A verdict of several parts is the worst of theirs (`worst`): withheld, then
+  fail, unresolved and pass.
   An item unusable in either arm leaves both denominators, and the excluded
   count prints with every result (`printed_lines`).
 * Few clusters — the percentile bootstrap undercovers with a handful of
@@ -50,6 +52,14 @@ verdict:
   `J = TPR − FPR`; the corrected delta is `Δ/J` and its interval carries the
   calibration set's own sampling variance (delta method), so the gate uses a
   variance-corrected threshold.
+* `parity_thresholds` — the parity replay's coverage and retrieval thresholds,
+  which live in the SDK package (`loom.parity.thresholds`), for a bench that
+  gates on them itself; `baseline_replay` gates through `loom.parity.report`,
+  which reads the same module.
+* `judged_set_size` — the questions a gate at a margin needs under a judge of
+  Youden's J, `ceil(12250 / (margin_pp² · J²))`: 250 at a 7-point margin and
+  490 at 5 with a perfect judge. No gate runs under a judge below
+  `JUDGE_J_FLOOR` (`JudgeFloorError`).
 
 Pure Python, deterministic under `seed`, no numpy; safe to import from a
 bench run as a script (`python bench/x.py`) or as a module.
@@ -60,11 +70,14 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from types import ModuleType
+from typing import Any, ClassVar, Final, Literal, get_args
 
 try:
     from bench.bootstrap import (
@@ -98,6 +111,37 @@ FEW_CLUSTERS = 50
 # The one-sided sign-flip p-value below which it confirms a pass or fail: the
 # one-sided half of the two-sided 95% interval the verdict reads.
 SIGN_FLIP_ALPHA = 0.025
+
+# The verdicts a judged gate gives. Records store them as plain strings.
+Verdict = Literal["pass", "fail", "unresolved", "withheld"]
+VERDICTS: Final[tuple[Verdict, ...]] = get_args(Verdict)
+# A verdict of several parts is the worst of theirs, in this order (`worst`).
+WORST_FIRST: Final[tuple[Verdict, ...]] = ("withheld", "fail", "unresolved", "pass")
+# No gate runs under a judge whose measured Youden J is below this.
+JUDGE_J_FLOOR: Final = 0.6
+# n · margin² · J² for a paired binary non-inferiority test at a discordance
+# near 0.2: 250 questions at a 7-point margin under a perfect judge, 250 · 7².
+_JUDGED_SET_BASE: Final = Fraction(12250)
+
+
+class JudgeFloorError(ValueError):
+    """A judge below JUDGE_J_FLOOR: no gate runs."""
+
+
+def judged_set_size(j: float, margin_pp: float) -> int:
+    """Questions a gate at `margin_pp` points needs under a judge of Youden `j`:
+    ceil(12250 / (margin_pp² · j²)), 250 at 7 points and 490 at 5 with a perfect
+    judge. Exact over the decimal values, so 2 points at j = 0.7 is 6250, not 6251."""
+    if not margin_pp > 0:
+        raise ValueError(f"margin {margin_pp} points: give the positive margin the plan states")
+    if not j <= 1:
+        raise ValueError(f"judge J {j} is above 1")
+    if not j >= JUDGE_J_FLOOR:
+        raise JudgeFloorError(
+            f"judge J {j:.2f} is below the {JUDGE_J_FLOOR} floor: no gate runs below it"
+        )
+    jj, mm = Fraction(str(j)), Fraction(str(margin_pp))
+    return math.ceil(_JUDGED_SET_BASE / (mm * mm * jj * jj))
 
 
 # ---------------------------------------------------------------- labels
@@ -349,7 +393,7 @@ class WithheldResult:
     health_b: RunHealth
     failure_limit: float
     reason: str
-    verdict: str = "withheld"
+    verdict: Verdict = "withheld"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -386,7 +430,7 @@ class GateResult:
     flip_rate_b: float | None
     band_pp: float
     min_delta_pp: float
-    verdict: str  # pass | fail | unresolved; a withheld pair is a `WithheldResult`
+    verdict: Verdict  # pass | fail | unresolved; a withheld pair is a `WithheldResult`
     reason: str
     excluded: int
     health_a: RunHealth
@@ -508,6 +552,16 @@ def _small_sample_line(small: Mapping[str, Any]) -> str:
     return f"  few clusters (G={g}): {test} | {t}"
 
 
+def worst(verdicts: Iterable[str]) -> Verdict:
+    """The worst of `verdicts` (`WORST_FIRST`); `pass` of none. A string outside
+    `VERDICTS` raises."""
+    given = set(verdicts)
+    unknown = given - set(VERDICTS)
+    if unknown:
+        raise ValueError(f"not a verdict: {sorted(unknown)}")
+    return next((v for v in WORST_FIRST if v in given), "pass")
+
+
 def verdict_for(
     delta_pp: float,
     lb_pp: float,
@@ -515,7 +569,7 @@ def verdict_for(
     *,
     band_pp: float,
     min_delta_pp: float = 0.0,
-) -> tuple[str, str]:
+) -> tuple[Verdict, str]:
     """pass / fail / unresolved with the reason the record quotes. Pass and
     fail read the interval alone. An unresolved reason states the delta and
     the distance the band is compared with, `|delta - threshold|`."""
@@ -546,6 +600,20 @@ def verdict_for(
         "unresolved",
         f"{stated}, outside the measured ±{band_pp:.1f} pp null band — under-powered; raise n",
     )
+
+
+def parity_thresholds() -> ModuleType:
+    """The parity replay's coverage and retrieval thresholds, which live in the SDK package
+    (`loom.parity.thresholds`), for a bench that gates on them itself: the replay harness
+    gates through `loom.parity.report`, which reads the same module, so every gate on a
+    replay uses one copy. Imported on first use, so a bench that never asks imports no
+    SDK."""
+    try:
+        from loom.parity import thresholds
+    except ModuleNotFoundError:  # `python bench/<runner>.py` without the SDK installed
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sdk" / "python"))
+        from loom.parity import thresholds
+    return thresholds
 
 
 def paired_gate(
@@ -807,7 +875,7 @@ def _cluster_keys(keys: Sequence[Any], clusters: Mapping[Any, str] | None) -> li
 
 
 def _confirm_few_clusters(
-    verdict: str,
+    verdict: Verdict,
     reason: str,
     deltas: Sequence[float],
     cl: Sequence[str],
@@ -815,7 +883,7 @@ def _confirm_few_clusters(
     n_clusters: int,
     confirm_few_clusters: int,
     shift: float,
-) -> tuple[str, str, dict[str, Any] | None]:
+) -> tuple[Verdict, str, dict[str, Any] | None]:
     """The few-cluster rule, read after `verdict_for`. Over 0 < n_clusters <
     `confirm_few_clusters` clusters, a pass stands only when the paired
     sign-flip test says the cluster means are above `shift` (a fail: below it)
@@ -1053,11 +1121,16 @@ __all__ = [
     "FEW_CLUSTERS",
     "GATE_REPEATS",
     "GateResult",
+    "JUDGE_J_FLOOR",
     "JudgeCalibration",
+    "JudgeFloorError",
     "RunHealth",
     "SEARCH_MEASUREMENT_FIELDS",
     "SIGN_FLIP_ALPHA",
     "ScoreGateResult",
+    "VERDICTS",
+    "Verdict",
+    "WORST_FIRST",
     "WithheldResult",
     "add_gate_arguments",
     "agreement",
@@ -1067,6 +1140,7 @@ __all__ = [
     "group_by",
     "identical_share",
     "is_unstable",
+    "judged_set_size",
     "labels_by_key",
     "majority_label",
     "mean_labels",
@@ -1074,8 +1148,10 @@ __all__ = [
     "normalize_label",
     "paired_gate",
     "paired_score_gate",
+    "parity_thresholds",
     "parse_calibration",
     "printed_lines",
     "split_labels",
     "verdict_for",
+    "worst",
 ]

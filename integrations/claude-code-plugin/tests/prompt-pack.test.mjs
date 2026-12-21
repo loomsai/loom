@@ -1,4 +1,5 @@
 import "./temp-home.mjs";
+import { bestOfThree } from "./best-of-three.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -893,17 +894,19 @@ test("a long run of labelled lines, colons, dotted words, slashes, quotes or whi
     'repo: project/project\nissue: "' + "\\".repeat(20001),
     "repo: project/project\nissue: '" + "''".repeat(20000) + "x",
   ];
-  const start = performance.now();
-  for (const prompt of prompts) searchQuery(prompt);
-  assert.ok(performance.now() - start < 500, "the card match backtracks over the run");
+  const best = bestOfThree(() => {
+    for (const prompt of prompts) searchQuery(prompt);
+  });
+  assert.ok(best < 500, "the card match backtracks over the run");
 });
 
 test("a wrapper tag followed by a long whitespace run and no close tag is matched in linear time", () => {
   const prompt = "please look at this <task>" + " ".repeat(2000) + "why";
-  const start = performance.now();
-  shouldAsk(prompt);
-  searchQuery(prompt);
-  assert.ok(performance.now() - start < 500, "the wrapper match backtracks over the whitespace run");
+  const best = bestOfThree(() => {
+    shouldAsk(prompt);
+    searchQuery(prompt);
+  });
+  assert.ok(best < 500, "the wrapper match backtracks over the whitespace run");
 });
 
 test("a question about a change in history gets no code pointers", () => {

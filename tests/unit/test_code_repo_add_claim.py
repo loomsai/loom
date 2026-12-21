@@ -88,6 +88,7 @@ async def test_no_claim_is_waited_on_under_the_account_claim(
     monkeypatch.setattr(repo_admin, "_empty_tracker_links", AsyncMock())
     monkeypatch.setattr(repo_admin, "current_caller", lambda: ("alice", None))
     monkeypatch.setattr(repo_admin, "_namespace_taken", AsyncMock(return_value=False))
+    monkeypatch.setattr("server.code.app.index.erasing.refuse_erased", AsyncMock())
     monkeypatch.setattr(
         "server.identity.app.registration.namespace_row", AsyncMock(return_value=None)
     )

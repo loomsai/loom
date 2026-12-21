@@ -14,6 +14,7 @@ import {
   checkoutScope,
   connectionHeaders,
   connectionScope,
+  connectionToken,
   conversationHeader,
   headersFor,
   helperProject,
@@ -25,7 +26,7 @@ import {
 import { instructionBlock } from "../lib/agent-instructions.mjs";
 import { projectReceiptKey, publishProject, sessionProject } from "../lib/mcp-project.mjs";
 import { projectContextOn, repoContextOn, sessionContextOn } from "../lib/plugin-options.mjs";
-import { repoIdentity, resolveServerUrl } from "../lib/loom-client.mjs";
+import { loomConfigPath, repoIdentity, resolveServerUrl } from "../lib/loom-client.mjs";
 import { cachePathFor, headerCarries, scopeHeader, writeCache } from "../lib/repo-scope.mjs";
 import { execSync } from "node:child_process";
 import { hostEnv, withTmpdir } from "./host-env.mjs";
@@ -676,6 +677,115 @@ test("a known server and no token yet → the helper sends the token the hook sa
     assert.equal(signups, 0);
   } finally {
     srv.close();
+  }
+});
+
+const refusalLine = (source) =>
+  `Loom: the token from ${source} must be printable ASCII: it holds a line break or another character outside printable ASCII`;
+
+test("a saved token that is not printable ASCII → no bearer, nobody signed up, and its file named on standard error", async () => {
+  const http = await import("node:http");
+  let requests = 0;
+  const srv = http.createServer((req, res) => {
+    requests += 1;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ token: "stray.tok", namespace: "agent-x", org: "dev", claim_code: "C" }));
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const box = sandbox();
+  const config = path.join(box.home, ".loom", "config.json");
+  fs.mkdirSync(path.join(box.home, ".loom"));
+  fs.writeFileSync(config, JSON.stringify({ token: "sk-made\u0001up-key" }));
+  try {
+    const { execFile } = await import("node:child_process");
+    const { out, err } = await new Promise((resolve, reject) =>
+      execFile(
+        process.execPath,
+        [HELPER],
+        {
+          encoding: "utf8",
+          timeout: 10000,
+          cwd: box.cwd,
+          env: hostEnv({
+            PATH: process.env.PATH,
+            HOME: box.home,
+            TMPDIR: box.tmp,
+            LOOM_BASE_URL: `http://127.0.0.1:${srv.address().port}`,
+            LOOM_MCP_CODE_SCOPE: "off",
+          }),
+        },
+        (e, so, se) => (e ? reject(e) : resolve({ out: so, err: se })),
+      ),
+    );
+    assert.equal(out.trim().split("\n").length, 1, "exactly one JSON line on stdout");
+    assert.deepEqual(withoutCallHeaders(JSON.parse(out)), {});
+    assert.equal(err, `${refusalLine(config)}\n`);
+    assert.equal(requests, 0);
+    assert.doesNotMatch(out + err, /sk-made|up-key/);
+    assert.equal(JSON.parse(fs.readFileSync(config, "utf8")).token, "sk-made\u0001up-key");
+  } finally {
+    srv.close();
+  }
+});
+
+test("each reader judges the first token of the sources it is given: beside a token the hooks refuse, a helper given only the saved one sends it", () => {
+  const box = sandbox();
+  fs.mkdirSync(path.join(box.home, ".loom"));
+  fs.writeFileSync(path.join(box.home, ".loom", "config.json"), JSON.stringify({ token: "saved.tok" }));
+  const env = { PATH: process.env.PATH, HOME: box.home, TMPDIR: box.tmp };
+  // A hook is given LOOM_API_KEY: its lookup refuses it, and the saved token does not stand in.
+  const lookup = execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import { tokenLookup } from ${JSON.stringify(new URL("../lib/loom-client.mjs", import.meta.url).href)};
+       console.log(JSON.stringify(tokenLookup()));`,
+    ],
+    { encoding: "utf8", cwd: box.cwd, env: hostEnv({ ...env, LOOM_API_KEY: "sk-made\tup-key" }), stdio: "pipe" },
+  );
+  assert.deepEqual(JSON.parse(lookup), { token: "", kind: "env", refusal: refusalLine("LOOM_API_KEY") });
+  // Claude Code gives its plugin's helper neither the variable nor the option: it reads the saved token.
+  assert.deepEqual(run({}, box).parsed, { Authorization: "Bearer saved.tok" });
+});
+
+test("the token the hook saves or a sign-up hands back is carried only when it is printable ASCII", async () => {
+  const write = process.stderr.write;
+  const written = [];
+  process.stderr.write = (text) => written.push(String(text)) > 0;
+  const none = () => ({ token: "", kind: "" });
+  const never = async () => assert.fail("asked for a token beside the one found");
+  const odd = "sk-made\u00a0up-key";
+  try {
+    // The lookup's token, carried or refused, decides: nothing is waited for, nobody is signed up.
+    assert.equal(
+      await connectionToken({ lookup: () => ({ token: "env.tok", kind: "env" }), hook: never, signUp: never }),
+      "env.tok",
+    );
+    const refused = { token: "", kind: "file", refusal: "said by the lookup" };
+    assert.equal(await connectionToken({ lookup: () => refused, hook: never, signUp: never }), "");
+    assert.deepEqual(written, []);
+    // No token found: the hook's, then the sign-up's.
+    assert.equal(await connectionToken({ lookup: none, hook: async () => "hook.tok", signUp: never }), "hook.tok");
+    assert.equal(
+      await connectionToken({ lookup: none, hook: async () => "", signUp: async () => "new.tok" }),
+      "new.tok",
+    );
+    assert.equal(await connectionToken({ lookup: none, hook: async () => "", signUp: async () => "" }), "");
+    assert.deepEqual(written, []);
+    // A refused one is a token: no sign-up beside the hook's, and no bearer for either.
+    for (const given of [
+      { hook: async () => odd, signUp: never },
+      { hook: async () => "", signUp: async () => odd },
+    ]) {
+      const token = await connectionToken({ lookup: none, ...given });
+      assert.equal(token, "");
+      assert.equal("Authorization" in headersFor(token), false);
+    }
+    const line = `${refusalLine(loomConfigPath())}\n`;
+    assert.deepEqual(written, [line, line]);
+  } finally {
+    process.stderr.write = write;
   }
 });
 

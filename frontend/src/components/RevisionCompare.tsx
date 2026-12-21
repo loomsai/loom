@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import type { Identity, MemoryDetail, MemoryHistoryEntry } from "../api";
 import { getMemory, memoryHistory } from "../api";
 import { errorLine } from "../lib/errorWords";
-import { absoluteTime, formatValue } from "../lib/format";
+import { absoluteTime, formatValue, listTimeTitle } from "../lib/format";
 import { versionLabel } from "../lib/pastTimeWords";
 import { DiffView } from "./DiffView";
 import { VERDICT_WORDS } from "./PastTimeControl";
@@ -42,19 +42,21 @@ function marker(side: Side): string | null {
   return VERDICT_WORDS[verdict] ?? `Nothing is served for this version (${verdict}).`;
 }
 
-function heldFor(row: MemoryHistoryEntry | null): string {
+type TimeWords = (time: string | null | undefined) => string;
+
+function heldFor(row: MemoryHistoryEntry | null, at: TimeWords): string {
   if (!row?.held_for) return "";
   const { start, end } = row.held_for;
-  return `held ${absoluteTime(start)} to ${end ? absoluteTime(end) : "now"}`;
+  return `held ${at(start)} to ${end ? at(end) : "now"}`;
 }
 
 /** Who wrote a version, when, from what source and how long it stood. A label that is the
  *  written time already says when. */
-function header(side: Side, label: string): string {
+function header(side: Side, label: string, at: TimeWords): string {
   const { read, row } = side;
   const source = [row?.source_class, row?.source_trace].filter(Boolean).join(" ");
-  const written = absoluteTime(row?.written_at ?? read.recorded_at ?? null);
-  return [label, row?.actor || read.actor || "", written === label ? "" : written, source, heldFor(row)]
+  const written = at(row?.written_at ?? read.recorded_at ?? null);
+  return [label, row?.actor || read.actor || "", written === label ? "" : written, source, heldFor(row, at)]
     .filter(Boolean)
     .join(" · ");
 }
@@ -78,6 +80,7 @@ export function RevisionCompare({
   versions,
   rows,
   labelOf,
+  utc = false,
 }: {
   identity: Identity;
   memoryKey: string;
@@ -86,6 +89,9 @@ export function RevisionCompare({
   rows: MemoryHistoryEntry[];
   /** The label the history list shows for a version it holds. */
   labelOf: (version: string) => string | null;
+  /** Times in UTC, as a list that prints UTC times does; unset, in the reader's zone, as the
+   *  history list's labels are. */
+  utc?: boolean;
 }) {
   const [older, newer] = inOrder(versions);
   const [compared, setCompared] = useState<Compared>({ state: "loading" });
@@ -143,7 +149,9 @@ export function RevisionCompare({
     <div className="space-y-2 rounded-md bg-surface-2 p-2" data-testid="revision-compare">
       {[before, after].map((side, i) => (
         <div key={side.version} className="text-xs text-text-muted [overflow-wrap:anywhere]">
-          <span data-testid="revision-compare-header">{header(side, labels[i])}</span>
+          <span data-testid="revision-compare-header">
+            {header(side, labels[i], utc ? listTimeTitle : absoluteTime)}
+          </span>
           {markers[i] && (
             <p className="text-text" data-testid="revision-compare-marker">
               {markers[i]}

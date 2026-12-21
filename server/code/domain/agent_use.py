@@ -14,7 +14,7 @@ from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -28,6 +28,7 @@ from server.code.domain.clients import (
 )
 from server.code.domain.hook_events import FOLLOWS
 from server.code.domain.units import TOKENIZER_NOTE
+from server.core.content_tag import CONTENT
 
 NOTE_CODES: tuple[str, ...] = (
     "no_hook_events",
@@ -148,7 +149,7 @@ class TopPath(BaseModel):
     """An answered path agents re-ran or worked around; never a restricted namespace's."""
 
     namespace: str
-    path: str
+    path: Annotated[str, CONTENT]
     answers: int
     re_ran: int
     worked_around: int

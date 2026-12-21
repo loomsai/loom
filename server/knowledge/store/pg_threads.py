@@ -14,9 +14,10 @@ the head's publication in its own transaction (`publish`), and the delete of an 
 projected head enqueues the removal of its row (`expire`). Each job names the thread's
 namespace and the head's user, so the namespace's and the user's erasure fence it.
 
-Postgres cannot store a NUL character or a lone surrogate. A write refuses such text in
-any column it stores with a ValidationError naming the column, never the value; an update
-or a read by such a key finds no head and sends no statement.
+Postgres cannot store a NUL character or a lone surrogate, nor an index entry over 2,704
+bytes. A write refuses such text in any column it stores, and a key too long for the
+indexes (`key_too_long`), with a ValidationError naming the column, never the value; an
+update or a read by such a key finds no head.
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
 from server.core import jobs, pg
+from server.core.datetimes import as_aware_utc
+from server.core.errors import ValidationError
 from server.knowledge.domain.conversations import (
     THREAD_PUBLISH_KIND,
     shows_titler_work,
@@ -102,6 +105,35 @@ def _head(row: Any) -> Head:
     return Head(**{field: row[field] for field in Head._fields})
 
 
+# A head's widest index entry is its publication's dedup key in `loom.jobs`: the org, the
+# kind and `_dedup_key`. Postgres refuses an entry over 2,704 bytes, so the org and the
+# dedup key together stay within this bound, which leaves room for the kind and the
+# entry's headers.
+# not a setting: Postgres's btree entry limit fixes it
+_KEY_MAX_BYTES = 2560
+
+
+def _dedup_key(namespace: str, thread_id: str, user_id: str) -> str:
+    """The key a head's publications fold by: ASCII JSON, so its length is its bytes."""
+    return json.dumps([namespace, thread_id, user_id])
+
+
+def key_too_long(org: str, namespace: str, thread_id: str, user_id: str) -> bool:
+    """Whether a head of this key would make an index entry Postgres refuses. The key's
+    text must be storable (`pg.unstorable`)."""
+    return len(org.encode()) + len(_dedup_key(namespace, thread_id, user_id)) > _KEY_MAX_BYTES
+
+
+def _refuse_long_key(org: str, namespace: str, thread_id: str, user_id: str) -> None:
+    """ValidationError (422) for a key `key_too_long` finds."""
+    if key_too_long(org, namespace, thread_id, user_id):
+        raise ValidationError(
+            "thread_id is too long: with the org, namespace and user_id it passes the "
+            f"{_KEY_MAX_BYTES} bytes Postgres can index",
+            field="thread_id",
+        )
+
+
 def _users(user_id: str) -> dict[str, dict[str, Any]]:
     """A job's `users`, which a user's erasure finds it by: none for '-'."""
     return {} if user_id == "-" else {user_id: {}}
@@ -116,7 +148,7 @@ async def publish(conn: Any, head: Head) -> None:
         THREAD_PUBLISH_KIND,
         {"thread_id": head.thread_id, "users": _users(head.user_id)},
         namespace=head.namespace,
-        dedup_key=json.dumps([head.namespace, head.thread_id, head.user_id]),
+        dedup_key=_dedup_key(head.namespace, head.thread_id, head.user_id),
         conn=conn,
     )
 
@@ -146,6 +178,7 @@ async def create(
             "user_id": user_id,
         }
     )
+    _refuse_long_key(org, namespace, thread_id, user_id)
     shown = shows_titler_work(title, metadata)
     async with pg.transaction() as conn:
         head = _head(
@@ -242,6 +275,7 @@ async def add_titled(
             "metadata": metadata,
         }
     )
+    _refuse_long_key(org, namespace, thread_id, user_id)
     row = await conn.fetchrow(
         _ADD_TITLED, org, namespace, thread_id, agent, title, metadata, user_id, created_at
     )
@@ -361,13 +395,15 @@ async def fetch_head(
 
 
 async def fetch_heads(
-    keys: Sequence[tuple[str, str, str]],
+    keys: Sequence[tuple[str, str, str]], *, conn: Any = None
 ) -> dict[tuple[str, str, str], Head]:
-    """The heads of `keys`, each (org, namespace, thread_id), in one statement."""
+    """The heads of `keys`, each (org, namespace, thread_id), in one statement, in `conn`'s
+    transaction when given."""
     stored = sorted({k for k in keys if not pg.unstorable(k)})
     if not stored:
         return {}
-    rows = await pg.fetch(
+    fetch = pg.fetch if conn is None else conn.fetch
+    rows = await fetch(
         f"SELECT {_COLUMNS} FROM loom.conversation_threads t "
         "JOIN unnest($1::text[], $2::text[], $3::text[]) AS k(org, namespace, thread_id) "
         "ON t.org = k.org AND t.namespace = k.namespace AND t.thread_id = k.thread_id",
@@ -403,7 +439,8 @@ async def aged(
     limit: int,
 ) -> list[Head]:
     """Up to `limit` of the namespace's heads unchanged since `changed_before`, in
-    (created_at, thread_id) order past `after`: a page of the retention walk."""
+    (created_at, thread_id) order past `after`: a page of the retention walk. A head is
+    written at or after its creation, so the age index's range ends at `changed_before`."""
     if pg.unstorable((org, namespace)):
         return []
     args: list[Any] = [org, namespace, changed_before, limit]
@@ -413,8 +450,159 @@ async def aged(
         args += list(after)
     rows = await pg.fetch(
         f"SELECT {_COLUMNS} FROM loom.conversation_threads t "
-        f"WHERE t.org = $1 AND t.namespace = $2 AND t.updated_at < $3 {past}"
+        f"WHERE t.org = $1 AND t.namespace = $2 AND t.created_at < $3 AND t.updated_at < $3 {past}"
         "ORDER BY t.created_at, t.thread_id LIMIT $4",
         *args,
     )
     return [_head(r) for r in rows]
+
+
+async def next_namespace(after: tuple[str, str]) -> tuple[str, str] | None:
+    """The first (org, namespace) holding a head past `after`, a skip over the primary key:
+    the retention walk's next namespace."""
+    row = await pg.fetchrow(
+        "SELECT org, namespace FROM loom.conversation_threads WHERE (org, namespace) > ($1, $2) "
+        "ORDER BY org, namespace LIMIT 1",
+        *after,
+    )
+    return None if row is None else (row["org"], row["namespace"])
+
+
+async def pending_threads(org: str, namespace: str, *, limit: int) -> list[str]:
+    """The thread ids, in order, of up to `limit` of the namespace's ready or running
+    publish jobs: commits the projection may not show yet. One range of `jobs_by_thread`."""
+    if pg.unstorable((org, namespace)):
+        return []
+    rows = await pg.fetch(
+        "SELECT DISTINCT (payload->>'thread_id') COLLATE \"C\" AS thread_id FROM loom.jobs "
+        "WHERE org = $1 AND kind = $2 AND namespace = $3 AND (payload->>'thread_id') IS NOT NULL "
+        "AND state IN ('ready', 'running') ORDER BY 1 LIMIT $4",
+        org,
+        THREAD_PUBLISH_KIND,
+        namespace,
+        limit,
+    )
+    return [r["thread_id"] for r in rows]
+
+
+async def projected_page(after: tuple[str, str, str], limit: int) -> list[Head]:
+    """Up to `limit` projected heads past `after` in key order: a page of the projection's
+    rebuild."""
+    rows = await pg.fetch(
+        f"SELECT {_COLUMNS} FROM loom.conversation_threads t WHERE t.projected "
+        "AND (t.org, t.namespace, t.thread_id) > ($1, $2, $3) "
+        "ORDER BY t.org, t.namespace, t.thread_id LIMIT $4",
+        *after,
+        limit,
+    )
+    return [_head(r) for r in rows]
+
+
+# --- the copy of ClickHouse's rows ------------------------------------------------------
+
+# The columns of a copied row that hold text, each checked before the insert.
+_TEXT_COLUMNS = ("org", "namespace", "thread_id", "agent", "title", "metadata", "run_id", "user_id")
+
+_COPY = """
+INSERT INTO loom.conversation_threads AS t (org, namespace, thread_id, agent, title,
+    metadata, run_id, user_id, created_at, updated_at, projected)
+SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+    $7::text[], $8::text[], $9::timestamptz[], $10::timestamptz[], $11::boolean[])
+ON CONFLICT (org, namespace, thread_id) DO UPDATE SET agent = EXCLUDED.agent,
+    title = EXCLUDED.title, metadata = EXCLUDED.metadata, run_id = EXCLUDED.run_id,
+    user_id = EXCLUDED.user_id, created_at = EXCLUDED.created_at,
+    updated_at = EXCLUDED.updated_at, projected = t.projected OR EXCLUDED.projected
+WHERE t.updated_at < EXCLUDED.updated_at
+"""
+
+
+def copied_projected(row: dict[str, Any]) -> bool:
+    """Whether a copied row's head is projected: it holds more than a removal version
+    leaves (the key, agent, user and times), so its expiry must take its row out."""
+    return (
+        shows_titler_work(str(row["title"]), row["metadata"])
+        or row["metadata"] != "{}"
+        or row["run_id"] != "-"
+    )
+
+
+def holds_unstorable(row: dict[str, Any]) -> bool:
+    """Whether a copied row holds text Postgres cannot store in any of its text columns, or
+    a key too long for its indexes."""
+    if any(pg.unstorable(row[c]) for c in _TEXT_COLUMNS):
+        return True
+    return key_too_long(row["org"], row["namespace"], row["thread_id"], row["user_id"])
+
+
+# The walk's key, each part saved as JSON: JSON escapes the NUL a ClickHouse key may
+# hold, which Postgres text cannot store. '' is the walk's start.
+_WALK_COLUMNS = ("walk_org", "walk_namespace", "walk_thread")
+
+
+async def lock_walk(conn: Any) -> tuple[str, str, str] | None:
+    """In `conn`'s transaction, the copy's walk row locked FOR NO KEY UPDATE, so the pages
+    of processes booting together queue behind each other and each reads past the key
+    the previous one saved: that key, or None once the copy has ended."""
+    await conn.execute(
+        "INSERT INTO loom.threads_backfill (id, walk_started) VALUES (true, now()) "
+        "ON CONFLICT (id) DO NOTHING"
+    )
+    row = await conn.fetchrow(
+        "SELECT copied_through, walk_org, walk_namespace, walk_thread FROM loom.threads_backfill "
+        "WHERE id FOR NO KEY UPDATE"
+    )
+    if row["copied_through"] is not None:
+        return None
+    org, namespace, thread_id = (json.loads(row[c]) if row[c] else "" for c in _WALK_COLUMNS)
+    return org, namespace, thread_id
+
+
+async def copy_rows(conn: Any, rows: Sequence[dict[str, Any]]) -> tuple[int, int]:
+    """Insert ClickHouse's live thread rows as heads in `conn`'s transaction, one
+    statement; a stored head older than its row takes the row's version. A row Postgres
+    cannot store is left out (`holds_unstorable`). The rows inserted or updated, and the
+    rows left out."""
+    kept = [r for r in rows if not holds_unstorable(r)]
+    skipped = len(rows) - len(kept)
+    if not kept:
+        return 0, skipped
+    columns: list[list[Any]] = [[r[c] for r in kept] for c in _TEXT_COLUMNS]
+    columns += [
+        [as_aware_utc(r["created_at"]) for r in kept],
+        [as_aware_utc(r["updated_at"]) for r in kept],
+        [copied_projected(r) for r in kept],
+    ]
+    status: str = await conn.execute(_COPY, *columns)
+    return int(status.split()[-1]), skipped
+
+
+async def advance_walk(conn: Any, key: tuple[str, str, str]) -> None:
+    """Save `key`, the last row a page read, as the walk's position, stored or not."""
+    await conn.execute(
+        "UPDATE loom.threads_backfill SET walk_org = $1, walk_namespace = $2, walk_thread = $3, "
+        "walk_started = coalesce(walk_started, now()) WHERE id",
+        *(json.dumps(part) for part in key),
+    )
+
+
+async def end_walk(conn: Any) -> None:
+    """Record the copy's end: no later boot walks, and erasure steps run."""
+    await conn.execute(
+        "UPDATE loom.threads_backfill SET copied_through = coalesce(walk_started, now()), "
+        "walk_started = NULL, walk_org = '', walk_namespace = '', walk_thread = '' WHERE id"
+    )
+
+
+async def copy_ended() -> bool:
+    """Whether the copy of ClickHouse's thread rows has ended; no row is a copy not
+    ended."""
+    return bool(await pg.fetchval("SELECT copied_through IS NOT NULL FROM loom.threads_backfill"))
+
+
+async def restart_walk() -> None:
+    """Start the copy's walk again from its first key, unless it has ended."""
+    await pg.execute(
+        "INSERT INTO loom.threads_backfill AS b (id) VALUES (true) ON CONFLICT (id) DO UPDATE "
+        "SET walk_started = NULL, walk_org = '', walk_namespace = '', walk_thread = '' "
+        "WHERE b.copied_through IS NULL"
+    )

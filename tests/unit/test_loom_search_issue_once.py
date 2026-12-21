@@ -1,5 +1,7 @@
 """Unified search names an issue once: a general tracker row whose link a served
-knowledge hit carries is dropped and counted, and the knowledge hit stays."""
+knowledge hit carries is dropped and counted, and the knowledge hit stays. A tracker leg
+that times out leaves every knowledge hit; one that fails is left out and named in
+`degraded`."""
 
 from __future__ import annotations
 
@@ -16,7 +18,9 @@ from server.knowledge.app import knowledge_search, source_access
 from server.memory.api.models_search import MemorySearchOutput
 from server.memory.app.loom_search import fanout, tracker_leg
 from server.memory.app.loom_search.answer_first import Lead
+from server.observability import degradations
 from server.tracker.api.models import TrackerSimilarOutput
+from tests.unit._search_plan import NO_DEADLINE, search_plan, turns_found
 
 ISSUE = "https://tracker.example.test/acme/widgets/issues/7"
 OTHER = "https://tracker.example.test/acme/widgets/issues/8"
@@ -153,8 +157,10 @@ def _install(monkeypatch: pytest.MonkeyPatch, links: list[str | None]) -> None:
     async def resolve(inp: Any) -> knowledge_search.SearchRequest:
         return knowledge_search.SearchRequest(inp.model_copy(deep=True), (inp.namespace,), ())
 
-    async def prepare(org: str, namespaces: Any) -> source_access.ReadPlan:
-        return source_access.ReadPlan(org)
+    async def prepare(
+        org: str, namespaces: Any, *, keeps_stale: bool = False
+    ) -> source_access.ReadPlan:
+        return source_access.ReadPlan(org, keeps_stale=keeps_stale)
 
     async def leaf(request: Any, plan: Any) -> knowledge_search.CheckedSearch:
         output = KnowledgeSearchOutput(
@@ -172,11 +178,11 @@ def _install(monkeypatch: pytest.MonkeyPatch, links: list[str | None]) -> None:
         return []
 
     async def conversations(*_args: Any, **_kwargs: Any) -> ConversationSearchOutput:
-        return ConversationSearchOutput(hits=[])
+        return turns_found()
 
     monkeypatch.setattr(knowledge_search, "resolve_search", resolve)
     monkeypatch.setattr(knowledge_search, "run_checked_search", leaf)
-    monkeypatch.setattr(fanout, "prepare", prepare)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare", prepare)
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory)
     monkeypatch.setattr(fanout, "search_profile", profile)
@@ -185,22 +191,26 @@ def _install(monkeypatch: pytest.MonkeyPatch, links: list[str | None]) -> None:
 
 
 async def _search(plan: tracker_leg.TrackerSearchPlan | None, top_k: int = 5) -> dict[str, Any]:
-    return await fanout.search_sections(
-        org="acme",
-        namespace="home",
-        agent="reader",
-        query="widget retention",
-        top_k=top_k,
-        tags=[],
-        kinds_first=[],
-        namespace_scope="this",
-        recipe="",
-        bodies="excerpt",
-        page="",
-        explain=False,
-        repo_namespace="",
-        tracker_plan=plan,
+    payload, _ = await fanout.search_sections(
+        await search_plan(
+            org="acme",
+            namespace="home",
+            agent="reader",
+            query="widget retention",
+            top_k=top_k,
+            tags=[],
+            kinds_first=[],
+            namespace_scope="this",
+            recipe="",
+            bodies="excerpt",
+            page="",
+            explain=False,
+            repo_namespace="",
+            tracker_plan=plan,
+        ),
+        NO_DEADLINE,
     )
+    return payload
 
 
 def _plan(timeout_s: float) -> tracker_leg.TrackerSearchPlan:
@@ -271,3 +281,22 @@ async def test_a_tracker_leg_that_times_out_leaves_every_knowledge_hit(
     payload = await _search(_plan(-1.0), top_k=100)
     assert "tracker" not in payload
     assert [hit["source_link"] for hit in payload["knowledge"]["results"]] == links
+
+
+async def test_a_failed_tracker_leg_is_left_out_and_named_in_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fails when a tracker search that raised adds a `tracker` section or an `error` under
+    # any section, or is not named in `degraded`: a caller could not tell it from no match.
+    _install(monkeypatch, [])
+
+    async def down(_input: Any) -> TrackerSimilarOutput:
+        raise RuntimeError("the tracker store did not answer")
+
+    monkeypatch.setattr("server.tracker.app.similar.similar_in_namespace", down)
+    with degradations.unit():
+        payload = await _search(_plan(30.0))
+        assert degradations.current() == ["loom_search: tracker_dropped (RuntimeError)"]
+    assert "tracker" not in payload
+    for section in ("memory", "knowledge", "profile", "conversations"):
+        assert "error" not in payload[section], section

@@ -87,6 +87,23 @@ describe("HiddenTextBanner", () => {
     errors.mockRestore();
   });
 
+  it("names held secrets without a button, since no person shows one to agents", () => {
+    const onChoose = vi.fn();
+    const held = passage("Middle.", { reason: "secret_held", label: "[hidden in the original: held secret]" });
+    render(<HiddenTextBanner passages={[held, held]} writeReason={null} onChoose={onChoose} />);
+
+    expect(
+      screen.getByText("2 secrets are held apart behind a placeholder. Agents never read a held secret."),
+    ).toBeTruthy();
+    expect(screen.queryByText(/hidden in the original/)).toBeNull();
+    expect(screen.queryByRole("button")).toBeNull();
+    cleanup();
+    render(<HiddenTextBanner passages={[held, WHITE]} writeReason={null} onChoose={onChoose} />);
+    expect(screen.getAllByRole("button", { name: "Show to agents" })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Show all to agents" }));
+    expect(onChoose).toHaveBeenLastCalledWith("all_current");
+  });
+
   it("renders nothing for a document whose only marks are labelled slides", () => {
     const { container } = render(<HiddenTextBanner passages={[SLIDE]} writeReason={null} onChoose={vi.fn()} />);
     expect(container.textContent).toBe("");

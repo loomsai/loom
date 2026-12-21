@@ -136,9 +136,15 @@ async fn refusal_codes_configuration_and_status_selection_stop_retries() {
         (503, json!({"code":"ANALYSIS_UNAVAILABLE"})),
         (503, json!({"code":"ASSISTANT_UNAVAILABLE"})),
         (503, json!({"code":"CODED_WIDTH_MISMATCH"})),
+        (503, json!({"code":"EGRESS_REFUSED"})),
         (503, json!({"code":"GATEWAY_REQUIRED"})),
         (503, json!({"code":"MODEL_CALL_UNATTRIBUTED"})),
+        (503, json!({"code":"MODEL_ENDPOINT_INSECURE"})),
         (503, json!({"code":"PUBLICATION_PENDING"})),
+        (
+            503,
+            json!({"code":"RETRY_BUDGET_EXHAUSTED","retryable":true}),
+        ),
         (503, json!({"code":"TENANCY_REFUSED"})),
         (500, json!({"category":"configuration"})),
         (401, json!({})),
@@ -526,4 +532,54 @@ async fn logs_record_attempts_without_credentials_payloads_or_error_text() {
     assert!(records
         .iter()
         .any(|(_, l, text)| *l == log::Level::Error && text.contains("status=403")));
+}
+
+#[tokio::test]
+async fn a_route_answer_refused_for_its_status_is_logged_as_a_final_failure() {
+    init_logger();
+    // No answer echoes a request id, so each record names the one the call sent.
+    let redirect = response(
+        307,
+        "log-private-server-message",
+        "Location: /log-private-elsewhere\r\n",
+    );
+    let server = Server::new(vec![redirect.clone(), redirect.clone(), redirect]);
+    let client = server.client();
+    let options = |id: &str| clickhouse_loom::CallOptions::default().request_id(id);
+    assert!(client
+        .request_json_with_options::<Value>(
+            clickhouse_loom::RouteRequest::get("/v1/whoami"),
+            options("redirect-log-json"),
+        )
+        .await
+        .is_err());
+    assert!(client
+        .knowledge_download_with_options("repo://notes.pdf", options("redirect-log-download"))
+        .await
+        .is_err());
+    assert!(client
+        .knowledge_upload(b"%PDF-1.7".to_vec(), "notes.pdf")
+        .await
+        .is_err());
+    server.request().await;
+    server.request().await;
+    let upload_id = server.request().await.headers["x-request-id"].clone();
+    let records = LOGS.0.lock().unwrap();
+    for (route, rid) in [
+        ("/v1/whoami", "redirect-log-json"),
+        ("/v1/knowledge.download", "redirect-log-download"),
+        ("/v1/knowledge.upload", upload_id.as_str()),
+    ] {
+        let record = format!("{route} failed status=307 attempts=1 rid={rid}");
+        assert!(
+            records
+                .iter()
+                .any(|(_, level, text)| *level == log::Level::Error && *text == record),
+            "{record}"
+        );
+    }
+    for (_, _, text) in records.iter() {
+        assert!(!text.contains("log-private"));
+        assert!(!text.contains(&server.url));
+    }
 }

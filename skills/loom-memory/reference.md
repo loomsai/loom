@@ -35,7 +35,8 @@ Full layout with key patterns and the read side:
 holds the wrong shape, run `namespace.audit` and show the owner its
 findings before any rework: `memory.move` keeps an old key readable
 through a redirect. When the namespace is being used as an object store,
-`context.pack` carries a `namespace_health` block.
+a `context.pack` that reads the whole namespace carries a
+`namespace_health` block; one narrowed to one user or session carries none.
 
 ## Writing a fact
 
@@ -78,6 +79,90 @@ earlier record. One `decision.record` call:
   "files": ["src/search/cache.py"]
 }
 ```
+
+## Development knowledge
+
+Requirements, hypotheses, experiments and decisions are rows with a kind. A read serves
+a row's kind and state in `kind_state` (`kind`, `status`, `status_by`, `status_on`, and
+`set_aside` while it is set aside); a decision carries it only while set aside, and its
+stage in `stage`. The words mean:
+
+| Word | Means | Applies to |
+| --- | --- | --- |
+| Refuted | an experiment (or the hypothesis's own writer) showed it wrong | hypotheses only |
+| Set aside | no longer pursued, may still be right, with a reason and no successor; `restore` brings it back | requirements, hypotheses, experiments, decisions |
+| Superseded | replaced by a named newer row (`supersedes`) | any row |
+| Contradicted | two rows that cannot both hold: a conflict a person resolves in the Review queue | any row |
+| (contradicted by the user) | a person said in a session that the row is wrong | any row |
+| Upstream changed | something this row rests on changed; a person decides whether it still holds | any row with `depends_on` or `derived_from` |
+
+The record ops run through `loom_op`. Each takes `namespace`, a short `name` (the row's
+title; it gives the key, `req:`, `hyp:` or `exp:` and the name's words, unless you send
+`memory_key`), `depends_on` (keys it rests on, each watched as on `decision.record`) and
+`tags`. Recording your key again revises your row; a hypothesis recorded without
+`status` keeps its status, and no record brings back a row set aside. The answer reads as
+`decision.record`'s does, plus the row's `kind_state`.
+
+- `requirement.record`: `statement`, `rationale`, `source` (who or what asked: a
+  customer, a regulation, the team, a document), `exception` (when it stops holding)
+  and `derived_from` (keys it comes from). It has no status: it is current until set
+  aside.
+- `hypothesis.record`: `claim`, `refutation_criterion` (what result would show it
+  wrong) and `rationale`. Its status, `open`, `supported` or `refuted`, follows the
+  evidence; send `status` only to state one as its writer.
+- `experiment.record`: `tried`, `conditions`, `result`, `status` (`planned` or `done`),
+  `evidence_refs` (run ids, PRs, links) and `tests`, one entry per hypothesis it tested
+  with its `outcome`: `supports`, `refutes` or `inconclusive` (a planned experiment
+  takes only `inconclusive`). A done experiment's `refutes` sets the hypothesis
+  `refuted` and `supports` sets it `supported`; `status_set` lists the hypotheses the
+  call changed, and `tests_missing` the keys it found no row for.
+- An approach is a decision: `decision.record` with `stage: "proposed"` while it is
+  tried, decided once adopted. An option never tried stays in its `alternatives`.
+
+```json
+{
+  "op": "experiment.record",
+  "arguments": {
+    "namespace": "team-ledger",
+    "name": "latency run",
+    "tried": "Ledger reads with FINAL at 2,000 requests a second",
+    "result": "p99 rose to 80 ms",
+    "status": "done",
+    "tests": [{ "key": "hyp:ledger-latency", "outcome": "refutes" }]
+  }
+}
+```
+
+`memory.set_aside` takes `memory_key`, `reason` and `note` (one line, cut to 300
+characters, required with `other`); `restore: true` takes the row back. It sets aside the
+team's row at the key and your own, and their status stays. A row of no kind answers
+`not_a_kind`, and another person's own row `not_permitted`.
+
+| `reason` | When | Label |
+| --- | --- | --- |
+| `priority` | objectives or priorities changed | `(set aside: priorities changed, 15 Dec)` |
+| `constraint` | a commercial, cost, technical or time limit | `(set aside: a constraint, "infra budget cut", 15 Dec)` |
+| `scope` | it is out of scope | `(set aside: out of scope, 15 Dec)` |
+| `premise` | a row it rests on changed; the note is that row's key | `(set aside: a premise changed, "hyp:ledger-latency", 15 Dec)` |
+| `other` | none of these; the label is the note's first words | `(set aside: "waiting on legal", 15 Dec)` |
+
+A served line carries one label. On a refuted one, `(refuted by exp:latency-run, 14 Dec)`
+or `(refuted by its writer, 14 Dec)`, the evidence went against it: don't build on it,
+and read `memory.chain` before reviving it. On a set-aside one the team stopped pursuing
+it for the reason shown, though it may still be right: don't treat it as current, and
+ask the user before reviving it (`memory.set_aside` with `restore: true`). A row both
+refuted and set aside shows the refuted label. For `(upstream changed: …)`, see
+"End-of-task review" below.
+
+`memory.chain` takes `memory_key`, `direction` and `depth` (1 to 4 edges, default 3):
+`why` (the default) walks what the row rests on and the evidence for and against it,
+`impact` what rests on it, and `both` each. It answers `nodes` (each row with its
+`kind_state`, `label`, `excerpt` and writer; a hypothesis's `assessments`), `edges` as
+one `sentence` each, newest first (`depends_on` reads "rests on", `derived_from` "comes
+from", `supersedes` "replaces"), and `not_shown`, the keys reached that you cannot read
+or that hold no live row, counted. `suggested` holds pending suggestions, apart from the
+path: nobody accepted them, so never give one as a reason, and name one only as
+unaccepted. `cut: true` means the walk stopped before it read every edge.
 
 ## Changing a document someone else may change
 
@@ -131,6 +216,35 @@ Loom marks it when one changes:
    Rebuild: synthesize again and upsert over the page's `revision`, naming
    each source's new revision; that clears the mark.
 
+## Documents that rest on decisions
+
+A spec, plan or runbook that follows team decisions names them, so Loom marks it
+possibly stale when one is superseded, revised, withdrawn, expires or gets an outcome:
+
+1. Pass the keys in `decisions` on `knowledge.upsert` (at most 20): `decision:<16 hex>`
+   in the document's namespace, `<namespace>/decision:<16 hex>` elsewhere. End each item
+   with two spaces, `#` and the decision's scenario, for the person reading the text:
+
+       "decisions": ["decision:3f9a0c2e7b1d4a55  # Retry delay for failed upload parts"]
+
+   Loom reads the key before the `#` and merges each item into the frontmatter's
+   `decisions:` list as written, where the scenario stays a YAML comment:
+
+       decisions:
+         - decision:3f9a0c2e7b1d4a55  # Retry delay for failed upload parts
+
+   When you write the frontmatter yourself, still pass the keys in `decisions` (a key the
+   text already names is not added twice), and put the comment on the item's line the same
+   way: a `#` with no space before it is read as part of the key, which then links nothing.
+
+2. Read `decision_warnings`: a key that did not link says why and what to write instead.
+3. The keys live in the text: `decisions` only adds them, and a later upsert keeps them
+   only if its `content` keeps the `decisions:` list (edit the text `knowledge.get`
+   returns, or send `decisions` again). To drop one, edit that list.
+4. When `decision.record` or `decision.outcome` answers `resting_documents`, tell the user
+   which documents will be marked (its `next` names them), and update the ones you wrote.
+5. A marked document's note says what to edit; follow it.
+
 ## Superseding or renaming a document
 
 To supersede a document, write the new page with `knowledge.upsert` and
@@ -144,7 +258,8 @@ read that document instead.
 
 These filters are `knowledge.search` via `loom_op` (`since`, `until`,
 `uri_prefix`, `formats`, `block_types`, `tags` with `tags_every: true`); of
-these `loom_search` takes `since`, `until` and `tags`.
+these `loom_search` takes `since`, `until`, `uri_prefix`, `tags` and
+`tags_every`.
 
 ## Reading what Loom hands back
 
@@ -250,7 +365,9 @@ reply's `kept_old_edge` lists an `other_successors` key that no entry covered, s
 call with that `successor_key`. Before an update (`loom_memory_update`) or a verification,
 first send the `keep_call` of each entry whose `successor` is at another key, or remove the
 edge (`memory.link` with `tombstone: true`) if the user says the memory no longer rests on
-it: an update settles the note but leaves the edge on a memory that will not change again. A
+it: an update settles the note but leaves the edge on a memory that will not change again.
+A tombstone retracts only your own row: a reply with `other_authors` above 0 means another
+writer's row keeps the edge and its note, so tell the user its writer can remove it. A
 delete (`loom_memory_delete`) needs neither. An update clears every such note without a
 word, so read a memory with `loom_memory_get` before you update it. Call
 `loom_op memory.verify` only when the user says the text itself is right. Writing one of

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import re
 from datetime import UTC, date, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import boto3
@@ -81,11 +82,27 @@ def test_upload_is_conditional_and_names_the_bucket_owner() -> None:
     stub.assert_no_pending_responses()
 
 
+class _Events:
+    """A boto3 client's event system: records the events a handler is registered for."""
+
+    registered: list[str] = []
+
+    def register(self, event: str, handler: Any) -> None:
+        _Events.registered.append(event)
+
+
+class _S3(tuple):  # type: ignore[type-arg]
+    """An S3 client: the service and its session's arguments."""
+
+    meta = SimpleNamespace(events=_Events())
+
+
 class _Session:
     """boto3.Session: records each session's arguments and the STS call."""
 
     assumed: list[dict[str, Any]] = []
     identified: list[dict[str, Any]] = []
+    meta = SimpleNamespace(events=_Events())
 
     def __init__(self, **kw: Any) -> None:
         self.kw = kw
@@ -97,7 +114,7 @@ class _Session:
     def client(self, service: str) -> Any:
         if service == "sts":
             return self
-        return (service, self.kw)
+        return _S3((service, self.kw))
 
     def assume_role(self, **kw: Any) -> dict[str, Any]:
         _Session.assumed.append(kw)
@@ -110,6 +127,7 @@ def test_the_s3_client_writes_under_the_assumed_role(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(boto3, "Session", _Session)
     monkeypatch.setattr(_Session, "assumed", [])
+    monkeypatch.setattr(_Events, "registered", [])
     service, kw = s3_client(role_arn="arn:aws:iam::123456789012:role/w", region="us-east-2")
     assert _Session.assumed == [
         {"RoleArn": "arn:aws:iam::123456789012:role/w", "RoleSessionName": "loom-analytics-export"}
@@ -124,6 +142,8 @@ def test_the_s3_client_writes_under_the_assumed_role(monkeypatch: pytest.MonkeyP
         },
     )
     assert s3_client() == ("s3", {"region_name": None}) and len(_Session.assumed) == 1
+    # Each client checks the outbound host allowlist before it sends.
+    assert _Events.registered == ["before-send"] * 3
 
 
 def test_credentials_are_checked_with_or_without_a_role(monkeypatch: pytest.MonkeyPatch) -> None:

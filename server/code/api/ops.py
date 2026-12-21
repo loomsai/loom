@@ -70,6 +70,12 @@ from server.code.api.models_navigation import (
     CodeTraceOutput,
 )
 from server.code.api.models_outcome import CodeOutcomeInput, CodeOutcomeOutput
+from server.code.api.models_paths import (
+    CodePathsIngestInput,
+    CodePathsIngestOutput,
+    CodePathsStatusInput,
+    CodePathsStatusOutput,
+)
 from server.code.api.models_read import CodeReadInput, CodeReadOutput
 from server.code.api.models_repos import (
     CodeRepoAddBranchInput,
@@ -179,6 +185,7 @@ from server.code.app.ingest import (
 )
 from server.code.app.outcome import handle_code_outcome
 from server.code.app.path_guards import handle_code_path_guards
+from server.code.app.paths_ingest import handle_code_paths_ingest, handle_code_paths_status
 from server.code.app.pr_check import handle_code_pr_check
 from server.code.app.read import handle_code_read
 from server.code.app.repo_admin import (
@@ -215,6 +222,7 @@ from server.code.app.symbol import (
 from server.code.app.symbol_history import handle_code_symbol_history
 from server.code.app.why import handle_code_why
 from server.operations.base import Operation, Role
+from server.operations.reply_shape import ReplyShape
 
 OPERATIONS: list[Operation] = [
     Operation(
@@ -441,6 +449,8 @@ OPERATIONS: list[Operation] = [
         handler=result_lessons.WithLessons(handle_code_read, result_lessons.read_paths),
         idempotent=True,
         required_role=Role.VIEWER,
+        # the bundle is fitted to the reply budget as it is read (`bundle.budget_for`)
+        reply_shape=ReplyShape(kind="self"),
     ),
     Operation(
         name="code.tests_for",
@@ -686,7 +696,9 @@ OPERATIONS: list[Operation] = [
         input_model=CodeRepoSetDocumentsInput,
         output_model=CodeRepoSetDocumentsOutput,
         handler=handle_code_repo_set_documents,
-        # One state read and one state write
+        # One state read, one card read and one state write; with card fields, the card
+        # read and one card write run under the namespace's sources lease; a new
+        # collection adds an admin check, two directory reads and the card's move
         idempotent=True,
         required_role=Role.ADMIN,
         audit=True,
@@ -697,7 +709,7 @@ OPERATIONS: list[Operation] = [
         input_model=CodeRepoSetPrDecisionsInput,
         output_model=CodeRepoSetPrDecisionsOutput,
         handler=handle_code_repo_set_pr_decisions,
-        # One state read and at most one state write
+        # One state read and at most one state write, under the trunk's claim
         idempotent=True,
         required_role=Role.ADMIN,
         audit=True,
@@ -752,12 +764,33 @@ OPERATIONS: list[Operation] = [
         idempotent=True,  # re-upload of the same (batch_id, seq) converges
         required_role=Role.WRITER,
         audit=True,
+        criticality="batch",
     ),
     Operation(
         name="code.scip_status",
         input_model=CodeScipStatusInput,
         output_model=CodeScipStatusOutput,
         handler=handle_code_scip_status,
+        idempotent=True,
+        required_role=Role.VIEWER,
+    ),
+    Operation(
+        name="code.paths_ingest",
+        maturity="experimental",
+        input_model=CodePathsIngestInput,
+        output_model=CodePathsIngestOutput,
+        handler=handle_code_paths_ingest,
+        idempotent=True,  # the same part again changes nothing
+        required_role=Role.WRITER,
+        audit=True,
+        criticality="batch",
+    ),
+    Operation(
+        name="code.paths_status",
+        maturity="experimental",
+        input_model=CodePathsStatusInput,
+        output_model=CodePathsStatusOutput,
+        handler=handle_code_paths_status,
         idempotent=True,
         required_role=Role.VIEWER,
     ),

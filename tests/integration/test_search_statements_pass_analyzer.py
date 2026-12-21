@@ -443,7 +443,7 @@ class _RecordingCH:
         self.calls.append((sql, params or {}))
         return {"n": 0, "m": []}
 
-    async def query_all(self, sql, params=None):
+    async def query_all(self, sql, params=None, *, external_data=None):
         self.calls.append((sql, params or {}))
         return []
 
@@ -551,9 +551,14 @@ async def test_namespace_census_statements_pass_the_analyzer(ch_client) -> None:
     """The registry census, the bench-gc
     candidate read and the first-write existence read, each with its real
     parameter types."""
+    from server.auth.jwt import AuthInfo
     from server.identity.app import namespace_autoregister
     from server.identity.store import namespace_census
+    from server.operations.base import Role
 
+    writer = AuthInfo(
+        subject="s", org="o", namespaces=("*",), roles=(Role.WRITER,), is_service_account=False
+    )
     ch = _StubCHWithOne()
     await namespace_census.unregistered_live(org="o", ch=ch)
     await namespace_census.bench_gc_candidates(
@@ -561,7 +566,7 @@ async def test_namespace_census_statements_pass_the_analyzer(ch_client) -> None:
     )
     namespace_autoregister.forget_all()
     await namespace_autoregister.ensure_registered(
-        "o", "lme-z", subject="s", op_name="memory.set", ch=ch
+        "o", "lme-z", auth=writer, op_name="memory.set", ch=ch
     )
     statements = [
         (sql, params)
@@ -626,9 +631,8 @@ async def test_key_match_statements_pass_the_analyzer(ch_client) -> None:
 
 
 async def test_lexical_union_statement_passes_the_analyzer(ch_client) -> None:
-    """The lexical union leg (`hasAnyTokens` over the three
-    text columns, `ORDER BY lex_score DESC, distance ASC, memory_key`) keeps
-    its vector and its plain WHERE."""
+    """The lexical union leg's ranking (`hasAnyTokens` over the three text columns,
+    `ORDER BY lex_score DESC` then the key) keeps its plain WHERE."""
     from server.memory.app.retrieval.side_legs import _lexical_recall_fallback
 
     ch = StubCH()
@@ -637,7 +641,7 @@ async def test_lexical_union_statement_passes_the_analyzer(ch_client) -> None:
     assert len(ch.query_all_calls) == 1, "one statement: the lexical union read"
     sql, params = ch.query_all_calls[0]
     assert "PREWHERE" not in sql and "hasAnyTokens(" in sql
-    assert "ORDER BY lex_score DESC, distance ASC, e.memory_key ASC" in sql
+    assert "ORDER BY lex_score DESC, e.memory_key ASC" in sql
     try:
         ch_client.query(f"EXPLAIN QUERY TREE {sql}", parameters=params)
     except Exception as exc:  # pragma: no cover - the assertion message is the point
@@ -735,13 +739,6 @@ async def test_the_acted_join_statement_passes_the_analyzer(ch_client) -> None:
     ch_client.query(ACTED_STATEMENT, parameters=params)
 
 
-def _server_knows(ch_client, setting: str) -> bool:
-    rows = ch_client.query(
-        "SELECT count() FROM system.settings WHERE name = {n:String}", parameters={"n": setting}
-    ).result_rows
-    return bool(rows and rows[0][0])
-
-
 async def test_reinforcement_side_table_statements_pass_the_analyzer_and_round_trip(
     ch_client,
 ) -> None:
@@ -797,11 +794,8 @@ def test_patch_part_probe_and_reemit_reads_pass_the_analyzer(ch_client) -> None:
 
 async def test_main_fact_leg_with_the_codes_flag_passes_the_analyzer(ch_client) -> None:
     """The main leg's SETTINGS with `vector_search_use_quantized_codes = 1`
-    and its SELECT columns. Skipped on a server that does not know the
-    setting (26.6-): the name itself would fail the statement there, which is
-    exactly why the flag rides the replica probe."""
+    and its SELECT columns."""
     from server.core.vectors import patch_parts as P
-    from server.core.vectors.quantized_setting import set_quantized_codes_supported
     from server.memory.app.retrieval import vector_search
 
     class _CH(StubCH):
@@ -811,7 +805,6 @@ async def test_main_fact_leg_with_the_codes_flag_passes_the_analyzer(ch_client) 
             return await super().query_all(sql, params)
 
     P.reset()
-    set_quantized_codes_supported(_server_knows(ch_client, "vector_search_use_quantized_codes"))
     try:
         ch = _CH()
         q = _q(embedding_model="text-embedding-3-small", execution_planes=["fact"])
@@ -820,15 +813,9 @@ async def test_main_fact_leg_with_the_codes_flag_passes_the_analyzer(ch_client) 
             (s, p) for s, p in ch.query_all_calls if "FROM loom.memory_embeddings AS e FINAL" in s
         )
         assert "e.reinforcement_count AS reinforcement_base" in sql
-        if set_quantized_codes_supported.__module__ and _server_knows(
-            ch_client, "vector_search_use_quantized_codes"
-        ):
-            assert "vector_search_use_quantized_codes = 1" in sql
-        else:
-            assert "vector_search_use_quantized_codes" not in sql
+        assert "vector_search_use_quantized_codes = 1" in sql
         ch_client.query("EXPLAIN QUERY TREE " + sql, parameters=params)
     finally:
-        set_quantized_codes_supported(None)
         P.reset()
 
 
@@ -964,12 +951,13 @@ async def test_chunk_provenance_and_rollup_statements_pass_the_analyzer(ch_clien
         from server.core.ch import get_client as _real_get_client
 
         cost_h.get_client = _real_get_client  # type: ignore[assignment]
-    # Both readouts read the rollup's marks, then issue a rollup/live-tail merge
-    # and a cache-totals read, which each read the ordinary/private source union.
+    # Both readouts read the rollup's marks, then issue a rollup/live-tail/unpriced
+    # merge and a cache-totals read, which each read the ordinary/private source union.
     assert len(cost_ch.calls) == 6
-    assert [sql.count("UNION ALL") for sql, _ in cost_ch.calls] == [0, 2, 1, 0, 2, 1]
+    assert [sql.count("UNION ALL") for sql, _ in cost_ch.calls] == [0, 4, 1, 0, 4, 1]
     reads = [sql for sql, _ in cost_ch.calls if "UNION ALL" in sql]
     assert all("FROM loom.agent_events_private)" in sql for sql in reads)
+    assert sum("count() AS unpriced" in sql for sql, _ in cost_ch.calls) == 2
     assert sum(cost_store.CACHE_SELECT in sql for sql, _ in cost_ch.calls) == 2
     statements += cost_ch.calls
     assert len(statements) >= 1 + 3 + 2 + 6
@@ -1025,6 +1013,76 @@ async def test_traffic_class_statements_pass_the_analyzer(ch_client) -> None:
         except Exception as exc:  # pragma: no cover - the assertion message is the point
             raise AssertionError(
                 f"traffic-class statement #{i} rejected by the analyzer: {str(exc)[:300]}\n{sql}"
+            ) from exc
+
+
+async def test_the_model_scan_passes_the_analyzer(ch_client) -> None:
+    """`cost.summary` grouped by `model`, alone and with `day` and the cache totals,
+    passes `EXPLAIN QUERY TREE` with plain WHERE, and runs."""
+    from datetime import date
+
+    from server.insights.api.models_cost import CostSummaryInput
+    from server.insights.app import cost as cost_h
+
+    ch = _RecordingCH()
+    cost_h.get_client = lambda: ch  # type: ignore[assignment]
+    try:
+        for group_by, include_cache in ((["model"], False), (["day", "model"], True)):
+            await cost_h.handle_cost_summary(
+                CostSummaryInput(
+                    org="analyzer-model",
+                    namespace="n",
+                    from_date=date(2026, 9, 1),
+                    to_date=date(2026, 9, 14),
+                    group_by=group_by,  # type: ignore[arg-type]
+                    include_cache=include_cache,
+                )
+            )
+    finally:
+        from server.core.ch import get_client as _real
+
+        cost_h.get_client = _real  # type: ignore[assignment]
+    assert len(ch.calls) == 2
+    for i, (sql, params) in enumerate(ch.calls):
+        assert "ARRAY JOIN" in sql and "PREWHERE" not in sql.upper()
+        try:
+            ch_client.query(f"EXPLAIN QUERY TREE {sql}", parameters=params)
+            ch_client.query(sql, parameters=params)
+        except Exception as exc:  # pragma: no cover - the assertion message is the point
+            raise AssertionError(
+                f"model scan #{i} rejected by the analyzer: {str(exc)[:300]}\n{sql}"
+            ) from exc
+
+
+async def test_the_budget_unpriced_counts_pass_the_analyzer(ch_client) -> None:
+    """The budget status's count of unpriced ops for a namespace, for a user and org-wide
+    under a member scope, with and without marked requests, passes `EXPLAIN QUERY TREE`
+    with plain WHERE, and runs."""
+    from server.insights.store import cost as cost_store
+
+    ch = _RecordingCH()
+    await cost_store.namespace_unpriced_ops_24h(
+        "analyzer-unpriced", "n", "", include_marked=False, ch=ch
+    )
+    await cost_store.namespace_unpriced_ops_24h(
+        "analyzer-unpriced", "n", "alice", include_marked=True, ch=ch
+    )
+    await cost_store.org_unpriced_ops_24h(
+        "analyzer-unpriced",
+        " AND namespace IN {ns_list:Array(String)}",  # a member's org scope
+        {"ns_list": ["n", "m"]},
+        include_marked=False,
+        ch=ch,
+    )
+    assert len(ch.calls) == 3
+    for i, (sql, params) in enumerate(ch.calls):
+        assert "unpriced_calls > 0" in sql and "PREWHERE" not in sql.upper()
+        try:
+            ch_client.query(f"EXPLAIN QUERY TREE {sql}", parameters=params)
+            ch_client.query(sql, parameters=params)
+        except Exception as exc:  # pragma: no cover - the assertion message is the point
+            raise AssertionError(
+                f"unpriced count #{i} rejected by the analyzer: {str(exc)[:300]}\n{sql}"
             ) from exc
 
 

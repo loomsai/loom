@@ -1,6 +1,6 @@
 """Loom as the model's tools.
 
-Six verbs an LLM can call — remember, recall, ask, offload, fetch, note —
+Six verbs an LLM can call — remember, recall, ask, offload, read parked, note —
 as tool definitions in the shape each provider expects, and one
 `execute()` that runs them against an `Agent` under a scope and returns the
 string the model reads::
@@ -190,7 +190,7 @@ LOOM_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
-        "name": "loom_fetch",
+        "name": "loom_read_parked",
         "description": (
             "Read a parked text back: the lines matching a regex, or a character range. "
             "Page with offset until next_offset is -1."
@@ -481,11 +481,11 @@ class AgentTools:
                 body["blob_key"] = str(a["blob_key"])
             r = await call("context.offload", body)
             return str(r.get("pointer") or "")
-        if name == "loom_fetch":
+        if name == "loom_read_parked":
             body = {"blob_key": _str(a, "blob_key")}
             for k in ("pattern", "offset", "limit"):
                 if a.get(k) not in (None, ""):
-                    body[k] = a[k] if k == "pattern" else _bounded("loom_fetch", a, k)
+                    body[k] = a[k] if k == "pattern" else _bounded("loom_read_parked", a, k)
             r = await call("context.fetch", body)
             if not r.get("found"):
                 return f"no parked text under blob_key={body['blob_key']} (expired or never stored)"

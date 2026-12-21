@@ -1,7 +1,7 @@
 # Pipecat text memory
 
 `LoomMemoryService` adds recall and finalized-turn capture to a Pipecat text
-pipeline. ClickHouse maintains this integration as part of Loom's Python SDK.
+pipeline. This integration is part of Loom's Python SDK.
 Memory stays in your Loom deployment; the adapter has no local memory store.
 
 The [single-file example](../pipecat_text_memory.py) uses a fixed reply. Recall

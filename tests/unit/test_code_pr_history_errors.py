@@ -505,10 +505,32 @@ async def test_sync_repo_enqueues_after_trailers() -> None:
         patch.object(w.pr_decision_queue, "enqueue_reads", queue),
         patch.object(w, "_sync_reviews", AsyncMock(return_value=0)),
     ):
-        assert await w._sync_repo(_Cfg(), repo, result) is True
+        assert await w._sync_repo(_Cfg(), repo, result, w.KeepOut(_Cfg(), w.WORKER_ACTOR)) is True
     assert order == ["trailers", "queue", "code_pr_history"]
     assert (result.pr_reads_queued, result.prs_unchanged, result.prs_upserted) == (1, 1, 2)
     repo.set_state.assert_awaited_once_with("o", "code-x", "pr_cursor", "2026-09-22T12:00:00")
+
+
+@pytest.mark.asyncio
+async def test_sync_repo_links_the_issues_of_the_entrys_repository() -> None:
+    from dataclasses import replace
+
+    repo, trailers, queue = _synced([])
+    body = (
+        "Fixes https://github.com/org/repo/issues/5\n"
+        "Fixes https://github.com/other/project/issues/6"
+    )
+    prs = [replace(pr, body=body) for pr in _two_merged()[:1]]
+    with (
+        patch.object(w, "_merged_prs", AsyncMock(return_value=prs)),
+        patch.object(w.run_links, "record_trailers", trailers),
+        patch.object(w.pr_decision_queue, "enqueue_reads", queue),
+        patch.object(w, "_sync_reviews", AsyncMock(return_value=0)),
+    ):
+        result = w.CodePrHistoryResult()
+        assert await w._sync_repo(_Cfg(), repo, result, w.KeepOut(_Cfg(), w.WORKER_ACTOR)) is True
+    table, rows = repo.insert_rows.call_args.args
+    assert table == "code_pr_history" and [r["linked_issues"] for r in rows] == [[5]]
 
 
 @pytest.mark.asyncio

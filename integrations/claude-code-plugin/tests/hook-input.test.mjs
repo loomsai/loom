@@ -134,6 +134,13 @@ test("redaction is linear: the same bytes cost the same in 80 KB outputs as in 1
     jwt: (n) => "eyJ-".repeat(n / 4),
     // Headers that end in a dot, each before a payload that never does.
     jwtPayload: (n) => ("eyJ-".repeat(128) + "." + "a".repeat(8192) + " ").repeat(Math.ceil(n / 8706)).slice(0, n),
+    // A client name before each password flag, values that each start inside the last,
+    // and links that never end in a token.
+    client: (n) => "mysql -p ".repeat(n / 9),
+    envValues: (n) => "=A_PASSWORD".repeat(n / 11),
+    signedLink: (n) => "&sig=a1".repeat(n / 7),
+    capability: (n) => "?key=" + "a-".repeat(n / 2),
+    webhook: (n) => "https://x.example/webhooks/" + "a1/".repeat(n / 3),
   };
   const cpuMs = (text, runs) => {
     const started = process.cpuUsage();

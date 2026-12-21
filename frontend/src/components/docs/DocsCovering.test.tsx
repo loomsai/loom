@@ -168,7 +168,11 @@ describe("DocsCovering", () => {
     const handbook = screen.getByRole("link", { name: "[h.md] Handbook" }).getAttribute("href") ?? "";
     expect(handbook).toContain("collection=col-handbook");
     expect(handbook).toContain("doc=h.md");
-    expect(screen.getByRole("link", { name: "[p.md] Platform" }).getAttribute("href")).toContain("namespace=platform");
+    // The browser loads another namespace's document: at /library, which every build serves.
+    expect(screen.getByRole("link", { name: "[p.md] Platform" })).toHaveAttribute(
+      "href",
+      "/library?namespace=platform&doc=p.md",
+    );
     expect(screen.getByRole("link", { name: /docs\/auth\.md › Token validation/ })).toHaveAttribute(
       "href",
       "https://git.example/docs/auth.md",

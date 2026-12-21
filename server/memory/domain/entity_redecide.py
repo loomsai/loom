@@ -37,7 +37,7 @@ MAX_PASS_S: Final = 900.0
 # not a setting: what a pass keeps before its deadline beyond the flush bound
 FLUSH_MARGIN_S: Final = 60.0
 # not a setting: the width the status row stores (`pass_context.MAX_CURSOR`)
-MAX_CURSOR: Final = 512
+MAX_CURSOR: Final = 4096
 
 _COMPACT = (",", ":")
 

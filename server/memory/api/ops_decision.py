@@ -5,8 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 from server.memory.api.models_decision import (
-    DecisionChainInput,
-    DecisionChainOutput,
     DecisionOutcomeInput,
     DecisionOutcomeOutput,
     DecisionPrecedentsInput,
@@ -20,7 +18,6 @@ from server.memory.api.models_decision import (
 )
 from server.memory.api.models_pr_block import DecisionPrBlockInput, DecisionPrBlockOutput
 from server.memory.app.decision import (
-    handle_decision_chain,
     handle_decision_outcome,
     handle_decision_precedents,
     handle_decision_record,
@@ -51,17 +48,6 @@ decision_precedents = Operation(
     input_model=DecisionPrecedentsInput,
     output_model=DecisionPrecedentsOutput,
     handler=handle_decision_precedents,
-    idempotent=True,
-    required_role=Role.VIEWER,
-    audit=False,
-)
-
-decision_chain = Operation(
-    name="decision.chain",
-    maturity="experimental",
-    input_model=DecisionChainInput,
-    output_model=DecisionChainOutput,
-    handler=handle_decision_chain,
     idempotent=True,
     required_role=Role.VIEWER,
     audit=False,
@@ -136,7 +122,6 @@ decision_pr_block = Operation(
 OPERATIONS: list[Operation] = [
     decision_record,
     decision_precedents,
-    decision_chain,
     decision_outcome,
     decision_review,
     decision_review_queue,

@@ -1,11 +1,14 @@
 """Auth-disabled default-namespace bootstrap.
 
 With auth off there is no JWT and no grant to derive a namespace from, so
-every caller shares one configured namespace (`LOOM_DEFAULT_NAMESPACE`,
-default `local`). This module provisions that namespace the same way
-self-signup would — a `loom.namespaces` row plus an admin grant for the
-single-user subject `"you"` (via `provision_account`, so the row shape
-can't drift from the real creation paths). The grant is what makes
+on a single-user server a call without a token that names no namespace lands
+in one configured namespace (`LOOM_DEFAULT_NAMESPACE`, default `local`) where
+its transport fills one: every MCP tool call but `code.*` and `tracker.*`, and
+over HTTP the everyday memory and search ops (`gates.SINGLE_USER_FILLED_OPS`).
+The dashboard opens it under any identity provider. This module provisions
+that namespace the same way self-signup would — a `loom.namespaces` row plus an
+admin grant for the single-user subject `"you"` (via `provision_account`, so the
+row shape can't drift from the real creation paths). The grant is what makes
 `namespace.list_mine` actually return the row, and what keeps the
 namespace administrable after auth is later enabled.
 
@@ -22,6 +25,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from typing import Any
+
+from server.core import pg, pg_registry
 
 log = logging.getLogger(__name__)
 
@@ -68,27 +73,31 @@ async def _warn_on_stranded_namespaces(ch: Any, org: str, namespace: str) -> Non
     excluded: those are per-subject namespaces from auth-on sessions, not
     strays.
     """
-    row = await ch.query_one(
-        f"""
-        SELECT count() AS n, groupArray({_WARN_SAMPLE})(namespace) AS sample
-        FROM loom.namespaces FINAL
-        WHERE org = {{org:String}}
-          AND namespace != {{ns:String}}
-          AND namespace NOT LIKE 'personal-%'
-          AND active = true
-        """,
-        params={"org": org, "ns": namespace},
-    )
-    n = int(row.get("n") or 0) if row else 0
+    if pg.enabled():
+        n, sample = await _stranded_in_head(org, namespace)
+    else:
+        row = await ch.query_one(
+            f"""
+            SELECT count() AS n, groupArray({_WARN_SAMPLE})(namespace) AS sample
+            FROM loom.namespaces FINAL
+            WHERE org = {{org:String}}
+              AND namespace != {{ns:String}}
+              AND namespace NOT LIKE 'personal-%'
+              AND active = true
+            """,
+            params={"org": org, "ns": namespace},
+        )
+        n = int(row.get("n") or 0) if row else 0
+        sample = [str(s) for s in (row.get("sample") or [])] if row else []
     if not n:
         return
-    sample = [str(s) for s in (row.get("sample") or [])] if row else []
     shown = ", ".join(sorted(sample))
     if n > len(sample):
         shown += f", … (+{n - len(sample)} more)"
     log.warning(
         "auth is disabled and LOOM_DEFAULT_NAMESPACE=%s, but org %r has %d "
-        "other namespace(s): %s. A call that names no namespace lands in %s, and the "
+        "other namespace(s): %s. On a single-user server a call without a token that "
+        "names no namespace lands in %s, and the "
         "dashboard lists only the others the single user holds a grant on — data in "
         "the rest stays queryable via SDK/MCP, and a later auth-enabled migration "
         "sees it as ownerless. Point LOOM_DEFAULT_NAMESPACE at the one you meant.",
@@ -98,6 +107,19 @@ async def _warn_on_stranded_namespaces(ch: Any, org: str, namespace: str) -> Non
         shown,
         namespace,
     )
+
+
+async def _stranded_in_head(org: str, namespace: str) -> tuple[int, list[str]]:
+    """How many active namespaces of `org` but `namespace` and the personal ones the head
+    holds, and the first `_WARN_SAMPLE` of them."""
+    n, rows = await pg_registry.count_first(
+        "namespace",
+        "org = $1 AND namespace <> $2 AND namespace NOT LIKE 'personal-%' AND active",
+        org,
+        namespace,
+        limit=_WARN_SAMPLE,
+    )
+    return n, [str(r["namespace"]) for r in rows]
 
 
 async def ensure_default_namespace_cached() -> None:
@@ -122,11 +144,14 @@ async def ensure_default_namespace_cached() -> None:
             namespace = settings.default_namespace
             org = settings.self_signup_org
             ch = get_client()
-            existing = await ch.query_one(
-                "SELECT active FROM loom.namespaces FINAL "
-                "WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1",
-                params={"org": org, "ns": namespace},
-            )
+            if pg.enabled():
+                existing = await pg_registry.row(org, namespace, ("active",))
+            else:
+                existing = await ch.query_one(
+                    "SELECT active FROM loom.namespaces FINAL "
+                    "WHERE org = {org:String} AND namespace = {ns:String} LIMIT 1",
+                    params={"org": org, "ns": namespace},
+                )
             # Missing OR soft-deleted (`namespace.delete` writes an
             # active=false row): (re)provision. The insert is a new RMT
             # version, so reactivation is the same write as creation.

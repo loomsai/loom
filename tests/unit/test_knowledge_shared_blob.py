@@ -8,13 +8,13 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Iterator
 from datetime import datetime
-from types import SimpleNamespace
 
 import pytest
 
 from server.knowledge.api.models_knowledge import KnowledgeAddInput
 from server.knowledge.app import writes as kh
 from server.knowledge.store import documents as documents_repo
+from tests.unit.embedder_tokens import CountsTokens
 from tests.unit.source_claims_fake import claims as claims  # the fixture
 
 
@@ -30,6 +30,14 @@ class _Store:
 
     async def delete(self, *a: object, **kw: object) -> int:
         raise AssertionError("a knowledge write deleted an original inline")
+
+
+class _Embedder(CountsTokens):
+    model_name = "f"
+    dim = 4
+
+    async def embed_many(self, texts: list[str]) -> list[list[float]]:
+        return [[0.0] * self.dim for _ in texts]
 
 
 class _NoCH:
@@ -50,9 +58,13 @@ class _NoCH:
 def store(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Store]:
     from server.core.vectors.index import state as index_state
     from server.knowledge.store import blobs
+    from server.knowledge.store import chunks as chunks_repo
 
     async def _no_index(spec: object, org: str) -> frozenset[str]:
         return frozenset()
+
+    async def _no_stored(*args: object, **kwargs: object) -> dict[str, list[float]]:
+        return {}
 
     s = _Store()
     s.ch = _NoCH()  # type: ignore[attr-defined]
@@ -60,6 +72,8 @@ def store(monkeypatch: pytest.MonkeyPatch) -> Iterator[_Store]:
     monkeypatch.setattr(blobs, "delete", s.delete)
     # A chunk insert asks which namespaces have a vector index: none here.
     monkeypatch.setattr(index_state, "indexed_namespaces", _no_index)
+    # A write reads the stored vectors it can reuse: none here.
+    monkeypatch.setattr(chunks_repo, "vectors_by_input", _no_stored)
     monkeypatch.setattr("server.core.ch.get_client", lambda: s.ch)
     yield s
     assert s.ch.calls == []  # type: ignore[attr-defined]
@@ -117,16 +131,11 @@ def test_a_re_upload_that_fails_after_its_put_keeps_the_live_download(monkeypatc
     monkeypatch.setattr(chunks_repo, "mark_doc_superseded", _none)
     monkeypatch.setattr(documents_repo, "get_one", _get_one)
 
-    async def _embed_many(texts):
-        return [[0.0] * 4 for _ in texts]
-
     monkeypatch.setattr(chunks_repo, "insert_chunks", _none)  # chunks go in before the row
     # The refused write retires its own chunk version: no original is touched.
     monkeypatch.setattr(chunks_repo, "retire_versions", _none)
     monkeypatch.setattr(documents_repo, "insert_one", _refused)
-    monkeypatch.setattr(
-        kh, "get_embedder", lambda: SimpleNamespace(model_name="f", dim=4, embed_many=_embed_many)
-    )
+    monkeypatch.setattr(kh, "get_embedder", _Embedder)
     with pytest.raises(RuntimeError, match="insert refused"):
         asyncio.run(kh.handle_knowledge_upsert(_add()))
     assert store.put_calls == 1  # stored, then the write failed: no release ran
@@ -163,7 +172,7 @@ def test_an_upload_the_store_refuses_leaves_the_current_version_searchable(
     monkeypatch.setattr(chunks_repo, "mark_doc_superseded", _retire)
     monkeypatch.setattr(documents_repo, "get_one", _get_one)
     monkeypatch.setattr(blobs, "put", _busy)
-    monkeypatch.setattr(kh, "get_embedder", lambda: SimpleNamespace(model_name="f", dim=4))
+    monkeypatch.setattr(kh, "get_embedder", _Embedder)
     with pytest.raises(ObjectStoreError):
         asyncio.run(kh.handle_knowledge_upsert(_add()))
     assert retired == []
@@ -185,6 +194,35 @@ def test_a_text_only_write_carries_a_blob_only_from_a_live_document(
         kh._resolve_blob(text_only, _prior(**prior_state), uploader="-")
     )
     assert path == carried and size == (7 if carried else 0)
+
+
+@pytest.mark.parametrize(
+    ("body", "prior", "shape"),
+    [
+        # a text-only write carries the live prior's original, and is classed by it
+        ({}, {}, ("application/pdf", "a.pdf")),
+        # another user's write carries no end user's original, nor is classed by it
+        ({}, {"user_id": "u-1"}, ("", "doc-a")),
+        ({}, {"blob_erased_at": "2026-01-01"}, ("", "doc-a")),
+        # fresh bytes carry nothing: the names sent are the ones stored
+        ({"original_bytes_b64": "eA=="}, {}, ("", "doc-a")),
+        ({"original_filename": "rows.csv"}, {}, ("application/pdf", "rows.csv")),
+    ],
+)
+def test_a_write_is_classed_by_the_original_it_stores(
+    store, body: dict[str, str], prior: dict[str, object], shape: tuple[str, str]
+) -> None:
+    """The media type and file name a write is windowed by are the ones its version stores
+    for its original, so a stored row's shape (`stored_shape`) matches its write's."""
+    from server.knowledge.app.window_settings import stored_shape
+
+    sent = KnowledgeAddInput(org="o", namespace="n", source_uri="doc-a", content="x", **body)
+    carried = kh._original_of(_prior(**prior), {"user_id": "u-2"})
+    got = kh.shape_of(sent, carried)
+    assert (got.mime_type, got.name) == shape
+    _, _, media, name = asyncio.run(kh._resolve_blob(sent, carried, uploader="u-2"))
+    stored = {"source_uri": "doc-a", "blob_content_type": media, "original_filename": name}
+    assert stored_shape(stored) == got
 
 
 def test_delete_and_bulk_delete_supersede_without_touching_the_originals(

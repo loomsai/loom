@@ -6,21 +6,23 @@ import { NO_NAMESPACE_PICKED, canWrite, needsRole, useNamespaceRoleRead } from "
 import { openNewDialog } from "../lib/newDialogs";
 import { isMemoryNamespace } from "../lib/namespace";
 import type { MyNamespaceEntry, WhoAmI } from "../api";
-import { useStore, viewHref, type AdminBadges } from "../lib/state";
+import { urlParam, useStore, type AdminBadges } from "../lib/state";
 import {
   adminItems,
   DOCS_LINK,
   groupAdminItems,
   NavBadge,
-  NavDot,
+  openRailItem,
+  railActive,
   railGroups,
+  railHref,
   reviewEntry,
   SETTINGS_ITEM,
   type NavItem,
   type NavLink,
   type ReviewEntry,
 } from "./Sidebar";
-import { ACTIVE, PRIMARY_IDS } from "./mobileTabs";
+import { ACTIVE, isPrimaryTab } from "./mobileTabs";
 
 // The sheet is generated from the sidebar's own nav arrays rather than a second hand-written
 // list, which drifts. Whatever the sidebar shows, the phone shows, under the same label and
@@ -41,7 +43,8 @@ const TILE_REST = "bg-surface-2 hover:bg-surface-3";
 /**
  * Everything the sidebar routes to, grouped the way the sheet shows it. The rail's groups
  * are the sidebar's own (`railGroups`, Review queue as `review` lists it) and the Admin
- * groups its admin list (`adminItems`), both with the badges the sidebar last read.
+ * groups its admin list (`adminItems`, Policies as `policiesOn` lists it), both with the
+ * badges the sidebar last read.
  */
 export function mobileMoreItems(
   whoami: WhoAmI | null,
@@ -49,12 +52,13 @@ export function mobileMoreItems(
   namespace: string,
   badges: AdminBadges | null,
   review: ReviewEntry,
+  policiesOn = false,
 ): MoreGroup[] {
   const groups: MoreGroup[] = railGroups(review, badges).map(({ label, items }) => ({
     group: label,
-    items: items.filter(({ id }) => !PRIMARY_IDS.includes(id)),
+    items: items.filter((m) => !isPrimaryTab(m)),
   }));
-  const admin = groupAdminItems(adminItems(whoami, mine, namespace, badges));
+  const admin = groupAdminItems(adminItems(whoami, mine, namespace, badges, policiesOn));
   groups.push(...admin.map(({ label, items }) => ({ group: label, items })));
   groups.push({ group: "Workspace", items: [SETTINGS_ITEM], links: [DOCS_LINK] });
   return groups;
@@ -64,7 +68,9 @@ export function mobileMoreItems(
  *  out), then every route the sidebar has, in its groups. */
 export default function MoreSheet({ onClose }: { onClose: () => void }) {
   const view = useStore((s) => s.view);
-  const setView = useStore((s) => s.setView);
+  // Read as the sheet opens: a pick closes it, so the sheet needs no subscription to the
+  // address.
+  const sourcesOpen = urlParam("sources") === "open";
   const whoami = useStore((s) => s.whoami);
   const myNamespaces = useStore((s) => s.myNamespaces);
   const namespace = useStore((s) => s.identity?.namespace ?? "");
@@ -73,12 +79,18 @@ export default function MoreSheet({ onClose }: { onClose: () => void }) {
   const roleRead = useNamespaceRoleRead(namespace || undefined);
   const role = roleRead.role;
   const review = reviewEntry(whoami, roleRead, namespace, roleRead.rows);
-  const groups = mobileMoreItems(whoami, myNamespaces, namespace, badges, review);
+  // The sidebar reads the deployment's policy mode; the sheet lists Policies as it does.
+  const policiesOn = useStore((s) => s.policiesOn);
+  const groups = mobileMoreItems(whoami, myNamespaces, namespace, badges, review, policiesOn);
   const libraryElsewhere = useStore((s) => s.libraryElsewhere);
   // The same rules as the header's New: a read-only role, or no namespace picked, sees both
   // unavailable with the reason, Document goes while the Library shows a collection (its
   // own Add document adds there), and a code or tracker namespace takes neither.
-  const reason = !namespace ? NO_NAMESPACE_PICKED : canWrite(role) ? null : needsRole("writer", namespace);
+  const reason = !namespace
+    ? NO_NAMESPACE_PICKED
+    : canWrite(role)
+      ? null
+      : needsRole("writer", namespace, whoami, role);
   const offersNew = !namespace || isMemoryNamespace(namespace, myNamespaces);
   const add = (which: "memory" | "document") => {
     onClose();
@@ -127,15 +139,15 @@ export default function MoreSheet({ onClose }: { onClose: () => void }) {
           <div className="section-label mb-1.5 px-1">{g.group}</div>
           <div className="grid grid-cols-2 gap-2">
             {g.items.map((m) => {
-              const active = view === m.id || (m.id === "setup" && view === "connected-accounts");
+              const active = railActive(m, view, sourcesOpen) || (m.id === "setup" && view === "connected-accounts");
               return (
                 <a
-                  key={m.id}
-                  href={viewHref(m.id)}
+                  key={m.key ?? m.id}
+                  href={railHref(m)}
                   onClick={(e) => {
                     if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
                     e.preventDefault();
-                    setView(m.id);
+                    openRailItem(m);
                     onClose();
                   }}
                   aria-current={active ? "page" : undefined}
@@ -144,8 +156,9 @@ export default function MoreSheet({ onClose }: { onClose: () => void }) {
                   {/* The accent icon marks the current tile, as the accent bar marks the rail's row: hover lifts a tile's fill too. */}
                   <Icon name={m.icon} size="md" color={active ? "var(--color-accent)" : undefined} aria-hidden="true" />
                   <span className="min-w-0 text-xs font-medium">{m.label}</span>
-                  {!!m.badge && <NavBadge count={m.badge} tone={m.badgeTone ?? "default"} collapsed={false} />}
-                  {m.dot && <NavDot label={m.dot} collapsed={false} />}
+                  {!!m.badge && (
+                    <NavBadge count={m.badge} tone={m.badgeTone ?? "default"} collapsed={false} label={m.badgeLabel} />
+                  )}
                 </a>
               );
             })}

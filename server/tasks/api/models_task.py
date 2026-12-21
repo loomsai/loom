@@ -21,12 +21,14 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
+from server.core.content_tag import CONTENT
 from server.core.webhook_secrets import (
     WEBHOOK_SECRET_PREFIX,
     webhook_secret_org_prefix,
     webhook_secret_ref_ok,
 )
 from server.knowledge.api.models_knowledge import NamedNamespaces
+from server.operations.reply_shape import ReplyChars
 from server.tasks.domain.states import BlockedOn, Disclosure, PolicyMode, TaskStatus
 
 # The long-poll ceiling: a pull or an updates read may hold this long.
@@ -61,14 +63,14 @@ class TaskPayload(BaseModel):
     priority: int
     disclosure: Disclosure
     status: TaskStatus
-    reason: str = ""
+    reason: Annotated[str, CONTENT] = ""
     blocked_on: str = ""
     not_before: datetime | None = None
     resume_at: datetime | None = None
     deadline: datetime | None = None
     defer_count: int = 0
     title: str
-    brief: dict[str, Any] = Field(default_factory=dict)
+    brief: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     from_agent: str
     from_subject: str = ""
     origin: str = ""
@@ -77,7 +79,7 @@ class TaskPayload(BaseModel):
     attempt: int = 0
     fence: int = 0
     lease_until: datetime | None = None
-    outcome: dict[str, Any] = Field(default_factory=dict)
+    outcome: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     last_actor: str = ""
     created_at: datetime
     updated_at: datetime
@@ -95,9 +97,9 @@ class TaskEventPayload(BaseModel):
     agent: str = ""
     fence: int = 0
     version: int = 0
-    reason: str = ""
-    patch: dict[str, Any] = Field(default_factory=dict)
-    note: str = ""
+    reason: Annotated[str, CONTENT] = ""
+    patch: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
+    note: Annotated[str, CONTENT] = ""
     ts: datetime
 
 
@@ -106,7 +108,7 @@ class InboxPayload(BaseModel):
     inbox: str
     owner_agent: str
     owner_namespace: str
-    description: str = ""
+    description: Annotated[str, CONTENT] = ""
     posters: list[str] = Field(default_factory=list)
     accept_disclosure: list[str] = Field(default_factory=list)
     default_lease_seconds: int
@@ -200,7 +202,7 @@ class InboxRegisterOutput(BaseModel):
     created: bool
 
 
-class InboxListInput(_Caller):
+class InboxListInput(_Caller, ReplyChars):
     """Inboxes the caller may see: those owned by ``namespace`` (the
     authorized namespace) plus, with ``mine_everywhere``, every inbox in the
     org the caller may post to: one whose owner namespace the caller can write,
@@ -279,7 +281,7 @@ class InboxPolicySetOutput(BaseModel):
     removed: bool = False
 
 
-class InboxPolicyListInput(_Caller):
+class InboxPolicyListInput(_Caller, ReplyChars):
     # The inbox whose rules to list; one the caller cannot read answers 404.
     inbox: str
 
@@ -391,7 +393,8 @@ class TaskPullOutput(BaseModel):
     tasks: list[TaskPayload]
     # Milliseconds the call spent, long-poll wait included.
     waited_ms: int
-    # The lease arbiter that took the claims: `keeper` or `log`.
+    # The lease arbiter that took the claims: `keeper`, or `postgres` under the Postgres
+    # authority.
     backend: str
     # An empty todo pull says how many wait in triage.
     note: str = ""
@@ -545,7 +548,7 @@ class TaskReassignOutput(BaseModel):
 # ============================================================
 
 
-class TaskGetInput(_Caller):
+class TaskGetInput(_Caller, ReplyChars):
     # The task to read.
     task_id: str
 
@@ -557,7 +560,7 @@ class TaskGetOutput(BaseModel):
     task: TaskPayload | None = None
 
 
-class TaskListInput(_Caller):
+class TaskListInput(_Caller, ReplyChars):
     """Tasks in ``inbox`` (owner side) or, with ``posted_by_me``, the tasks
     the caller posted anywhere in the org."""
 
@@ -589,12 +592,12 @@ class TaskListInput(_Caller):
 
 class TaskListOutput(BaseModel):
     # One object per task, by priority then age unless `newest_first`.
-    tasks: list[dict[str, Any]]
+    tasks: Annotated[list[dict[str, Any]], CONTENT]
     # True when more tasks matched than `limit`.
     truncated: bool
 
 
-class TaskCountsInput(_Caller):
+class TaskCountsInput(_Caller, ReplyChars):
     # Count one inbox; None counts every inbox owned by `namespace`.
     inbox: str | None = None
     # Also count the open questions of these namespaces, at most 20, in one read; a
@@ -610,8 +613,8 @@ class InboxCount(BaseModel):
     # Set on blocked rows: sender | human | external — the bell counts the
     # human ones.
     blocked_on: str = ""
-    # False on the rows of questions addressed to another person; a client that sums `n`
-    # per inbox is unchanged.
+    # False on the rows of open questions addressed to another person; a client that sums
+    # `n` per inbox is unchanged.
     for_me: bool = True
     n: int
     oldest: datetime | None = None
@@ -640,7 +643,7 @@ class TaskCountsOutput(BaseModel):
     question_namespaces_read: list[str] = Field(default_factory=list)
 
 
-class TaskHistoryInput(_Caller):
+class TaskHistoryInput(_Caller, ReplyChars):
     # The task whose events to read.
     task_id: str
     # At most this many events, 1-1000, oldest first.
@@ -654,7 +657,7 @@ class TaskHistoryOutput(BaseModel):
     events: list[TaskEventPayload]
 
 
-class TaskUpdatesInput(_Caller):
+class TaskUpdatesInput(_Caller, ReplyChars):
     """The sender's cursor: events on tasks this caller posted (or, with
     ``inbox``, every event in an inbox the caller owns) after ``since_seq``."""
 

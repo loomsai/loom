@@ -32,7 +32,9 @@ async def _write(store: Store, place: Place, order: Sequence[int]) -> dict[str, 
     orphan = await store.set(place, ORPHAN, LOUDER)
     # A head whose history row is missing: what a write cut off between the two leaves.
     # One key keeps an older version in the history; the other was written once, so
-    # the history holds no row of it.
+    # the history holds no row of it. Under the Postgres authority the rows are deleted
+    # once published, or a publication after the delete would put them back.
+    await store.published(place)
     client = ch_client_from_env()
     try:
         for key, version in ((ORPHAN, orphan["version"]), (CUT, cut["version"])):

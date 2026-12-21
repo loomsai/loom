@@ -510,16 +510,35 @@ def test_instruction_names_process_actor_without_sign_in() -> None:
     where an MCP call carries no token. It fits the section's budget (64 tokens)."""
     for single_user in (False, True):
         for n in (1, 2):
-            text = instruction(single_user, n)
+            text = instruction(single_user, n, verify=True)
             assert text.startswith("Before relying on ")
             assert "memory_id and content_sha256" in text
             assert text.endswith("change nothing without an answer.")
             assert ('actor "process:you"' in text) is single_user
             assert len(text) <= (256 if single_user else 232)
-    assert "relying on it," in instruction(False, 1) and "or keep it (" in instruction(False, 1)
-    assert "relying on these," in instruction(True, 2) and "or keep each (" in instruction(True, 2)
-    assert instruction(False, 1) == (
+    one, two = instruction(False, 1, verify=True), instruction(True, 2, verify=True)
+    assert "relying on it," in one and "or keep it (" in one
+    assert "relying on these," in two and "or keep each (" in two
+    assert one == (
         "Before relying on it, or at the end of the task, ask the user once whether to update, "
         "delete or keep it (keep: loom_op memory.verify with the memory_id and content_sha256 "
         "from loom_memory_get); change nothing without an answer."
     )
+
+
+def test_instruction_without_a_keep_names_no_operation() -> None:
+    """For a request narrowed to one user or session the line says when to ask and what
+    to offer, and names no keep operation (a token narrowed that way is refused
+    `memory.verify`); the request's scope decides for every form."""
+    assert instruction(False, 2, verify=False) == (
+        "Before relying on these, or at the end of the task, ask the user once whether to "
+        "update, delete or keep each; change nothing without an answer."
+    )
+    assert instruction(False, 1, verify=False) == (
+        "Before relying on it, or at the end of the task, ask the user once whether to "
+        "update, delete or keep it; change nothing without an answer."
+    )
+    for single_user in (False, True):
+        text = instruction(single_user, 2, verify=False)
+        assert not any(word in text for word in ("memory.verify", "loom_op", "loom_memory_get"))
+        assert "process:you" not in text

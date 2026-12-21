@@ -3,7 +3,7 @@ address the suite covers is refused with 409 `CHECKS_REQUIRED` until the suite h
 satisfied checks for that exact title and text, against a running server: an upsert, an
 add, a title change, a restore, a bulk add, a move, an ingest job, a source's sync turn
 and a worker's upload. A write that stores no new text (the same text again, a tag or
-description change, a source's repository retag, a delete) is written, and a refused
+description change, a source's catalogue retag, a delete) is written, and a refused
 write stores nothing.
 
 Every call carries a token: a writer bot writes documents, a runner bot with `admin`
@@ -20,6 +20,7 @@ configured for. The ingest case skips unless a configured extractor declares SQL
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import json
 import re
@@ -36,15 +37,17 @@ import pytest
 
 from server.auth.jwt import mint_token
 from server.clients import gdrive
+from server.code.app.index.pass_budget import PassBudget
 from server.core import pg
 from server.core.ch import get_client, sequential_reads, set_query_tag
 from server.core.errors import ChecksRequiredError
 from server.core.hashing import sha256_document_text
 from server.core.secrets_at_rest import seal
 from server.knowledge.api.models_knowledge import KnowledgeUpsertInput
-from server.knowledge.app import ingest_run, source_retag, suite_checks, writes
+from server.knowledge.app import catalog_tags, ingest_run, suite_checks, writes
 from server.knowledge.app.extractors import available_formats
 from server.knowledge.app.source_sync import run_sync
+from server.knowledge.domain.source_fields import CATALOG_TAGS_KEY
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store import ingestions
 from server.knowledge.store import sources as sources_repo
@@ -242,6 +245,7 @@ def test_upsert_is_refused_then_written_after_results(space: _Space) -> None:
             "passed": 0,
             "failed": 0,
             "unavailable": 0,
+            "drifted": 0,
             "content_sha256": sha,
         }
     ]
@@ -336,6 +340,7 @@ def test_bulk_add_writes_the_rest_and_lists_the_held_addresses(space: _Space) ->
             "passed": 0,
             "failed": 0,
             "unavailable": 0,
+            "drifted": 0,
             "content_sha256": sha,
         }
         for uri, sha in ((POLICY, _sha(TITLE, TEXT)), (PAGES + "returns", _sha("Returns", REVISED)))
@@ -484,6 +489,7 @@ def test_a_worker_put_a_suite_holds_answers_the_refusal_and_stores_nothing(
             "passed": 0,
             "failed": 0,
             "unavailable": 0,
+            "drifted": 0,
             "content_sha256": sha,
         }
     ]
@@ -584,6 +590,7 @@ def test_an_assigned_sources_status_lists_the_put_a_suite_holds(
         "passed": 0,
         "failed": 0,
         "unavailable": 0,
+        "drifted": 0,
         "content_sha256": sha,
     }
     listed = _worker_sync(control_plane_url, viewer, org)
@@ -772,7 +779,10 @@ async def test_a_refused_upsert_writes_no_chunk_and_calls_no_embedder(
     embedded: list[int] = []
 
     class _Counting:
-        model_name, dim = embedder.model_name, embedder.dim
+        """The embedder, counting its embed calls; its token count and limits as they are."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(embedder, name)
 
         async def embed(self, text: str) -> list[float]:
             embedded.append(1)
@@ -988,6 +998,7 @@ async def test_a_sync_records_the_held_file_and_writes_the_others(
         "passed": 0,
         "failed": 0,
         "unavailable": 0,
+        "drifted": 0,
         "content_sha256": sha,
     }
     assert len(sha) == 64
@@ -1044,6 +1055,7 @@ async def test_the_source_status_lists_the_held_files_with_their_hashes(
             "passed": passed,
             "failed": failed,
             "unavailable": 0,
+            "drifted": 0,
             "content_sha256": shas[uri],
         }
         for uri, state, passed, failed in (
@@ -1054,7 +1066,7 @@ async def test_the_source_status_lists_the_held_files_with_their_hashes(
     viewer = _status(space)
     assert (viewer["checks_held"], viewer["checks_held_total"]) == (entries, 2)
     narrowed = _status(space, "narrowed")
-    withheld = {"state": "", "passed": None, "failed": None, "unavailable": None}
+    withheld = {"state": "", "passed": None, "failed": None, "unavailable": None, "drifted": None}
     assert narrowed["checks_held"] == [{**entry, **withheld} for entry in entries]
     assert narrowed["checks_held_total"] == 2
 
@@ -1069,20 +1081,40 @@ async def _live(org: str, uris: list[str]) -> dict[str, documents_repo.DocumentR
 
 def _same_text_later(now: documents_repo.DocumentRow, was: documents_repo.DocumentRow) -> bool:
     """`now` is `was` written again over itself: a later version of the same document,
-    title, text and hash, by the same writer."""
-    kept = ("title", "content", "content_sha256", "doc_id", "metadata", "actor", "revision")
-    return now.version > was.version and all(getattr(now, f) == getattr(was, f) for f in kept)
+    title, text, hash and metadata but for the managed tags it lists, by the same
+    writer."""
+    kept = ("title", "content", "content_sha256", "doc_id", "actor", "revision")
+
+    def facts(d: documents_repo.DocumentRow) -> dict[str, Any]:
+        return {k: v for k, v in json.loads(d.metadata or "{}").items() if k != CATALOG_TAGS_KEY}
+
+    return (
+        now.version > was.version
+        and all(getattr(now, f) == getattr(was, f) for f in kept)
+        and facts(now) == facts(was)
+    )
+
+
+async def _retag(src: Any, repo_tag: str) -> catalog_tags.RetagResult:
+    """A full scan of the source's copies by the catalogue retag, bringing them to
+    `repo_tag`."""
+    owner = catalog_tags.source_owner(src)
+    assert owner is not None
+    [read] = await catalog_tags.wanted_of([owner])
+    wanted = dataclasses.replace(read, repo_tag=repo_tag)
+    now = time.monotonic()
+    return await catalog_tags.retag(owner, wanted, None, PassBudget(now, now + 600))
 
 
 async def test_a_repository_retag_is_stored_with_and_without_a_required_suite(
     space: _Space, synced: Any
 ) -> None:
-    """A sync turn writes a source's documents, then the retag that ends a served
-    source's turn (`source_retag.retag_repository`) brings them to a repository tag.
-    Fails when the retag stores no row (the store refuses a live row its admission does
-    not name), moves a tag out of place, changes a title, a text or a hash, writes a
-    document that already carries the tag, or is held by a required suite whose results
-    for the text the document already holds failed."""
+    """A sync turn writes a source's documents, then the catalogue retag
+    (`catalog_tags.retag`) brings them to a repository tag. Fails when the retag stores
+    no row (the store refuses a live row its admission does not name), takes off a tag
+    it did not stamp, changes a title, a text or a hash, writes a document that already
+    carries the tag, or is held by a required suite whose results for the text the
+    document already holds failed."""
     drive = _Drive([_page(1, "north"), _page(2, "south")])
     turn = synced(drive)
     uris = drive.uris()
@@ -1094,13 +1126,18 @@ async def test_a_repository_retag_is_stored_with_and_without_a_required_suite(
     assert not [t for d in written.values() for t in d.tags if t.startswith("repo:")]
 
     billing, payments = "repo:0123456789", "repo:abcdef0123"
-    assert await source_retag.retag_repository(src, billing, "") is True
+    done = await _retag(src, billing)
+    assert (done.rewritten, done.busy, done.pending) == (2, 0, False), done
     tagged = await _live(space.org, uris)
     for uri, was in written.items():
-        assert tagged[uri].tags == [was.tags[0], billing, *was.tags[1:]], tagged[uri].tags
+        assert tagged[uri].tags[0] == was.tags[0], tagged[uri].tags
+        assert sorted(tagged[uri].tags) == sorted([*was.tags, billing]), tagged[uri].tags
+        # A facet is found by its prefix: the stamp never lists one.
+        assert billing not in json.loads(tagged[uri].metadata).get(CATALOG_TAGS_KEY, [])
         assert _same_text_later(tagged[uri], was), (tagged[uri], was)
-    # Every document carries the tag: a second call finds none to write.
-    assert await source_retag.retag_repository(src, billing, "") is True
+    # Every document carries the tag: a second scan finds none to write.
+    again_done = await _retag(src, billing)
+    assert again_done.rewritten == 0, again_done
     again = await _live(space.org, uris)
     assert {u: d.version for u, d in again.items()} == {u: d.version for u, d in tagged.items()}
 
@@ -1113,10 +1150,12 @@ async def test_a_repository_retag_is_stored_with_and_without_a_required_suite(
     with sequential_reads():
         checks = await suite_checks.for_documents(space.org, NS, pairs, required_only=True)
     assert {pair: check.state for pair, check in checks.items()} == dict.fromkeys(pairs, "failed")
-    assert await source_retag.retag_repository(src, payments, billing) is True
+    moved_done = await _retag(src, payments)
+    assert (moved_done.rewritten, moved_done.busy) == (2, 0), moved_done
     moved = await _live(space.org, uris)
     for uri, was in tagged.items():
-        assert moved[uri].tags == [was.tags[0], payments, *was.tags[2:]], moved[uri].tags
+        expected = sorted([t for t in was.tags if t != billing] + [payments])
+        assert sorted(moved[uri].tags) == expected, moved[uri].tags
         assert _same_text_later(moved[uri], was), (moved[uri], was)
 
 
@@ -1124,7 +1163,8 @@ async def test_a_write_reads_the_suites_once_and_adds_little(
     space: _Space, connected: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """One read of the suites for a write to an address no required suite covers and
-    no read of the result sets; one of each for a covered address. Prints the median
+    no read of the result sets; for a covered address one more of the suites, for the
+    covering revision's pins, and one of the result sets. Prints the median
     the read adds to `knowledge.upsert` and fails when it is above its bound."""
     space.publish()
 
@@ -1140,7 +1180,7 @@ async def test_a_write_reads_the_suites_once_and_adds_little(
         await writes.handle_knowledge_upsert(_input(space.org, POLICY, TEXT))
     set_query_tag("")
     assert await reads.of(connected, f"{tag}-free") == {"suites": 1, "results": 0}
-    assert await reads.of(connected, f"{tag}-covered") == {"suites": 1, "results": 1}
+    assert await reads.of(connected, f"{tag}-covered") == {"suites": 2, "results": 1}
 
     # The added median: the same writes with the read answering "not covered",
     # interleaved.

@@ -93,7 +93,6 @@ describe("Library list", () => {
       "Replace content",
       "Edit details",
       "Move to…",
-      "Add to collection…",
       "Stewardship…",
       "Copy URI",
       "Delete",
@@ -134,7 +133,7 @@ describe("Library list", () => {
   it("keeps the toolbar up while the first page loads", () => {
     api.listKnowledge.mockImplementation(() => new Promise(() => {}));
     render(<Documents />);
-    expect(screen.getByLabelText("Search library")).toBeInTheDocument();
+    expect(screen.getByLabelText("Search documents")).toBeInTheDocument();
     expect(screen.getByRole("status", { name: "Loading documents" })).toBeInTheDocument();
   });
 
@@ -145,7 +144,7 @@ describe("Library list", () => {
     render(<Documents />);
     expect(await screen.findByText("Couldn't load documents")).toBeInTheDocument();
     expect(screen.getByText("rid-7").tagName).toBe("CODE");
-    expect(screen.queryByText("Your library is empty")).toBeNull();
+    expect(screen.queryByText("No documents yet")).toBeNull();
     expect(toolbar()).not.toHaveTextContent(/\d/);
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Refund escalation")).toBeInTheDocument();
@@ -154,7 +153,7 @@ describe("Library list", () => {
   it("shows one Add document while the library is empty: the empty state's", async () => {
     api.listKnowledge.mockResolvedValue({ rows: [], next_cursor: null });
     render(<Documents />);
-    expect(await screen.findByText("Your library is empty")).toBeInTheDocument();
+    expect(await screen.findByText("No documents yet")).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: /Add document/ })).toHaveLength(1);
     expect(screen.getByText(/your agents search it, and you can download the original/)).toBeInTheDocument();
     expect(screen.queryByText(/knowledge\.search/)).toBeNull();
@@ -174,12 +173,12 @@ describe("Library list", () => {
   it("says a tag filter once, in the field, and a filter that matches nothing on one line", async () => {
     render(<Documents />);
     await screen.findByText("Refund escalation");
-    await userEvent.type(screen.getByLabelText("Search library"), "tag:billing");
+    await userEvent.type(screen.getByLabelText("Search documents"), "tag:billing");
     await waitFor(() => expect(screen.queryByText("Ingest v2 spec")).toBeNull());
     expect(toolbar()).toHaveTextContent("1 match");
     expect(within(toolbar()).queryByText("tag:billing")).toBeNull();
     expect(screen.queryByText(/Filtering:/)).toBeNull();
-    await userEvent.type(screen.getByLabelText("Search library"), " zzz");
+    await userEvent.type(screen.getByLabelText("Search documents"), " zzz");
     expect(await screen.findByText((_, el) => el?.textContent === "No documents match tag:billing zzz")).toBeVisible();
     await userEvent.click(screen.getAllByRole("button", { name: "Clear filters" }).at(-1) as HTMLElement);
     expect(await screen.findByText("Ingest v2 spec")).toBeInTheDocument();
@@ -207,9 +206,9 @@ describe("Library list", () => {
     api.listKnowledge.mockResolvedValue({ rows: ROWS, next_cursor: "c-2" });
     render(<Documents />);
     await screen.findByText("Refund escalation");
-    await userEvent.type(screen.getByLabelText("Search library"), "refund");
+    await userEvent.type(screen.getByLabelText("Search documents"), "refund");
     await waitFor(() => expect(toolbar()).toHaveTextContent("1 match in the first 3"));
-    await userEvent.type(screen.getByLabelText("Search library"), " zzz");
+    await userEvent.type(screen.getByLabelText("Search documents"), " zzz");
     expect(
       await screen.findByText((_, el) => el?.textContent === "No documents match refund zzz in the first 3 loaded"),
     ).toBeVisible();
@@ -351,7 +350,7 @@ describe("Library list", () => {
     });
     expect(shownTitles()).toEqual(["Written in March"]);
     // The Library owns both keys: a navigation to it, and the boot of a reload, keep them.
-    expect(navigationHref("knowledge")).toMatch(/^\/library\?(namespace=team&)?from=2026-03-01&to=2026-03-31$/);
+    expect(navigationHref("knowledge")).toMatch(/^\/documents\?(namespace=team&)?from=2026-03-01&to=2026-03-31$/);
 
     // The next page is read inside the same range.
     await userEvent.click(await screen.findByRole("button", { name: "Load more" }));
@@ -378,7 +377,7 @@ describe("Library list", () => {
     history.replaceState(null, "", "/?from=2031-01-01");
     render(<Documents />);
     expect(await screen.findByText(/No documents match the filters in force/)).toBeVisible();
-    expect(screen.queryByText("Your library is empty")).toBeNull();
+    expect(screen.queryByText("No documents yet")).toBeNull();
     // The passages are searched whatever the list's range holds.
     expect(screen.getAllByRole("button", { name: "Find a passage" })[0]).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Clear filters" }));

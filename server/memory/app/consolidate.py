@@ -18,7 +18,7 @@ from typing import Any, NamedTuple
 from fastapi import HTTPException
 
 import server.memory.store as memory_repo
-from server.core import org_quota, pg
+from server.core import governance_journal, org_quota, pg
 from server.core.ch_params import fits
 from server.core.datetimes import to_naive_utc_second
 from server.core.error_summary import error_summary
@@ -293,9 +293,11 @@ def _consolidation_canonical_row(
         # Expiry post-action: a merged row takes the default.
         "on_expire": "",
         "expire_reason": "",
-        # A merged row is derived content: no integration captured it.
+        # A merged row is derived content: no integration captured it, and no
+        # idempotency key wrote it.
         "capture_origin": "",
         "capture_sha256": "",
+        "client_op_id": "",
     }
     missing = [c for c in MEMORY_PERSISTED_COLS if c not in row]
     if missing:  # pragma: no cover — schema drift guard
@@ -427,9 +429,10 @@ WHERE m.org = {org:String}
   -- a row judged alone (a definition, requirement, hypothesis or experiment) under
   -- another key is another row, never a revision to merge
   AND m.memory_type NOT IN {unmerged:Array(String)}
-  -- nor is a decision with kind state, a status or set-aside tag or an active record: a
-  -- merge would carry its tags to the summary and leave its record and edges on a deleted
-  -- row. A captured decision without either is a fact like any other.
+  -- nor is a decision with kind state, a reserved tag (kind status, set-aside or people)
+  -- or an active record: a merge would carry its tags to the summary and leave its record
+  -- and edges on a deleted row. A captured decision without either is a fact like any
+  -- other.
   AND NOT (m.memory_type = 'decision' AND ("""
     + reserved_sql("m")
     + """ OR m.memory_key IN (
@@ -631,8 +634,9 @@ async def _ask_merge(llm: Any, cluster: list[dict[str, Any]]) -> tuple[Any, str,
             failure_reason = f"{type(e).__name__}: {e}"
         except Exception as e:  # noqa: BLE001 — recorded, never silent
             failure_reason = error_summary(e)
-    # A merge that drops a date, quantity, identifier, name or negation one source
-    # carried cannot answer every question the sources answered. Descriptive
+    # A merge that drops a date, quantity, identifier or name one source carried, or
+    # holds fewer of a negation than one (every negation word counts as one "not", a form
+    # of stop or quit as that word), cannot answer every question the sources answered. Descriptive
     # similarity chose the cluster; this is the decision-side check before the sources
     # are lost.
     refused_lossy = ""
@@ -811,7 +815,9 @@ async def _write_canonical(
     sensitivity = _summary_sensitivity(cluster, canonical_value)
     high = sensitivity == "high"
     try:  # before any key is claimed or read
-        embedding = None if high else await document_vector(embedder, canonical_value)
+        embedding = (
+            None if high else await document_vector(embedder, canonical_value, path="memory")
+        )
     except Exception as e:  # re-raised: the cluster is recorded as failed
         log.warning("consolidate: the summary's embed failed: %s", error_summary(e))
         raise _EmbedFailed() from e
@@ -1305,9 +1311,10 @@ async def handle_memory_consolidate(
                 merged_keys=merged_keys,
                 cluster_size=len(cluster),
             )
-            retired = await _retire_merged(
-                ch, input, cluster, canonical_key=canonical_key, now_naive=now_naive
-            )
+            with governance_journal.not_journalled("memory.consolidate"):
+                retired = await _retire_merged(
+                    ch, input, cluster, canonical_key=canonical_key, now_naive=now_naive
+                )
             await _record_consolidation_run(
                 ch,
                 input,

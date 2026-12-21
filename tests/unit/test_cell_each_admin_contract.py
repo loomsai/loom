@@ -371,6 +371,31 @@ async def test_a_setting_the_state_in_force_refuses_is_refused_before_the_starte
     await actions.check_arguments(body(name="assistant_provider", clear=True))
 
 
+async def test_a_rate_override_for_a_namespace_past_the_bound_is_refused_before_the_started_audit() -> (
+    None
+):
+    """An install names a namespace of at most 128 characters, as `/v1/admin/ratelimit.set`
+    asks of it, so its refusal is certified, not an unsettled outcome. A clear asks no
+    bound: an override stored under a longer name can still be removed."""
+    from fastapi import HTTPException
+
+    from server.insights.app import cell_admin_actions as actions
+
+    models = importlib.import_module("server.insights.api.models_cell_admin")
+
+    def body(**arguments: Any) -> Any:
+        return models.CellRatelimitNamespaceSetInput.model_validate(
+            {"context": _context(), "op_class": "memory", **arguments}
+        )
+
+    with pytest.raises(HTTPException) as refusal:
+        await actions.check_arguments(body(namespace="n" * 129, capacity=5, rate=1.0))
+    assert refusal.value.status_code == 422
+    assert refusal.value.detail == {"code": "invalid_arguments"}
+    await actions.check_arguments(body(namespace="n" * 128, capacity=5, rate=1.0))
+    await actions.check_arguments(body(namespace="n" * 129, clear=True))
+
+
 def test_a_newer_defaulted_argument_keeps_the_digest_of_a_body_that_omits_it() -> None:
     from server.core.hashing import sha256_value
     from server.insights.app import cell_admin_routes as routes

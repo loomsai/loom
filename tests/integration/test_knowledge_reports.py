@@ -22,6 +22,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from server.core import pg  # noqa: E402
 from server.core.ch import CHClient, get_client  # noqa: E402
 from server.core.errors import LoomServerError, ValidationError  # noqa: E402
 from server.erasure.store import steps_ledgers  # noqa: E402
@@ -47,6 +48,10 @@ from server.tasks.app.run import handle_run_begin  # noqa: E402
 from tests.integration._resources import unique_org  # noqa: E402
 
 pytestmark = pytest.mark.usefixtures("ch_target_required")
+# Cases that seed or count ClickHouse report versions or statements, which the Postgres
+# authority neither reads nor sends; tests/integration/test_pg_reports_writes.py covers its
+# reads.
+_CLICKHOUSE_VERSIONS = pytest.mark.skipif(pg.enabled(), reason="ClickHouse report versions")
 
 NS = "reports"
 T0 = datetime(2026, 1, 5, 9, 30, 0, 123000)
@@ -90,6 +95,8 @@ def _row(org: str, report_id: str, **kw: Any) -> dict[str, Any]:
         "resolution_key": "",
         "resolution_agent": "",
         "search": "",
+        "resolution_action": "",
+        "remove_what": "",
         "actor": "human:alice",
         "written_by": "alice",
         "source_class": "asserted",
@@ -99,6 +106,7 @@ def _row(org: str, report_id: str, **kw: Any) -> dict[str, Any]:
     }
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_version_stores_every_column_and_the_latest_wins() -> None:
     org = unique_org("reportsi")
     first = _row(org, "r-1")
@@ -148,6 +156,7 @@ async def test_a_version_stores_every_column_and_the_latest_wins() -> None:
     assert await reports_store.latest(org, "other", "r-1") is None
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_the_queue_filters_and_orders_by_the_latest_change() -> None:
     org = unique_org("reportsq")
     await reports_store.insert_version(
@@ -167,8 +176,8 @@ async def test_the_queue_filters_and_orders_by_the_latest_change() -> None:
             "reporter": "",
             "limit": 50,
         }
-        rows = await reports_store.list_reports(org, NS, **{**base, **kw})
-        return [r["report_id"] for r in rows]
+        page = await reports_store.list_reports(org, NS, **{**base, **kw})
+        return [r["report_id"] for r in page.rows]
 
     assert await ids() == ["b", "a"]
     assert await ids(states=["open"]) == ["a"]
@@ -267,7 +276,7 @@ async def test_a_report_filed_through_the_sdk_without_a_run_is_stored(agent: Any
         reporter="",
         limit=50,
     )
-    assert [r["report_id"] for r in stored] == [filed["report_id"]]
+    assert [r["report_id"] for r in stored.rows] == [filed["report_id"]]
 
 
 async def test_a_memory_version_above_2_53_is_filed_and_read_back_exactly(
@@ -302,6 +311,7 @@ async def test_a_memory_version_above_2_53_is_filed_and_read_back_exactly(
     assert (report.target_version_text, report.target_changed) == (read.version_text, False)
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_user_erasure_deletes_filed_reports_and_clears_the_taker() -> None:
     org = unique_org("reportse")
     await reports_store.insert_version(_row(org, "filed", reporter="alice"))
@@ -314,6 +324,7 @@ async def test_a_user_erasure_deletes_filed_reports_and_clears_the_taker() -> No
     assert kept is not None and kept["assignee"] == "" and kept["reporter"] == "carol"
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_user_erasure_clears_what_a_maintainer_wrote_in_every_version() -> None:
     org = unique_org("reportsm")
     asked = {"reporter": "carol", "reason": "Which run?", "reason_by": "alice"}
@@ -385,6 +396,7 @@ async def test_a_user_erasure_clears_what_a_maintainer_wrote_in_every_version() 
     )
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_user_erasure_finds_the_versions_their_service_account_wrote() -> None:
     org = unique_org("reportss")
     carol = {"reporter": "carol", "actor": "human:carol", "written_by": "carol"}
@@ -420,6 +432,7 @@ async def test_a_user_erasure_finds_the_versions_their_service_account_wrote() -
     )
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_namespace_erasure_deletes_the_namespace_s_reports() -> None:
     org = unique_org("reportsn")
     await reports_store.insert_version(_row(org, "r"))
@@ -458,6 +471,7 @@ async def _report_on(key: dict[str, str], revision: str) -> str:
     return out.report_id
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_report_is_resolved_only_after_its_correction_is_promoted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -486,17 +500,17 @@ async def test_a_report_is_resolved_only_after_its_correction_is_promoted(
     await handle_memory_promote(MemoryPromoteInput(**key))
     # The reads of the target one resolve sends: the head, and the shared copy at its key.
     reads: list[str] = []
-    send = CHClient._query_fail_open
+    send = CHClient._select
 
     async def counted(self: Any, op_name: str, sql: str, *args: Any, **kwargs: Any) -> Any:
         reads.append(sql)
         return await send(self, op_name, sql, *args, **kwargs)
 
-    monkeypatch.setattr(CHClient, "_query_fail_open", counted)
+    monkeypatch.setattr(CHClient, "_select", counted)
     out = await reports_app.handle_knowledge_reports_update(
         KnowledgeReportsUpdateInput(**upd, resolution_revision=head)
     )
-    monkeypatch.setattr(CHClient, "_query_fail_open", send)
+    monkeypatch.setattr(CHClient, "_select", send)
     assert (out.state, out.version) == ("resolved", 2)
     assert len([sql for sql in reads if "FROM loom.shared " in sql]) == 1
     assert len([sql for sql in reads if "FROM loom.memory " in sql]) == 1
@@ -521,6 +535,7 @@ def _record_versions(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return stored
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_concurrent_resolves_during_revisions_store_one_served_revision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -607,6 +622,7 @@ async def _reference(upd: dict[str, str]) -> tuple[str, str, str, str]:
     )
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_missing_report_is_resolved_by_the_fact_that_answers_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -614,7 +630,7 @@ async def test_a_missing_report_is_resolved_by_the_fact_that_answers_it(
     its promotion the shared copy; each stores the revision the server read there."""
     org = unique_org("reportsf")
     monkeypatch.setattr(reports_app, "every_replica_stores_reports", AsyncMock(return_value=True))
-    monkeypatch.setattr(reports_app, "_require_fleet", AsyncMock())
+    monkeypatch.setattr(reports_app, "require_fleet", AsyncMock())
     key = {"org": org, "namespace": NS, "agent": "cli", "memory_key": "policy/refunds"}
     first = await _missing_report(org, "No refund policy.")
     second = await _missing_report(org, "No returns policy.")
@@ -640,7 +656,7 @@ async def test_a_missing_report_is_resolved_by_the_fact_that_answers_it(
     # before the mark is set, so its statements are not counted.
     reads: list[str] = []
     resolving: ContextVar[bool] = ContextVar("resolving", default=False)
-    send = CHClient._query_fail_open
+    send = CHClient._select
 
     async def counted(self: Any, op_name: str, sql: str, *args: Any, **kwargs: Any) -> Any:
         if resolving.get():
@@ -660,7 +676,7 @@ async def test_a_missing_report_is_resolved_by_the_fact_that_answers_it(
     def read_from(table: str) -> int:
         return len([sql for sql in reads if f"FROM {table} " in sql])
 
-    monkeypatch.setattr(CHClient, "_query_fail_open", counted)
+    monkeypatch.setattr(CHClient, "_select", counted)
     out = await resolve(first, resolution_kind="memory", resolution_agent="cli")
     assert (out.state, out.version) == ("resolved", 2)
     # The reads one resolve by reference sends: the report's head, the memory row at its
@@ -675,7 +691,7 @@ async def test_a_missing_report_is_resolved_by_the_fact_that_answers_it(
     assert out.state == "resolved"
     # The shared copy alone is read: no memory row stands in for it.
     assert [read_from(t) for t in tables] == [1, 0, 1, 0], reads
-    monkeypatch.setattr(CHClient, "_query_fail_open", send)
+    monkeypatch.setattr(CHClient, "_select", send)
     copy = await get_client().query_one(
         "SELECT version FROM loom.shared FINAL WHERE org = {org:String}"
         " AND namespace = {ns:String} AND memory_key = {k:String}",
@@ -692,7 +708,7 @@ async def test_a_missing_report_is_resolved_by_the_fact_that_answers_it(
     )
     row = await reports_store.latest(org, NS, first["report_id"])
     assert row is not None
-    assert [row[c] for c in reports_app._RESOLUTION] == ["", "", "", ""]
+    assert [row[c] for c in reports_app._RESOLUTION] == ["", "", "", "", ""]
 
 
 async def test_a_reference_names_no_private_row_and_no_other_namespace(
@@ -702,7 +718,7 @@ async def test_a_reference_names_no_private_row_and_no_other_namespace(
     refused with the words and code of a key nothing holds, and writes no version."""
     org = unique_org("reportsx")
     monkeypatch.setattr(reports_app, "every_replica_stores_reports", AsyncMock(return_value=True))
-    monkeypatch.setattr(reports_app, "_require_fleet", AsyncMock())
+    monkeypatch.setattr(reports_app, "require_fleet", AsyncMock())
     base = {"org": org, "agent": "cli"}
     await handle_memory_set(
         MemorySetInput(**base, namespace=NS, user_id="bob", memory_key="private", value="Bob's.")
@@ -732,6 +748,7 @@ async def test_a_reference_names_no_private_row_and_no_other_namespace(
     assert row is not None and (row["state"], row["version"]) == ("open", 1)
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_concurrent_references_store_one_whole_reference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -740,7 +757,7 @@ async def test_concurrent_references_store_one_whole_reference(
     claim, and columns of two callers that a resolution is not written in one row."""
     org = unique_org("reportsk")
     monkeypatch.setattr(reports_app, "every_replica_stores_reports", AsyncMock(return_value=True))
-    monkeypatch.setattr(reports_app, "_require_fleet", AsyncMock())
+    monkeypatch.setattr(reports_app, "require_fleet", AsyncMock())
     upd = await _missing_report(org, "No refund policy.")
     facts = [(f"fact/{i}", f"agent-{i % 4}") for i in range(16)]
     for memory_key, agent in facts:
@@ -796,6 +813,7 @@ async def test_concurrent_references_store_one_whole_reference(
     assert (row["resolution_key"], row["resolution_agent"]) in facts
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_user_erasure_keeps_a_reference_and_clears_the_words_beside_it() -> None:
     """A reference is an address the server checked, no one's words: the erasure of the
     maintainer who resolved the report clears their name and reason and keeps it."""
@@ -828,7 +846,7 @@ async def test_a_user_erasure_keeps_a_reference_and_clears_the_words_beside_it()
     await steps_ledgers.delete_knowledge_reports_by_user(org, ["alice"])
     kept = await reports_store.latest(org, NS, "named")
     assert kept is not None
-    assert [kept[c] for c in reports_app._RESOLUTION] == ["12", "shared", "policy/refunds", ""]
+    assert [kept[c] for c in reports_app._RESOLUTION] == ["12", "shared", "policy/refunds", "", ""]
     assert (
         kept["state"],
         kept["reason"],
@@ -864,7 +882,7 @@ async def test_filing_a_report_writes_no_miss_row(monkeypatch: pytest.MonkeyPatc
 
     org = unique_org("reportsg")
     monkeypatch.setattr(reports_app, "every_replica_stores_reports", AsyncMock(return_value=True))
-    monkeypatch.setattr(reports_app, "_require_fleet", AsyncMock())
+    monkeypatch.setattr(reports_app, "require_fleet", AsyncMock())
     monkeypatch.setattr(settings, "knowledge_gaps_enabled", False)
     miss = {"org": org, "namespace": NS, "asker": "u1", "normalized": "refund policy"}
     await get_client().insert("loom.search_misses", [miss])
@@ -992,7 +1010,7 @@ async def test_many_reports_with_hits_each_make_one_bounded_match(
     statement, a longer list, a lost report or another request's mark fails."""
     org = unique_org("reportsb")
     monkeypatch.setattr(reports_app, "every_replica_stores_reports", AsyncMock(return_value=True))
-    monkeypatch.setattr(reports_app, "_require_fleet", AsyncMock())
+    monkeypatch.setattr(reports_app, "require_fleet", AsyncMock())
     tag = uuid.uuid4().hex[:8]
     reports = range(32)
 
@@ -1016,7 +1034,7 @@ async def test_many_reports_with_hits_each_make_one_bounded_match(
     # The pairs of each match statement one call of the handler sent.
     sending: ContextVar[list[int] | None] = ContextVar("sending", default=None)
     calls: dict[int, list[list[int]]] = {i: [] for i in reports}
-    send = CHClient._query_fail_open
+    send = CHClient._select
 
     async def counted(self: Any, op_name: str, sql: str, params: Any, *a: Any, **kw: Any) -> Any:
         sent = sending.get()
@@ -1025,7 +1043,7 @@ async def test_many_reports_with_hits_each_make_one_bounded_match(
             sent.append(len(params["items"]))
         return await send(self, op_name, sql, params, *a, **kw)
 
-    monkeypatch.setattr(CHClient, "_query_fail_open", counted)
+    monkeypatch.setattr(CHClient, "_select", counted)
 
     async def file(i: int) -> str:
         """One report, sent again while the org's report writers are busy, as a client
@@ -1055,7 +1073,7 @@ async def test_many_reports_with_hits_each_make_one_bounded_match(
         raise AssertionError(f"report {i} was not filed")
 
     filed = await asyncio.gather(*(file(i) for i in reports))
-    monkeypatch.setattr(CHClient, "_query_fail_open", send)
+    monkeypatch.setattr(CHClient, "_select", send)
     assert len(set(filed)) == 32
     for sent_by_call in calls.values():
         # One statement of twenty pairs for a call that reached the mark; none for a call
@@ -1075,6 +1093,7 @@ async def test_many_reports_with_hits_each_make_one_bounded_match(
 REPORTS, REVISIONS, PAGE = 5000, 600, 200
 
 
+@_CLICKHOUSE_VERSIONS
 async def test_a_fold_over_many_reports_is_one_bounded_statement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1102,18 +1121,18 @@ async def test_a_fold_over_many_reports_is_one_bounded_statement(
 
     await get_client().insert(reports_store.TABLE, [report(i) for i in range(REPORTS)])
     sent: list[str] = []
-    send = CHClient._query_fail_open
+    send = CHClient._select
 
     async def counted(self: Any, op_name: str, sql: str, params: Any, *a: Any, **kw: Any) -> Any:
         if f"FROM {reports_store.TABLE}" in sql and params.get("org") == org:
             sent.append(sql)
         return await send(self, op_name, sql, params, *a, **kw)
 
-    monkeypatch.setattr(CHClient, "_query_fail_open", counted)
+    monkeypatch.setattr(CHClient, "_select", counted)
     out = await reports_app.handle_knowledge_reports_list(
         KnowledgeReportsListInput(org=org, namespace=NS, group_by=["target"], limit=PAGE)
     )
-    monkeypatch.setattr(CHClient, "_query_fail_open", send)
+    monkeypatch.setattr(CHClient, "_select", send)
 
     assert len(sent) == 1, sent
     assert " GROUP BY " in sent[0] and " LIMIT {n:UInt32}" in sent[0]
@@ -1147,5 +1166,5 @@ async def test_a_fold_over_many_reports_is_one_bounded_statement(
         reporter="",
         limit=REVISIONS + 1,
     )
-    assert len(whole) == REVISIONS
-    assert sum(int(r["report_count"]) for r in whole) == REPORTS
+    assert len(whole.rows) == REVISIONS
+    assert sum(int(r["report_count"]) for r in whole.rows) == REPORTS

@@ -48,6 +48,8 @@ def world(monkeypatch):
         llm_output_tokens=19,
         llm_calls=2,
         dominant_model=lambda: "test-model",
+        unpriced_calls=0,
+        breakdown=list,
     )
     monkeypatch.setattr(cost_accumulator, "current", lambda: spend)
     local_token = request_work._current.set(None)

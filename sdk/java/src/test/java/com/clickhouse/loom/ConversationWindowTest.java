@@ -338,6 +338,8 @@ class ConversationWindowTest {
     assertEquals(2, pages.size());
     assertEquals(365, pages.get(0).body().get("window_days").asInt());
     assertEquals(200, pages.get(1).body().get("offset").asInt());
+    // The window's own agent's threads, not every agent's.
+    assertEquals("java-test", pages.get(0).body().get("agent").asText());
   }
 
   @Test
@@ -347,8 +349,14 @@ class ConversationWindowTest {
 
   private ConversationWindow windowWithStore(RecordingStore store, NotStored onNotStored) {
     LoomClient client =
-        LoomClient.builder().baseUrl(loom.url()).org("dev").namespace("local").agent("java-test")
-            .sessionProtection(store).build();
+        LoomClient.builder()
+            .baseUrl(loom.url())
+            .token("")
+            .org("dev")
+            .namespace("local")
+            .agent("java-test")
+            .sessionProtection(store)
+            .build();
     return new ConversationWindow(client, onNotStored);
   }
 

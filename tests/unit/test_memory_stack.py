@@ -57,7 +57,9 @@ class _Mirror:
         return [{c: r[c] for c in columns if c in r} for r in rows]
 
 
-async def _entries(monkeypatch: pytest.MonkeyPatch, mirror: _Mirror) -> list[dict[str, Any]]:
+async def _fill(monkeypatch: pytest.MonkeyPatch, mirror: _Mirror) -> stack._StackFill:
+    """The stack as its pinned and recent readers fill it from `mirror`."""
+
     async def unknown(_org: str, rows: list[dict[str, Any]]) -> list[str]:
         return ["unknown"] * len(rows)
 
@@ -67,7 +69,11 @@ async def _entries(monkeypatch: pytest.MonkeyPatch, mirror: _Mirror) -> list[dic
     fill = stack._StackFill(budget=1000)
     await stack._stack_pinned(mirror, _INPUT, fill)
     await stack._stack_recent(mirror, _INPUT, fill)
-    return stack._render(fill, []).model_dump()["entries"]
+    return fill
+
+
+async def _entries(monkeypatch: pytest.MonkeyPatch, mirror: _Mirror) -> list[dict[str, Any]]:
+    return stack._render(await _fill(monkeypatch, mirror), []).model_dump()["entries"]
 
 
 @pytest.mark.asyncio
@@ -94,3 +100,20 @@ async def test_marked_pin_is_labelled_and_verify_clears(monkeypatch: pytest.Monk
     entries = await _entries(monkeypatch, _Mirror([pin], [recent, plain]))
     assert [e["memory_key"] for e in entries] == ["auth", "login", "deploys"]
     assert all("event" not in e for e in entries)
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_and_a_recent_entry_hold_the_id_of_their_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Off the wire, a pinned or recent entry holds the id of the row it was read from."""
+    pin = _row("auth", "Auth refactor in progress, waiting on PR #12.", pinned=1)
+    recent = _row("login", "Login fix waits on PR #12.")
+    pr_12_merged(monkeypatch, [pin, recent])
+    fill = await _fill(monkeypatch, _Mirror([pin], [recent]))
+    assert [(e.memory_key, e._memory_id) for e in fill.entries] == [
+        ("auth", "id-auth"),
+        ("login", "id-login"),
+    ]
+    served = json.dumps(stack._render(fill, []).model_dump(mode="json")["entries"])
+    assert "id-auth" not in served and "id-login" not in served

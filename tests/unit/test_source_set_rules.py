@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -27,13 +28,25 @@ from server.core.errors import (
 )
 from server.knowledge.api.models_sources import KnowledgeSourceSetRulesInput
 from server.knowledge.app import document_removals, source_controls, source_rules
+from server.knowledge.app import source_governance as gov
 from server.knowledge.app import source_set_rules as op
 from server.knowledge.app import sources as source_ops
-from server.knowledge.domain.discussion import ItemMeta
+from server.knowledge.domain import slack as slack_domain
+from server.knowledge.domain.discussion import ItemMeta, TurnMap
 from server.knowledge.domain.legal_holds import HeldSet
-from server.knowledge.domain.sources import KnowledgeSource
+from server.knowledge.domain.removals import PRIVACY_REMOVAL_MIGRATION, Decided
+from server.knowledge.domain.slack import Person
+from server.knowledge.domain.source_rules import RULE_KINDS_MIGRATION
+from server.knowledge.domain.sources import (
+    MIRRORED_ACCESS,
+    KnowledgeSource,
+    mirror_uri,
+    source_id_tag,
+    stored_uri,
+)
 from server.memory.app import decision_lineage
-from tests.unit.source_governance_fake import NOW, ORG, GovWorld
+from server.workers import pass_context
+from tests.unit.source_governance_fake import NOW, ORG, Doc, GovWorld, sid
 
 ADMIN = "human:ana@acme.com"
 NAME = "board-calls"
@@ -62,11 +75,18 @@ def w(monkeypatch: pytest.MonkeyPatch) -> GovWorld:
         return {u: (1, 0) for u in uris}
 
     async def record_candidates(org: str, ns: str, uris: list[str], **kw: Any) -> None:
+        assert kw["decided"] == Decided("rule")  # every change here is a rule's
         world.candidates_of.append((kw["change_id"], kw["rule_id"], list(uris)))  # type: ignore[attr-defined]
 
-    async def addresses_in(org: str, ns: str, values: Any) -> dict[str, str | None]:
+    async def addresses_in(
+        org: str, ns: str, values: Any, *, src: KnowledgeSource | None = None
+    ) -> dict[str, str | None]:
         world._log("document addresses")
-        return {v: world.addresses.get(v, v if v in world.docs else None) for v in values}  # type: ignore[attr-defined]
+        out: dict[str, str | None] = {}
+        for v in values:
+            at = stored_uri(src, v) if src is not None else v  # a mirrored copy's
+            out[v] = world.addresses.get(v, at if at in world.docs else None)  # type: ignore[attr-defined]
+        return out
 
     async def zoom_token(credential: str) -> Any:
         return SimpleNamespace(scopes=set(world.scopes))  # type: ignore[attr-defined]
@@ -280,11 +300,267 @@ def test_a_title_rule_on_parts_past_the_read_head_is_unchecked(
 # ---- refusals ----
 
 
-def test_a_slack_source_takes_no_rule_yet(w: GovWorld) -> None:
+def _slack_scopes(monkeypatch: pytest.MonkeyPatch, scopes: str) -> list[str]:
+    """auth.test answering `scopes` for the stored token; each token it was asked for."""
+    from server.clients import slack
+
+    asked: list[str] = []
+
+    async def auth_test(token: str) -> slack.SlackAuth:
+        asked.append(token)
+        return slack.SlackAuth("T0123ABCD", "https://acme.slack.com/", frozenset(scopes.split(",")))
+
+    monkeypatch.setattr(slack, "auth_test", auth_test)
+    monkeypatch.setattr(slack, "parse_credential", lambda credential: credential)
+    return asked
+
+
+def test_a_slack_source_takes_thread_and_slack_id_rules_with_no_scope_check(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked = _slack_scopes(monkeypatch, "channels:history,channels:read")
     w.source(NAME, kind="slack")
+    thread = {
+        "kind": "thread",
+        "value": {"channel_id": "C0123ABCD", "thread_ts": "1733234567.000100"},
+    }
+    person = {"kind": "participant", "value": {"slack_user_id": "U0000ANA1"}}
+    out = call(add=[thread, person])
+    assert sorted(r.kind for r in out.rules) == ["participant", "thread"]
+    assert asked == []
     with pytest.raises(BadConfigError) as e:
-        call(add=[_title("salary")], dry_run=True)
-    assert e.value.to_detail()["reason"] == "kind_not_ready"
+        call(add=[{"kind": "meeting", "value": {"meeting_id": "12345678901"}}], dry_run=True)
+    assert e.value.to_detail()["reason"] == "rule_kind"
+
+
+@pytest.mark.parametrize(
+    ("value", "scopes", "missing", "by"),
+    [
+        (
+            {"email": "ana@acme.com"},
+            "channels:history,channels:read,users:read",
+            "users:read.email",
+            "email address",
+        ),
+        (
+            {"email": "ana@acme.com"},
+            "channels:history,channels:read",
+            "users:read",
+            "email address",
+        ),
+        ({"speaker_name": "Ana"}, "channels:history,channels:read", "users:read", "name"),
+    ],
+)
+def test_a_slack_rule_by_email_or_name_needs_the_scope_that_reads_it(
+    w: GovWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    value: dict[str, str],
+    scopes: str,
+    missing: str,
+    by: str,
+) -> None:
+    asked = _slack_scopes(monkeypatch, scopes)
+    w.source(NAME, kind="slack")
+    with pytest.raises(RuleUncheckableError) as e:
+        call(add=[{"kind": "participant", "value": value}], dry_run=True)
+    assert e.value.to_detail()["missing_scope"] == missing
+    assert f"cannot check people by {by}" in e.value.message
+    assert asked == ["zoom-credential"]  # the stored credential
+    _slack_scopes(monkeypatch, "channels:history,channels:read,users:read,users:read.email")
+    assert call(add=[{"kind": "participant", "value": value}]).rules
+
+
+def test_a_token_slack_refuses_at_the_scope_check_is_credential_refused(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.clients import slack
+
+    async def auth_test(token: str) -> slack.SlackAuth:
+        raise slack.CredentialRefused("auth.test: http_401", status=401)
+
+    monkeypatch.setattr(slack, "auth_test", auth_test)
+    monkeypatch.setattr(slack, "parse_credential", lambda credential: credential)
+    w.source(NAME, kind="slack")
+    with pytest.raises(ValidationError) as e:
+        call(add=[{"kind": "participant", "value": {"email": "ana@acme.com"}}], dry_run=True)
+    assert e.value.extra["code"] == "CREDENTIAL_REFUSED"
+    assert w.rules == []
+
+
+@pytest.mark.parametrize("kind", ["slack", "recording"])
+def test_a_stored_credential_that_no_longer_opens_says_rotate_it(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Fails when an undecryptable credential reaches the vendor as '' and is answered
+    as the vendor's refusal, or when a rule that reads nothing with it is refused."""
+    asked = _slack_scopes(monkeypatch, "channels:history,channels:read,users:read")
+    monkeypatch.setattr(source_ops, "credential_of", lambda src, **_: "")
+    w.source(NAME, kind=kind)
+    person = {"kind": "participant", "value": {"email": "ana@acme.com"}}
+    with pytest.raises(ValidationError) as e:
+        call(add=[person], dry_run=True)
+    assert e.value.extra["code"] == "CREDENTIAL_REFUSED"
+    assert "rotate it first" in e.value.message and asked == []
+    if kind == "slack":
+        by_id = {"kind": "participant", "value": {"slack_user_id": "U0000ANA1"}}
+        assert [r.kind for r in call(add=[by_id]).rules] == ["participant"]
+
+
+# ---- stored Slack days, judged message by message ----
+
+TEAM, CID = "T0123ABCD", "C0123ABCD"
+ANA_ID, BEN_ID = "U0123ABCD", "U0123ABCE"
+PEOPLE = {
+    ANA_ID: Person(ANA_ID, "Ana Lima", "ana@acme.com"),
+    BEN_ID: Person(BEN_ID, "Ben Ode", "ben@acme.com"),
+}
+DAY_AT = NOW - timedelta(days=3)
+
+
+def _slack_day(w: GovWorld, src: KnowledgeSource, day: int, *authors: str) -> tuple[str, TurnMap]:
+    """A stored channel-day of `authors`' messages, as the turn writes it; its turn map."""
+    at = DAY_AT + timedelta(days=day)
+    messages = [
+        {"type": "message", "ts": slack_domain.ts_of(at + timedelta(minutes=n)), "user": who}
+        | {"text": f"message {n}"}
+        for n, who in enumerate(authors)
+    ]
+    rendered = slack_domain.render(
+        messages,
+        item_type="slack_channel_day",
+        channel_id=CID,
+        channel_name="design",
+        team_url="https://acme.slack.com/",
+        thread_ts="",
+        people=PEOPLE,
+    )
+    assert rendered is not None
+    uri = slack_domain.day_address(TEAM, CID, at.date())
+    metadata = {
+        "source_team_id": TEAM,
+        "source_channel_id": CID,
+        "source_channel_name": "design",
+        "source_modified_at": at.isoformat(),
+    }
+    w.doc(src, uri, 3 - day, item_type="slack_channel_day", title=uri, metadata=metadata)
+    return uri, rendered.turn_map
+
+
+def _slack_maps(monkeypatch: pytest.MonkeyPatch, maps: dict[str, TurnMap]) -> None:
+    """The turn maps the store holds, by address; none for an address not in `maps`."""
+    from server.knowledge.store import discussion_turns
+
+    async def turn_maps_many(org: str, keys: Any, **_: Any) -> dict[Any, TurnMap]:
+        return {k: maps[k[1]] for k in keys if k[1] in maps}
+
+    monkeypatch.setattr(discussion_turns, "turn_maps_many", turn_maps_many)
+
+
+def test_stored_slack_days_are_judged_by_their_messages_and_the_sweep_removes_a_whole_one(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a day some of whose messages match is removed whole, when a day with no
+    turn map counts as a match, or when the dry run's hash does not move as a day's
+    messages do."""
+    _slack_scopes(monkeypatch, "channels:history,channels:read,users:read,users:read.email")
+    src = w.source(NAME, kind="slack")
+    a, a_map = _slack_day(w, src, 0, ANA_ID, ANA_ID, BEN_ID)
+    b, b_map = _slack_day(w, src, 1, ANA_ID, ANA_ID)
+    c, _ = _slack_day(w, src, 2, ANA_ID)  # no turn map stored
+    maps = {a: a_map, b: b_map}
+    _slack_maps(monkeypatch, maps)
+    ana = {"kind": "participant", "value": {"email": "ana@acme.com"}}
+    dry = call(add=[ana], dry_run=True)
+    (preview,) = dry.previews
+    assert (preview.matches, preview.partial) == (1, 1)
+    assert (preview.unchecked.count, preview.unchecked.reason) == (1, "no_participant_data")
+    assert {s.title for s in preview.sample} == {a, b}
+    assert dry.would_delete.documents == 1
+    digest = dry.would_delete.preview_sha256
+    _, maps[a] = _slack_day(w, src, 0, ANA_ID, ANA_ID, ANA_ID)  # day A now hers alone
+    again = call(add=[ana], dry_run=True).would_delete
+    assert again.documents == 2 and again.preview_sha256 != digest
+    maps[a] = a_map
+    rule_id = w.rule(src, "participant", ana["value"])
+    w.change(src, "pc_1", cause="rule", next_={"rule_id": rule_id})
+    w.changes[-1]["rule_id"] = rule_id
+    pass_context.begin(gov.WORKER)
+    try:
+        asyncio.run(gov.run_once(stop_at=time.monotonic() + 300, reads=gov.PassReads()))
+    finally:
+        pass_context.clear()
+    assert w.removed() == [b] and w.live(src) == sorted([a, c])
+
+
+def test_stored_slack_days_take_an_author_rule_per_message_and_a_channel_rule_whole(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _slack_scopes(monkeypatch, "channels:history,channels:read")
+    src = w.source(NAME, kind="slack")
+    a, a_map = _slack_day(w, src, 0, ANA_ID, BEN_ID)
+    b, b_map = _slack_day(w, src, 1, BEN_ID)
+    _slack_maps(monkeypatch, {a: a_map, b: b_map})
+    ben = {"kind": "author", "value": {"author_id": BEN_ID.lower()}}
+    (by_ben,) = call(add=[ben], dry_run=True).previews
+    assert (by_ben.matches, by_ben.partial) == (1, 1)
+    assert {s.matched_text for s in by_ben.sample} == {BEN_ID}
+    channel = {"kind": "container", "value": {"container_id": CID}}
+    (in_channel,) = call(add=[channel], dry_run=True).previews
+    assert (in_channel.matches, in_channel.partial) == (2, 0)
+    assert in_channel.sample[0].matched_field == "container"
+
+
+def _slack_thread(
+    w: GovWorld, src: KnowledgeSource, day: int, *writers: str, cut: int = 0
+) -> tuple[str, TurnMap]:
+    """A stored thread of `writers`' messages, the first its parent (a `B…` writer a
+    bot), as the turn writes it with its first `cut` messages past retention left out;
+    its turn map."""
+    at = DAY_AT + timedelta(days=day)
+    ts = slack_domain.ts_of(at)
+    messages = [
+        {"type": "message", "ts": slack_domain.ts_of(at + timedelta(minutes=n)), "thread_ts": ts}
+        | {"text": f"message {n}"}
+        | ({"user": who} if who.startswith("U") else {"bot_id": who, "username": "Deploys"})
+        for n, who in enumerate(writers)
+    ]
+    rendered = slack_domain.render(
+        messages[cut:],
+        item_type="slack_thread",
+        channel_id=CID,
+        channel_name="design",
+        team_url="https://acme.slack.com/",
+        thread_ts=ts,
+        people=PEOPLE,
+        starter=messages[0],
+    )
+    assert rendered is not None
+    uri = slack_domain.thread_address(TEAM, CID, ts)
+    metadata = {
+        "source_team_id": TEAM,
+        "source_channel_id": CID,
+        "source_channel_name": "design",
+        "source_thread_ts": ts,
+    }
+    w.doc(src, uri, 3 - day, item_type="slack_thread", title=uri, metadata=metadata)
+    return uri, rendered.turn_map
+
+
+def test_a_stored_thread_whose_parent_the_cut_left_out_has_no_starter_to_judge(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a bot author rule's preview counts a thread a person started because
+    retention's cut left a bot's reply first: who started it is not known (`no_author`),
+    while a thread a bot started is counted."""
+    _slack_scopes(monkeypatch, "channels:history,channels:read")
+    src = w.source(NAME, kind="slack")
+    by_bot, by_bot_map = _slack_thread(w, src, 0, "B0000BOT1", ANA_ID)
+    by_ana, by_ana_map = _slack_thread(w, src, 1, ANA_ID, "B0000BOT1", BEN_ID, cut=1)
+    _slack_maps(monkeypatch, {by_bot: by_bot_map, by_ana: by_ana_map})
+    bots = {"kind": "author", "value": {"non_human": "true"}}
+    (preview,) = call(add=[bots], dry_run=True).previews
+    assert (preview.matches, [s.title for s in preview.sample]) == (1, [by_bot])
+    assert (preview.unchecked.count, preview.unchecked.reason) == (1, "no_author")
 
 
 def test_a_short_title_names_its_entry(w: GovWorld) -> None:
@@ -305,6 +581,14 @@ def test_the_hundred_and_first_rule_is_refused(w: GovWorld) -> None:
     assert e.value.to_detail()["reason"] == "rule_limit"
 
 
+def test_profile_rows_count_toward_no_rule_limit(w: GovWorld) -> None:
+    src = _drive(w)
+    for n in range(100):
+        w.profile_row(src, "reference", f"p_reference_{n}")
+    out = call(add=[_title("salary")], dry_run=True)
+    assert out.previews[0].matches == 2 and out.rules == []
+
+
 def test_a_zoom_participant_rule_needs_the_participants_scope(w: GovWorld) -> None:
     w.source(NAME)
     w.scopes = set()  # type: ignore[attr-defined]
@@ -322,6 +606,14 @@ def test_an_unknown_rule_id_is_not_found(w: GovWorld) -> None:
     assert e.value.to_detail()["reason"] == "rule_not_found"
 
 
+def test_set_rules_cannot_remove_a_profile_row(w: GovWorld) -> None:
+    w.profile_row(_drive(w), "reference", "p_reference_a")
+    with pytest.raises(NotFoundError) as e:
+        call(remove=["p_reference_a"], confirm=NAME)
+    assert e.value.to_detail()["reason"] == "rule_not_found"
+    assert [r["state"] for r in w.rules] == ["active"]
+
+
 def test_a_write_waits_for_every_replica_to_read_rules(w: GovWorld) -> None:
     _drive(w)
     w.fleet = False  # type: ignore[attr-defined]
@@ -329,6 +621,77 @@ def test_a_write_waits_for_every_replica_to_read_rules(w: GovWorld) -> None:
         call(add=[_title("roadmap")])
     assert e.value.to_detail().get("retry_after_s") == 30
     assert call(add=[_title("roadmap")], dry_run=True).previews[0].matches == 1
+
+
+# ---- field rules ----
+
+
+def _length(chars: int) -> dict[str, Any]:
+    return {"kind": "min_length", "value": {"chars": str(chars)}}
+
+
+def _transcripts(w: GovWorld) -> KnowledgeSource:
+    """A recording source with three short transcripts, two long ones and one whose
+    length the read does not say."""
+    src = w.source(NAME, kind="recording")
+    for n, chars in enumerate([40, 1200, 90, 5000, 10, None]):
+        w.doc(src, f"zoom://calls/{n}", 3, title=f"Call {n}").chars = chars
+    return src
+
+
+def test_a_length_rule_previews_the_copies_it_removes_from_their_length(w: GovWorld) -> None:
+    _transcripts(w)
+    out = call(add=[_length(100)], dry_run=True)
+    (preview,) = out.previews
+    assert (preview.kind, preview.matches) == ("min_length", 3)
+    assert [(s.matched_field, s.matched_text) for s in preview.sample] == [
+        ("length", "40"),
+        ("length", "90"),
+        ("length", "10"),
+    ]
+    assert (preview.unchecked.count, preview.unchecked.reason) == (1, "no_chars")
+    assert out.would_delete.documents == 3 and not out.changed and w.rules == []
+
+
+def test_a_field_rule_waits_for_every_build_that_reads_its_kind(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a field rule is saved while a live build would read it as unreadable
+    and block the source, or when the wait refuses a dry run or another kind's rule."""
+    _transcripts(w)
+    asked: list[int] = []
+
+    async def fleet_at(client: Any, migration: int) -> bool:
+        asked.append(migration)
+        return migration != RULE_KINDS_MIGRATION
+
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
+    with pytest.raises(OverloadedError) as e:
+        _confirm(add=[_length(100)])
+    detail = e.value.to_detail()
+    assert (detail["reason"], detail.get("retry_after_s")) == ("rollout_incomplete", 30)
+    assert RULE_KINDS_MIGRATION in asked and w.rules == [] and _written(w) == 0
+    assert call(add=[_length(100)], dry_run=True).previews[0].matches == 3
+    assert call(add=[_title("standup")]).changed  # no field rule: no wait
+
+
+def test_a_length_rule_is_saved_only_with_its_name_and_a_live_hash(w: GovWorld) -> None:
+    src = _transcripts(w)
+    with pytest.raises(ValidationError) as e:
+        call(add=[_length(100)])
+    assert e.value.extra["code"] == "CONFIRM_REQUIRED" and w.rules == []
+    digest = call(add=[_length(100)], dry_run=True).would_delete.preview_sha256
+    w.doc(src, "zoom://calls/9", 1, title="Call 9").chars = 5
+    with pytest.raises(PreconditionFailedError) as stale:
+        call(add=[_length(100)], confirm=NAME, preview_sha256=digest)
+    assert stale.value.extra["reason"] == "preview_stale"
+    assert stale.value.extra["would_delete"]["documents"] == 4 and w.rules == []
+    out = _confirm(add=[_length(100)])
+    (change,) = out.pending_changes
+    assert change.documents == 4 and out.rules[0].kind == "min_length"
+    assert out.rules[0].value == {"chars": "100"}
+    cancelled = call(cancel_pending=change.id)
+    assert cancelled.rules == [] and w.removed() == []
 
 
 # ---- confirm ----
@@ -404,6 +767,7 @@ def test_a_document_rule_deletes_at_once_and_opens_no_change(w: GovWorld) -> Non
         "rule",
         "r_1",
     )
+    assert removal["decided"] == Decided("rule")
     assert out.rules[0].value == {"address": "https://drive/2"}  # the address, not the link
     assert w.detail(w.sources[0])["swept_rules"] == ["r_1"]
 
@@ -789,3 +1153,216 @@ def test_the_audit_subject_names_ids_kinds_and_counts_only(w: GovWorld) -> None:
         ["pc_1"],
     )
     assert subject["added"][0]["rule_id"] == "r_1"
+
+
+# ---- reason, requester and mirrored sources ----
+
+MIRROR = "acl-0123456789abcdef01234567"
+
+
+def _mirrored(w: GovWorld) -> tuple[KnowledgeSource, str]:
+    """A mirrored Drive source and one copy in its namespace's mirror."""
+    src = KnowledgeSource(
+        org=ORG,
+        namespace="legal",
+        name=NAME,
+        kind="gdrive",
+        source_id=sid(1),
+        access=MIRRORED_ACCESS,
+        mirror=MIRROR,
+    )
+    w.sources.append(src)
+    w.held.setdefault(MIRROR, HeldSet({}, {}))
+    uri = mirror_uri("https://drive/9", src.source_id)
+    w.docs[uri] = Doc(
+        uri, NAME, MIRROR, NOW, "other_document", tags=(source_id_tag(src.source_id),)
+    )
+    return src, uri
+
+
+def _document(address: str, **more: Any) -> dict[str, Any]:
+    return {"kind": "document", "value": {"address": address}, **more}
+
+
+def test_a_document_rule_on_a_mirrored_source_removes_its_copy_in_the_mirror(
+    w: GovWorld,
+) -> None:
+    _src, uri = _mirrored(w)
+    doc = _document("https://drive/9", reason="legal", requester="Ada@Example.com")
+    _confirm(add=[doc])
+    (removal,) = w.removals
+    assert (removal["uris"], removal["cause"]) == ([uri], "rule")
+    (row,) = [r for r in w.rules if r["kind"] == "document"]
+    assert (row["reason"], row["requester"]) == ("legal", "ada@example.com")
+    assert json.loads(row["value"]) == {"address": uri}  # stored whole, as it is matched
+    assert w.recorded[-1]["reason"] == "legal"
+
+
+def test_a_mirrored_rule_s_address_reaches_no_admin_through_the_answer(w: GovWorld) -> None:
+    """Fails when the answer lists a mirrored source's rule with its address: the address
+    carries the upstream's id, every admin reads the answer, and a dry run that removes a
+    guessed rule id would read the whole list back."""
+    _src, uri = _mirrored(w)
+    out = _confirm(add=[_document("https://drive/9")])
+    (rule,) = out.rules
+    assert (rule.kind, rule.value) == ("document", {})
+    # Another admin, who names no address: nothing in the answer carries it.
+    back = json.dumps(call(remove=[rule.rule_id], dry_run=True).model_dump(mode="json"))
+    assert "drive/9" not in back and uri not in back
+
+
+def test_a_mirrored_copy_s_title_reaches_no_admin_through_its_rule(w: GovWorld) -> None:
+    """Fails when a mirrored source's preview sample names the copy's title, or its rule
+    keeps the note the dashboard fills with that title: every namespace admin reads the
+    rules and previews, and the mirror shows the copy only to the readers its access
+    admits."""
+    _src, uri = _mirrored(w)
+    w.docs[uri].title = "Offer letter"
+    doc = _document("https://drive/9", note="Offer letter")
+    preview = call(add=[doc], dry_run=True)
+    assert [s.title for s in preview.previews[0].sample] == [""]
+    out = _confirm(add=[doc])
+    (row,) = [r for r in w.rules if r["kind"] == "document"]
+    assert row["note"] == "" and [r.note for r in out.rules] == [""]
+    assert "Offer letter" not in json.dumps(
+        [preview.model_dump(mode="json"), out.model_dump(mode="json")]
+    )
+
+
+def test_a_mirrored_document_rule_whose_removal_failed_removes_its_copy_when_sent_again(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a confirm that wrote its rule and then failed to remove the copy leaves
+    the copy served for good: no governance pass visits a mirror, and the same rule sent
+    again must remove it, while a rule that removed its copy is not removed again."""
+    _src, uri = _mirrored(w)
+    remove = document_removals.privacy_remove
+
+    async def unread(*_: Any, **__: Any) -> Any:
+        raise RuntimeError("the removal records could not be written")
+
+    monkeypatch.setattr(document_removals, "privacy_remove", unread)
+    with pytest.raises(RuntimeError):
+        _confirm(add=[_document("https://drive/9")])
+    (row,) = [r for r in w.rules if r["kind"] == "document"]
+    assert not w.docs[uri].deleted and w.removals == []
+    monkeypatch.setattr(document_removals, "privacy_remove", remove)
+    # Sent again, the rule is the stored one: its copy goes now, under the stored id.
+    preview = call(add=[_document("https://drive/9")], dry_run=True)
+    assert preview.previews[0].rule_id == row["rule_id"] and w.removals == []
+    out = call(add=[_document("https://drive/9")])
+    (removal,) = w.removals
+    assert (removal["uris"], removal["rule_id"], removal["cause"]) == (
+        [uri],
+        row["rule_id"],
+        "rule",
+    )
+    assert w.docs[uri].deleted and out.changed and out.would_delete.documents == 1
+    assert len([r for r in w.rules if r["kind"] == "document"]) == 1  # no second rule
+    # Swept now: sending it once more removes nothing again.
+    again = call(add=[_document("https://drive/9")])
+    assert len(w.removals) == 1 and not again.changed and again.would_delete is None
+
+
+def test_document_rules_of_two_reasons_email_the_admins_once_for_each(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drive(w)
+    mailed: list[dict[str, Any]] = []
+
+    async def tell(org: str, namespace: str, **kw: Any) -> None:
+        mailed.append(kw)
+
+    monkeypatch.setattr(op.admin_mail, "tell_source_admins", tell)
+    _confirm(
+        add=[
+            _document("https://drive/0", reason="legal"),
+            _document("https://drive/1", reason="privacy"),
+            _document("https://drive/2", reason="legal"),
+        ]
+    )
+    assert sorted((m["reason"], m["documents"]) for m in mailed) == [
+        ("legal", 2),
+        ("privacy", 1),
+    ]
+
+
+def test_a_document_rule_stored_without_a_reason_removes_for_privacy_when_sent_again(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a namespace source's `document` rule stored before reasons were
+    recorded, whose confirm failed before it removed the copy, is counted and mailed with
+    no reason when sent again: privacy is the default a document rule takes."""
+    src = _drive(w)
+    # Stored with no reason, as before reasons were recorded, and never swept.
+    rule_id = w.rule(src, "document", {"address": "https://drive/0"})
+    mailed: list[dict[str, Any]] = []
+
+    async def tell(org: str, namespace: str, **kw: Any) -> None:
+        mailed.append(kw)
+
+    monkeypatch.setattr(op.admin_mail, "tell_source_admins", tell)
+    out = call(add=[_document("https://drive/0")])
+    (removal,) = w.removals
+    assert (removal["uris"], removal["rule_id"]) == (["https://drive/0"], rule_id)
+    assert w.docs["https://drive/0"].deleted and out.changed and len(w.rules) == 1
+    assert [r["reason"] for r in w.recorded] == ["privacy"]
+    assert [m["reason"] for m in mailed] == ["privacy"]
+
+
+def test_a_document_rule_records_privacy_and_the_caller_by_default(w: GovWorld) -> None:
+    _drive(w)
+    _confirm(add=[_document("https://drive/2")])
+    (row,) = [r for r in w.rules if r["kind"] == "document"]
+    assert (row["reason"], row["requester"]) == ("privacy", ADMIN)
+
+
+def test_a_confirm_that_changes_the_reason_or_requester_is_stale(w: GovWorld) -> None:
+    _drive(w)
+    digest = call(add=[_document("https://drive/2")], dry_run=True).would_delete.preview_sha256
+    for changed in ({"reason": "quality"}, {"requester": "user:bob"}):
+        with pytest.raises(PreconditionFailedError) as e:
+            call(add=[_document("https://drive/2", **changed)], confirm=NAME, preview_sha256=digest)
+        assert e.value.to_detail()["reason"] == "preview_stale"
+    assert w.removals == [] and w.rules == []
+
+
+@pytest.mark.parametrize(
+    ("rule", "reason"),
+    [
+        ({**_title("salary"), "reason": "legal"}, "field_not_for_kind"),
+        ({**_title("salary"), "requester": "ada@example.com"}, "field_not_for_kind"),
+        (_document("https://drive/2", requester="Ada Lovelace"), "requester_invalid"),
+    ],
+)
+def test_a_reason_or_requester_it_cannot_record_is_refused(
+    w: GovWorld, rule: dict[str, Any], reason: str
+) -> None:
+    _drive(w)
+    with pytest.raises(BadConfigError) as e:
+        call(add=[rule], dry_run=True)
+    assert (e.value.to_detail()["reason"], e.value.to_detail()["index"]) == (reason, 0)
+
+
+def test_a_mirrored_source_takes_document_rules_only(w: GovWorld) -> None:
+    _mirrored(w)
+    with pytest.raises(BadConfigError) as e:
+        call(add=[_title("salary")], dry_run=True)
+    assert e.value.to_detail()["reason"] == "rule_kind"
+
+
+def test_a_rule_with_a_requester_waits_for_the_fleet(
+    w: GovWorld, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _drive(w)
+    asked: list[int] = []
+
+    async def fleet_at(client: Any, migration: int) -> bool:
+        asked.append(migration)
+        return migration != PRIVACY_REMOVAL_MIGRATION
+
+    monkeypatch.setattr(machines, "fleet_at", fleet_at)
+    with pytest.raises(OverloadedError) as e:
+        call(add=[_document("https://drive/2")], confirm=NAME, preview_sha256="0" * 64)
+    assert e.value.to_detail()["reason"] == "rollout_incomplete"
+    assert PRIVACY_REMOVAL_MIGRATION in asked and w.rules == [] and w.removals == []

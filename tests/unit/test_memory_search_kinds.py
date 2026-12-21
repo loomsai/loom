@@ -18,12 +18,15 @@ from typing import Any
 
 import pytest
 
+from server.core.read_envelope import Coverage, HeldBack
 from server.memory.api.models_loom_search import SearchInput
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput, _MemorySearchHit
+from server.memory.app.loom_search.tracker_leg import TrackerSearchPlan
 from server.memory.app.search.payload import _apply_bodies
 from server.memory.domain.context_block import keeps_served_place
 from server.memory.domain.memory_kinds import kind_tags, serve_kinds_first
 from server.memory.domain.search_types import SHARED_AGENT, SearchHit
+from tests.unit._search_plan import NO_DEADLINE, search_plan, turns_found
 from tests.unit.memory_search_fakes import install_search_fakes
 
 LESSONS = kind_tags(["false_positive", "maintainer_preference"])
@@ -532,7 +535,6 @@ def test_the_reader_block_ends_each_summary_served_short_with_its_call(search_st
 
 
 def _stub_loom_search_legs(monkeypatch: pytest.MonkeyPatch, conversations: list[Any]) -> None:
-    from server.knowledge.api.models_conversations import ConversationSearchOutput
     from server.knowledge.api.models_knowledge import KnowledgeSearchOutput
     from server.memory.app.loom_search import fanout
     from tests.unit.checked_repo_search_fakes import install_repo_search
@@ -544,7 +546,7 @@ def _stub_loom_search_legs(monkeypatch: pytest.MonkeyPatch, conversations: list[
         return hits
 
     async def conversation_leg(*a: Any) -> Any:
-        return ConversationSearchOutput(hits=conversations)
+        return turns_found(conversations)
 
     async def namespaces(org: str, ns: str, scope: Any) -> tuple[list[str], list[str]]:
         return [ns, "other"], []
@@ -562,27 +564,33 @@ def _stub_loom_search_legs(monkeypatch: pytest.MonkeyPatch, conversations: list[
     install_repo_search(monkeypatch, knowledge)
 
 
-def _sections(kinds_first: list[str], **overrides: Any) -> dict[str, Any]:
+def _searched(kinds_first: list[str], **overrides: Any) -> tuple[dict[str, Any], Coverage]:
     from server.memory.app.loom_search import fanout
 
-    args: dict[str, Any] = {
+    fields: dict[str, Any] = {
         "org": "o",
         "namespace": "ns",
         "agent": "a",
         "query": "lightweight update of TTL columns",
         "top_k": 5,
-        "tags": [],
         "kinds_first": kinds_first,
         "namespace_scope": "all_mine",
-        "recipe": "",
-        "bodies": "excerpt",
-        "page": "",
-        "explain": False,
-        "repo_namespace": "",
-        "tracker_plan": None,
         **overrides,
     }
-    return asyncio.run(fanout.search_sections(**args))
+
+    async def run() -> tuple[dict[str, Any], Coverage]:
+        return await fanout.search_sections(await search_plan(**fields), NO_DEADLINE)
+
+    return asyncio.run(run())
+
+
+def _sections(kinds_first: list[str], **overrides: Any) -> dict[str, Any]:
+    return _searched(kinds_first, **overrides)[0]
+
+
+def _held_back(cov: Coverage) -> dict[str, HeldBack]:
+    """The hits each leg held back behind a leading answer."""
+    return {leg.leg: leg.held_back for leg in cov.legs if leg.held_back}
 
 
 def test_loom_search_judges_its_lead_in_rank_order_then_serves_the_kinds_first(monkeypatch):
@@ -612,11 +620,11 @@ def test_loom_search_judges_its_lead_in_rank_order_then_serves_the_kinds_first(m
     )
     _stub_loom_search_legs(monkeypatch, [turn])
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory_leg)
-    payload = _sections(["false_positive"])
+    payload, cov = _searched(["false_positive"])
     assert _keys(payload["memory"]["results"]) == ["review/false_positive/ttl", "other/fact"]
     # beside the dumped rows, their search models in served order, for the read receipt
     assert [id(m) for m in payload[fanout.SERVED_MEMORY_HITS]] == [id(lesson), id(foreign)]
-    assert "withheld" not in payload
+    assert _held_back(cov) == {}
     assert len(payload["conversations"]["results"]) == 1
     # the memory search ran in rank order; loom_search ordered its kept rows
     assert [(i.kinds_first, i.short_summaries) for i in seen] == [([], True)]
@@ -641,8 +649,8 @@ def test_search_query_serves_the_kinds_first(monkeypatch):
     rows = [_hit("other/fact", 0.45, ns="other"), _hit("fp", 0.40, "kind:false_positive")]
     _memory_leg(monkeypatch, MemorySearchOutput(results=rows, embedding_model="fake"))
     monkeypatch.setattr("server.observability.capture_consent.narrow_to", nothing)
-    monkeypatch.setattr(handler, "repo_namespace_in_scope", nothing)
-    monkeypatch.setattr(handler, "prepare_tracker_search", nothing)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.repo_namespace_in_scope", nothing)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare_tracker_search", nothing)
     query = SearchInput(
         org="o", namespace="ns", agent="a", query="q", kinds_first=["false_positive"]
     )
@@ -670,8 +678,8 @@ def test_loom_search_keeps_the_home_fact_that_leads_first(monkeypatch):
         results=[lead, lesson, _hit("far", 0.1, ns="other")], embedding_model="f"
     )
     _memory_leg(monkeypatch, out)
-    payload = _sections(["false_positive"])
-    assert payload["withheld"]["lead"] == "home/fact"
+    payload, cov = _searched(["false_positive"])
+    assert _held_back(cov) == {"memory": HeldBack(count=1, reason="home_fact_leads")}
     assert _keys(payload["memory"]["results"]) == ["home/fact", "fp"]
 
 
@@ -696,8 +704,8 @@ def test_loom_search_keeps_the_home_fact_that_leads_first_with_nothing_withheld(
 ):
     hits = [_hit(key, sim, *tags, ns=ns) for key, sim, ns, tags in rows]
     _memory_leg(monkeypatch, MemorySearchOutput(results=hits, embedding_model="fake"))
-    payload = _sections(["false_positive"], explain=explain)
-    assert "withheld" not in payload
+    payload, cov = _searched(["false_positive"], explain=explain)
+    assert _held_back(cov) == {}
     assert _keys(payload["memory"]["results"]) == served
 
 
@@ -746,11 +754,13 @@ def test_explain_with_a_tracker_verdict_lifts_no_lesson_past_the_verdict_cap(mon
     ]
     _memory_leg(monkeypatch, MemorySearchOutput(results=rows, embedding_model="fake"))
     monkeypatch.setattr(fanout, "tracker_leg", verdict)
-    served = _sections(["false_positive"])
-    assert VERDICT_MEMORY_MAX == 3 and served["withheld"]["reason"] == "tracker_verdict_leads"
+    tracker = TrackerSearchPlan("o", ("tracker-a",), deadline=0.0, namespace_limit=1)
+    served, cov = _searched(["false_positive"], tracker_plan=tracker)
+    assert VERDICT_MEMORY_MAX == 3
+    assert _held_back(cov) == {"memory": HeldBack(count=2, reason="tracker_verdict_leads")}
     assert _keys(served["memory"]["results"]) == ["home/fp1", "home/0", "home/1"]
-    explained = _sections(["false_positive"], explain=True)
-    assert "withheld" not in explained
+    explained, cov = _searched(["false_positive"], explain=True, tracker_plan=tracker)
+    assert _held_back(cov) == {}
     assert _keys(explained["memory"]["results"]) == [
         "home/fp1",
         "home/0",

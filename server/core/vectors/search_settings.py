@@ -5,8 +5,6 @@ from __future__ import annotations
 
 import struct
 
-from server.core.vectors.quantized_setting import quantized_codes_supported
-
 
 def vector_search_settings(
     *,
@@ -25,12 +23,10 @@ def vector_search_settings(
     this to a query that already ends in `ORDER BY <bare cosineDistance(col,
     ref)> ASC LIMIT n` — see the note below on why that shape is not negotiable.
 
-    `quantized`: None = the deployment default (the setting and the replica
-    probe); False keeps the codes flag out of this statement whatever the
-    deployment says (the main fact leg while its table carries patch parts);
-    True still needs the deployment switch and the probe: a cell that holds
-    codes-first off reads full precision, and an unknown setting name fails the
-    whole query, so a caller cannot force it onto a 26.6 replica.
+    `quantized`: None = the deployment default (`vector_search_quantized_codes`);
+    False keeps the codes flag out of this statement whatever the deployment says
+    (the main fact leg while its table carries patch parts); True still needs the
+    deployment switch: a cell that holds codes-first off reads full precision.
 
     `table` / `column`: the vector the statement ranks on.
     With them, the deployment default also requires that column to carry a
@@ -45,7 +41,7 @@ def vector_search_settings(
     """
     from server.settings import settings
 
-    deployment = bool(settings.vector_search_quantized_codes and quantized_codes_supported())
+    deployment = bool(settings.vector_search_quantized_codes)
     if quantized is None:
         quantized = deployment
         if quantized and table is not None:
@@ -63,10 +59,7 @@ def vector_search_settings(
         fetch_multiplier = settings.vector_search_quantized_fetch_multiplier
     # With a `Quantized(...)` codec on the column this turns the scan into codes-first +
     # full-precision rescore of LIMIT x multiplier candidates; without a codec it is a no-op
-    # (measured 95 vs 96 ms, identical rows). The name only exists on CH >= 26.7 and an
-    # unknown setting fails the whole query, hence the boot probe. The codes flag comes
-    # last: a replica that rejects it gets the query back without it
-    # (`ch_errors.strip_quantized_setting`).
+    # (measured 95 vs 96 ms, identical rows).
     multiplier = shortlist_multiplier(limit, fetch_multiplier)
     return (
         f"SETTINGS vector_search_index_fetch_multiplier = {multiplier}, "

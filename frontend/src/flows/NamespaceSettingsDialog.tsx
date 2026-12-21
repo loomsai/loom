@@ -1,9 +1,5 @@
-import { useRef, useState } from "react";
-import { Button } from "@clickhouse/click-ui/Button";
-import { Checkbox } from "@clickhouse/click-ui/Checkbox";
-import { NumberField } from "@clickhouse/click-ui/NumberField";
-import { Select } from "@clickhouse/click-ui/Select";
-import { TextField } from "@clickhouse/click-ui/TextField";
+import { useId, useRef, useState } from "react";
+import { Tabs } from "@clickhouse/click-ui/Tabs";
 import {
   getNamespace,
   reregisterNamespace,
@@ -24,39 +20,26 @@ import { confirmAction } from "../components/ConfirmDialog";
 import { useAbortableEffect } from "../lib/hooks";
 import { oneOf } from "../lib/oneOf";
 import { ApiError } from "../lib/errors";
-import { asSentence, humanizeError } from "../lib/errorWords";
+import { refusalLine } from "../lib/errorWords";
 import { Modal } from "../components/ui/Modal";
-import { Loading, Unavailable } from "../components/ui";
-import { COST_CAP_EFFECT } from "../lib/costCap";
-import { NamespaceBudgetAlerts, type BudgetAlertsHandle } from "./NamespaceBudgetAlerts";
-import { NamespaceCuratorControl } from "./NamespaceCuratorControl";
-import { NamespaceExtractionRules } from "./NamespaceExtractionRules";
-import { NamespacePolicyControls, type PolicyControlsHandle, type ReviewPolicy } from "./NamespacePolicyControls";
-import { AgentDraftsControl, ProtectedPrefixesControl } from "./DocumentRulesControls";
-import { NamespaceVectorSearchControl } from "./NamespaceVectorSearchControl";
-import { SqlAccessLine } from "./SqlAccessLine";
-import { NamespaceAnchorSettings } from "../components/docs/NamespaceAnchorSettings";
-import { docsText } from "../lib/docsText";
-import { notApplied } from "../lib/notApplied";
+import { NAMESPACE_FIELD_LABELS } from "../lib/namespaceFields";
+import { notApplied, requireApplied } from "../lib/notApplied";
+import { Loading, SectionHeading } from "../components/ui";
+import { TabTrigger } from "../components/ui/TabTrigger";
+import type { BudgetAlertsHandle } from "./NamespaceBudgetAlerts";
+import type { PolicyControlsHandle, ReviewPolicy } from "./NamespacePolicyControls";
+import { AnswersTab } from "./namespaceSettings/AnswersTab";
+import { GeneralTab } from "./namespaceSettings/GeneralTab";
+import type { Hold } from "./namespaceSettings/fields";
+import { GovernanceTab } from "./namespaceSettings/GovernanceTab";
+import { readOnlySections, SETTINGS_TAB_TITLE, tabsShown, type SettingsTab } from "./namespaceSettings/tabs";
+import { VectorSearchTab } from "./namespaceSettings/VectorSearchTab";
 
 // What a turn-on of the review rule is told while a rollout is under way.
 const ROLLOUT_UNFINISHED = "Not every replica enforces the policy yet. Try again when the rollout is done.";
 // The server's words for a turn-on refused until every replica enforces the rule
 // (server/identity/app/namespace.py).
 const ROLLOUT_REFUSAL = "not every replica enforces the review policy";
-
-const REPO_JOIN_RULES = [
-  ["open", "Open", "Anyone in the org joins instantly as a reader."],
-  ["approval", "Restricted", "A maintainer approves each reader."],
-  ["closed", "Closed", "Nobody can request; maintainers add readers by name."],
-] as const;
-
-const NAMESPACE_JOIN_RULES = [
-  ["inherit", "Inherit", "Follow visibility: public rows join instantly as viewer, private rows ask an admin."],
-  ["open", "Open", "Anyone in the org joins instantly as viewer; writer and admin still ask."],
-  ["approval", "Approval", "Every join waits for an admin's approval."],
-  ["closed", "Closed", "Nobody self-joins; admins add members directly."],
-] as const;
 
 interface Props {
   open: boolean;
@@ -68,9 +51,11 @@ interface Props {
 }
 
 /**
- * Namespace-level settings: description, visibility, approval gate,
- * delete. SEPARATE from MembersDialog so admins don't accidentally
- * flip namespace-wide knobs while doing per-person invitations.
+ * Namespace-level settings, on the General, Answers, Governance and Vector search tabs for
+ * a caller who manages the namespace, a repository's included. Below that the dialog is one
+ * pane with no tab bar: General with every field locked, then the vector search method
+ * read-only. SEPARATE from MembersDialog so admins don't accidentally flip namespace-wide
+ * knobs while doing per-person invitations.
  *
  * Members dialog = "people in this namespace + their roles"
  * Settings dialog = "what is this namespace"
@@ -97,6 +82,13 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
   const capDraft = capEdit?.key === key ? capEdit.text : null;
   const [captureConfidenceEdit, setCaptureConfidenceEdit] = useState<{ key: string; text: string } | null>(null);
   const captureConfidenceDraft = captureConfidenceEdit?.key === key ? captureConfidenceEdit.text : null;
+  // The fields an older server answered a save without, until a later save of each is
+  // applied: the dialog's warning names them all.
+  const [unapplied, setUnapplied] = useState<readonly string[]>([]);
+  // The open tab: local, since the dialog is not a route; each opening starts on General.
+  const [tab, setTab] = useState<SettingsTab>("general");
+  const headingId = useId();
+  const openKey = `${key}:${open}`;
 
   useAbortableEffect(
     async (signal, live) => {
@@ -104,6 +96,8 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
       // blur (overlay click, parent-driven close) must not bring it back on reopen.
       setCapEdit(null);
       setCaptureConfidenceEdit(null);
+      setUnapplied([]);
+      setTab("general");
       if (!open) return;
       const info = await getNamespace({ org, namespace }, { signal }).catch(() => null);
       if (!live()) return;
@@ -124,7 +118,9 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
   const restricted = ns?.classification === "restricted";
   const misses = restricted ? restrictedMisses(whoami, rows, { org, namespace }) : [];
   const canManage = restricted ? misses.length === 0 : canUpdateNamespace(whoami, rows, { org, namespace }, ns);
-  const canDelete = restricted ? misses.length === 0 : isNamespaceAdmin(whoami, rows, namespace);
+  // An admin of the namespace: it deletes the namespace, and alone reads and changes its
+  // attribution opt-out list, which the owner completing the registration does not.
+  const admin = restricted ? misses.length === 0 : isNamespaceAdmin(whoami, rows, namespace);
 
   // Repository mode: a code index shows only what applies to read-only source —
   // description, the join rule, danger zone.
@@ -132,7 +128,13 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
   // A repository's admins are its maintainers, and it is named by its label.
   const name = isRepo ? (label ?? namespace) : namespace;
   const adminWord = isRepo ? "maintainer" : "admin";
-  const needsAdmin = manageLine(whoami, holdsDirectRow(rows, namespace), isRepo, name);
+  const needsAdmin = manageLine(
+    whoami,
+    holdsDirectRow(rows, namespace),
+    isRepo,
+    name,
+    rows?.find((r) => r.namespace === namespace)?.token_role,
+  );
 
   // Why the fields are locked. While the grants or whoami are unread (or the read failed),
   // say so, never a role the caller may well hold. On a restricted row, from what its gate
@@ -154,17 +156,18 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
     setSaving(true);
     try {
       const answer = await reregisterNamespace({ org, namespace }, ns, patch);
-      // A field the server ignored was not saved: the caller says so.
-      if (!notApplied(answer, Object.keys(patch)).length) toast("Settings saved", "ok");
+      // A field the server ignored was not saved: no success is said, and its draft stays.
+      const missed = notApplied(answer, Object.keys(patch));
+      if (!missed.length) toast("Settings saved", "ok");
       const next = await getNamespace({ org, namespace });
       // The dialog moved to another namespace while this save was in flight.
       if (keyRef.current !== savedKey) return answer;
       setLoaded({ key: savedKey, info: next });
-      if (patch.description !== undefined) {
+      if (patch.description !== undefined && !missed.includes("description")) {
         setDescDraft(next?.description || "");
         setDescDirty(false);
       }
-      if (patch.captured_conflict_confidence !== undefined) {
+      if (patch.captured_conflict_confidence !== undefined && !missed.includes("captured_conflict_confidence")) {
         setCaptureConfidenceEdit(null);
       }
       return answer;
@@ -175,10 +178,17 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
       setSaving(false);
     }
   };
-  const save = async (patch: Partial<NamespaceRegisterFields>) => {
+  // Saves `patch` and returns the fields the server answered without, whose drafts stay
+  // under the dialog's warning; none for a save that was applied, failed or answered after
+  // the dialog moved on.
+  const save = async (patch: Partial<NamespaceRegisterFields>): Promise<string[]> => {
+    const savedKey = key;
     const answer = await register(patch);
-    const field = answer ? notApplied(answer, Object.keys(patch))[0] : undefined;
-    if (field) toast(docsText("ui.not_saved_write", { field }), "info");
+    if (!answer || keyRef.current !== savedKey) return [];
+    const sent = Object.keys(patch);
+    const missed = notApplied(answer, sent);
+    setUnapplied((held) => [...held.filter((f) => !sent.includes(f)), ...missed]);
+    return missed;
   };
 
   // The review rule's own save: a refusal is answered in words for the control to show
@@ -197,7 +207,7 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
       // rollout refusal is worded here.
       if (e instanceof ApiError && e.status === 503 && e.serverMessage.startsWith(ROLLOUT_REFUSAL))
         refused = ROLLOUT_UNFINISHED;
-      else refused = e instanceof ApiError && e.serverMessage ? asSentence(e.serverMessage) : humanizeError(e);
+      else refused = refusalLine(e);
     }
     // A read that fails leaves the row as it was, with the rule the server took.
     const next = await getNamespace({ org, namespace }).catch(() =>
@@ -226,16 +236,36 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
       if (stored && patch) {
         const r = await reregisterNamespace({ org, namespace }, stored, patch);
         // A server a release behind names the document rule fields among those it ignored.
-        if (notApplied(r, Object.keys(patch)).length) refused = docsText("ui.review.rules_unknown");
-        else toast("Settings saved", "ok");
+        requireApplied("namespace.register", r, Object.keys(patch), { labels: NAMESPACE_FIELD_LABELS });
+        toast("Settings saved", "ok");
       }
     } catch (e) {
-      refused = e instanceof ApiError && e.serverMessage ? asSentence(e.serverMessage) : humanizeError(e);
+      refused = refusalLine(e);
     }
     const next = await getNamespace({ org, namespace }).catch(() => ns);
     setSaving(false);
     if (keyRef.current === savedKey) setLoaded({ key: savedKey, info: next });
     return refused;
+  };
+
+  // The namespace read again after a setting row's save; the dialog shows it unless it
+  // moved on.
+  const reread = async () => {
+    const savedKey = key;
+    const next = await getNamespace({ org, namespace });
+    if (keyRef.current === savedKey) setLoaded({ key: savedKey, info: next });
+    return next;
+  };
+
+  // A setting row's save holds the lock every save here holds: namespace.register sends
+  // back every setting it read, so a save that overlapped another could undo it.
+  const hold: Hold = async (run) => {
+    setSaving(true);
+    try {
+      return await run();
+    } finally {
+      setSaving(false);
+    }
   };
 
   const editPrefixes = (edit: PrefixEdit) =>
@@ -249,8 +279,9 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
   const commitCap = async () => {
     if (capDraft === null || !ns) return;
     const v = Number(capDraft);
+    // A cap the server answered without stays typed under the dialog's warning.
     if (capDraft.trim() !== "" && Number.isFinite(v) && v >= 0 && v !== (ns.daily_cost_cap_usd ?? 0)) {
-      await save({ daily_cost_cap_usd: v });
+      if ((await save({ daily_cost_cap_usd: v })).length) return;
     }
     setCapEdit(null);
   };
@@ -265,7 +296,7 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
       value <= 1 &&
       value !== (ns.captured_conflict_confidence ?? 0.98)
     ) {
-      await save({ captured_conflict_confidence: value });
+      if ((await save({ captured_conflict_confidence: value })).length) return;
     }
     setCaptureConfidenceEdit(null);
   };
@@ -275,7 +306,7 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
       !(await confirmAction({
         title: `Delete namespace "${namespace}"?`,
         message:
-          "The namespace is deactivated. Existing memories and grants stay queryable for forensics. To erase its data, switch to it and use Erase data on Audit log → Erasures before you delete it.",
+          "The namespace is deactivated. Existing memories and grants stay queryable for forensics. To erase its data, switch to it and use Erase data on Holds and erasures → Erasures before you delete it.",
         confirmLabel: "Delete namespace",
         danger: true,
       }))
@@ -298,10 +329,67 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
     }
   };
 
-  const visibility = ns?.visibility || "private";
-  const joinPolicy = ns?.join_policy || "inherit";
-  const joinRules = isRepo ? REPO_JOIN_RULES : NAMESPACE_JOIN_RULES;
   const locked = !canManage || saving;
+  const subject = { kind: "namespace", org, namespace } as const;
+  const tabs = tabsShown(subject, canManage);
+  const stacked = readOnlySections(subject, canManage);
+  const body = (t: SettingsTab, info: NamespaceInfo) => {
+    if (t === "answers") return <AnswersTab />;
+    if (t === "governance")
+      return (
+        <GovernanceTab
+          key={`governance:${openKey}`}
+          subject={subject}
+          info={info}
+          admin={admin}
+          locked={locked}
+          reread={reread}
+          hold={hold}
+          repository={isRepo}
+        />
+      );
+    if (t === "vector_search")
+      return <VectorSearchTab key={`vector:${openKey}`} org={org} namespace={namespace} repository={isRepo} />;
+    return (
+      <GeneralTab
+        org={org}
+        namespace={namespace}
+        ns={info}
+        isRepo={isRepo}
+        canManage={canManage}
+        canDelete={admin}
+        saving={saving}
+        locked={locked}
+        lockedReason={lockedReason}
+        openKey={openKey}
+        description={{
+          draft: descDraft,
+          dirty: descDirty,
+          edit: (value) => {
+            setDescDraft(value);
+            setDescDirty(value !== (info.description || ""));
+          },
+        }}
+        cap={{ draft: capDraft, edit: (text) => setCapEdit({ key, text }), commit: commitCap }}
+        captureConfidence={{
+          draft: captureConfidenceDraft,
+          edit: (text) => setCaptureConfidenceEdit({ key, text }),
+          commit: commitCaptureConfidence,
+        }}
+        budgetAlertsRef={budgetAlertsRef}
+        policyRef={policyRef}
+        unapplied={unapplied}
+        save={save}
+        register={register}
+        saveReviewPolicy={saveReviewPolicy}
+        saveDocumentRules={saveDocumentRules}
+        editPrefixes={editPrefixes}
+        reread={reread}
+        hold={hold}
+        onDelete={() => void onDelete()}
+      />
+    );
+  };
 
   return (
     <Modal
@@ -318,323 +406,36 @@ export function NamespaceSettingsDialog({ open, onOpenChange, org, namespace, la
         setCapEdit(null);
       }}
     >
-      <div>
-        {!ns && <Loading label="Loading namespace settings" />}
-        {ns && (
-          <div className="space-y-5">
-            {/* The fields stay in view, locked, and say once what changing them needs. */}
-            {!canManage && (
-              <p className="m-0 text-xs text-text-muted" data-testid="settings-locked">
-                {lockedReason}
-              </p>
-            )}
-            <div className="flex items-end gap-2">
-              <div className="min-w-0 flex-1">
-                <TextField
-                  id="ns-settings-description"
-                  label="Description"
-                  value={descDraft}
-                  disabled={locked}
-                  onChange={(value) => {
-                    setDescDraft(value);
-                    setDescDirty(value !== (ns.description || ""));
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && descDirty) save({ description: descDraft });
-                  }}
-                  placeholder="What is this namespace for?"
-                />
-              </div>
-              {canManage && descDirty && (
-                <Button
-                  type="primary"
-                  htmlType="button"
-                  onClick={() => save({ description: descDraft })}
-                  disabled={saving}
-                >
-                  Save
-                </Button>
-              )}
-            </div>
-
-            {!isRepo && (
-              <>
-                <div>
-                  <Select
-                    label="Captured-memory conflicts"
-                    value={ns.captured_conflict_policy ?? "manual_review"}
-                    disabled={locked}
-                    onSelect={(value) => {
-                      const next = value === "resolver_update" ? "resolver_update" : "manual_review";
-                      if (next !== (ns.captured_conflict_policy ?? "manual_review")) {
-                        save({ captured_conflict_policy: next });
-                      }
-                    }}
-                    options={[
-                      {
-                        value: "manual_review",
-                        label: "Like other memories",
-                        description:
-                          "Captured conflicts settle by the namespace conflict policy; the rest wait for review.",
-                      },
-                      {
-                        value: "resolver_update",
-                        label: "Also accept confident captured updates",
-                        description:
-                          "Also retire the older of two captured memories when the resolver judges an update at the confidence below.",
-                      },
-                    ]}
-                  />
-                  {ns.captured_conflict_policy === "resolver_update" && (
-                    <div className="mt-2 max-w-48">
-                      <NumberField
-                        id="ns-captured-conflict-confidence"
-                        label="Minimum confidence"
-                        step="0.01"
-                        min="0.5"
-                        max="1"
-                        value={captureConfidenceDraft ?? String(ns.captured_conflict_confidence ?? 0.98)}
-                        disabled={locked}
-                        onChange={(value) => setCaptureConfidenceEdit({ key, text: value })}
-                        onBlur={() => void commitCaptureConfidence()}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter") event.currentTarget.blur();
-                        }}
-                      />
-                      <p className="mt-1 text-xs text-text-muted">Use a value from 0.50 to 1.00.</p>
-                    </div>
-                  )}
-                </div>
-                {/* A Select, not radios: each pick saves, and arrow keys in a radio group pick. */}
-                <Select
-                  label="Visibility"
-                  value={visibility}
-                  disabled={locked}
-                  onSelect={(v) => {
-                    const next = oneOf(["private", "public"] as const, v);
-                    if (next && next !== visibility) save({ visibility: next });
-                  }}
-                  options={[
-                    {
-                      value: "private",
-                      label: "Private",
-                      description: "Only members you grant. Not listed for the org to join.",
-                    },
-                    {
-                      value: "public",
-                      label: "Public",
-                      description:
-                        "Listed for anyone in the org to find; the How people join setting decides who gets in.",
-                    },
-                  ]}
-                />
-
-                <div>
-                  <div className="flex items-end gap-2">
-                    <div className="w-32">
-                      <NumberField
-                        id="ns-cost-cap"
-                        label="Daily cost cap (USD)"
-                        step="0.01"
-                        min="0"
-                        value={capDraft ?? String(ns.daily_cost_cap_usd ?? 0)}
-                        disabled={locked}
-                        onChange={(value) => setCapEdit({ key, text: value })}
-                        onBlur={() => void commitCap()}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter") e.currentTarget.blur();
-                        }}
-                      />
-                    </div>
-                    <span className="pb-2 text-xs text-text-muted">
-                      {(ns.daily_cost_cap_usd ?? 0) === 0 ? "inherits the global default" : "per 24h rolling window"}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-xs leading-relaxed text-text-muted">
-                    The cap is on this namespace's upstream model and embedding spend over the last 24h.{" "}
-                    {COST_CAP_EFFECT} 0 inherits the global default.
-                  </p>
-                </div>
-                <NamespaceBudgetAlerts
-                  ref={budgetAlertsRef}
-                  key={`${key}:${open}`}
-                  namespace={ns}
-                  locked={locked}
-                  save={save}
-                />
-              </>
-            )}
-
-            <div>
-              <Select
-                label="How people join"
-                value={joinPolicy}
-                disabled={locked}
-                onSelect={(v) => {
-                  const next = oneOf(
-                    joinRules.map(([value]) => value),
-                    v,
-                  );
-                  if (next && next !== joinPolicy) save({ join_policy: next });
-                }}
-                options={joinRules.map(([value, label, description]) => ({ value, label, description }))}
-              />
-              <p className="mt-1.5 text-xs text-text-muted">
-                {isRepo ? (
-                  <>
-                    Right now this repository is{" "}
-                    <span className="font-medium text-text">
-                      {ns.effective_join_policy === "approval"
-                        ? "restricted"
-                        : ns.effective_join_policy || "restricted"}
-                    </span>
-                    . Every repository is listed and searchable once you read it; only the way in differs. Readers never
-                    write; maintainers are named by an org admin.
-                  </>
-                ) : (
-                  <>
-                    Right now this namespace is{" "}
-                    <span className="font-medium text-text">{ns.effective_join_policy || "approval"}</span>.
-                  </>
-                )}
-              </p>
-            </div>
-
-            {!isRepo && (
-              <>
-                <div>
-                  <Checkbox
-                    label="Require approval for viewer (read-only) joins too"
-                    aria-describedby="ns-requires-approval-hint"
-                    checked={!!ns.requires_approval}
-                    disabled={locked}
-                    onCheckedChange={(c) => save({ requires_approval: c === true })}
-                  />
-                  <p id="ns-requires-approval-hint" className="mt-0.5 ml-6 text-xs text-text-muted">
-                    Writer and admin joins always require approval. Turn this on if even read-only access should be
-                    reviewed first.
-                  </p>
-                </div>
-
-                {/* Prompt capture consent — opt IN. Consent is given, not withdrawn: a query is
-                something a person typed, so capturing by default would collect everyone's until
-                they found this and objected. Lives with the namespace because that is the
-                per-person unit here. Written explicitly true/false rather than true/null so the
-                namespace's answer always wins and an operator flipping the server default cannot
-                silently re-enable someone. */}
-                <div>
-                  <Checkbox
-                    label="Record what I search and what I store, for debugging"
-                    aria-describedby="ns-capture-hint"
-                    checked={ns.capture_generation_io === true}
-                    disabled={locked}
-                    onCheckedChange={(c) => save({ capture_generation_io: c === true })}
-                  />
-                  <p id="ns-capture-hint" className="mt-0.5 ml-6 text-xs text-text-muted">
-                    Off unless you tick it, so none of your text is kept. Tick this and loom records your{" "}
-                    <em>search wording</em> plus the memory text and conversation turns it sends to the model while
-                    answering &mdash; which is what makes a bad recall diagnosable afterwards. When an operator of this
-                    deployment turns on unanswered questions, questions several people asked that nothing answered are
-                    listed in the Library for this namespace's admins. Counts, cost, latency, recall and quality scores
-                    are kept either way; those carry no text. Applies to this namespace only; takes effect within a
-                    minute.
-                  </p>
-                </div>
-
-                {/* Siblings take distinct keys: once a slot above them is empty React matches
-                    them by key, and two alike leave a stale copy behind. */}
-                <NamespacePolicyControls
-                  ref={policyRef}
-                  key={`policy:${key}:${open}`}
-                  namespace={ns}
-                  locked={locked}
-                  lockedReason={canManage ? null : lockedReason}
-                  save={save}
-                  saveReviewPolicy={saveReviewPolicy}
-                />
-
-                {/* The server takes a mode on a memory namespace only. */}
-                {(ns.kind ?? "memory") === "memory" && (
-                  <NamespaceCuratorControl
-                    key={`curator:${key}:${open}`}
-                    org={org}
-                    namespace={ns}
-                    locked={locked}
-                    save={save}
-                  />
-                )}
-
-                {/* Read-only, and only for a caller the dialog judges able to manage the
-                namespace: anyone else would send a read the server refuses. */}
-                {(ns.kind ?? "memory") === "memory" && canManage && (
-                  <NamespaceExtractionRules key={`extraction:${key}:${open}`} org={org} namespace={namespace} />
-                )}
-
-                {/* Builds and removes the index with its own calls, never through `save`. */}
-                <NamespaceVectorSearchControl key={`vector:${key}:${open}`} org={org} namespace={namespace} />
-
-                {/* The Documents section, read from namespace.get: Agent drafts and the
-                protected prefixes, then the anchor rules. A server a release behind serves
-                no document rules and the section stays out. */}
-                <NamespaceAnchorSettings
-                  org={org}
-                  rules={ns.document_rules}
-                  locked={locked}
-                  lockedReason={canManage ? null : lockedReason}
-                  save={register}
-                >
-                  {ns.document_rules && (
-                    <div className="space-y-3" data-testid="ns-documents">
-                      {ns.document_rules_note && (
-                        <p className="m-0 text-xs text-text-muted">{ns.document_rules_note}</p>
-                      )}
-                      <AgentDraftsControl
-                        idPrefix="ns-documents"
-                        stored={ns.document_rules.document_review === "off" ? "off" : "agent_drafts"}
-                        locked={locked}
-                        lockedReason={canManage ? null : lockedReason}
-                        save={(value) => saveDocumentRules(() => ({ document_review: value }))}
-                      />
-                      <ProtectedPrefixesControl
-                        idPrefix="ns-documents"
-                        stored={ns.document_rules.protected_prefixes}
-                        locked={locked}
-                        lockedReason={canManage ? null : lockedReason}
-                        save={editPrefixes}
-                      />
-                    </div>
-                  )}
-                </NamespaceAnchorSettings>
-              </>
-            )}
-
-            {/* Read-only, for every kind of namespace: who reads it through the SQL views. */}
-            <SqlAccessLine key={`${key}:${open}`} org={org} namespace={namespace} />
-
-            <div className="mt-2 border-t border-border pt-4">
-              <div className="mb-2 text-xs font-medium text-danger">Danger zone</div>
-              <div className="flex items-start justify-between gap-3">
-                <p className="text-xs text-text-muted">
-                  Delete deactivates the namespace. Existing data stays queryable for forensics. To erase its data,
-                  switch to it and use Erase data on Audit log → Erasures before you delete it.
-                </p>
-                <Unavailable reason={canDelete ? null : lockedReason}>
-                  <Button
-                    type="danger"
-                    htmlType="button"
-                    iconLeft="trash"
-                    onClick={onDelete}
-                    disabled={saving}
-                    className="shrink-0"
-                  >
-                    Delete namespace
-                  </Button>
-                </Unavailable>
-              </div>
-            </div>
+      {!ns && <Loading label="Loading namespace settings" />}
+      {ns &&
+        (tabs.length > 0 ? (
+          <Tabs value={tab} onValueChange={(v) => setTab(oneOf(tabs, v) ?? "general")}>
+            <Tabs.TriggersList className="mb-4" aria-label="Settings">
+              {tabs.map((t) => (
+                <TabTrigger key={t} value={t}>
+                  {SETTINGS_TAB_TITLE[t]}
+                </TabTrigger>
+              ))}
+            </Tabs.TriggersList>
+            {/* Every tab stays mounted, the inactive ones hidden: a tab switch reads nothing
+                again and keeps what a tab read and its unsaved drafts. */}
+            {tabs.map((t) => (
+              <Tabs.Content key={t} value={t} forceMount className="data-[state=inactive]:hidden">
+                {body(t, ns)}
+              </Tabs.Content>
+            ))}
+          </Tabs>
+        ) : (
+          // Below admin: one pane, its sections stacked, each read-only.
+          <div className="space-y-6">
+            {stacked.map((t) => (
+              <section key={t} aria-labelledby={`${headingId}-${t}`}>
+                <SectionHeading label={SETTINGS_TAB_TITLE[t]} level={3} id={`${headingId}-${t}`} />
+                {body(t, ns)}
+              </section>
+            ))}
           </div>
-        )}
-      </div>
+        ))}
     </Modal>
   );
 }

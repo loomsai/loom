@@ -2,7 +2,7 @@
 `depends_on` edge out of the decision, the answer says which keys have no history or no
 live row, an invalid key writes nothing, a failed edge write fails the call with its own
 status after the decision is recorded, recording again names the notes it settled, and
-decision.chain walks a dependency from the decision to what it rests on.
+memory.chain walks a dependency from the decision to what it rests on and back.
 
 The SDK cases run against LOOM_BASE_URL; the in-process ones skip without LOOM_CH_HOST
 (house rule).
@@ -39,13 +39,23 @@ async def test_depends_on_writes_watched_edges_and_the_chain_walks_them(agent) -
     assert out["depends_on_linked"] == [ASSUMPTION, "assumption/typo"]
     assert out["depends_on_unknown"] == ["assumption/typo"]
     assert out["watches_upstream"] is True and out["notes_settled"] == []
-    up = await agent.decision.chain(key, direction="upstream")
-    assert {(n["memory_key"], n["relation"], n["direction"]) for n in up["nodes"]} == {
-        (ASSUMPTION, "depends_on", "upstream"),
-        ("assumption/typo", "depends_on", "upstream"),
-    }
-    down = await agent.decision.chain(ASSUMPTION, direction="downstream")
-    assert [(n["memory_key"], n["relation"]) for n in down["nodes"]] == [(key, "depends_on")]
+    # The key with no row is counted, never shown.
+    up = await agent.client.memory.chain({"memory_key": key, "direction": "why"})
+    assert [(n["memory_key"], n["hop"], n["direction"]) for n in up["nodes"]] == [
+        (key, 0, "seed"),
+        (ASSUMPTION, 1, "why"),
+    ]
+    assert [(e["from_key"], e["to_key"], e["relation"]) for e in up["edges"]] == [
+        (key, ASSUMPTION, "depends_on")
+    ]
+    assert up["not_shown"] == 1
+    down = await agent.client.memory.chain({"memory_key": ASSUMPTION, "direction": "impact"})
+    assert [(n["memory_key"], n["hop"], n["direction"]) for n in down["nodes"]] == [
+        (ASSUMPTION, 0, "seed"),
+        (key, 1, "impact"),
+    ]
+    assert [(e["from_key"], e["to_key"]) for e in down["edges"]] == [(key, ASSUMPTION)]
+    assert down["not_shown"] == 0
 
 
 async def test_an_invalid_depends_on_key_writes_nothing(agent) -> None:

@@ -13,10 +13,13 @@ with a subquery on a replicated table. Its step reads the subquery
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
+from typing import Any
 
-from server.core.principals import USER
-from server.erasure.domain.scopes import ERASED
+from server.core.principals import SERVICE_ACCOUNT, UNMAPPED, USER
+from server.erasure.domain.scopes import ERASED, PERSON_COLUMNS
+from server.knowledge.domain.addresses import key, person_address
+from server.knowledge.domain.item_links import person_asserter
 from server.memory.domain.curator import REPORT_SOURCE_PREFIX
 from server.memory.domain.definitions import CURATOR_DRAFT_KIND
 from server.memory.domain.trust import HUMAN_PREFIX, PROCESS_PREFIX, fold_principal
@@ -167,8 +170,12 @@ ANSWER_NS_EQ = f"({NS_EQ} OR {MEMORY_NS_EQ})"
 FROM_NS_EQ = "from_namespace = {ns:String}"
 COPY_RULE_NS_EQ = f"({NS_EQ} OR {FROM_NS_EQ})"
 # A lineage edge of a mined decision holds document text: its quotes, check flags and
-# section (loom.decision_sources).
-EDGE_TEXT = "(quotes != '[]' OR check_flags != '[]' OR section != '')"
+# section, and the speaker of its outcome quote with the speaker's person keys
+# (loom.decision_sources).
+EDGE_TEXT = (
+    "(quotes != '[]' OR check_flags != '[]' OR section != ''"
+    " OR speaker != '' OR notEmpty(speaker_keys))"
+)
 # An edge belongs to an erased namespace when its decision is there, or when it holds text
 # of the namespace's documents. EDGE_NS_EQ contains NS_EQ, so a namespace list rewrites it
 # to `IN` the same way.
@@ -185,6 +192,11 @@ USER_DOC_EDGE_MATCH = (
     f"(doc_user_id = {{uid:String}} OR (doc_namespace, source_uri) IN {USER_DOCS_SUBQ})"
 )
 USER_DOC_EDGES = f"({EDGE_TEXT} AND {USER_DOC_EDGE_MATCH})"
+# A decision proposal belongs to an erased namespace when its decision is there or it
+# quotes the namespace's documents, and to an erased user when it quotes a document the
+# user wrote (USER_DOC_EDGE_MATCH). PROPOSAL_NS_EQ contains NS_EQ, so a namespace list
+# rewrites it to `IN` the same way.
+PROPOSAL_NS_EQ = f"({NS_EQ} OR doc_namespace = {{ns:String}})"
 USER_MEMORY_KEYS = f"hasAny(memory_keys, {USER_QUOTED_KEY_LIST})"
 MEMORY_KEYS_IN = "hasAny(memory_keys, {keys:Array(String)})"
 # A community row names an entity (and a label — the highest-degree member of
@@ -217,6 +229,21 @@ COMMUNITY_ROWS_IN = (
 
 # The user-scope predicate of a table with a user_id column.
 UID = "user_id = {uid:String}"
+# Under the Postgres authority, the message keys a user erasure took from the heads
+# (`steps_pg.erased_messages`): the rows of the keys the user saved or claimed, whatever
+# user they name; their embeddings, keyed without the agent; and the unowned rows of the
+# keys the user released, up to each release, which the removing unsave had deleted.
+_MESSAGE_KEY = "(namespace, thread_id, agent, msg_id)"
+ERASED_SAVED = f"{_MESSAGE_KEY} IN {{saved:Array(Tuple(String, String, String, String))}}"
+ERASED_SAVED_EMBEDDINGS = (
+    "(namespace, thread_id, msg_id) IN {saved3:Array(Tuple(String, String, String))}"
+)
+_RELEASED = "{released:Array(Tuple(String, String, String, String))}"
+ERASED_RELEASED = (
+    f"{_MESSAGE_KEY} IN {_RELEASED} AND user_id IN ('-', '') "
+    "AND ts <= arrayElement({released_ts:Array(DateTime64(3, 'UTC'))}, "
+    f"indexOf({_RELEASED}, {_MESSAGE_KEY}))"
+)
 # The namespaces where a search row of the user is still live at its latest version: their
 # spelling roll-up (`loom.memory_spelling_freq`, no user axis) may still count it.
 # `memory.retire` rebuilds them after the user's search rows are deleted, and owns both such
@@ -248,7 +275,7 @@ USER_SHARED_COPY_ROWS = (
 )
 # A version of a shared copy that a re-verify of a completed erasure counts and deletes
 # from the history of shared copies: one stamped before the second the census finished in
-# (`verified_at`). The census found no live row in the scope, so a copy stamped from that
+# (`verified_at`). The census found no row in the scope, so a copy stamped from that
 # second on was promoted from a row written after the erasure.
 SHARED_VERSION_BEFORE = "version < toUInt64(toUnixTimestamp({verified_at:DateTime})) * 1000000000"
 # A miss the user asked, as its asker or as the end user it was filed under, under any
@@ -328,23 +355,19 @@ DRAFT_PERSON = (
     f" OR {names_user('actor')} OR {names_user('decided_by')}"
     " OR has({spellings:Array(String)}, lowerUTF8(token_creator)))"
 )
-# The columns of a document version that name a person other than its writer, each with
-# the column of when it was set: who published the revision from a draft (at its text
-# write), who protected the document, and who chose the hidden passages every reader is
-# served. The names a user erasure blanks on documents others wrote.
-PERSON_COLUMNS = {
-    "published_by": "ingested_at",
-    "protected_by": "protected_at",
-    "hidden_visible_by": "hidden_visible_at",
-}
 # A document naming the user in one of `PERSON_COLUMNS`, under any of their spellings.
 DOCUMENT_PERSON = "(" + " OR ".join(names_user(c) for c in PERSON_COLUMNS) + ")"
-# A receipt of a read the user made: as the end user the read ran as, or as the token's
-# subject, under any of the user's spellings (`spellings`, as for `MISS_ASKER`). Both
-# columns keep the case the token gave them, so both are lower-cased here.
+# A receipt naming the user: as the end user the read ran as, the token's subject, the
+# person the read was made for, or a `user:` member of its audience, under any of the
+# user's spellings (`spellings`, as for `MISS_ASKER`). The columns keep the case the token
+# gave them, so each is lower-cased, and each term compares the lower-cased value with
+# `IN`: the form the `*_lc_bloom_idx` indexes on those expressions serve.
 RECEIPT_READER = (
-    "(has({spellings:Array(String)}, lowerUTF8(user_id))"
-    " OR has({spellings:Array(String)}, lowerUTF8(actor)))"
+    "(lowerUTF8(user_id) IN {spellings:Array(String)}"
+    " OR lowerUTF8(actor) IN {spellings:Array(String)}"
+    " OR lowerUTF8(person) IN {spellings:Array(String)}"
+    " OR hasAny(arrayMap(a -> lowerUTF8(a), audience),"
+    f" arrayMap(s -> concat('{USER}', s), {{spellings:Array(String)}})))"
 )
 # What a census counts of them: the reads stamped up to the second the erasure was
 # recorded in (`mutations.recorded_at`). That second counts: `ts` holds whole seconds, and
@@ -353,6 +376,70 @@ RECEIPT_READER = (
 # erasure's to delete, so a re-verify of the completed erasure runs the step up to that
 # second.
 RECEIPT_READER_UP_TO = f"({RECEIPT_READER} AND ts <= {{recorded_at:DateTime}})"
+
+
+def _other_principal(column: str) -> str:
+    """`column` names someone other than the person, and no bot, unmapped id or nobody: a
+    Loom user id, which only a user erasure removes. `sp` holds the person's spellings
+    that name no Loom principal, lower-cased."""
+    return (
+        f"({column} NOT IN ('', '-') AND NOT startsWith({column}, '{SERVICE_ACCOUNT}')"
+        f" AND NOT startsWith({column}, '{UNMAPPED}')"
+        f" AND lowerUTF8({column}) NOT IN {{sp:Array(String)}})"
+    )
+
+
+def _user_named(entry: str) -> str:
+    """The id an audience entry names after its `user:` prefix, lower-cased (`substring`
+    counts from 1)."""
+    return f"substring(lowerUTF8({entry}), {len(USER) + 1})"
+
+
+# The person's spellings, and each as an audience entry names a user (`user:<s>`).
+SPEAKER_NAMES = (
+    f"arrayConcat({{sp:Array(String)}}, arrayMap(s -> concat('{USER}', s), {{sp:Array(String)}}))"
+)
+# A receipt a person erasure deletes: it names the person by an identifier that is no Loom
+# user id (`sp`) as the person read for or in its audience, and names no Loom user id in
+# any role. The person read for is `person`, the end user the read ran as (`user_id`, as
+# in the ledger), or `actor` when a trusted caller acted for them: an address that called
+# as itself is a Loom principal's and never in `sp`, as for a ledger row's `subject`. The
+# four matching terms use `person_lc_bloom_idx`, `user_id_lc_bloom_idx`,
+# `actor_lc_bloom_idx` and `audience_lc_bloom_idx`; the others only drop rows from the
+# granules those select. An unmapped person is recorded only for a trusted caller acting
+# as itself, whose subject (`actor`) is that deployment integration, never a Loom user id:
+# such a row skips the `actor` term.
+SPEAKER_RECEIPT_SQL = " AND ".join(
+    [
+        "(lowerUTF8(person) IN {sp:Array(String)}"
+        " OR lowerUTF8(user_id) IN {sp:Array(String)}"
+        " OR lowerUTF8(actor) IN {sp:Array(String)}"
+        f" OR hasAny(arrayMap(a -> lowerUTF8(a), audience), {SPEAKER_NAMES}))",
+        f"(startsWith(person, '{UNMAPPED}') OR NOT {_other_principal('actor')})",
+        f"NOT {_other_principal('user_id')}",
+        f"NOT {_other_principal('person')}",
+        f"NOT arrayExists(a -> startsWith(lowerUTF8(a), '{USER}')"
+        f" AND NOT has({{sp:Array(String)}}, {_user_named('a')}), audience)",
+    ]
+)
+# The same rule over a ledger row (`loom.agent_events`), which names the person read for
+# in any of three columns: `user_id`, the end user the call named or the unmapped person;
+# `subject`, the effective caller, which is the person a trusted caller acted for, on the
+# request's row and on a row deferred from it such as a consistency verdict (an address
+# that called as itself is a Loom principal's and never in `sp`); and `audience`, the
+# principal the answer reached. A row that also names a Loom user id in one of them stays.
+# An unmapped person's row skips `subject`, the trusted caller, as a receipt skips `actor`.
+SPEAKER_EVENT_SQL = " AND ".join(
+    [
+        "(lowerUTF8(user_id) IN {sp:Array(String)}"
+        " OR lowerUTF8(subject) IN {sp:Array(String)}"
+        f" OR has({SPEAKER_NAMES}, lowerUTF8(audience)))",
+        f"(startsWith(user_id, '{UNMAPPED}') OR NOT {_other_principal('subject')})",
+        f"NOT {_other_principal('user_id')}",
+        f"NOT (startsWith(lowerUTF8(audience), '{USER}')"
+        f" AND NOT has({{sp:Array(String)}}, {_user_named('audience')}))",
+    ]
+)
 # A namespace's receipts that a re-verify of its completed erasure counts and deletes:
 # those stamped before the second the census finished in (`verified_at`). That second
 # counts as later, as for an orphan row link: keeping one receipt is safer than deleting
@@ -377,6 +464,9 @@ CODE_CALLER = f"({UID} OR {LABEL_ACTOR})"
 # recorded in, as for `RECEIPT_READER_UP_TO`. The step deletes every one it finds; a user
 # who keeps making code calls writes more behind it, and those must not fail the census.
 CODE_CALLER_UP_TO = f"({CODE_CALLER} AND ts <= {{recorded_at:DateTime}})"
+# The pages of the live results the user's calls cut, up to the second the erasure was
+# recorded in, as for `CODE_CALLER_UP_TO`: a user who keeps calling stores more behind it.
+HANDLE_CALLER_UP_TO = f"({CODE_CALLER} AND created_at <= {{recorded_at:DateTime}})"
 # A run's live state the user's runs wrote, up to the second the erasure was recorded in,
 # as for `CODE_CALLER_UP_TO`: a person who keeps running agents writes more behind it.
 RUN_STATE_CALLER_UP_TO = f"({CODE_CALLER} AND updated_at <= {{recorded_at:DateTime}})"
@@ -425,6 +515,44 @@ def label_actors(spellings: Iterable[str]) -> list[str]:
     mutation."""
     kinds = (HUMAN_PREFIX, f"{HUMAN_PREFIX}{USER}", PROCESS_PREFIX)
     return sorted({fold_principal(f"{kind}{s}") for kind in kinds for s in spellings})
+
+
+def person_ends(org: str, spellings: Sequence[str]) -> dict[str, list[Any]]:
+    """The user's person entity under each spelling, as link ends name it: the address
+    (`person_addresses`) and its key (`person_keys`); and the person asserter each of the
+    user's principals stamps (`person_asserters`), as a confirmation does. Binds the user
+    predicates of the link, facet and audit tables (census, steps and held discovery
+    alike). A spelling the address or asserter rule refuses (a contact, a control
+    character, an over-long one, an asserter ending in `:`, `/` or `@`) binds nothing: no
+    row can hold what the rule refuses, so an odd spelling never fails an erasure; a
+    blank one binds nothing either."""
+    named = [s for s in spellings if s.strip()]
+    keyed = dict(end for s in named if (end := _person_end(org, s)))
+    asserters = {a for p in label_actors(named) if (a := _person_asserter(p))}
+    return {
+        "person_addresses": sorted(keyed),
+        "person_keys": sorted(set(keyed.values())),
+        "person_asserters": sorted(asserters),
+    }
+
+
+def _person_end(org: str, spelling: str) -> tuple[str, int] | None:
+    """The person address of `spelling` and its key, or None for a spelling the address
+    rule refuses."""
+    try:
+        address = person_address(spelling)
+        return address, key(org, address)
+    except ValueError:
+        return None
+
+
+def _person_asserter(principal: str) -> str | None:
+    """The person asserter `principal` stamps, or None for one the asserter rule
+    refuses."""
+    try:
+        return person_asserter(principal)
+    except ValueError:
+        return None
 
 
 # A projection failure's writer: its payload's identity (a bulk write's, a replay's), or

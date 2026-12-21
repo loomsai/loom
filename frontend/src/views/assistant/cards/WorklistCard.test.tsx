@@ -139,6 +139,20 @@ const suiteDrafts = (suite: string, label: string): WorklistEntry =>
 const SUITE_DRAFTS = (total: number) =>
   kind("suite_draft", total, { settle_op: "knowledge.suites.publish", settle_role: "admin", listing_role: "admin" });
 
+/** A channel waiting for its notice, as the `channel_pending_notice` kind lists it: its
+ *  target is the Slack source, its ref the channel's id, its label the channel's name. */
+const waitingChannel = (source: string, id: string, name: string): WorklistEntry =>
+  entry({
+    kind: "channel_pending_notice",
+    target_kind: "channel",
+    target_key: source,
+    agent: "-",
+    ref: id,
+    revision: null,
+    state: "pending_notice",
+    label: `#${name}`,
+  });
+
 /** An answer the curator drafted, as the `curator_draft` kind lists it: its ref is the
  *  candidate, its label the draft's key, and it carries no text. */
 const drafted = (key: string, candidate: string): WorklistEntry =>
@@ -260,8 +274,14 @@ vi.mock("../../../api", async (importOriginal) => {
   };
 });
 vi.mock("../../../api/corrections", () => ({ listCorrections: vi.fn(async () => ({ items: [] })) }));
+// A question's text, which the worklist entry does not carry.
+vi.mock("../../../api/tasks", () => ({
+  listTasks: vi.fn(async () => ({ tasks: [], truncated: false, ignoredArgs: [] })),
+}));
 import { getRevisionRuns, listMine, namespaceWorklist } from "../../../api";
 import { listCorrections } from "../../../api/corrections";
+import { listTasks } from "../../../api/tasks";
+import { invalidateShared } from "../../../lib/sharedReads";
 import { ServedRevisions } from "../../../flows/ServedRevisions";
 
 const GRADED_COVERS =
@@ -321,8 +341,8 @@ const person: WhoAmI = {
 
 const STARTER = "What waits for a decision here?";
 const ADMIN_LINE = "A namespace admin resolves conflicts and decides proposals in the Review queue.";
-const CLOSING =
-  "Learnings other than drafted answers and duplicates are decided in the Review queue and are not listed here.";
+// A line the card no longer draws: every Review queue kind of the worklist has a section.
+const NOT_LISTED_HERE = /not listed here/;
 const ABSENT = "The worklist is not available on this deployment yet.";
 
 /** Choose the worklist starter; the card, once its read landed. */
@@ -413,6 +433,7 @@ describe("Assistant: the worklist card", () => {
     resetInsights();
     vi.clearAllMocks();
     resetNamespaceRoleCache();
+    invalidateShared();
     useStore.setState({
       authed: true,
       whoami: person,
@@ -470,7 +491,7 @@ describe("Assistant: the worklist card", () => {
     expect(proposal).toHaveTextContent("No agent read in the last 30 days");
     expect(proposal).not.toHaveTextContent("this row, all time");
 
-    expect(card).toHaveTextContent(CLOSING);
+    expect(card).not.toHaveTextContent(NOT_LISTED_HERE);
     // The live region's line counts every waiting row, listed or not.
     expect(cardLine("namespace.worklist", WORKLIST)).toBe("Worklist: 13 waiting.");
     // The card settles nothing.
@@ -592,7 +613,7 @@ describe("Assistant: the worklist card", () => {
     expect(within(card).getByRole("status")).toHaveTextContent("Nothing waits for a decision in this namespace.");
     expect(within(card).queryAllByRole("heading", { level: 4 })).toHaveLength(0);
     expect(within(card).queryAllByRole("listitem")).toHaveLength(0);
-    expect(card).not.toHaveTextContent(CLOSING);
+    expect(card).not.toHaveTextContent(NOT_LISTED_HERE);
     expect(cardLine("namespace.worklist", empty)).toBe("Worklist: nothing waiting.");
   });
 
@@ -892,7 +913,7 @@ describe("Assistant: the worklist card", () => {
     expect(cutLine(card, "Conflicts")).toHaveTextContent(/^Showing 2 of 12$/);
     expect(section(card, "Proposals")).toHaveTextContent("1 proposals");
     expect(rowsOf(card, "Conflicts")[0]).toHaveTextContent("Recalled 12× by 3 agents in the last 30 days");
-    expect(card).toHaveTextContent(CLOSING);
+    expect(card).not.toHaveTextContent(NOT_LISTED_HERE);
     expect(card).not.toHaveTextContent(
       /not shown to your role|could not be read|at least|Show the other|waiting since/,
     );
@@ -949,7 +970,7 @@ describe("Assistant: the worklist card", () => {
     // One unread kind is not a failed card.
     expect(within(card).queryByTestId("assistant-card-refused")).toBeNull();
     expect(within(card).queryByRole("alert")).toBeNull();
-    expect(card).toHaveTextContent(CLOSING);
+    expect(card).not.toHaveTextContent(NOT_LISTED_HERE);
   });
 
   it("opens a review at its item on the Stewardship tab", async () => {
@@ -1017,9 +1038,52 @@ describe("Assistant: the worklist card", () => {
     expect(config).toHaveTextContent("Missing · waiting since");
     expect(whole).toHaveTextContent("Changed · waiting since");
     await userEvent.click(
-      within(config).getByRole("button", { name: "Open Setup > Config of docs/setup.md in the Library" }),
+      within(config).getByRole("button", { name: "Open Setup > Config of docs/setup.md in Documents" }),
     );
     expect(openDocument).toHaveBeenCalledExactlyOnceWith("docs/setup.md", { mark: "m-cfg" });
+    expect(await axeViolations(card)).toEqual([]);
+  });
+
+  // Fails when a possibly stale term opens Structure without its row, or the arrival takes
+  // the focus to the page heading in place of the row.
+  it("opens a possibly stale term in Settings → Structure at its row", async () => {
+    const navigate = vi.fn();
+    useStore.setState({ navigate });
+    const card = await openWorklist({
+      ...WORKLIST,
+      kinds: [
+        ...WORKLIST.kinds,
+        kind("stale_term", 2, { settle_op: "namespace.confirm_ontology", settle_role: "admin" }),
+      ],
+      entries: [
+        entry({
+          kind: "stale_term",
+          target_kind: "ontology",
+          target_key: "entity_type/Customer",
+          ref: "entity_type/Customer",
+          revision: null,
+          state: "missing",
+          label: "Customer",
+        }),
+        entry({
+          kind: "stale_term",
+          target_kind: "ontology",
+          target_key: "relation_verb/works_at",
+          ref: "relation_verb/works_at",
+          revision: null,
+          state: "renamed",
+          label: "works_at",
+        }),
+      ],
+    });
+    const [customer, worksAt] = rowsOf(card, "Possibly stale terms");
+    expect(customer).toHaveTextContent("Missing · waiting since");
+    expect(worksAt).toHaveTextContent("Renamed · waiting since");
+    await userEvent.click(within(customer).getByRole("button", { name: "Open Customer in Structure" }));
+    expect(navigate).toHaveBeenLastCalledWith("setup", {
+      query: { tab: "structure", term: "entity_type/Customer", filter: "stale" },
+      arriveFocus: "term:entity_type/Customer",
+    });
     expect(await axeViolations(card)).toEqual([]);
   });
 
@@ -1073,29 +1137,107 @@ describe("Assistant: the worklist card", () => {
 
   it("no longer says definitions are not listed", async () => {
     const card = await openWorklist();
-    expect(card).toHaveTextContent(CLOSING);
     expect(card).not.toHaveTextContent(/definitions are decided/);
   });
 
-  // Fails when the closing line still says no learning is listed: a drafted answer is one.
-  it("says learnings other than drafted answers are not listed", async () => {
+  // Fails when a learning, a duplicate or a meeting or chat decision shows a wire word,
+  // opens nothing or opens another tab than the one that lists it, or when the card still
+  // says a kind is decided in the Review queue and not listed.
+  it("names learnings, duplicates and meeting and chat decisions and opens their tabs", async () => {
+    const navigate = vi.fn();
+    useStore.setState({ navigate });
     const card = await openWorklist({
       ...WORKLIST,
-      kinds: [...WORKLIST.kinds, kind("curator_draft", 1, { settle_op: "learnings.review", listing_role: "admin" })],
-      entries: [drafted("faq/refund-window", "cand-1")],
+      kinds: [
+        ...WORKLIST.kinds,
+        kind("discussion_decision", 2, { settle_op: "decision.review", settle_role: "writer" }),
+        kind("duplicate", 1, { settle_op: "memory.dedup_resolve", listing_role: "admin" }),
+        kind("learning", 2, { settle_op: "learnings.review" }),
+      ],
+      items: [...WORKLIST.items, item({ kind: "duplicate", memory_id: "d1", memory_key: "deploy/window-2" })],
+      entries: [
+        entry({
+          kind: "discussion_decision",
+          target_kind: "memory",
+          target_key: "decisions/freeze",
+          agent: "loom-decisions",
+          ref: "m-1",
+          revision: null,
+          state: "meeting",
+          label: "decisions/freeze",
+        }),
+        entry({
+          kind: "discussion_decision",
+          target_kind: "memory",
+          target_key: "decisions/oncall",
+          agent: "loom-decisions",
+          ref: "m-2",
+          revision: null,
+          state: "chat",
+          label: "decisions/oncall",
+        }),
+        entry({
+          kind: "learning",
+          target_kind: "memory",
+          target_key: "rules/review",
+          agent: "bot",
+          ref: "cand-9",
+          revision: null,
+          state: "memory_supporters",
+          label: "rules/review",
+        }),
+        entry({
+          kind: "learning",
+          target_kind: "memory",
+          target_key: "rules/later",
+          agent: "bot",
+          ref: "cand-10",
+          revision: null,
+          state: "later_seeder",
+          label: "rules/later",
+        }),
+      ],
     });
-    expect(rowsOf(card, "Drafted answers")).toHaveLength(1);
-    expect(card).toHaveTextContent(
-      "Learnings other than drafted answers and duplicates are decided in the Review queue and are not listed here.",
+    expect(card).not.toHaveTextContent(NOT_LISTED_HERE);
+
+    const [meeting, chat] = rowsOf(card, "Meeting and chat decisions");
+    expect(meeting).toHaveTextContent("From a meeting · waiting since");
+    expect(chat).toHaveTextContent("From a Slack conversation · waiting since");
+    await userEvent.click(
+      within(chat).getByRole("button", { name: "Open the decision decisions/oncall in the Review queue" }),
     );
-    expect(card).not.toHaveTextContent(/(^|[^a-z] )Learnings and duplicates/);
-    // A role below the kind's is told so, by the section's label.
+    expect(navigate).toHaveBeenLastCalledWith("admin:review_queue", {
+      query: { tab: "meetings_chat", key: "decisions/oncall" },
+    });
+
+    const [duplicate] = rowsOf(card, "Duplicates");
+    await userEvent.click(
+      within(duplicate).getByRole("button", { name: "Open the duplicate deploy/window-2 in the Review queue" }),
+    );
+    expect(navigate).toHaveBeenLastCalledWith("admin:review_queue", { query: { tab: "duplicates" } });
+
+    const [supported, later] = rowsOf(card, "Learnings");
+    // The producer in the Learnings tab's words; one a later server names shows its name.
+    expect(supported).toHaveTextContent("Backed by several writers · waiting since");
+    expect(supported).not.toHaveTextContent("memory_supporters");
+    expect(later).toHaveTextContent("later_seeder · waiting since");
+    await userEvent.click(
+      within(supported).getByRole("button", { name: "Open the learning rules/review in the Review queue" }),
+    );
+    expect(navigate).toHaveBeenLastCalledWith("admin:review_queue", { query: { tab: "learnings" } });
+    expect(await axeViolations(card)).toEqual([]);
+
+    // A role below the kinds' is told so, by each section's label.
     cleanup();
     resetInsights();
-    const withheldCard = await openWorklist({ ...WORKLIST, not_listed: [withheld("curator_draft")] });
+    const withheldCard = await openWorklist({
+      ...WORKLIST,
+      not_listed: [withheld("curator_draft"), withheld("duplicate")],
+    });
     expect(
       within(withheldCard).getByText("Drafted answers: not shown to your role (needs admin)."),
     ).toBeInTheDocument();
+    expect(within(withheldCard).getByText("Duplicates: not shown to your role (needs admin).")).toBeInTheDocument();
   });
 
   // Fails when a drafted answer opens nothing, the Learnings tab without its candidate, or
@@ -1249,7 +1391,7 @@ describe("Assistant: the worklist card", () => {
     });
     const [row] = rowsOf(card, "Document drafts");
     await userEvent.click(
-      within(row).getByRole("button", { name: "Review the draft of runbooks/deploy.md in the Library" }),
+      within(row).getByRole("button", { name: "Review the draft of runbooks/deploy.md in Documents" }),
     );
     expect(navigate).toHaveBeenLastCalledWith("knowledge", { query: { doc: "runbooks/deploy.md", draft: "d1" } });
   });
@@ -1308,6 +1450,33 @@ describe("Assistant: the worklist card", () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  // Fails when a waiting channel opens anything but Document sources, or its row leaves
+  // out the source that waits.
+  it("opens Document sources for a channel waiting for its notice", async () => {
+    const navigate = vi.fn();
+    useStore.setState({ navigate });
+    const card = await openWorklist({
+      ...WORKLIST,
+      kinds: [
+        ...WORKLIST.kinds,
+        kind("channel_pending_notice", 1, {
+          settle_op: "knowledge.source.update",
+          settle_role: "admin",
+          listing_role: "admin",
+        }),
+      ],
+      entries: [waitingChannel("eng-slack", "C0000ENG1", "eng-api")],
+    });
+    const [row] = rowsOf(card, "Channels waiting for their notice");
+    expect(row).toHaveTextContent("Waiting for its notice");
+    expect(row).toHaveTextContent("source eng-slack");
+    await userEvent.click(
+      within(row).getByRole("button", { name: "Open Document sources to confirm #eng-api of eng-slack" }),
+    );
+    expect(navigate).toHaveBeenLastCalledWith("knowledge", { query: { sources: "open" } });
+    expect(await axeViolations(card)).toEqual([]);
+  });
+
   // Fails when a caller below admin, or a failed read, is shown a count or a suite, or
   // when the kind is named by its wire word.
   it.each([
@@ -1346,6 +1515,95 @@ describe("Assistant: the worklist card", () => {
     await userEvent.click(within(bare).getByRole("button", { name: "Open the missing report in the Review queue" }));
     expect(navigate).toHaveBeenLastCalledWith("admin:review_queue", { query: { tab: "reports", report: "r-42" } });
     expect(await axeViolations(card)).toEqual([]);
+  });
+
+  const asked = (ref: string, inbox = "questions-team"): WorklistEntry =>
+    entry({
+      kind: "question",
+      target_kind: "task",
+      target_key: ref,
+      agent: "agent-1",
+      ref,
+      revision: null,
+      state: "for_anyone",
+      label: inbox,
+    });
+  const withQuestions = (...entries: WorklistEntry[]): NamespaceWorklist => ({
+    ...WORKLIST,
+    kinds: [
+      ...WORKLIST.kinds,
+      kind("question", entries.length, { settle_op: "question.answer", listing_role: "viewer" }),
+    ],
+    entries,
+  });
+
+  // Fails when a question's row shows its inbox and task id in place of its text, its
+  // link's name leaves out the text it shows, the section reads the text per row, or a
+  // question asked since the shared read keeps its inbox as its name.
+  it("names an open question by its text, with its inbox after its state", async () => {
+    const navigate = vi.fn();
+    useStore.setState({ navigate });
+    const TASK = "b198b144-dfe6-4e0c-a793-8f989da0f547";
+    const OTHER = "0c3d9e51-7a2b-4f61-9d0e-3b5a8c1f2e47";
+    const NEW = "5e1f0a77-2c4d-4b8e-9a6f-7d3c2b1a0e99";
+    const QUESTION = "Should I bump the pool size to 40 for the new replica count?";
+    const LATER = "Can the nightly run move to 02:00?";
+    type Rows = Awaited<ReturnType<typeof listTasks>>["tasks"];
+    const open = [
+      { task_id: TASK, title: QUESTION },
+      { task_id: OTHER, title: "Which region takes the failover?" },
+    ] as Rows;
+    // The first read was made before NEW was asked; the read past the cache holds it.
+    vi.mocked(listTasks)
+      .mockResolvedValueOnce({ tasks: open, truncated: false, ignoredArgs: [] })
+      .mockResolvedValue({
+        tasks: [...open, { task_id: NEW, title: LATER }] as Rows,
+        truncated: false,
+        ignoredArgs: [],
+      });
+    const card = await openWorklist(withQuestions(asked(TASK), asked(OTHER), asked(NEW), asked("gone-task")));
+    const [named, , later, unread] = rowsOf(card, "Questions");
+    await within(named).findByText(QUESTION);
+    await within(later).findByText(LATER);
+    // One read for the inbox's four rows, the open questions for the caller as the worklist
+    // lists them, and one more past the cache for the questions it missed.
+    expect(vi.mocked(listTasks)).toHaveBeenCalledTimes(2);
+    for (const [scope, opts] of vi.mocked(listTasks).mock.calls) {
+      expect(scope).toEqual({ org: "dev", namespace: "team-alerts" });
+      expect(opts).toEqual({
+        inbox: "questions-team",
+        kinds: ["question"],
+        statuses: ["triage", "todo", "in_progress", "blocked", "deferred"],
+        forMe: true,
+        limit: 100,
+        fields: ["task_id", "title"],
+      });
+    }
+    expect(linesOf(named)[0]).toMatch(/^For anyone · questions-team · waiting since/);
+    expect(named).not.toHaveTextContent(TASK);
+    await userEvent.click(
+      within(named).getByRole("button", { name: `Open the question in questions-team on Tasks: ${QUESTION}` }),
+    );
+    expect(navigate).toHaveBeenLastCalledWith("tasks", { query: { inbox: "questions-team", task: TASK } });
+    // A task no read finds keeps the inbox as its name, never its id.
+    expect(
+      within(unread).getByRole("button", { name: "Open the question in questions-team on Tasks" }),
+    ).toHaveTextContent("questions-team");
+    expect(unread).not.toHaveTextContent("gone-task");
+    expect(await axeViolations(card)).toEqual([]);
+  });
+
+  // Fails when a read that fails takes the card down or names a row by its task id.
+  it("names a question by its inbox when its text cannot be read", async () => {
+    const TASK = "b198b144-dfe6-4e0c-a793-8f989da0f547";
+    vi.mocked(listTasks).mockRejectedValue(new Error("down"));
+    const card = await openWorklist(withQuestions(asked(TASK)));
+    await waitFor(() => expect(vi.mocked(listTasks)).toHaveBeenCalledTimes(1));
+    const [row] = rowsOf(card, "Questions");
+    expect(within(row).getByRole("button", { name: "Open the question in questions-team on Tasks" })).toHaveTextContent(
+      "questions-team",
+    );
+    expect(row).not.toHaveTextContent(TASK);
   });
 
   // Fails when a row shows the wire word of a report's kind or state, leaves out the key

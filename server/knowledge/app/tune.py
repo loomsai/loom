@@ -1,28 +1,29 @@
-"""namespace.tune's document drafts: the chunk size and stride, and an extractor route per
-format, from what the namespace's documents show.
+"""namespace.tune's document drafts: the window of the documents' main content class, and
+an extractor route per format, from what the namespace's documents show.
 
-Both are deployment settings, the only place either lives: `knowledge_chunk_size` and
-`knowledge_chunk_stride` (live, changed by a platform admin through settings.set) cut
-every namespace's next writes, and LOOM_DOCUMENT_EXTRACTORS_JSON (read at startup) routes
-every namespace's next ingests. A draft names the setting, its current and proposed
-value, the evidence from this namespace and the write that would apply it. Nothing is
-applied and no model is called.
+Both are deployment settings, the only place either lives: the
+`knowledge_window_tokens_<class>` settings (live, changed by a platform admin through
+settings.set) size every namespace's next windows, and LOOM_DOCUMENT_EXTRACTORS_JSON (read
+at startup) routes every namespace's next ingests. A draft names the setting, its current
+and proposed value, the evidence from this namespace and the write that would apply it.
+Nothing is applied and no model is called.
 
-The chunking evidence is a bounded sample of the live documents cut again in process at
-the current values and at each candidate, by the chunker its write path uses: a text
-document's text through `chunk_document`, an ingested one's stored artifact through
-`chunk_artifact`. Nothing is written and no text leaves this module. A draft is made by
-one of two rules (version 1), judged on the sample:
+The chunking evidence is a bounded sample of the live documents, each classed as its
+write path classes it (`content_class`) and cut again in process at its class's window in
+the serving embedder's tokens and at each candidate, by the chunker its write path uses: a
+text document's text, and the text an uploaded transcript's stored artifact renders,
+through `chunk_document`, a discussion's at the turns of its map; any other ingested
+one's stored artifact through `chunk_artifact`. Nothing is written and no text leaves this
+module. A draft is made by
+one rule (version 2), judged on the sample's class with the most documents:
 
-- over the limit: a chunk's embedding input is over the embedder's input limit, which
-  that provider refuses: the largest smaller size that brings every input under it;
-- sections cut: the size cuts more than a quarter of the sampled sections into more
-  chunks than their structure alone makes, over at least `MIN_SAMPLE_DOCUMENTS`
-  documents, and the embedder's limit is known: the smallest larger size, up to four
-  times the current, that keeps three quarters whole with every input under the limit.
+- sections cut: the class's window cuts more than a quarter of its sampled sections into
+  more windows than the largest window the embedder allows makes, over at least
+  `MIN_SAMPLE_DOCUMENTS` documents of the class, and the embedder's limit is known: the
+  smallest larger window, up to four times the current and at most that largest one, that
+  keeps three quarters whole.
 
-The stride keeps its ratio to the size. Otherwise nothing is drafted, and the sample
-stands as the evidence.
+Otherwise nothing is drafted, and the sample stands as the evidence.
 
 The extractor evidence is the namespace's knowledge.ingest jobs whose current job failed
 `format_unavailable` and the published extractions that are incomplete, per format, and
@@ -40,11 +41,13 @@ import logging
 import math
 from collections import Counter
 from collections.abc import Awaitable, Callable, Hashable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from server.core.document_formats import format_of, format_of_media_type
-from server.embedding import count_tokens, get_embedder, input_token_limit
+from server.core import pg
+from server.core.document_formats import MEDIA_FORMATS, format_of_media_type, read_format
+from server.core.token_counter import TokenCounter
+from server.embedding import Embedder, get_embedder, input_token_limit
 from server.identity.api.models_namespace_tune import (
     ChunkingPreview,
     ChunkingSample,
@@ -54,9 +57,11 @@ from server.identity.api.models_namespace_tune import (
     TuneEvidence,
     TuneProposal,
 )
-from server.knowledge.app import copy_freshness, extractors
-from server.knowledge.app.ingest_run import JOB_LEASE_S
-from server.knowledge.domain.chunking import chunk_context, chunk_document, embedding_text
+from server.knowledge.app import copy_freshness, discussion_reads, extractors, window_settings
+from server.knowledge.app.ingest_run import JOB_LEASE_S, render_text
+from server.knowledge.domain import hidden_text
+from server.knowledge.domain.chunking import TextShape, WindowSpec, chunk_document, turn_spans
+from server.knowledge.domain.content_class import ContentClass, content_class
 from server.knowledge.domain.extract import Artifact, parse_artifact
 from server.knowledge.domain.extract.structural import chunk_artifact
 from server.knowledge.store import blobs
@@ -70,24 +75,30 @@ log = logging.getLogger(__name__)
 # Guarded(section, read, default): one section's read, a failure in `skipped`.
 Guarded = Callable[[str, Callable[[], Awaitable[Any]], Any], Awaitable[Any]]
 
-# A sampled text document longer than this is not read; an ingested document whose stored
-# artifact is larger is not either. Both count as `unread`.
-MAX_DOCUMENT_CHARS = 2_000_000  # not a setting: bounds one request's memory
-MAX_ARTIFACT_BYTES = 8 * 1024 * 1024  # not a setting: bounds one request's memory
 # The most the whole sample loads: characters of text plus bytes of artifact. It bounds
-# one call's memory and the CPU of its cuts (each loaded character is cut and counted up
-# to six times); a document past it counts as `unread`.
-MAX_SAMPLE_CHARS = 8 * 1024 * 1024  # not a setting: bounds one viewer call's memory and CPU
-# The sections-cut rule: a size cutting more than this share of the sampled sections
+# one call's memory and the CPU of its cuts: each window tried (the current one, the
+# largest allowed and up to four candidates) counts each loaded character about a dozen
+# times in the embedder's tokens. At this cap one call takes, on one core with the
+# default local model's tokenizer, about 2 s (prose) to 13 s (code) at the default
+# windows and 20 s (prose) to 80 s (CJK) at the smallest, and under 2 s with a hosted
+# embedder's estimate. A document past it counts as `unread`.
+MAX_SAMPLE_CHARS = 1024 * 1024  # not a setting: bounds one viewer call's memory and CPU
+# The sections-cut rule: a window cutting more than this share of the sampled sections
 # drafts a larger one, which must cut at most this share. A change is a new rule version.
 CUT_SHARE = 0.25  # not a setting: the rule's threshold, versioned with it
-# Fewer sampled documents than this judge no section rule.
+# Fewer sampled documents of the judged class than this judge no section rule.
 MIN_SAMPLE_DOCUMENTS = 5  # not a setting: the rule's threshold, versioned with it
-# The candidates tried, as factors of the current size, nearest first.
-_SMALLER = (3 / 4, 1 / 2, 1 / 3, 1 / 4)
+# A sampled text document longer than this is not read, nor an ingested document whose
+# stored artifact is larger; both count as `unread`. An even share of the sample per
+# document the rule needs, so any MIN_SAMPLE_DOCUMENTS that load one by one also load
+# together, and a text too long to load never spends any of it.
+MAX_DOCUMENT_CHARS = MAX_SAMPLE_CHARS // MIN_SAMPLE_DOCUMENTS  # not a setting: a share of it
+MAX_ARTIFACT_BYTES = MAX_SAMPLE_CHARS // MIN_SAMPLE_DOCUMENTS  # not a setting: a share of it
+# The candidates tried, as factors of the current window, nearest first, each rounded
+# down to a multiple of `_WINDOW_STEP` tokens.
 _LARGER = (3 / 2, 2, 3, 4)
-MIN_CHUNK_SIZE = 200  # not a setting: the smallest size drafted
-# A size large enough that nothing is windowed: what a section's structure alone makes.
+_WINDOW_STEP = 16  # not a setting: the grain of a drafted window
+# A window large enough that nothing is cut, for an embedder that states no limit.
 _WHOLE = 1 << 62
 # Agents named as affected, most documents first.
 MAX_AFFECTED_AGENTS = 20  # not a setting: bounds one response
@@ -96,16 +107,14 @@ _SCOPE = "every namespace of this deployment (a deployment setting)"
 _HISTORICAL_CHUNKS = (
     "Documents already stored keep their chunks. A text document is cut again by the "
     "rechunk command; an ingested one only by downloading its original, uploading it again "
-    "and ingesting it (the rechunk command would turn it into a text document). Each is a "
-    "separate action with its own approval."
+    "and ingesting it (the rechunk command skips it). Each is a separate action with its "
+    "own approval."
 )
 _CHUNKS_REFS = [
     "loom rechunk --org <org> --namespace <namespace> --apply",
     "GET /v1/knowledge.download",
     "POST /v1/knowledge.upload",
     "knowledge.ingest",
-    "settings.set knowledge_chunk_size",
-    "settings.set knowledge_chunk_stride",
     "expected",
 ]
 # The exact names every extractor-routes draft's text says in words.
@@ -138,68 +147,88 @@ class DocumentDrafts:
 @dataclass
 class _Doc:
     uri: str
-    title: str
-    description: str
+    shape: TextShape
     text: str = ""
     artifact: Artifact | None = None
-    # Chunks per section at a size that windows nothing; set on the first cut.
-    whole: Counter[Hashable] | None = None
+    content_class: ContentClass = "prose"
+    revision: int = 0
+    # The cut at each window tried, by its tokens (`_cut`); one call's counter and share.
+    cuts: dict[int, list[tuple[Hashable, int, int]]] = field(default_factory=dict)
 
 
-def _cut(doc: _Doc, size: int, stride: int) -> list[tuple[Hashable, str, str]]:
-    """(section, text, breadcrumb) per chunk, as the document's write path cuts it."""
+def _cut(
+    doc: _Doc, counter: TokenCounter, budget: int, share: float
+) -> list[tuple[Hashable, int, int]]:
+    """(section, characters, tokens) per chunk, as the document's write path cuts it at a
+    window of `budget` tokens; cut once per window, so a candidate at the largest window
+    allowed reuses the cut its sections are judged by."""
+    if (cut := doc.cuts.get(budget)) is not None:
+        return cut
+    spec = WindowSpec(
+        counter, budget, share, doc.content_class, doc.shape.title, doc.shape.description
+    )
     if doc.artifact is not None:
-        return [
-            (c.section_path, c.text, c.breadcrumb)
-            for c in chunk_artifact(doc.artifact, size=size, stride=stride)
+        cut = [
+            (c.section_path, len(c.text), c.tokens) for c in chunk_artifact(doc.artifact, spec=spec)
         ]
-    return [
-        (c.section_idx, c.text, c.breadcrumb)
-        for c in chunk_document(doc.text, size=size, stride=stride)
-    ]
+    else:
+        cut = [
+            (c.section_idx, len(c.text), c.tokens)
+            for c in chunk_document(doc.text, spec=spec, turns=doc.shape.turns)
+        ]
+    doc.cuts[budget] = cut
+    return cut
+
+
+def _classify(docs: list[_Doc], budgets: dict[ContentClass, int]) -> None:
+    """Each document's content class, as its write path judges it: an ingested one's by
+    the text its artifact renders."""
+    for d in docs:
+        text = d.text if d.artifact is None else render_text(d.artifact).content
+        d.content_class = content_class(
+            text, budgets=budgets, mime_type=d.shape.mime_type, kind=d.shape.kind, name=d.shape.name
+        )
 
 
 @dataclass
 class _Measure:
     stats: ChunkStats
-    # The documents with a section cut, and with an input over the limit.
+    # The documents with a section cut.
     cut: list[str]
-    over: list[str]
 
 
-def _measure(docs: list[_Doc], size: int, stride: int, limit: int | None) -> _Measure:
-    """The sample cut at `size` and `stride`, a stride the caller has clamped to the size."""
+def _measure(
+    docs: list[_Doc],
+    cls: ContentClass,
+    budget: int,
+    share: float,
+    counter: TokenCounter,
+    whole: int,
+) -> _Measure:
+    """The sample's documents of class `cls` cut at a window of `budget` tokens and
+    `share`, each section judged against what a window of `whole` tokens, the largest
+    allowed, makes of it."""
     lengths: list[int] = []
-    sections = cut_sections = over = max_tokens = 0
+    sections = cut_sections = max_tokens = 0
     cut_docs: list[str] = []
-    over_docs: list[str] = []
     for d in docs:
-        if d.whole is None:
-            d.whole = Counter(s for s, _, _ in _cut(d, _WHOLE, _WHOLE))
-        chunks = _cut(d, size, stride)
+        most = Counter(s for s, _, _ in _cut(d, counter, whole, share))
+        chunks = _cut(d, counter, budget, share)
         per = Counter(s for s, _, _ in chunks)
-        cut_here = sum(1 for s, n in per.items() if n > d.whole.get(s, 0))
-        sections += len(d.whole)
+        cut_here = sum(1 for s, n in per.items() if n > most.get(s, 0))
+        sections += len(most)
         cut_sections += cut_here
         if cut_here:
             cut_docs.append(d.uri)
-        over_here = 0
-        for _, text, crumb in chunks:
-            lengths.append(len(text))
-            tokens = count_tokens(
-                embedding_text(chunk_context(d.title, d.description, crumb), text)
-            )
+        for _, chars, tokens in chunks:
+            lengths.append(chars)
             max_tokens = max(max_tokens, tokens)
-            if limit is not None and tokens > limit:
-                over_here += 1
-        over += over_here
-        if over_here:
-            over_docs.append(d.uri)
     lengths.sort()
     n = len(lengths)
     stats = ChunkStats(
-        size=size,
-        stride=stride,
+        content_class=cls,
+        window_tokens=budget,
+        stride_share=share,
         chunks=n,
         min_chars=lengths[0] if n else 0,
         median_chars=lengths[(n - 1) // 2] if n else 0,
@@ -208,18 +237,8 @@ def _measure(docs: list[_Doc], size: int, stride: int, limit: int | None) -> _Me
         sections=sections,
         sections_cut=cut_sections,
         max_input_tokens=max_tokens,
-        over_input_limit=None if limit is None else over,
     )
-    return _Measure(stats, cut_docs, over_docs)
-
-
-def _scaled(size: int, factor: float) -> int:
-    return max(MIN_CHUNK_SIZE, int(size * factor) // 50 * 50)
-
-
-def _stride_for(new_size: int, size: int, stride: int) -> int:
-    """The stride at `new_size` with the current `stride`'s ratio to the positive `size`."""
-    return max(1, min(new_size, round(stride * new_size / size)))
+    return _Measure(stats, cut_docs)
 
 
 async def _load(org: str, namespace: str, rows: list[dict[str, Any]]) -> tuple[list[_Doc], int]:
@@ -229,7 +248,9 @@ async def _load(org: str, namespace: str, rows: list[dict[str, Any]]) -> tuple[l
     docs: list[_Doc] = []
     unread = loaded = 0
     for r in rows:
-        doc = _Doc(str(r["source_uri"]), str(r["title"]), str(r["description"]))
+        doc = _Doc(
+            str(r["source_uri"]), window_settings.stored_shape(r), revision=int(r["revision"])
+        )
         sha = str(r["artifact_sha256"])
         if not sha:
             chars, doc.text = int(r["chars"]), str(r["text"])
@@ -255,19 +276,40 @@ async def _load(org: str, namespace: str, rows: list[dict[str, Any]]) -> tuple[l
             if data is None:
                 unread += 1
                 continue
-            doc.artifact = await asyncio.to_thread(
+            # The stored artifact carries the screen's marks beside the extractor's.
+            artifact = await asyncio.to_thread(
                 parse_artifact,
                 data,
                 fmt=str(r["doc_format"]),
                 max_bytes=settings.document_extractor_max_artifact_bytes,
+                reasons=hidden_text.DETECTED,
             )
         except Exception as e:  # noqa: BLE001 — one unreadable artifact must not sink the sample
             degradations.partial("knowledge", "tune_artifacts_unread", e)
             log.warning("namespace.tune: artifact of %s not read: %s", doc.uri, type(e).__name__)
             unread += 1
             continue
+        # An uploaded transcript's write cuts the text its artifact renders, at its turns.
+        if doc.shape.kind:
+            doc.text = render_text(artifact).content
+        else:
+            doc.artifact = artifact
         docs.append(doc)
     return docs, unread
+
+
+async def _snap_turns(org: str, namespace: str, docs: list[_Doc], guarded: Guarded) -> None:
+    """Each sampled discussion's turns, which its write snaps its windows to: the map of
+    its revision, every one in one read. A failed read leaves them unsnapped and names the
+    read in `skipped`."""
+    talks = {(d.uri, d.revision): d for d in docs if d.shape.kind}
+    if not talks:
+        return
+    maps = await guarded(
+        "chunking.turns", lambda: discussion_reads.turn_maps(org, namespace, list(talks)), {}
+    )
+    for key, d in talks.items():
+        d.shape = replace(d.shape, turns=turn_spans(maps.get(key)))
 
 
 def _setting_apply(env: str, value: int, current: int) -> TuneApply:
@@ -293,7 +335,7 @@ async def _chunking(
     agents: list[str],
     total: int | None,
 ) -> tuple[ChunkingSample | None, TuneProposal | None]:
-    # not served: chunk-size statistics only
+    # not served: window statistics only
     org, ns = inp.org, inp.namespace
     cap = settings.namespace_tune_document_sample
     rows = await guarded(
@@ -308,15 +350,23 @@ async def _chunking(
     embedder = await guarded("chunking.embedder", _embedder, None)
     if embedder is None:
         return None, None
-    model, limit = embedder
+    model, most = embedder.model_name, window_settings.bound(embedder)
     docs, unread = await _load(org, ns, rows)
     if not docs:
         skipped.append(f"chunking: none of the {len(rows)} sampled documents could be read")
         return None, None
+    await _snap_turns(org, ns, docs, guarded)
     # Read once: the values in force for the whole draft, and the guard it carries.
-    size, set_stride = settings.knowledge_chunk_size, settings.knowledge_chunk_stride
-    stride = min(set_stride, size)
-    before = await asyncio.to_thread(_measure, docs, size, stride, limit)
+    budgets = window_settings.window_budgets(embedder)
+    share = settings.knowledge_window_stride_share
+    await asyncio.to_thread(_classify, docs, budgets)
+    classes = Counter(d.content_class for d in docs)
+    cls: ContentClass = classes.most_common(1)[0][0]
+    judged = [d for d in docs if d.content_class == cls]
+    window, setting = budgets[cls], window_settings.window_setting(cls)
+    # A section is cut when the window makes more of it than the largest one allowed.
+    whole = max(window, most) if most is not None else _WHOLE
+    before = await asyncio.to_thread(_measure, judged, cls, window, share, embedder, whole)
     sample = ChunkingSample(
         cap=cap,
         population=population,
@@ -324,90 +374,62 @@ async def _chunking(
         unread=unread,
         load_cap=MAX_SAMPLE_CHARS,
         embedder_model=model,
-        input_token_limit=limit,
+        input_token_limit=input_token_limit(embedder),
+        classes=dict(classes.items()),
         current=before.stats,
     )
     cur = before.stats
-    if size <= 0:
+    if not cur.sections or cur.sections_cut <= CUT_SHARE * cur.sections:
+        return sample, None
+    named_setting = f"the {cls} window (settings.set {window_settings.setting_name(cls)})"
+    cuts = f"{cur.sections_cut} of {cur.sections} sampled sections of {cls} documents"
+    if len(judged) < MIN_SAMPLE_DOCUMENTS:
         skipped.append(
-            f"chunking: the chunk size (settings.set knowledge_chunk_size) is {size} (no "
-            "window: a text document is one chunk, an ingested one a chunk per block); no size "
-            "is drafted"
+            f"chunking: {named_setting} cuts {cuts}, judged on {len(judged)} documents, fewer "
+            f"than the {MIN_SAMPLE_DOCUMENTS} the rule needs"
         )
         return sample, None
-    if set_stride <= 0:
+    if most is None:
         skipped.append(
-            f"chunking: the chunk stride (settings.set knowledge_chunk_stride) is {set_stride} "
-            "(no window: a section or block longer than the size is one chunk); no size is "
-            "drafted"
+            f"chunking: {named_setting} cuts {cuts}, and no larger window is drafted: {model}'s "
+            "input limit is not known, so a longer window could be refused when embedded"
         )
         return sample, None
-    if limit is not None and cur.over_input_limit:
-        flagged, shrink = before.over, True
-        # Each smaller size once, nearest first.
-        sizes = sorted(
-            {_scaled(size, f) for f in _SMALLER if _scaled(size, f) < size}, reverse=True
-        )
-        why = (
-            f"{cur.over_input_limit} of {cur.chunks} sampled chunks have an embedding input "
-            f"over {model}'s {limit}-token limit (the largest is {cur.max_input_tokens}), "
-            "which the provider refuses, so a write cut like them fails"
-        )
-        fits = "every input under the limit"
-    elif cur.sections and cur.sections_cut > CUT_SHARE * cur.sections:
-        share = f"{cur.sections_cut} of {cur.sections} sampled sections"
-        if len(docs) < MIN_SAMPLE_DOCUMENTS:
-            skipped.append(
-                f"chunking: the chunk size (settings.set knowledge_chunk_size) cuts {share}, "
-                f"judged on {len(docs)} documents, fewer than the {MIN_SAMPLE_DOCUMENTS} the "
-                "rule needs"
-            )
-            return sample, None
-        if limit is None:
-            skipped.append(
-                f"chunking: the chunk size (settings.set knowledge_chunk_size) cuts {share}, and "
-                f"no larger size is drafted: {model}'s input limit is not known, so a longer "
-                "chunk could be cut short or refused when embedded"
-            )
-            return sample, None
-        flagged, shrink = before.cut, False
-        # Each larger size once, nearest first.
-        sizes = sorted({_scaled(size, f) for f in _LARGER} - {size})
-        why = (
-            f"the size cuts {share} into more chunks than their structure makes, so a "
-            "search hit returns part of a section"
-        )
-        fits = (
-            f"at most {CUT_SHARE:.0%} of the sections cut and every input under the "
-            "embedder's limit"
-        )
-    else:
-        return sample, None
-    if not sizes:
-        skipped.append(
-            f"chunking: {why}; the chunk size (settings.set knowledge_chunk_size), {size}, is "
-            f"at or below the smallest drafted size, {MIN_CHUNK_SIZE}"
-        )
-        return sample, None
+    why = (
+        f"the window cuts {cuts} into more windows than the largest window {model} allows "
+        "would, so a search hit returns part of a section"
+    )
+    # Each larger window once, nearest first: a section is cut only under the largest
+    # window allowed, so the first is always larger than the current one.
+    windows = sorted(
+        {min(most, int(window * f) // _WINDOW_STEP * _WINDOW_STEP) for f in _LARGER} - {window}
+    )
     after = None
-    for new in sizes:
-        m = await asyncio.to_thread(_measure, docs, new, _stride_for(new, size, stride), limit)
-        if m.stats.over_input_limit == 0 and (
-            shrink or m.stats.sections_cut <= CUT_SHARE * m.stats.sections
-        ):
+    for new in windows:
+        m = await asyncio.to_thread(_measure, judged, cls, new, share, embedder, whole)
+        if m.stats.sections_cut <= CUT_SHARE * m.stats.sections:
             after = m.stats
             break
     if after is None:
-        tried = ", ".join(str(n) for n in sizes)
+        tried = ", ".join(str(n) for n in windows)
         skipped.append(
-            f"chunking: {why}; none of the chunk sizes (settings.set knowledge_chunk_size) "
-            f"tried ({tried}) gives {fits}"
+            f"chunking: {why}; none of the windows tried ({tried} tokens) cuts at most "
+            f"{CUT_SHARE:.0%} of the sections"
         )
         return sample, None
     # The evidence names no withheld copy; its counts are of the stored sample.
-    named = await copy_freshness.served(org, ns, flagged)
+    named = await copy_freshness.served(org, ns, before.cut)
     return sample, _chunking_proposal(
-        inp, sample, before, after, why, flagged, named, agents, total, size, set_stride
+        inp,
+        sample,
+        before,
+        after,
+        why,
+        named,
+        agents,
+        total,
+        name=window_settings.setting_name(cls),
+        current=setting,
     )
 
 
@@ -417,71 +439,64 @@ def _chunking_proposal(
     before: _Measure,
     after: ChunkStats,
     why: str,
-    flagged: list[str],
     named: list[str],
     agents: list[str],
     total: int | None,
-    size: int,
-    set_stride: int,
+    *,
+    name: str,
+    current: int,
 ) -> TuneProposal:
-    cur = before.stats
-    also = (
-        [_setting_apply("LOOM_KNOWLEDGE_CHUNK_STRIDE", after.stride, set_stride)]
-        if after.stride != set_stride
-        else []
-    )
+    cur, cls = before.stats, after.content_class
+    judged = sample.classes[cls]
     return TuneProposal(
         id="",
         target="settings.knowledge_chunking",
         scope=_SCOPE,
-        title=f"Cut documents into chunks of {after.size} characters",
+        title=f"Cut {cls} documents into windows of {after.window_tokens} tokens",
         rationale=(
             f"Of {sample.documents} documents of {inp.org}/{inp.namespace} cut again at the "
-            f"current values, {why}. At size {after.size} and stride {after.stride} the same "
-            f"sample makes {after.chunks} chunks (now {cur.chunks}), cuts "
+            f"current values, {judged} are {cls}, and {why}. At {after.window_tokens} tokens "
+            f"the same documents make {after.chunks} windows (now {cur.chunks}), cut "
             f"{after.sections_cut} of {after.sections} sections (now {cur.sections_cut}) and "
-            f"its largest embedding input is {after.max_input_tokens} tokens (now "
-            f"{cur.max_input_tokens}). The stride keeps its ratio to the size."
+            f"the largest window holds {after.max_input_tokens} tokens (now "
+            f"{cur.max_input_tokens})."
         ),
-        current=f"knowledge_chunk_size={size}, knowledge_chunk_stride={set_stride}",
-        proposed=f"knowledge_chunk_size={after.size}, knowledge_chunk_stride={after.stride}",
+        current=f"{name}={current}",
+        proposed=f"{name}={after.window_tokens}",
         evidence=TuneEvidence(
-            supporting_count=len(flagged),
+            supporting_count=len(before.cut),
             documents=named[: inp.sample_limit],
-            counter_count=sample.documents - len(flagged),
+            counter_count=judged - len(before.cut),
         ),
         affected_agents=agents,
         affected_agents_total=total,
         historical=_HISTORICAL_CHUNKS,
-        refs=_CHUNKS_REFS,
-        apply=_setting_apply("LOOM_KNOWLEDGE_CHUNK_SIZE", after.size, size),
-        apply_also=also,
+        refs=[*_CHUNKS_REFS, f"settings.set {name}"],
+        apply=_setting_apply(f"LOOM_{name.upper()}", after.window_tokens, current),
         preview=ChunkingPreview(before=cur, after=after),
         limits=(
-            "The settings are the deployment's: every namespace's next writes are cut at "
-            "them, and the evidence is this namespace's sample. A longer chunk keeps more of "
-            "a section in one vector and a shorter one less; what either does to search "
-            "quality is not measured here, which a paired search benchmark shows. Until "
-            "both settings are set, a write uses a stride of at most the size."
+            "The setting is the deployment's: every namespace's next documents of the class "
+            "are windowed at it, and the evidence is this namespace's sample. A longer window "
+            "keeps more of a section in one vector and a shorter one less; what either does "
+            "to search quality is not measured here, which a paired search benchmark shows."
         ),
     )
 
 
-async def _embedder() -> tuple[str, int | None]:
-    e = get_embedder()
-    return str(e.model_name), input_token_limit(e)
+async def _embedder() -> Embedder:
+    return get_embedder()
 
 
 def _failing_formats(rows: list[dict[str, Any]]) -> dict[str, dict[str, list[str]]]:
     """format -> the URL of the service its sources go to -> the source_uris whose current
-    job failed format_unavailable: the format and the service read as knowledge.ingest
-    read them, from the job's name, media type and declared format."""
+    job failed format_unavailable (no_extractor for audio and video): the format and the
+    service read as knowledge.ingest read them, from the job's name, media type and declared
+    format (an audio or video job's is its row's, so one with no file name groups too)."""
     out: dict[str, dict[str, list[str]]] = {}
     for r in rows:
         media = str(r["content_type"])
-        try:
-            fmt = format_of(str(r["filename"]), media, str(r["declared_format"]))
-        except ValueError:  # refused by name: unsupported_format, never format_unavailable
+        fmt = read_format(str(r["filename"]), media, str(r["declared_format"]))
+        if not fmt:  # refused by name: unsupported_format, never format_unavailable
             continue
         url = extractors.endpoint_for(fmt, media)
         out.setdefault(fmt, {}).setdefault(url, []).append(str(r["source_uri"]))
@@ -563,12 +578,13 @@ def _judge_format(
         return {extractors.endpoint_for(fmt, str(m)) for m in row[key]} if row else set()
 
     producers, whole = served("incomplete_types"), served("complete_types")
+    code = "no_extractor" if fmt in MEDIA_FORMATS else "format_unavailable"
     now = {u for u in by_url if u in declared}
     if now:
         n = sum(len(by_url[u]) for u in now)
         them, each = ("it goes", "its original") if n == 1 else ("they go", "each original")
         skipped.append(
-            f"extractor.{fmt}: {_sources(n)} (format_unavailable), and the service {them} to "
+            f"extractor.{fmt}: {_sources(n)} ({code}), and the service {them} to "
             f"declares {fmt} now: upload {each} again and ingest it "
             "(POST /v1/knowledge.upload, knowledge.ingest)"
         )
@@ -584,7 +600,7 @@ def _judge_format(
         unread = sum(1 for s in services if s.formats is None)
         note = f" ({unread} configured could not be read)" if unread else ""
         what = (
-            f"{failed} (format_unavailable), and no configured extractor declares {fmt}{note}: "
+            f"{failed} ({code}), and no configured extractor declares {fmt}{note}: "
             "deploy one that "
             f"does (the extractor contract) and route {fmt} to it in the deployment's "
             "extractor routes (LOOM_DOCUMENT_EXTRACTORS_JSON)"
@@ -646,9 +662,13 @@ async def _routes(
     total: int | None,
 ) -> TuneProposal | None:
     org, ns = inp.org, inp.namespace
+    # Under Postgres no cancel is bound: none changes which jobs failed on their format.
+    cancels = () if pg.enabled() else None
     jobs = await guarded(
         "extractor.jobs",
-        lambda: inspect_store.format_unavailable_sources(org, ns, lease_s=JOB_LEASE_S),
+        lambda: inspect_store.format_unavailable_sources(
+            org, ns, lease_s=JOB_LEASE_S, cancels=cancels
+        ),
         None,
     )
     coverage = await guarded(
@@ -658,8 +678,8 @@ async def _routes(
         jobs = jobs[: inspect_store.MAX_FORMAT_SOURCES]
         skipped.append(
             f"extractor.jobs: more than {inspect_store.MAX_FORMAT_SOURCES} sources failed "
-            "because no extractor took their format (format_unavailable); the counts cover the "
-            "first"
+            "because no extractor took their format (format_unavailable, or no_extractor for audio "
+            "and video); the counts cover the first"
         )
     if coverage is not None and len(coverage) > inspect_store.MAX_GROUPS:
         coverage = coverage[: inspect_store.MAX_GROUPS]

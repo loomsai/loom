@@ -1,0 +1,6 @@
+-- No statement: this file raises the build's schema version past the first build that
+-- keeps `kind_options` in a source's options (`KIND_OPTIONS_MIGRATION` in
+-- server/knowledge/domain/sources.py). knowledge.source.add and knowledge.source.update
+-- accept `kind_options` only once every live process runs this version
+-- (`machines.fleet_at`): an older build rewrites a source's options from the fields it
+-- knows and would drop them.

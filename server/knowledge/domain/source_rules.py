@@ -8,7 +8,13 @@ matches for good. A stored rule this build does not read is `RulesUnreadable`, n
 
 A participant key is exactly a `discussion_turns.speaker_keys` value, both built by
 `discussion.speaker_key` with the one normalizer `discussion.normalize_name`; the `t:`,
-`m:`, `o:`, `c:` and `a:` keys are the rules' own.
+`m:`, `o:`, `c:` and `a:` keys are the rules' own, and so are the field rules' `u:`, `l:`,
+`k:`, `p:` and `n:` keys.
+
+A field rule (FIELD_KINDS) compares one field an item carries, and is checked where its
+source kind first carries the field (`stage_of`): before the fetch when the listing holds
+it, else before the write, once the text is read (`Fetched`). An item that does not say
+the field is never matched by the rule and stays.
 """
 
 from __future__ import annotations
@@ -16,15 +22,16 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from functools import lru_cache
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from server.core.errors import BadConfigError
-from server.knowledge.domain import slack
+from server.knowledge.domain import kinds, slack
 from server.knowledge.domain.discussion import ItemMeta, normalize_name, speaker_key
+from server.knowledge.domain.kinds.base import Stage
 from server.knowledge.domain.source_controls import DISCUSSION_TYPES, kind_not_ready, utc_instant
 from server.knowledge.domain.sources import meeting_id_of
 from server.memory.domain.lineage import item_time_of, item_type_of
@@ -32,19 +39,43 @@ from server.memory.domain.lineage import item_time_of, item_type_of
 # The migration that creates the rules table; tests/unit/test_source_rules.py ties it to
 # the file.
 SOURCE_RULES_MIGRATION = 260
+# The migration after which every live build reads the field rule kinds; the same test
+# ties it to its file.
+RULE_KINDS_MIGRATION = 295
 MAX_RULES = 100  # not a setting: the set_rules op's wire contract, per source
 MAX_RULE_CHANGES = 20  # not a setting: the wire contract, per list per call
 NOTE_CHARS = 200  # not a setting: the wire contract
 TITLE_MIN, TITLE_MAX = 3, 64  # not a setting: the wire contract
 SAMPLE = 20  # not a setting: the wire contract, samples per rule in a preview
 MATCHED_CHARS = 200  # not a setting: the matched text a sample quotes
-RULE_KINDS = ("title_contains", "participant", "meeting", "occurrence", "thread", "document")
-# A source kind takes rules once its turn feeds every listed item to the gate.
+# The rule kinds that compare one field an item carries.
+FIELD_KINDS = ("author", "label", "container", "path_prefix", "min_length")
+RULE_KINDS = (
+    "title_contains",
+    "participant",
+    "meeting",
+    "occurrence",
+    "thread",
+    "document",
+    *FIELD_KINDS,
+)
+LABEL_MAX, ID_MAX, PATH_MAX = 100, 256, 1024  # not settings: the wire contract
+MIN_LENGTH_MAX = 1_000_000  # not a setting: the wire contract
+STORED_LABELS = 50  # not a setting: the labels a write records in a document's metadata
+# Why a field rule is not decided yet: its field comes with the text, at write. Never
+# counted unchecked.
+AT_WRITE = "at_write"
+BOT_AUTHOR = "u:*bot"  # an author rule's key for any bot, app, integration or webhook
+# The metadata keys a write records for the field rules a stored copy is judged by.
+CONTAINER_KEY, LABELS_KEY, PATH_KEY = "source_container", "source_labels", "source_path"
+LABEL_TAG = "label:"  # a kind's tag that names one of an item's labels
+# A source kind takes item rules once its turn feeds every listed item to the gate.
 KINDS_OF: dict[str, frozenset[str]] = {
     "recording": frozenset({"title_contains", "participant", "meeting", "occurrence", "document"}),
     "gdrive": frozenset({"title_contains", "participant", "document"}),
     "notion": frozenset({"title_contains", "document"}),
     "linear": frozenset({"title_contains", "document"}),
+    "slack": frozenset({"title_contains", "participant", "thread", "document"}),
 }
 # The fields of each kind's value; a participant takes exactly one identifier and a thread
 # one of two forms.
@@ -55,7 +86,37 @@ _VALUE_KEYS = {
     "occurrence": ({"meeting_id", "date", "timezone"},),
     "thread": ({"permalink"}, {"channel_id", "thread_ts"}),
     "document": ({"address"},),
+    "author": ({"author_id"}, {"non_human"}),
+    "label": ({"label"},),
+    "container": ({"container_id"},),
+    "path_prefix": ({"path"},),
+    "min_length": ({"chars"},),
 }
+# The field rules each built-in source kind takes, and where its turn first carries each
+# field: `listing` before the fetch, `fetch` before the write. A Slack listing holds a
+# thread's starter and its channel; every kind's text, and so its length, comes with the
+# fetch.
+STAGE: Mapping[str, Mapping[str, Stage]] = {
+    "slack": {"author": "listing", "container": "listing", "min_length": "fetch"},
+    "recording": {"min_length": "fetch"},
+    "gdrive": {"min_length": "fetch"},
+    "notion": {"min_length": "fetch"},
+    "linear": {"min_length": "fetch"},
+}
+# The field each field rule compares: an item that does not say it is unchecked,
+# `no_<field>`. Each but `author` and `container` is the ItemMeta field of that name.
+_FIELD = {
+    "author": "author",
+    "label": "labels",
+    "container": "container",
+    "path_prefix": "path",
+    "min_length": "chars",
+}
+# The rule kinds that judge an item standing for several (a chat's channel-day) by its
+# parts, never as a whole: who wrote a message, who took part, what it says and which
+# message it is. Every other kind judges the item's own meta (`RuleSet.match`, and the
+# preview's `source_rules._judge_parts`).
+PART_KINDS = frozenset({"participant", "title_contains", "author", "thread"})
 _IDENTIFIERS = {"email": "email", "slack_user_id": "slack_id", "speaker_name": "name"}
 _MEETING_ID_RE = re.compile(r"\d{9,12}")  # the recording config's own rule (RECORDING_ID_RE)
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
@@ -68,10 +129,30 @@ class RulesUnreadable(ValueError):
     """A stored rule this build does not read, or a rules read that failed."""
 
 
+def stage_of(source_kind: str) -> Mapping[str, Stage]:
+    """The field rule kinds a source kind takes, each with where its turn checks it: what
+    its native spec declares (`KindSpec.admission`), else STAGE."""
+    found = kinds.spec(source_kind)
+    if found is not None and found.admission:
+        return found.admission
+    return STAGE.get(source_kind, {})
+
+
+def kinds_of(source_kind: str) -> frozenset[str]:
+    """Every rule kind a source kind takes: its item rules and its field rules."""
+    return KINDS_OF.get(source_kind, frozenset()).union(stage_of(source_kind))
+
+
 def rule_number(rule_id: str) -> int:
     """The n of `r_<n>`; 0 for anything else."""
     tail = rule_id.removeprefix("r_")
     return int(tail) if tail.isdigit() and rule_id.startswith("r_") else 0
+
+
+def asked_reason(kind: str, reason: str | None) -> str:
+    """A `document` rule's reason, or privacy, its default, when none was sent or stored;
+    '' for another kind, which carries no reason."""
+    return (reason or "privacy") if kind == "document" else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +164,10 @@ class Rule:
     note: str
     created_by: str
     created_at: datetime
+    # A `document` rule's: why it removed the document for good (REASONS) and who asked,
+    # an email address or a principal; '' on other kinds.
+    reason: str = ""
+    requester: str = ""
 
     def label(self) -> str:
         """The rule in words, as the dashboard and the CLI list it."""
@@ -98,12 +183,25 @@ class Rule:
             return f"Meeting {meeting} on {day} ({zone})"
         if self.kind == "thread":
             return f"Thread {v.get('channel_id', '')} {v.get('thread_ts', '')}"
+        if self.kind == "author":
+            if "non_human" in v:
+                return "Written by a bot or integration"
+            return f"Written by {v.get('author_id', '')}"
+        if self.kind == "label":
+            return f"Labelled '{v.get('label', '')}'"
+        if self.kind == "container":
+            return f"In {v.get('container_id', '')}"
+        if self.kind == "path_prefix":
+            return f"Under {v.get('path', '')}"
+        if self.kind == "min_length":
+            return f"Shorter than {v.get('chars', '')} characters"
         return "One document"
 
 
 @dataclass(frozen=True, slots=True)
 class Matched:
     # topic | title | first_line | participant | meeting_id | starts_at | thread | address
+    # | author | label | container | path | length
     field: str
     text: str  # the matched field's value, at most MATCHED_CHARS characters
 
@@ -123,17 +221,30 @@ class RuleSet:
         return any(r.rule_id == rule_id for r in self.rules)
 
     def unchecked(self, meta: ItemMeta) -> tuple[str, ...]:
-        """The rules that cannot be decided on `meta`: it is written, and counted."""
-        return tuple(r.rule_id for r in self.rules if self.why_unchecked(r, meta))
+        """The rules that cannot be decided on `meta`: it is written, and counted. A rule
+        decided at write is not one of them before the fetch (`AT_WRITE`)."""
+        found = ((r.rule_id, self.why_unchecked(r, meta)) for r in self.rules)
+        return tuple(rule_id for rule_id, why in found if why and why != AT_WRITE)
+
+    def at_write(self, rule: Rule) -> bool:
+        """Whether `rule` is decided before the write: its field comes with the text."""
+        return stage_of(self.kind).get(rule.kind) == "fetch"
 
     def why_unchecked(self, rule: Rule, meta: ItemMeta) -> str:
         """'' when `rule` can be decided on `meta`, else why not: a participant rule on a
         meeting or chat item with no participant data (`no_participant_data`) or none of
         the rule's identifier type (`no_participant_emails`, `no_slack_ids`); a recording's
-        title rule on an item with no topic (`no_topic`). A whole channel-day is judged by
-        its parts, so '' for an `item_rules_only` meta."""
-        if meta.item_rules_only:
+        title rule on an item with no topic (`no_topic`); a field rule on an item that does
+        not say its field (`no_author`, `no_labels`, `no_container`, `no_path`,
+        `no_chars`), or before the fetch when it is decided at write (`AT_WRITE`). A whole
+        channel-day is judged by its parts for PART_KINDS, so '' for an `item_rules_only`
+        meta."""
+        if meta.item_rules_only and rule.kind in PART_KINDS:
             return ""
+        if rule.kind in FIELD_KINDS:
+            if not meta.fetched and self.at_write(rule):
+                return AT_WRITE
+            return "" if _value(rule, meta) is not None else f"no_{_FIELD[rule.kind]}"
         if rule.kind == "title_contains":
             return "no_topic" if self.kind == "recording" and not meta.topic else ""
         if rule.kind != "participant" or meta.item_type not in DISCUSSION_TYPES:
@@ -150,10 +261,13 @@ class RuleSet:
     def match(self, rule: Rule, meta: ItemMeta) -> Matched | None:
         """What of `meta` the rule matches, or None. A recording's title rule reads the
         meeting's topic alone: its title is Loom's `Meeting <id> <time>`, which would match
-        by date, time or id. An `item_rules_only` meta is matched by item rules only."""
-        if meta.item_rules_only and rule.kind in ("participant", "title_contains"):
+        by date, time or id. An `item_rules_only` meta is matched by no rule of
+        PART_KINDS."""
+        if meta.item_rules_only and rule.kind in PART_KINDS:
             return None
         key = rule.match_keys[0]
+        if rule.kind in FIELD_KINDS:
+            return _field(rule, meta)
         if rule.kind == "title_contains":
             field = _TITLE_FIELDS.get(self.kind, "title")
             text = getattr(meta, field)
@@ -180,6 +294,49 @@ _PARTICIPANT_FIELDS = {
     "slack_id": "participant_slack_ids",
     "name": "participant_names",
 }
+
+
+def container_of(meta: ItemMeta) -> str | None:
+    """Where an item lives, as a container rule compares it: a chat item's channel."""
+    return meta.container if meta.container is not None else (meta.channel_id or None)
+
+
+def norm_path(path: str) -> str:
+    """A path as a path rule compares it: one leading `/`, no trailing one, each run of
+    `/` one."""
+    return "/" + "/".join(part for part in path.split("/") if part)
+
+
+def _value(rule: Rule, meta: ItemMeta) -> Any:
+    """The field of `meta` a field rule compares (`_FIELD`); None when `meta` does not say
+    it. A bot author rule reads whether no person wrote the item."""
+    if rule.kind == "author":
+        return meta.author_non_human if rule.match_keys[0] == BOT_AUTHOR else meta.author_id
+    if rule.kind == "container":
+        return container_of(meta)
+    return getattr(meta, _FIELD[rule.kind])
+
+
+def _field(rule: Rule, meta: ItemMeta) -> Matched | None:
+    """What of `meta` a field rule matches, or None."""
+    value, key = _value(rule, meta), rule.match_keys[0]
+    if value is None:
+        return None
+    if key == BOT_AUTHOR:
+        return Matched("author", (meta.author_id or "bot")[:MATCHED_CHARS]) if value else None
+    if rule.kind == "author":
+        return Matched("author", value[:MATCHED_CHARS]) if value.lower() == key[2:] else None
+    if rule.kind == "label":
+        label = next((x for x in value if normalize_name(x) == key[2:]), None)
+        return Matched("label", label[:MATCHED_CHARS]) if label is not None else None
+    if rule.kind == "container":
+        return Matched("container", value[:MATCHED_CHARS]) if value == key[2:] else None
+    if rule.kind == "path_prefix":
+        path, prefix = norm_path(value), key[2:]
+        if prefix == "/" or path == prefix or path.startswith(prefix + "/"):
+            return Matched("path", path[:MATCHED_CHARS])
+        return None
+    return Matched("length", str(value)) if value < int(key[2:]) else None
 
 
 def _participant(key: str, meta: ItemMeta) -> Matched | None:
@@ -232,7 +389,8 @@ def _fields(kind: str, value: Mapping[str, str]) -> dict[str, str]:
         forms = " or ".join(
             "{" + ", ".join(sorted(f)) + "}" for f in sorted(_VALUE_KEYS[kind], key=sorted)
         )
-        raise _refuse(f"A {kind} rule takes {forms}, each not empty.", "value")
+        article = "An" if kind[0] in "aeiou" else "A"
+        raise _refuse(f"{article} {kind} rule takes {forms}, each not empty.", "value")
     return trimmed
 
 
@@ -240,13 +398,17 @@ def parse_rule(
     source_kind: str, kind: str, value: Mapping[str, str], note: str
 ) -> tuple[str, dict[str, str], tuple[str, ...]]:
     """(kind, the value as stored, its match keys); BadConfigError with `detail.reason`."""
-    if source_kind not in KINDS_OF:
+    taken = kinds_of(source_kind)
+    if not taken:
         raise kind_not_ready(source_kind)
-    if kind not in RULE_KINDS or kind not in KINDS_OF[source_kind]:
+    if kind not in RULE_KINDS or kind not in taken:
         raise _refuse(f"A {source_kind} source takes no {kind} rule.", "rule_kind")
     if len(note) > NOTE_CHARS:
         raise _refuse(f"A rule's note takes at most {NOTE_CHARS} characters.", "note_long")
     v = _fields(kind, value)
+    if kind in FIELD_KINDS:
+        stored, key = _field_rule(kind, v)
+        return kind, stored, (key,)
     if kind == "title_contains":
         text = v["text"]
         if len(text) < TITLE_MIN:
@@ -272,6 +434,42 @@ def parse_rule(
         stored = thread_value(v)
         return kind, stored, (f"c:{stored['channel_id'].lower()}:{stored['thread_ts']}",)
     return kind, v, ("a:" + v["address"],)
+
+
+def _field_rule(kind: str, v: dict[str, str]) -> tuple[dict[str, str], str]:
+    """A field rule's value as stored and its match key."""
+    if kind == "author":
+        if "non_human" in v:
+            if v["non_human"] != "true":
+                raise _refuse('A bot author rule takes {"non_human": "true"}.', "value")
+            return v, BOT_AUTHOR
+        author = v["author_id"]
+        if len(author) > ID_MAX or author.startswith("*") or len(author.split()) > 1:
+            raise _refuse(
+                f"An author rule takes an upstream account id: 1 to {ID_MAX} characters, "
+                "with no space.",
+                "value",
+            )
+        return v, "u:" + author.lower()
+    if kind == "label":
+        if len(v["label"]) > LABEL_MAX:
+            raise _refuse(f"A label rule takes 1 to {LABEL_MAX} characters.", "label_long")
+        return v, "l:" + normalize_name(v["label"])
+    if kind == "container":
+        if len(v["container_id"]) > ID_MAX:
+            raise _refuse(
+                f"A container rule takes the container's id: 1 to {ID_MAX} characters.", "value"
+            )
+        return v, "k:" + v["container_id"]
+    if kind == "path_prefix":
+        path = norm_path(v["path"])  # bounded as stored, as `recorded_fields` cuts a path
+        if len(path) > PATH_MAX:
+            raise _refuse(f"A path rule takes 1 to {PATH_MAX:,} characters.", "path_long")
+        return {"path": path}, "p:" + path
+    chars = v["chars"]
+    if not (chars.isascii() and chars.isdigit() and 1 <= int(chars) <= MIN_LENGTH_MAX):
+        raise _refuse(f"A length rule takes 1 to {MIN_LENGTH_MAX:,} characters.", "min_length")
+    return {"chars": str(int(chars))}, f"n:{int(chars)}"
 
 
 def _window(day: str, timezone: str) -> tuple[datetime, datetime]:
@@ -348,6 +546,8 @@ def decode_rule(row: Mapping[str, Any], *, source_kind: str) -> Rule:
         note=note,
         created_by=str(row.get("created_by") or ""),
         created_at=utc_instant(created_at),
+        reason=str(row.get("reason") or ""),
+        requester=str(row.get("requester") or ""),
     )
 
 
@@ -391,28 +591,123 @@ def default_stored_item_meta(
     )
 
 
+def labels_of(kind_tags: Iterable[str]) -> tuple[str, ...]:
+    """The labels a kind's `label:<name>` tags name, in order, each once."""
+    found = (t[len(LABEL_TAG) :].strip() for t in kind_tags if t.startswith(LABEL_TAG))
+    return tuple(dict.fromkeys(label for label in found if label))
+
+
+@dataclass(frozen=True, slots=True)
+class Fetched:
+    """What an item's fetch adds to what its listing said of it: its text's length and
+    its labels (None when its kind carries none). Who started it is the item's own meta's
+    to say (a chat thread's, from its parent message), never its turn map's first turn,
+    which retention's cut or a speaker's suppression may have left out."""
+
+    chars: int
+    labels: tuple[str, ...] | None = None
+
+    @classmethod
+    def of(cls, source_kind: str, text: str, kind_tags: Iterable[str]) -> Fetched:
+        labels = labels_of(kind_tags) if "label" in stage_of(source_kind) else None
+        return cls(len(text), labels)
+
+    def onto(self, meta: ItemMeta) -> ItemMeta:
+        """`meta` read: fetched, its length set, and its labels where `meta` does not say
+        them."""
+        labels = meta.labels if meta.labels is not None else self.labels
+        return replace(meta, fetched=True, chars=self.chars, labels=labels)
+
+
+def recorded_fields(meta: ItemMeta) -> dict[str, Any]:
+    """The metadata keys a write records for the field rules its stored copy is judged by:
+    its container, labels (at most STORED_LABELS; [] when known to be none) and path,
+    each only when known. Never its author: author rules read a stored copy's turn map.
+    A container or label longer than a rule may name (ID_MAX, LABEL_MAX) is left out
+    rather than cut: a cut one could match a rule the whole one does not, and the whole
+    one matches no rule. A path past PATH_MAX is cut to its deepest folder within it,
+    which the path rules that match the whole path match, and no other."""
+    out: dict[str, Any] = {}
+    if meta.container is not None and len(meta.container) <= ID_MAX:
+        out[CONTAINER_KEY] = meta.container
+    if meta.labels is not None:
+        labels = [label for label in meta.labels if len(label) <= LABEL_MAX]
+        out[LABELS_KEY] = labels[:STORED_LABELS]
+    if meta.path is not None:
+        path = norm_path(meta.path)
+        if len(path) > PATH_MAX:
+            path = path[: path.rfind("/", 0, PATH_MAX + 1)] or "/"
+        out[PATH_KEY] = path
+    return out
+
+
+def stored_meta(meta: ItemMeta, metadata: Mapping[str, Any], *, chars: int | None) -> ItemMeta:
+    """A stored copy's `meta` with what its write recorded for the field rules
+    (`recorded_fields`, each None when not recorded) and its text's length when the read
+    took it (`chars`): a copy is a fetched item."""
+    container, path = metadata.get(CONTAINER_KEY), metadata.get(PATH_KEY)
+    labels = metadata.get(LABELS_KEY)
+    return replace(
+        meta,
+        container=meta.container if meta.container is not None else _text(container),
+        labels=meta.labels if meta.labels is not None else _texts(labels),
+        path=meta.path if meta.path is not None else _text(path),
+        chars=chars,
+        fetched=True,
+    )
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _texts(value: object) -> tuple[str, ...] | None:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        return None
+    return tuple(value)
+
+
 __all__ = [
+    "AT_WRITE",
+    "BOT_AUTHOR",
+    "FIELD_KINDS",
+    "ID_MAX",
     "KINDS_OF",
+    "LABEL_MAX",
     "MATCHED_CHARS",
     "MAX_RULES",
     "MAX_RULE_CHANGES",
+    "MIN_LENGTH_MAX",
     "NOTE_CHARS",
+    "PART_KINDS",
+    "PATH_MAX",
     "RULE_KINDS",
+    "RULE_KINDS_MIGRATION",
     "SAMPLE",
     "SOURCE_RULES_MIGRATION",
+    "STAGE",
     "TITLE_MAX",
     "TITLE_MIN",
     "UNREADABLE_LABEL",
+    "Fetched",
     "Matched",
     "Rule",
     "RuleSet",
     "RulesUnreadable",
     "TurnHeader",
+    "asked_reason",
     "canonical",
+    "container_of",
     "decode_rule",
     "default_stored_item_meta",
+    "kinds_of",
+    "labels_of",
+    "norm_path",
     "occurrence_window",
     "parse_rule",
+    "recorded_fields",
     "rule_number",
+    "stage_of",
+    "stored_meta",
     "thread_value",
 ]

@@ -161,7 +161,7 @@ export function SchemaChecksPanel() {
         kind="empty"
         icon="database"
         title="No schema check is attached in this namespace."
-        description="A namespace admin attaches one to a document in the Library or to a shared memory, under Schema check."
+        description="A namespace admin attaches one to a document on the Documents page or to a shared memory, under Schema check."
       />
     );
 

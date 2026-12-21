@@ -101,7 +101,7 @@ def _snapshot_specs() -> list[dict[str, Any]]:
         row: dict[str, Any] = {}
         for field in dataclasses.fields(spec):
             value = getattr(spec, field.name)
-            if field.name in ("pass_callable", "first_pass_due", "due_scope"):
+            if field.name in ("pass_callable", "first_pass_due", "due_scope", "max_pass_live"):
                 row[field.name] = None if value is None else _fingerprint(value)
             elif field.name == "owned_tables":
                 row[field.name] = [repr(t) for t in value]

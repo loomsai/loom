@@ -88,7 +88,7 @@ import functools
 import logging
 import secrets
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Final, Literal
@@ -104,6 +104,8 @@ from server.code.domain.index.repos import derived_once
 from server.core.background import TaskSet
 from server.core.ch import own_write_reads
 from server.core.errors import LoomServerError
+from server.core.listed_names import quoted_name
+from server.core.pg_lease import PublicationPending
 from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.knowledge.app import discussion_reads
 from server.knowledge.domain.discussion import TurnMap
@@ -111,7 +113,9 @@ from server.llm import customer
 from server.memory.api.models_decision import DecisionRecordInput
 from server.memory.app import decision_lineage
 from server.memory.app import decisions as svc
+from server.memory.app.check_flag_inputs import entity_names, glossary_terms
 from server.memory.domain import decision_extract as dx
+from server.memory.domain.check_flags import check_flags, entity_candidates
 from server.memory.domain.corpus_synthesis import CorpusChunk, Window, windows
 from server.memory.domain.decision_provenance import DecisionProvenance
 from server.memory.domain.decision_schema import CONSTRAINT_TAG, PROPOSED_TAG, SOURCE_CHANGED_TAG
@@ -120,6 +124,7 @@ from server.memory.domain.delete_marks import DELETE_VERSION_TRACE
 from server.memory.domain.files import detect_value_files, normalize_files
 from server.memory.domain.lineage import (
     EXTRACTOR_AGENT,
+    CheckFlag,
     LineageEdge,
     Quote,
     citation_prefix,
@@ -190,7 +195,9 @@ class RecordReport:
     # row_changed (the reconcile read or a tag write found its row gone or moved on) is
     # reported in `races`; the caller keeps it out of `records`.
     action: Action
-    # The decision.record body, with the identity the write goes (or would go) under.
+    # The decision.record body, with the identity the write goes (or would go) under; for
+    # a row the run writes, revises or leaves unchanged, in the words the row then holds,
+    # which its edge's check flags are found in.
     body: dict[str, Any]
     # One line per mention looked up in the code index: name, signal, what it resolved to.
     signals: list[str] = field(default_factory=list)
@@ -514,9 +521,12 @@ async def _target(
     namespace, and the rows go there (`into="repo"`) or stay beside the document tagged
     with the repository (`into="source"`, the default unless the document is in a code
     namespace). The caller must read the document and the repository and write where the
-    rows go (read, for a dry run); with no auth context (the CLI) the operator may."""
+    rows go (read, for a dry run); with no auth context (the CLI) the operator may. A
+    refusal names the repository as `written_ref` reads it, as a quoted name, and by no
+    reference where that reading is empty."""
     from server.code.app.index.repo_registry import refresh_db_repos, registry_read
     from server.code.app.repo_scope import repo_trunk, trunk_namespace_of
+    from server.code.domain.index.remote import written_ref
     from server.code.domain.index.repos import repo_for_namespace
 
     # A repository added from the dashboard is known once the snapshot is read; a run
@@ -536,9 +546,12 @@ async def _target(
         target = Target(namespace, namespace, namespace)
     else:
         trunk, tag = repo_trunk(org, repo)
+        # The command names a repository as the ops do: a remote as its host/owner/name.
+        named = written_ref(repo)
         # One answer for a repository that is not there and one the caller may not read.
         if not trunk or not await _may(org, trunk, Role.VIEWER):
-            return f"no repository {repo!r} you may read is configured in {org}"
+            shown = quoted_name(named) if named else "of that name"
+            return f"no repository {shown} you may read is configured in {org}"
         if into is None:
             into = "repo" if repo_for_namespace(org, namespace) else "source"
         home = trunk_namespace_of(org, namespace)
@@ -547,7 +560,8 @@ async def _target(
             return "the document is in another repository's code namespace; use --into repo"
         target = Target(namespace, trunk, trunk if into == "repo" else namespace, tag)
         if not tag and target.rows_namespace != trunk:
-            return f"repository {repo!r} has no remote to tag its rows with; use --into repo"
+            which = f"repository {quoted_name(named)}" if named else "the repository --repo names"
+            return f"{which} has no remote to tag its rows with; use --into repo"
     # The document's namespace and the trunk were read-checked above; a dry run writes nothing.
     if not dry_run and not await _may(org, target.rows_namespace, Role.WRITER):
         return f"not allowed to write {org}/{target.rows_namespace}"
@@ -609,7 +623,8 @@ async def extract_document(
             report.error = (
                 f"{source_uri!r} has no chunks for the current embedding model; run "
                 f"`loom rechunk --org {org} --namespace {namespace} --source-uri {source_uri} "
-                "--apply` first"
+                "--apply` first, or for a file uploaded through knowledge.ingest, which that "
+                "command skips, ingest its original again"
             )
             return report
         from server.settings import settings
@@ -742,15 +757,15 @@ async def _record_edges(
     batch landed: the rows stand, and a later run (or, for a document, the lineage
     worker) writes a missing edge."""
     cands = {svc.decision_key(c.category, c.scenario): c for c, _section, _texts in state.kept}
-    keys = [
-        r.memory_key
+    bodies = {
+        r.memory_key: r.body
         for r in report.records
         if r.action in ("written", "revised", "unchanged") and r.memory_key in cands
-    ]
-    if not keys:
+    }
+    if not bodies:
         return
     try:
-        mined = await _wanted_edges(org, t, source, state, cands, keys)
+        mined = await _wanted_edges(org, t, source, state, cands, bodies)
         if mined and _may_go_on(report, may_write):
             missed = await decision_lineage.record_mined(
                 org, [(row, replace(fresh, doc_user_id=source.owner)) for row, fresh in mined]
@@ -758,7 +773,7 @@ async def _record_edges(
             report.edges_moved += [e.key[4] for e in missed]
     except Exception as e:  # noqa: BLE001 — the decisions are written; a later run adds their edges
         log.warning("decisions extract: edges of %s not written: %s", source.source_uri, e)
-        report.edges_unwritten += [f"{key}: {_refusal(e)}" for key in keys]
+        report.edges_unwritten += [f"{key}: {_refusal(e)}" for key in bodies]
 
 
 async def _wanted_edges(
@@ -767,13 +782,17 @@ async def _wanted_edges(
     source: ExtractSource,
     state: _Kept,
     cands: dict[str, dx.Candidate],
-    keys: list[str],
+    bodies: Mapping[str, dict[str, Any]],
 ) -> list[tuple[MemoryRow, LineageEdge]]:
-    """Each of `keys`' rows citing this source, paired with the edge just mined for it,
-    where `edge_wanted` says the edge read before the writes is to be written."""
-    idents = [(org, t.rows_namespace, EXTRACTOR_AGENT, "-", "-", k) for k in keys]
+    """Each row of `bodies` (key -> the decision.record body it was reconciled with, in
+    the words the row holds) citing this source, paired with the edge just mined for it,
+    a meeting decision's with its check flags, where `edge_wanted` says the edge read
+    before the writes is to be written. A run whose flag inputs were not all read
+    (`_MeetingFlags.whole`) leaves a stored edge that differs in its flags alone as it is:
+    its flags were found with every input."""
+    idents = [(org, t.rows_namespace, EXTRACTOR_AGENT, "-", "-", k) for k in bodies]
     rows = await memory_rows_by_identity_keys(idents, sequential=True)
-    mined: list[tuple[MemoryRow, LineageEdge]] = []
+    cited: list[tuple[MemoryRow, str, tuple[Quote, ...]]] = []
     for ident in idents:
         row = rows.get(ident)
         section = (
@@ -782,6 +801,12 @@ async def _wanted_edges(
         if row is None or section is None:
             continue
         quotes = state.quotes.get(row.memory_key) or _quotes(cands[row.memory_key], state.located)
+        cited.append((row, section, quotes))
+    flags = await _meeting_flags(
+        org, t, state.located, {row.memory_key: (bodies[row.memory_key], q) for row, _s, q in cited}
+    )
+    mined: list[tuple[MemoryRow, LineageEdge]] = []
+    for row, section, quotes in cited:
         fresh = decision_lineage.fresh_edge(
             org,
             row,
@@ -791,11 +816,100 @@ async def _wanted_edges(
             doc_revision=source.revision,
             doc_metadata=source.metadata,
             quotes=quotes,
-            check_flags=(),
+            check_flags=flags.by_key.get(row.memory_key, ()),
         )
-        if decision_lineage.edge_wanted(state.edges.get(row.memory_key), row, fresh):
+        stored = state.edges.get(row.memory_key)
+        if flags.whole or stored is None:
+            judged = fresh
+        else:
+            judged = replace(fresh, check_flags=stored.check_flags)
+        if decision_lineage.edge_wanted(stored, row, judged):
             mined.append((row, fresh))
     return mined
+
+
+@dataclass(frozen=True)
+class _MeetingFlags:
+    """The check flags of a run's meeting decisions."""
+
+    by_key: Mapping[str, tuple[CheckFlag, ...]]  # key -> its decision's flags
+    # The glossary and the entity graph were both read: flags found without one are fewer
+    # than an edge found with it holds.
+    whole: bool = True
+
+
+async def _meeting_flags(
+    org: str,
+    t: Target,
+    loc: Located | None,
+    said: Mapping[str, tuple[dict[str, Any], tuple[Quote, ...]]],
+) -> _MeetingFlags:
+    """The check flags of each decision of a meeting transcript (`said`: key -> its
+    decision.record body and located quotes), matched against the speakers and
+    participants of the turn map, the target namespace's glossary and the names its
+    entity graph types: one glossary read and one entity read for the run. A read that
+    fails flags without its words and is named in `degraded`; another origin carries no
+    flags (chat is typed, a document was not heard)."""
+    if loc is None or loc.origin != "meeting" or not said:
+        return _MeetingFlags({})
+    texts = {key: (_flag_fields(body), quotes) for key, (body, quotes) in said.items()}
+    candidates = sorted(
+        {c for fields, quotes in texts.values() for c in entity_candidates(fields, quotes)}
+    )
+    terms, entities = await asyncio.gather(
+        _flag_words(glossary_terms(org, t.rows_namespace), "glossary_unread"),
+        _flag_words(entity_names(org, t.rows_namespace, candidates), "entity_names_unread"),
+    )
+    tmap = loc.turn_map
+    speakers = (
+        [turn.speaker for turn in tmap.turns] + [p.name for p in tmap.participants] if tmap else []
+    )
+    # Off the loop: a full glossary over a long transcript's decisions is a few hundred
+    # milliseconds of matching.
+    by_key = await asyncio.to_thread(
+        _flags_of,
+        texts,
+        speakers=speakers,
+        entities=entities or (),
+        terms=terms or (),
+    )
+    return _MeetingFlags(by_key, whole=terms is not None and entities is not None)
+
+
+def _flags_of(
+    texts: Mapping[str, tuple[dict[str, str], tuple[Quote, ...]]],
+    *,
+    speakers: Sequence[str],
+    entities: Sequence[str],
+    terms: Sequence[str],
+) -> dict[str, tuple[CheckFlag, ...]]:
+    """key -> the check flags of its decision's fields and quotes (`texts`)."""
+    return {
+        key: tuple(check_flags(fields, quotes, speakers=speakers, entities=entities, terms=terms))
+        for key, (fields, quotes) in texts.items()
+    }
+
+
+def _flag_fields(body: dict[str, Any]) -> dict[str, str]:
+    """The decision fields a check flag is found in, as decision.record stores them from
+    the record body, so a flag's characters index the stored text."""
+    return {
+        "outcome": str(body.get("outcome") or "").strip(),
+        "reasoning": str(body.get("reasoning") or "").strip(),
+        "scenario": str(body.get("scenario") or "").strip(),
+        "alternatives": "\n".join(svc.clean_alternatives(alternatives(body))),
+    }
+
+
+async def _flag_words(
+    read: Coroutine[Any, Any, tuple[str, ...]], note: str
+) -> tuple[str, ...] | None:
+    """The words one read gives check flags; None, named in `degraded`, when it fails."""
+    try:
+        return await read
+    except Exception as e:  # noqa: BLE001 — a flag input degrades flags, never mining
+        degradations.partial("decisions.extract", note, e)
+        return None
 
 
 async def _document_owner(org: str, namespace: str, source_uri: str) -> str:
@@ -999,7 +1113,7 @@ async def _discover_code(
 
 
 def _held_error(org: str, e: LoomServerError) -> str:
-    return f"model calls for {org} are held ({e.code}); try again later"
+    return f"model calls for {quoted_name(org)} are held ({e.code}); try again later"
 
 
 def source_windows(chunks: list[CorpusChunk], skipped: set[str], window_chars: int) -> list[Window]:
@@ -2049,7 +2163,14 @@ async def _reconcile(
         frozen = _frozen_reason(row, record, state) if ours else ""
         stale_row = ours and not frozen and not _same_row(row, inp)
         left = await _left_by_review(
-            rec, row, t, state, ours=ours, frozen=bool(frozen), dry_run=dry_run
+            rec,
+            row,
+            t,
+            state,
+            _in_stored_words(inp, record, row),
+            ours=ours,
+            frozen=bool(frozen),
+            dry_run=dry_run,
         )
         if left is not None:
             return left
@@ -2075,14 +2196,24 @@ async def _reconcile(
             return rec
         rec.action = "revised"
     if not dry_run:
-        from server.memory.app.decision import handle_decision_record
-
-        # decision.record takes no precondition: a decision.outcome that lands between the
-        # read above and this write is replaced by the new record, outcome and all. The
-        # extractor's decision answers no question, whichever transport runs the pass.
-        await handle_decision_record(inp, provenance=DecisionProvenance())
-        await _audit("decision.record", inp)
+        await _record_decision(inp, key)
     return rec
+
+
+async def _record_decision(inp: DecisionRecordInput, key: str) -> None:
+    """decision.record of `inp` under `key`, then its audit row. A decision whose
+    publication is pending under Postgres is committed with its record, edges and
+    supersedes, so it is audited as written."""
+    from server.memory.app.decision import handle_decision_record
+
+    # decision.record takes no precondition: a decision.outcome that lands between the run's
+    # read and this write is replaced by the new record, outcome and all. The extractor's
+    # decision answers no question, whichever transport runs the pass.
+    try:
+        await handle_decision_record(inp, provenance=DecisionProvenance())
+    except PublicationPending:
+        log.warning("decisions extract: %s is written; its publication is pending", key)
+    await _audit("decision.record", inp)
 
 
 def _restated(
@@ -2109,12 +2240,14 @@ async def _unjudged(
     state: _Kept,
 ) -> DecisionRecordInput | None:
     """The extractor's row the support check gave no verdict on: None when it is left as
-    it is (`rec` unchanged, linked to the repository as the retire step links a row it
-    keeps), else the input to record again, in the stored words when only the row's fields
-    changed. Either way its `source-changed` tag stays: no verdict clears nothing."""
+    it is (`rec` unchanged, its body in the stored words, linked to the repository as the
+    retire step links a row it keeps), else the input to record again, in the stored words
+    when only the row's fields changed. Either way its `source-changed` tag stays: no
+    verdict clears nothing."""
     if _left_unjudged(row, record, inp, state=state):
         rec.action = "unchanged"
         rec.note = "the support check gave no verdict on the row; left as it is"
+        rec.body = record_body(_in_stored_words(inp, record, row))
         await _reconcile_tags(rec, row, dry_run, t.row_tag, judged=False)
         return None
     if _same_words(record, inp):
@@ -2163,6 +2296,7 @@ async def _left_by_review(
     row: MemoryRow,
     t: Target,
     state: _Kept,
+    stored: DecisionRecordInput,
     *,
     ours: bool,
     frozen: bool,
@@ -2172,7 +2306,7 @@ async def _left_by_review(
     person's Contract, which a re-mine never revives); the extractor's own row whose
     current text a person's correction wrote (no source change: it keeps its text and
     loses a `source-changed` tag); and a frozen own row whose review records were not
-    read, left as it is."""
+    read, left as it is, its body `stored`, the input in the row's words."""
     mid = str(row.memory_id)
     if row.status == "rejected":
         rec.action = "rejected"
@@ -2185,6 +2319,7 @@ async def _left_by_review(
     elif ours and frozen and mid in state.reviews.unread:
         rec.action = "unchanged"
         rec.note = "its review records could not be read; left as it is"
+        rec.body = record_body(stored)
     else:
         return None
     return rec

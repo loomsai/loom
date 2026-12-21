@@ -1,9 +1,9 @@
 """A namespace under an active legal hold is never removed: `namespace.delete` (and with it
 `collection.delete`) answers 423 naming the holds, read under the lock a placement writes
-under; unread holds answer 503; `tracker.source.remove` keeps and names a held namespace;
-`namespace_gc` skips one and counts it, and stops on an org whose holds it cannot read.
-`code.repo.remove`'s refusal and a hold landing during it are in
-tests/unit/test_code_repo_remove.py."""
+under, before `namespace.delete` records its removal; unread holds answer 503;
+`tracker.source.remove` keeps and names a held namespace; `namespace_gc` skips one and
+counts it, and stops on an org whose holds it cannot read. `code.repo.remove`'s refusal
+and a hold landing during it are in tests/unit/test_code_repo_remove.py."""
 
 from __future__ import annotations
 
@@ -94,6 +94,59 @@ def test_the_delete_reads_the_holds_under_both_locks_before_any_write(
     assert order == ["sources_lease", "account_change", "holds:delete"]
 
 
+@pytest.mark.parametrize("held", [True, False])
+def test_the_delete_records_its_removal_once_no_hold_refuses_it(
+    monkeypatch: pytest.MonkeyPatch, held: bool
+) -> None:
+    """Fails when `namespace.delete` writes its governance record before the hold check
+    under the locks, or after its first write: a refused delete's record would remove a
+    held namespace on replay."""
+    from server.core.store import governance_outbox
+    from server.identity.api.models import NamespaceDeleteInput
+    from server.settings import settings
+
+    order: list[str] = []
+
+    @asynccontextmanager
+    async def lock(*_a: Any) -> Any:
+        yield
+
+    async def holds(org: str, ns: str, *, removal: str) -> None:
+        order.append("holds")
+        if held:
+            raise LegalHoldError("held", hold_ids=["H-1"], namespace=ns, removal=removal)
+
+    async def insert_ch(rows: list[dict[str, Any]], **_: Any) -> None:
+        order.extend(r["kind"] for r in rows)
+
+    async def fetch_row(*_a: Any, **_k: Any) -> Any:
+        order.append("directory read")
+        return None
+
+    async def retire_sources(*_a: Any) -> list[str]:
+        order.append("sources retired")
+        return []
+
+    monkeypatch.setattr(settings, "document_object_store", "s3")  # a journal store
+    monkeypatch.setattr(governance_outbox, "insert_ch", insert_ch)
+    monkeypatch.setattr(namespace_ops, "sources_lease", lock)
+    monkeypatch.setattr(namespace_ops, "account_change", lock)
+    monkeypatch.setattr(namespace_ops, "get_client", lambda: None)
+    monkeypatch.setattr(legal_holds, "assert_namespace_not_held", holds)
+    monkeypatch.setattr(namespace_ops.namespaces_repo, "fetch_row", fetch_row)
+    monkeypatch.setattr(namespace_ops, "deactivate_namespace_sources", retire_sources)
+    delete = namespace_ops.handle_namespace_delete(
+        NamespaceDeleteInput(org="acme", namespace="legal")
+    )
+    if held:
+        with pytest.raises(LegalHoldError):
+            asyncio.run(delete)
+        assert order == ["holds"]
+    else:
+        assert asyncio.run(delete).deleted is False
+        assert order == ["holds", "namespace.delete", "directory read", "sources retired"]
+
+
 def test_the_tracker_keeps_and_names_a_held_namespace(monkeypatch: pytest.MonkeyPatch) -> None:
     """A source's namespace a hold is active on is refused by its delete before any write
     and named in the answer; the source's other namespace goes."""
@@ -107,7 +160,7 @@ def test_the_tracker_keeps_and_names_a_held_namespace(monkeypatch: pytest.Monkey
         return None
 
     async def authority(*_a: Any, **_k: Any) -> Any:
-        return SimpleNamespace(namespaces=["trk-held", "trk-free"])
+        return "acme/trk", SimpleNamespace(namespaces=["trk-held", "trk-free"])
 
     @asynccontextmanager
     async def lock(*_a: Any) -> Any:

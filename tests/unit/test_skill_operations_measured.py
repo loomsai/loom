@@ -107,7 +107,8 @@ LABELS: dict[str, Text] = {
     ),
     "integrations/claude-code-plugin/skills/loom-code": Text(
         operation=_names(
-            "code.callers code.catch_up code.diagram code.enclosing code.grep code.history",
+            "code.callers code.catch_up code.diagram code.draft_doc code.enclosing code.grep",
+            "code.history",
             "code.impact code.outline code.pr_check code.read code.rename_plan code.repos",
             "code.review_brief code.search code.symbol code.test_gate code.trace code.verify",
             "code.why question.ask run.intent",
@@ -119,14 +120,16 @@ LABELS: dict[str, Text] = {
     "integrations/claude-code-plugin/skills/loom-memory": Text(
         operation=_names(
             "blacklist.add code.repos conflicts.resolve context.offload context.pack",
-            "decision.record knowledge.corrections.open knowledge.covering knowledge.delete",
+            "decision.outcome decision.record experiment.record hypothesis.record",
+            "knowledge.corrections.open knowledge.covering knowledge.delete",
             "knowledge.get knowledge.reports.submit knowledge.search knowledge.synthesize",
-            "knowledge.upsert memory.apply_everywhere memory.delete memory.get memory.get_by_id",
-            "memory.health memory.history memory.link memory.list memory.move",
-            "memory.record.write memory.set memory.set_from_messages memory.update",
-            "memory.update_by_id memory.verify memory_schema.register namespace.audit",
-            "namespace.browse namespace.guide_get namespace.guide_set namespace.validate",
-            "policy.check search.query working_memory.set loom_memory_delete loom_memory_get",
+            "knowledge.upsert memory.apply_everywhere memory.chain memory.delete memory.get",
+            "memory.get_by_id memory.health memory.history memory.link memory.list memory.move",
+            "memory.record.write memory.set memory.set_aside memory.set_from_messages",
+            "memory.update memory.update_by_id memory.verify memory_schema.register",
+            "namespace.audit namespace.browse namespace.guide_get namespace.guide_set",
+            "namespace.validate policy.check requirement.record search.query working_memory.set",
+            "loom_decision_record loom_memory_delete loom_memory_get",
             "loom_memory_set loom_memory_update loom_op loom_search",
         ),
         # An example value: a memory key that carries its project's name.
@@ -134,7 +137,8 @@ LABELS: dict[str, Text] = {
     ),
     "integrations/claude-code-plugin/skills/loom-mentor": Text(
         operation=_names(
-            "code.bisect_candidates code.blame_range code.callers code.grep code.history",
+            "code.bisect_candidates code.blame_range code.callers code.draft_doc code.grep",
+            "code.history",
             "code.impact code.outline code.pr_check code.repos code.search code.symbol",
             "code.test_gate code.trace conflicts.allowlist_remove conflicts.list conflicts.resolve",
             "connection.list",
@@ -169,6 +173,10 @@ LABELS: dict[str, Text] = {
     "integrations/claude-code-plugin/skills/loom-setup": Text(
         operation=_names("code.repo.set_documents loom_code_search"),
     ),
+    "integrations/claude-code-plugin/skills/loom-source-spec": Text(
+        # A file the skill writes, and the worker's Python package in its digest snippet.
+        not_an_operation=_names("profile.json loom_source_worker"),
+    ),
     "integrations/claude-code-plugin/skills/loom-status": Text(
         operation=_names("memory.get"),
     ),
@@ -180,7 +188,8 @@ LABELS: dict[str, Text] = {
     # The served copy tells the agent to pass the id `run.begin` returned.
     "server/transport/served_skills/loom-code": Text(
         operation=_names(
-            "code.callers code.catch_up code.diagram code.enclosing code.grep code.history",
+            "code.callers code.catch_up code.diagram code.draft_doc code.enclosing code.grep",
+            "code.history",
             "code.impact code.outline code.pr_check code.read code.rename_plan code.repos",
             "code.review_brief code.search code.symbol code.test_gate code.trace code.verify",
             "code.why question.ask run.begin",
@@ -194,15 +203,16 @@ LABELS: dict[str, Text] = {
     "server/transport/served_skills/loom-memory": Text(
         operation=_names(
             "blacklist.add code.repos conflicts.resolve context.offload context.pack",
-            "decision.record",
+            "decision.outcome decision.record experiment.record hypothesis.record",
             "knowledge.corrections.open knowledge.covering knowledge.delete knowledge.get",
             "knowledge.reports.submit knowledge.search knowledge.synthesize knowledge.upsert",
-            "memory.apply_everywhere memory.delete memory.get memory.get_by_id memory.health",
-            "memory.history memory.link memory.list memory.move",
-            "memory.record.write memory.set",
+            "memory.apply_everywhere memory.chain memory.delete memory.get memory.get_by_id",
+            "memory.health memory.history memory.link memory.list memory.move",
+            "memory.record.write memory.set memory.set_aside",
             "memory.set_from_messages memory.update memory.update_by_id memory.verify",
             "memory_schema.register namespace.audit namespace.browse namespace.guide_get",
-            "namespace.guide_set namespace.validate policy.check run.begin search.query",
+            "namespace.guide_set namespace.validate policy.check requirement.record run.begin",
+            "search.query",
             "working_memory.set loom_memory_delete loom_memory_get loom_memory_set",
             "loom_memory_update loom_op loom_search",
         ),
@@ -249,7 +259,8 @@ LABELS: dict[str, Text] = {
     # The three portable copies add a connection check, which names `mentor.guide`.
     "skills/loom-code": Text(
         operation=_names(
-            "code.callers code.catch_up code.diagram code.enclosing code.grep code.history",
+            "code.callers code.catch_up code.diagram code.draft_doc code.enclosing code.grep",
+            "code.history",
             "code.impact code.outline code.pr_check code.read code.rename_plan code.repos",
             "code.review_brief code.search code.symbol code.test_gate code.trace code.verify",
             "code.why mentor.guide question.ask",
@@ -262,14 +273,16 @@ LABELS: dict[str, Text] = {
     "skills/loom-memory": Text(
         operation=_names(
             "blacklist.add code.repos conflicts.resolve context.offload context.pack",
-            "decision.record knowledge.corrections.open knowledge.covering knowledge.delete",
+            "decision.outcome decision.record experiment.record hypothesis.record",
+            "knowledge.corrections.open knowledge.covering knowledge.delete",
             "knowledge.get knowledge.reports.submit knowledge.search knowledge.synthesize",
-            "knowledge.upsert memory.apply_everywhere memory.delete memory.get memory.get_by_id",
-            "memory.health memory.history memory.link memory.list memory.move",
-            "memory.record.write memory.set memory.set_from_messages memory.update",
-            "memory.update_by_id memory.verify memory_schema.register mentor.guide",
+            "knowledge.upsert memory.apply_everywhere memory.chain memory.delete memory.get",
+            "memory.get_by_id memory.health memory.history memory.link memory.list memory.move",
+            "memory.record.write memory.set memory.set_aside memory.set_from_messages",
+            "memory.update memory.update_by_id memory.verify memory_schema.register mentor.guide",
             "namespace.audit namespace.browse namespace.guide_get namespace.guide_set",
-            "namespace.validate policy.check run.begin search.query working_memory.set",
+            "namespace.validate policy.check requirement.record run.begin search.query",
+            "working_memory.set",
             "loom_memory_delete loom_memory_get loom_memory_set loom_memory_update loom_op",
             "loom_search",
         ),
@@ -299,6 +312,7 @@ MIRRORS: dict[str, str] = {
             "loom-runs",
             "loom-session",
             "loom-setup",
+            "loom-source-spec",
             "loom-status",
             "loom-switch",
         )

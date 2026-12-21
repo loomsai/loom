@@ -1425,8 +1425,9 @@ async def test_the_read_issues_no_insert_and_no_mutation(monkeypatch: pytest.Mon
 
 
 def test_the_help_row_and_the_sdk_docstrings_keep_the_whole_summary() -> None:
-    """`loom_op` help and the generated SDK docstrings keep a docstring's first line, so
-    the sentence that says what to do with an answer is one source line."""
+    """`loom_op` help keeps the first sentence of the first paragraph and the generated
+    SDK docstrings keep the first line, so the sentence that says what to do with an
+    answer is one source line."""
     from server.operations.registry import ALL_OPERATIONS
     from server.transport.mcp_op import _purpose
 

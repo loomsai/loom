@@ -219,6 +219,34 @@ async def test_a_third_short_session_on_a_request_answers_overloaded(sessions, p
     assert pg.pool_reading()["dedicated"]["short"] == {"in_use": 0, "max": 2, "idle_locks": 0}
 
 
+@on_clock
+async def test_a_session_waits_for_its_place_no_longer_than_its_caller_has(
+    sessions, pg_clock
+) -> None:
+    """Fails when a caller with less time left than the background wait (an org's removal
+    from a pre-copy, in its share of the pass) waits for a long place the whole background
+    wait, holding its pass past its end; or when a longer time left waits past the
+    background wait."""
+    leave = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def hold() -> None:
+        async with pg.dedicated(session_class="long"):
+            entered.set()
+            await leave.wait()
+
+    holder = asyncio.create_task(hold())
+    await entered.wait()
+    for wait_s, waited in ((0.1, 0.1), (5.0, 0.4)):
+        started = pg_clock()
+        with pytest.raises(pg.PgSessionBusyError):
+            async with pg.dedicated(session_class="long", wait_s=wait_s):
+                pytest.fail("a second long session opened")
+        assert pg_clock() - started == pytest.approx(waited)
+    leave.set()
+    await holder
+
+
 @pytest.mark.asyncio
 async def test_a_saga_opens_its_steps_on_its_one_reservation(sessions) -> None:
     async with pg.reserve_long():
@@ -489,18 +517,71 @@ async def test_the_router_directory_sessions_send_the_dead_client_checks(monkeyp
         assert startup["application_name"] == "loom-router"
 
 
-@pytest.mark.parametrize("role", ["server", "worker", "command"])
-async def test_a_serving_process_opens_its_pool_with_the_reserve_and_the_latch_proof(
-    monkeypatch: pytest.MonkeyPatch, role: str
+@pytest.mark.parametrize(
+    ("role", "serves"),
+    [("server", True), ("server", False), ("worker", True), ("command", True)],
+    ids=["web", "workers-pod", "workers-child", "command"],
+)
+async def test_a_server_process_opens_its_pool_with_the_reserve_latch_proof_and_heartbeat(
+    monkeypatch: pytest.MonkeyPatch, role: str, serves: bool
 ) -> None:
     """Fails when a server process's pool has no room beside pg_pool_max_size for the
-    tenant reserve and the latch proof connection, so a pool full of requests refuses the
-    proof, or when another process's pool opens them."""
+    tenant reserve, the latch proof connection and the heartbeat connection, so a pool full
+    of requests refuses the proof or ages the process's row out, or when another process's
+    pool opens them. A chart workers pod is a server process with LOOM_SERVES_TRAFFIC=false,
+    and it beats."""
     monkeypatch.setattr(retirement.get_gate(), "role", role)
+    monkeypatch.setattr(settings, "serves_traffic", serves)
     serving = role == "server"
-    assert pg.pool_reading()["latch_proof_max"] == (pg.LATCH_PROOF_CONNECTIONS if serving else 0)
-    beside = pg.RESERVED_CONNECTIONS + pg.LATCH_PROOF_CONNECTIONS if serving else 0
+    reading = pg.pool_reading()
+    assert reading["latch_proof_max"] == (pg.LATCH_PROOF_CONNECTIONS if serving else 0)
+    assert reading["heartbeat_max"] == (pg.HEARTBEAT_CONNECTIONS if serving else 0)
+    beside = (
+        pg.RESERVED_CONNECTIONS + pg.LATCH_PROOF_CONNECTIONS + pg.HEARTBEAT_CONNECTIONS
+        if serving
+        else 0
+    )
     assert await opened_max_size(monkeypatch) == settings.pg_pool_max_size + beside
+
+
+@on_clock
+async def test_the_heartbeat_takes_its_own_connection_beside_a_full_pool(pg_clock) -> None:
+    """Fails when the heartbeat waits for a request place: with every place held, a request
+    answers 503 and the heartbeat's connection opens at once. `heartbeat_in_use` counts it,
+    and `in_use` does not."""
+    pool = FakePool()
+    leave, holders = await _fill(pool, 2)
+    with pytest.raises(pg.PgPoolBusyError):
+        await asyncio.create_task(_checkout(pool), context=_answering())
+
+    async def beat() -> dict[str, Any]:
+        async with pg.heartbeat_place(), pg._acquire(pool):
+            return pg.pool_reading()
+
+    started = pg_clock()
+    reading = await beat()
+    assert pg_clock() == started and pool.acquired == 3
+    assert (reading["heartbeat_in_use"], reading["in_use"]) == (1, 2)
+    assert pg.pool_reading()["heartbeat_in_use"] == 0
+    leave.set()
+    await asyncio.gather(*holders)
+
+
+@pytest.mark.parametrize("place", ["heartbeat_place", "latch_proof_place"])
+async def test_a_task_started_inside_an_own_place_takes_a_request_place(place: str) -> None:
+    """Fails when a deferred task inherits the place's flag, as the leader's sweeps, started
+    from the beat, would: it would take the place's connection, which no place counts."""
+    seen: list[bool] = []
+    pool = FakePool()
+
+    async def task() -> None:
+        seen.extend(own.held.get() for own in pg._OWN_CONNECTIONS)
+        async with pg._acquire(pool):
+            seen.append(pg.pool_reading()["in_use"] == 1)
+
+    async with getattr(pg, place)():
+        await background.create_deferred_task(task())
+    assert seen == [False, False, True]
 
 
 def test_the_readings_carry_no_tenant() -> None:
@@ -513,6 +594,8 @@ def test_the_readings_carry_no_tenant() -> None:
         "max",
         "latch_proof_in_use",
         "latch_proof_max",
+        "heartbeat_in_use",
+        "heartbeat_max",
         "dedicated",
         "overloaded_total",
     }
@@ -635,9 +718,9 @@ def busy_long(monkeypatch: pytest.MonkeyPatch, sessions) -> list[str]:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     recorded: list[str] = []
 
-    async def begin(input: Any) -> Any:
+    async def begin(input: Any, *, erasure_id: str | None = None) -> Any:
         recorded.append("begin")
-        return input, {"attempts": 1}, "e1", None
+        return input, {"attempts": 1}, erasure_id or "e1", None
 
     async def run(**_: Any) -> Any:
         recorded.append("run")

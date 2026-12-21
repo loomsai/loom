@@ -326,13 +326,13 @@ describe("CopyRuleDialog", () => {
       new ApiError({
         status: 403,
         code: "AUTH_INSUFFICIENT",
-        message: "'olga@example.com' cannot read acme/ops; cannot copy from it",
+        message: "'olga@example.com' cannot read 'acme/ops'; cannot copy from it",
       }),
     );
     await save(user);
     const source = screen.getByLabelText("From");
     await waitFor(() => expect(source).toHaveAttribute("aria-invalid", "true"));
-    expect(source).toHaveAccessibleDescription(/cannot read acme\/ops; cannot copy from it/);
+    expect(source).toHaveAccessibleDescription(/cannot read 'acme\/ops'; cannot copy from it/);
     expect(name).not.toHaveAttribute("aria-invalid");
     expect(screen.queryByRole("alert")).toBeNull();
 

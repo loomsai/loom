@@ -1,0 +1,40 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/pages/a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+    "query": {}
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "object": "page",
+      "id": "a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+      "created_time": "2026-03-02T09:00:00.000Z",
+      "last_edited_time": "2026-03-02T09:00:00.000Z",
+      "parent": {
+        "type": "workspace",
+        "workspace": true
+      },
+      "in_trash": false,
+      "properties": {
+        "title": {
+          "id": "title",
+          "type": "title",
+          "title": [
+            {
+              "type": "text",
+              "text": {
+                "content": "Revoked",
+                "link": null
+              },
+              "plain_text": "Revoked",
+              "href": null
+            }
+          ]
+        }
+      },
+      "url": "https://pages.example.test/a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+      "public_url": null
+    }
+  }
+}

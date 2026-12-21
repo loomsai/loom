@@ -1,0 +1,37 @@
+# Document sources: their upstream budgets and their catalogue cards.
+#
+# Upstream budgets (docs/architecture/upstream-budgets.md) are counted by each process
+# outside private work. Grouped by the upstream and the method class only: the credential
+# and the source show in the drill-down (Library → Sources, and knowledge.source.list for
+# a namespace admin), never as a label.
+#
+# The knowledge_source_governance pass counts the active sources whose card's examples last
+# found nothing, or rely on a field the source's last complete listing lacked. Its process
+# reports the count for an hour after each pass.
+groups:
+  - name: loom-sources
+    rules:
+      # Callers stopped on the budget, or the upstream kept answering rate limits.
+      - alert: LoomUpstreamThrottled
+        expr: |
+          sum by (kind, method_class) (increase(loom_upstream_budget_draws_total{job="__JOB__",outcome="refused"}[15m])) > 0
+          or
+          sum by (kind, method_class) (increase(loom_upstream_budget_throttles_total{job="__JOB__"}[15m])) >= 3
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "The {{ $labels.kind }} upstream's {{ $labels.method_class }} budget is exhausted"
+          description: "For 30 minutes callers stopped on the budget, or the upstream kept answering rate limits. Library → Sources shows which source is paused or throttled; the runbook lists the paused and throttled budgets by org and credential."
+          runbook_url: __RUNBOOK_URL__#loomupstreamthrottled
+      - alert: LoomCatalogCardProbeFailing
+        expr: max(loom_catalog_cards_probe_failing{job="__JOB__"}) > 0
+        for: 30m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "A source card's examples find nothing, or name a field its source lacks"
+          description: "{{ $value }} active sources have a card whose last probe found nothing for an example, or whose examples rely on a field the source's last complete listing did not provide. ops.incidents names each as a source_contract incident with the reason card_probe_failing."
+          runbook_url: __RUNBOOK_URL__#loomcatalogcardprobefailing

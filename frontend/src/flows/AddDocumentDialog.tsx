@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Alert } from "../components/ui/Alert";
 import { Button } from "@clickhouse/click-ui/Button";
 import { Label } from "@clickhouse/click-ui/Label";
@@ -24,10 +25,18 @@ import { WriteConflictNotice } from "../components/WriteConflictNotice";
 import { displayLink } from "../lib/displayLink";
 import { docsText } from "../lib/docsText";
 import { fmtInt } from "../lib/format";
+import { slugify } from "../lib/docFiles";
+import {
+  FRONTMATTER_HEAD_BYTES,
+  frontmatterFields,
+  frontmatterNamesDecisions,
+  isMarkdownFile,
+} from "../lib/frontmatterDecisions";
 import { DATE_NOT_STORED, DOCUMENT_DATE, DOCUMENT_DATE_HINT, DOCUMENT_DATE_RANGE } from "../lib/documentWords";
 import { humanizeError, toastCommitted } from "../lib/errorWords";
 import { isPublicationPending } from "../lib/errors";
 import { holdErrorCopy, openHoldAction } from "../lib/legalHolds";
+import { NotAppliedError, notAppliedLine, requireApplied } from "../lib/notApplied";
 import {
   CREATE_ONLY,
   type WriteConflict,
@@ -47,14 +56,23 @@ import { foldersNotRead, type PickedEntry } from "../lib/batchIngest";
 import { storedWarnings } from "../lib/storedWarnings";
 import {
   FollowLost,
+  fileKinds,
   fileVerdict,
   type IngestPhase,
   ingestFile,
   ingestStep,
+  isMediaJob,
   stopFoundPublished,
   tagsFrom,
   titleFromName,
+  transcribedLine,
 } from "../lib/fileIngest";
+import {
+  TRANSCRIPTION_DEFAULTS,
+  type TranscriptionForm,
+  transcriptionBody,
+  transcriptionRefusals,
+} from "../lib/transcription";
 import {
   FolderTooLarge,
   pickedFolder,
@@ -63,6 +81,7 @@ import {
   skipsLine,
   captureFileDrop,
 } from "../lib/folderUpload";
+import { TranscriptionOptions } from "./addDocument/TranscriptionOptions";
 import { BatchUpload } from "./BatchUpload";
 import { AllowPartial, IngestProgress, PickedFile, readableFormats, useKnowledgeFormatsRead } from "./FileIngest";
 
@@ -136,11 +155,14 @@ export const SOURCE_DATE_FIRST = "1970-01-01T00:00:00.000Z";
 export const SOURCE_DATE_END = "2100-01-01T00:00:00.000Z";
 /** The request field that carries the date, as a write's answer names it when ignored. */
 const DATE_FIELD = "source_modified_at";
+/** The request field that carries the transcription options, and its words on screen. */
+const TRANSCRIPTION_FIELD = "transcription";
+const TRANSCRIPTION_LABELS = { [TRANSCRIPTION_FIELD]: "transcription options" };
 
 /** What a job the dialog stops following does: it goes on, and a reload shows it (a
  *  replaced document shows its new revision). */
 function goesOn(sourceUri: string, replacing: boolean): string {
-  const shows = replacing ? "its new revision shows" : "it is in the Library";
+  const shows = replacing ? "its new revision shows" : "it is listed in Documents";
   return `${sourceUri} goes on extracting; ${shows} once it publishes and the list is reloaded`;
 }
 
@@ -205,13 +227,19 @@ export function AddDocumentDialog({
   const [note, setNote] = useState("");
   // Files read so far from a dropped folder, while it is read; null otherwise.
   const [reading, setReading] = useState<number | null>(null);
-  // Counts folder reads: a read whose dialog closed, or that a newer pick replaced, is dropped.
+  // Counts closes, folder reads and one-file picks: a read one of them overtook (a folder's,
+  // or a picked file's start or its text for Paste its text instead) is dropped.
   const readSeq = useRef(0);
+  // The picked Markdown file whose frontmatter names decisions, which an upload never links.
+  const [decisionsIn, setDecisionsIn] = useState<File | null>(null);
   const readStop = useRef<AbortController | null>(null);
   // What reading a folder left out, said beside the batch.
   const [readNote, setReadNote] = useState("");
   const [sourceUri, setSourceUri] = useState("");
   const [title, setTitle] = useState("");
+  // The title and tags the pasted text's frontmatter last filled in: a field that still holds
+  // them follows the text, and one typed in keeps what was typed.
+  const fromFrontmatter = useRef({ title: "", tags: "" });
   const [description, setDescription] = useState("");
   const [content, setContent] = useState("");
   const [tagsInput, setTagsInput] = useState("");
@@ -223,6 +251,12 @@ export function AddDocumentDialog({
   // did not read: a server a release behind stores the document without it.
   const dateIgnored = useRef(false);
   const [allowPartial, setAllowPartial] = useState(false);
+  // An audio or video file's transcription options, and whether a press has checked them:
+  // from then on a value the server would refuse is said under its field as it is edited.
+  const [transcriptionForm, setTranscriptionForm] = useState<TranscriptionForm>(TRANSCRIPTION_DEFAULTS);
+  const [optionsChecked, setOptionsChecked] = useState(false);
+  // What a server a release behind did with an upload whose options it did not read.
+  const [unapplied, setUnapplied] = useState("");
   // "upload" can be cancelled (nothing is queued yet); "queue" and "save" hold the dialog
   // open (the call may have taken effect); "follow" closes, the job going on on the server.
   const [busy, setBusy] = useState<IngestPhase | "save" | null>(null);
@@ -261,6 +295,24 @@ export function AddDocumentDialog({
   const [stopping, setStopping] = useState(false);
   const { formats, settled: formatsRead } = useKnowledgeFormatsRead(identity, open);
   const verdict = file ? fileVerdict(file, formats) : null;
+  // The options go with a file the server transcribes and nothing else: on any other it
+  // names them as ignored, which would read as a server that does not take them.
+  const optionsShown = mode === "file" && !!verdict && !verdict.refusal && isMediaJob(verdict);
+  const optionsErrors = optionsShown && optionsChecked ? transcriptionRefusals(transcriptionForm) : {};
+  const optionsRefused = () => optionsShown && Object.keys(transcriptionRefusals(transcriptionForm)).length > 0;
+  // A deployment that reads no document file takes pasted text: an Add opens on Paste text,
+  // once per opening, unless it came with a file or replaces a document.
+  const readsNoFiles = fileKinds(formats) === "";
+  const tabPicked = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      tabPicked.current = false;
+      return;
+    }
+    if (tabPicked.current || !formatsRead) return;
+    tabPicked.current = true;
+    if (readsNoFiles && !replaceMode && !initialDrop) setMode((m) => (m === "file" && !file ? "paste" : m));
+  }, [open, formatsRead, readsNoFiles, replaceMode, initialDrop, file]);
   // Leaving the page stops the following and a folder read, as closing does; the job goes on
   // on the server.
   useEffect(
@@ -328,6 +380,7 @@ export function AddDocumentDialog({
     setNote("");
     setSourceUri("");
     setTitle("");
+    fromFrontmatter.current = { title: "", tags: "" };
     setDescription("");
     setContent("");
     setTagsInput("");
@@ -336,6 +389,9 @@ export function AddDocumentDialog({
     setDateError(null);
     dateIgnored.current = false;
     setAllowPartial(false);
+    setTranscriptionForm(TRANSCRIPTION_DEFAULTS);
+    setOptionsChecked(false);
+    setUnapplied("");
     setError(null);
     setHold(null);
     setConflict(null);
@@ -355,7 +411,7 @@ export function AddDocumentDialog({
     if (entries.length === 0) {
       // What reading left out may be why: a folder that is itself hidden, say.
       const left = skips ? skipsLine(skips) : "";
-      setError(`The folder holds no files the Library could take.${left ? ` ${left}` : ""}`);
+      setError(`The folder holds no files that can be added.${left ? ` ${left}` : ""}`);
       return;
     }
     setError(null);
@@ -413,11 +469,39 @@ export function AddDocumentDialog({
 
   const onPickFile = (f: File | null) => {
     if (!f) return;
+    const seq = ++readSeq.current;
     setError(null);
+    setUnapplied("");
     setStep("");
     setFile(f);
     if (!sourceUri) setSourceUri(f.name);
     if (!title) setTitle(titleFromName(f.name));
+    if (!isMarkdownFile(f)) return;
+    f.slice(0, FRONTMATTER_HEAD_BYTES)
+      .text()
+      .then(
+        (head) => seq === readSeq.current && frontmatterNamesDecisions(head) && setDecisionsIn(f),
+        // An unread start shows no line: the upload goes as it would.
+        () => {},
+      );
+  };
+  const namesDecisions = !!file && file === decisionsIn && !batch;
+  // Paste its text instead: the file's text goes to Paste text, which links its decisions,
+  // keeping what the form holds but the file.
+  const pasteInstead = async (f: File) => {
+    const seq = readSeq.current;
+    try {
+      const text = await f.text();
+      if (seq !== readSeq.current) return;
+      flushSync(() => {
+        setContent(text);
+        setMode("paste");
+        setFile(null);
+      });
+      document.getElementById("add-doc-content")?.focus();
+    } catch (err) {
+      if (seq === readSeq.current) setError(humanizeError(err));
+    }
   };
 
   // A drop outside the dialog keeps the collections it opened with, as a drop inside does.
@@ -425,6 +509,17 @@ export function AddDocumentDialog({
     if (initialDrop) onDropped(initialDrop);
   }, [initialDrop]);
 
+  // Pasted Markdown's frontmatter fills the title and the tags, as a picked file's name fills
+  // the title. A replace keeps the document's own.
+  const onContent = (text: string) => {
+    setContent(text);
+    if (replaceMode) return;
+    const read = frontmatterFields(text.slice(0, FRONTMATTER_HEAD_BYTES));
+    const filled = { title: read.title, tags: read.tags.join(", ") };
+    if (title === fromFrontmatter.current.title) setTitle(filled.title);
+    if (tagsInput === fromFrontmatter.current.tags) setTagsInput(filled.tags);
+    fromFrontmatter.current = filled;
+  };
   const tags = () => tagsFrom(tagsInput);
   // The date a replace read, while the field still shows its day: it goes back exactly as
   // read, so a replace that leaves the field alone keeps the time of day.
@@ -451,8 +546,11 @@ export function AddDocumentDialog({
     const at = dayBound(sourceDay);
     return !at || dayAt(at) !== sourceDay || at < SOURCE_DATE_FIRST || at >= SOURCE_DATE_END;
   };
+  // Pasted text left without an address is added at one made from its title.
+  const madeUri = mode === "paste" && !replaceMode && !sourceUri.trim() && title.trim() ? slugify(title) : "";
+  const uri = sourceUri.trim() || madeUri;
   const canSubmit =
-    sourceUri.trim() !== "" &&
+    uri !== "" &&
     busy === null &&
     reading === null &&
     (!replaceMode || opened.revision !== null) &&
@@ -490,9 +588,38 @@ export function AddDocumentDialog({
     setBusy(null);
   };
 
+  // A job a server a release behind queued without the transcription options is cancelled
+  // rather than transcribed without them; the form keeps them for after the upgrade.
+  const cancelUnapplied = async (queued: string, uri: string) => {
+    setStep("");
+    try {
+      const r = await cancelIngestion(identity, queued);
+      // Published in the moment before the cancel: the document stands, without them.
+      const added = stopFoundPublished(r);
+      if (added) onAdded();
+      setUnapplied(
+        notAppliedLine([TRANSCRIPTION_FIELD], {
+          labels: TRANSCRIPTION_LABELS,
+          then: added ? `${uri} was already added without them.` : "The upload was cancelled; nothing was stored.",
+        }),
+      );
+    } catch (e) {
+      const line = notAppliedLine([TRANSCRIPTION_FIELD], {
+        labels: TRANSCRIPTION_LABELS,
+        then: "Cancelling the upload failed, so it may be added without them:",
+      });
+      setError(`${line} ${humanizeError(e)}`);
+    }
+    setJobId(null);
+    setBusy(null);
+  };
+
   const submitFile = async (uri: string, guard: RevisionGuard) => {
     if (!file) return;
     const adds = guard.expected_revision === 0;
+    const transcription = optionsShown ? transcriptionBody(transcriptionForm) : undefined;
+    // The job the ingest queued, for the cancel of one queued without its options.
+    let queued = "";
     const ctrl = new AbortController();
     following.current = ctrl;
     setBusy("upload");
@@ -510,6 +637,7 @@ export function AddDocumentDialog({
           description: description.trim(),
           tags: tags(),
           allow_partial: allowPartial,
+          transcription,
           ...sourceFields(),
           ...guard,
         },
@@ -520,14 +648,18 @@ export function AddDocumentDialog({
         {
           signal: ctrl.signal,
           onQueued: (id, ignored) => {
+            queued = id;
             setJobId(id);
             dateIgnored.current = ignored.includes(DATE_FIELD);
+            // Throws before the first poll when the server did not read the options.
+            if (transcription) requireApplied("knowledge.ingest", { ignored_args: ignored }, [TRANSCRIPTION_FIELD]);
           },
         },
       );
       if (status.state === "ready" || status.state === "partial") {
         const what = `${adds ? "Added" : "Replaced"} ${uri}: revision ${status.revision}`;
-        if (status.state === "ready") finish(what);
+        if (isMediaJob(status)) finish(`${what}, ${transcribedLine(status)}.`);
+        else if (status.state === "ready") finish(what);
         else {
           const lost = status.coverage?.lost?.length ? ` (lost: ${status.coverage.lost.join(", ")})` : "";
           finish(`${what}, partial: part of the file could not be read${lost}`, "info");
@@ -542,6 +674,9 @@ export function AddDocumentDialog({
       setStep("");
       setError(status.found ? `${file.name}: ${ingestStep(status)}` : "The ingest job was not found.");
     } catch (e) {
+      // Queued without its options: cancelled even when the page has gone meanwhile, or the
+      // recording would be transcribed without them and nobody told.
+      if (e instanceof NotAppliedError) return cancelUnapplied(queued, uri);
       if (ctrl.signal.aborted) return; // closed while following: the job goes on
       if (e instanceof FollowLost) {
         // Queued, but no longer heard of: say it goes on rather than offer to send it again.
@@ -572,7 +707,7 @@ export function AddDocumentDialog({
       dateIgnored.current = (r.ignored_args ?? []).includes(DATE_FIELD);
       // Heads-up when this text duplicates an existing doc under a different source_uri.
       if (r.duplicate_of_uri && r.duplicate_of_uri !== uri) {
-        toast(`Same content already in your library as "${r.duplicate_of_uri}" — keeping both`, "info");
+        toast(`Same content already in your documents as "${r.duplicate_of_uri}" — keeping both`, "info");
       }
       finish(guard.expected_revision === 0 ? `Added ${uri}` : `Replaced ${uri}`);
       // The text is stored either way; what it could not track, link or serve is said as served.
@@ -593,14 +728,16 @@ export function AddDocumentDialog({
     }
   };
 
-  // Every write passes the date check here: the ways past a conflict send without `onSubmit`,
-  // and the field is open again by then. Each write starts without the last one's hold and
-  // conflict, so a second refusal is a new alert.
+  // Every write passes the date and transcription checks here: the ways past a conflict send
+  // without `onSubmit`, and the fields are open again by then. Each write starts without the
+  // last one's hold and conflict, so a second refusal is a new alert.
   const send = (uri: string, guard: RevisionGuard) => {
     if (dateRefused()) return setDateError(DOCUMENT_DATE_RANGE);
+    if (optionsRefused()) return setOptionsChecked(true);
     setHold(null);
     setConflict(null);
     setError(null);
+    setUnapplied("");
     dateIgnored.current = false;
     return mode === "file" ? submitFile(uri, guard) : submitText(uri, guard);
   };
@@ -610,16 +747,18 @@ export function AddDocumentDialog({
     // sent: one press says each that is wrong.
     const linkRefused = !!sourceLink.trim() && !displayLink(sourceLink.trim());
     const dayRefused = dateRefused();
+    const transcriptionRefused = optionsRefused();
     setDateError(dayRefused ? DOCUMENT_DATE_RANGE : null);
+    if (optionsShown) setOptionsChecked(true);
     if (linkRefused) {
       setHold(null);
       setError("Source link: an https link with a host and no user name, such as https://wiki.example.com/page.");
-    } else if (dayRefused) {
+    } else if (dayRefused || transcriptionRefused) {
       // The line an earlier press left is not this one's: a link it refused passes now.
       setError(null);
     }
-    if (linkRefused || dayRefused) return;
-    typedUri.current = sourceUri.trim();
+    if (linkRefused || dayRefused || transcriptionRefused) return;
+    typedUri.current = uri;
     // A Replace writes over the revision opened; an Add only where no document is live.
     await send(typedUri.current, replaceMode ? overRevision(opened.revision ?? 0) : CREATE_ONLY);
   };
@@ -670,6 +809,13 @@ export function AddDocumentDialog({
     }
   };
   const readable = readableFormats(formats);
+  // Pasted text needs no address of its own: the hint says the one it gets, or what makes one.
+  const uriHint =
+    mode !== "paste" || sourceUri.trim()
+      ? ""
+      : madeUri
+        ? `Left empty, it is added at ${madeUri}, made from the title.`
+        : "Left empty, it is made from the title: give it a title or an address.";
 
   return (
     <Modal
@@ -809,8 +955,22 @@ export function AddDocumentDialog({
                     )}
                   </div>
                 </DropZone>
+                {/* Always on the page, so a screen reader hears the line when it comes. */}
+                <p aria-live="polite" className="text-sm empty:mb-0">
+                  {namesDecisions ? docsText("ui.write.upload_decisions") : ""}
+                </p>
+                {namesDecisions && file && (
+                  <Button
+                    type="secondary"
+                    htmlType="button"
+                    disabled={busy !== null || reading !== null}
+                    onClick={() => void pasteInstead(file)}
+                  >
+                    {docsText("ui.write.paste_instead")}
+                  </Button>
+                )}
                 <p className="text-xs text-text-muted">
-                  The server reads the file{readable ? ` (${readable})` : ""}; its text shows in the Library once the
+                  The server reads the file{readable ? ` (${readable})` : ""}; its text shows in Documents once the
                   ingest publishes.
                 </p>
                 {verdict?.refusal && <Alert role="alert" state="danger" text={verdict.refusal} />}
@@ -819,15 +979,28 @@ export function AddDocumentDialog({
                 <p aria-live="polite" className="text-sm text-text-muted empty:mb-0">
                   {reading === null ? "" : `Reading the folder… ${reading} file${reading === 1 ? "" : "s"}`}
                 </p>
+                {optionsShown && (
+                  <TranscriptionOptions
+                    value={transcriptionForm}
+                    onChange={setTranscriptionForm}
+                    errors={optionsErrors}
+                    disabled={busy !== null}
+                  />
+                )}
                 <AllowPartial checked={allowPartial} onChange={setAllowPartial} disabled={busy !== null} />
               </Tabs.Content>
               <Tabs.Content value="paste" className="pt-4">
+                {readsNoFiles && (
+                  <p className="mb-2 text-sm text-text-muted">
+                    This deployment reads no document files yet: paste the document's text.
+                  </p>
+                )}
                 <TextAreaField
                   id="add-doc-content"
                   disabled={busy !== null}
                   label="Content"
                   value={content}
-                  onChange={setContent}
+                  onChange={onContent}
                   placeholder="Paste the document text here. Loom chunks + embeds on upload."
                   rows={10}
                 />
@@ -837,19 +1010,31 @@ export function AddDocumentDialog({
             {/* Locked in Replace mode, so the new content is the document's next revision
               rather than a second document under another URI. */}
             {!replaceMode && (
-              <TextField
-                id="add-doc-source-uri"
-                disabled={busy !== null}
-                label="Source URI (stable identifier the agent cites — a path, URL, or slug)"
-                value={sourceUri}
-                onChange={setSourceUri}
-                placeholder="docs/getting-started/quickstart.md"
-              />
+              <div>
+                <TextField
+                  id="add-doc-source-uri"
+                  disabled={busy !== null}
+                  label="Source URI (stable identifier the agent cites — a path, URL, or slug)"
+                  value={sourceUri}
+                  onChange={setSourceUri}
+                  placeholder="docs/getting-started/quickstart.md"
+                  aria-describedby={uriHint ? "add-doc-source-uri-hint" : undefined}
+                />
+                {uriHint && (
+                  <p id="add-doc-source-uri-hint" className="mt-1 text-xs text-text-muted">
+                    {uriHint}
+                  </p>
+                )}
+              </div>
             )}
             <TextField
               id="add-doc-title"
               disabled={busy !== null}
-              label="Title (optional — overrides filename in the Library list)"
+              label={
+                mode === "paste"
+                  ? "Title (shown in the Documents list)"
+                  : "Title (optional — overrides filename in the Documents list)"
+              }
               value={title}
               onChange={setTitle}
               placeholder="Onboarding guide"
@@ -857,7 +1042,7 @@ export function AddDocumentDialog({
             <TextAreaField
               id="add-doc-description"
               disabled={busy !== null}
-              label="Description (optional — one-line summary; improves retrieval and shows in the Library list)"
+              label="Description (optional — one-line summary; improves retrieval and shows in the Documents list)"
               value={description}
               onChange={setDescription}
               placeholder="What's in this document, in one or two sentences."
@@ -907,6 +1092,7 @@ export function AddDocumentDialog({
               )}
             </div>
             <IngestProgress step={step} />
+            {unapplied && <Alert role="status" state="warning" text={unapplied} />}
             {errorLine && (
               <Alert
                 role="alert"

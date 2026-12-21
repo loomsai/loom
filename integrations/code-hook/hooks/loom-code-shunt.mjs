@@ -51,7 +51,9 @@
 //
 // Output: the client's allow output (nothing for Claude Code and Codex, `{}`
 // for Cursor, Copilot CLI and Gemini CLI), one `deny` whose reason carries the
-// index's answer, or the tool input replaced.
+// index's answer, or the tool input replaced. The reason is written with what
+// is not drawn as its escape (lib/host-text.mjs); a replaced input is written
+// as given.
 // Whatever fails or hangs (the adapter's import, the payload, the policy), the
 // hook prints the allow output and exits 0 by HOOK_DEADLINE_MS. This file and
 // the modules it imports statically import nothing that could fail or hang.
@@ -111,6 +113,16 @@ async function claimCall(call) {
   }
 }
 
+/** What `adapter` prints for `verdict`. A refusal's text is written as a hook
+ *  hands text to its host, by a module loaded here: the entry's static imports
+ *  stay the ones that cannot fail or hang. A replaced tool input is data the
+ *  tool reads, and is written as given. */
+async function replyTo(adapter, verdict) {
+  if (verdict.action !== "deny") return adapter.reply(verdict).stdout;
+  const { hostText } = await import("../lib/host-text.mjs");
+  return adapter.reply({ ...verdict, text: hostText(verdict.text) }).stdout;
+}
+
 async function main() {
   const payload = await readStdinObject();
   if (process.argv[2] === "SessionEnd") return finish(await endSession(payload));
@@ -140,10 +152,10 @@ async function main() {
   if (search) {
     const { judgeTracker } = await import("../lib/tracker-shunt.mjs");
     const verdict = await judgeTracker(call, search, ctx);
-    if (verdict) return finish(adapter.reply(verdict).stdout);
+    if (verdict) return finish(await replyTo(adapter, verdict));
   }
   const { judge } = await import("../lib/code-policy.mjs");
-  return finish(adapter.reply(await judge(call, ctx)).stdout);
+  return finish(await replyTo(adapter, await judge(call, ctx)));
 }
 
 /** The end of a session: flush its event spools while the code plane runs

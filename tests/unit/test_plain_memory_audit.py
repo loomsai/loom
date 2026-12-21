@@ -366,3 +366,76 @@ async def test_failed_receipt_still_reconciles_an_embedded_revisions_graph(plain
             ),
         )
     assert graph == set()
+
+
+@pytest.mark.parametrize("kind", ["episodic", "profile"])
+async def test_a_non_searchable_write_answers_its_row_active(plain: Any, kind: str) -> None:
+    """The receipt names the stored row's status, as a searchable write's does."""
+    out = await set_commit._set_plain_insert(_write(kind=kind), object())
+    assert out.status == "active"
+
+
+_EPISODIC_LINE = (
+    "not_searchable: memory_type 'episodic' is stored without an embedding, so "
+    "memory.search never returns it; memory.get reads it by key. Write 'semantic' for "
+    "a memory to recall by search."
+)
+_PROFILE_LINE = (
+    "not_searchable: memory.search leaves out memory_type 'profile'; profile.render "
+    "and search.query (loom_search over MCP) serve it, and memory.get reads it by key."
+)
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize(
+    ("sent", "classified", "said"),
+    [
+        ("episodic", "", _EPISODIC_LINE),
+        ("profile", "", _PROFILE_LINE),
+        ("semantic", "", None),
+        ("semantic", "episodic", _EPISODIC_LINE),
+        ("episodic", "semantic", None),
+    ],
+)
+async def test_a_write_says_when_memory_search_leaves_its_type_out(
+    monkeypatch: pytest.MonkeyPatch, sent: str, classified: str, said: str | None, dry_run: bool
+) -> None:
+    """Where only the server log said so, a dry run included, by the type the classify
+    hook resolved: an episodic row belongs in `semantic` to be recalled, while a profile
+    row has its own readers, so it is not told to become a duplicate semantic row."""
+    from server.memory.app import classify, namespace_types, write
+    from tests.unit.memory_store import MemoryStore, wire_memory_store
+
+    wire_memory_store(monkeypatch, MemoryStore())
+
+    async def config(org: str, ns: str) -> tuple[str, str]:
+        return "https://classify.example", "t"
+
+    async def types(org: str, ns: str) -> list[Any]:
+        return [{"memory_type": "semantic"}, {"memory_type": "episodic"}]
+
+    async def resolved(**_: Any) -> str:
+        return classified
+
+    monkeypatch.setattr(classify, "get_namespace_classify_config", config)
+    monkeypatch.setattr(namespace_types, "list_type_configs", types)
+    monkeypatch.setattr(classify, "classify", resolved)
+    input = MemorySetInput(
+        org="o",
+        namespace="n",
+        agent="a",
+        memory_key="k",
+        value="v",
+        memory_type=sent,
+        classify=bool(classified),
+        dry_run=dry_run,
+    )
+    out = await write.handle_memory_set(input)
+    assert out.advisories == ([said] if said else [])
+
+
+async def test_a_high_write_of_a_searchable_type_answers_active_with_no_advisory(
+    plain: Any,
+) -> None:
+    out = await set_commit._set_plain_insert(_write(kind="semantic", high=True), object())
+    assert out.status == "active" and out.advisories == []

@@ -6,7 +6,6 @@ exactly as before."""
 from __future__ import annotations
 
 import json
-import uuid
 from typing import Any
 
 import pytest
@@ -14,6 +13,8 @@ import pytest
 from server.tracker.domain import automap, columns
 from server.tracker.domain import contract as rc
 from server.tracker.domain import mapping as m
+from server.tracker.domain.item_ids import TRACKER_ITEM_NS, item_id, legacy_id
+from tests.unit.clickhouse_local import CLICKHOUSE, run
 
 ACME_LIVE = {
     "acme.issues": {
@@ -174,9 +175,10 @@ def test_a_mapped_table_supplies_every_column_the_statements_read() -> None:
         "FROM `acme`.`issues`)"
     )  # MergeTree: no FINAL
     assert "ifNull(toDateTime64(`closed_at`, 3), toDateTime64(0, 3)) AS `closed_at`" in sql
-    # the id is derived, exactly as namespaces.doc_id computes it
-    assert "6ba7b8109dad11d180b400c04fd430c8" == uuid.NAMESPACE_DNS.hex
-    assert "'github_issue_private:', 'github_issue:')" in sql
+    # the id is derived, as `item_ids.item_id` computes it, from `source_id` here: the
+    # mapping names no `upstream_id`, and no visibility enters it
+    assert TRACKER_ITEM_NS.hex in sql and "concat('issue:', if('' != ''," in sql
+    assert "_private:" not in sql
     replacing = m.TableMap(
         source="acme.issues", columns=mp.tables["github_issues"].columns, final=True
     )
@@ -196,7 +198,7 @@ def test_unmapped_columns_are_derived_where_the_mapping_says_enough() -> None:
     assert "greatest(" in prs and "AS `updated_at`" in prs
     assert "ifNull(`pr_id`, toUInt64(0)) AS `number`" in prs  # number mirrors pr_number
     edges = m.table_sql("edges", mp.tables["edges"], "acme", ACME_LIVE, final=False)
-    assert edges.count("toUUID(UUIDNumToString(") == 2  # from_id and to_id, derived
+    assert edges.count("multiIf(") == 2  # from_id and to_id, derived from type and ref
 
 
 def test_the_check_names_what_is_missing_and_what_defaults() -> None:
@@ -424,10 +426,9 @@ def test_checks_follow_the_tracker_then_the_deployment(monkeypatch) -> None:
     entry = lambda extra: json.dumps(  # noqa: E731
         {
             "sources": {"acme": {**base, **extra}},
-            "namespaces": {"tracker-acme": {"source": "acme", "repos": ["Acme/w"]}},
+            "namespaces": {"tracker-acme": {"org": "acme", "source": "acme", "repos": ["Acme/w"]}},
         }
     )
-    monkeypatch.setattr(settings, "tracker_org", "acme", raising=False)
     monkeypatch.setattr(settings, "tracker_checks_from", "", raising=False)
     monkeypatch.setattr(settings, "tracker_checks_repo", "", raising=False)
     monkeypatch.setattr(settings, "tracker_sources_json", entry({}), raising=False)
@@ -484,3 +485,133 @@ def test_an_error_on_a_longer_named_table_leaves_its_prefix_twin_mapped() -> Non
     rep = rc.diff_mapped("acme", "acme", mapping, live)
     assert rep.mapping_errors == ["version_history_private.bogus: not a column loom reads"]
     assert set(rep.mapped) == {"github_issues", "version_history"}
+
+
+# ---- ids that follow the upstream id -------------------------------------------------
+
+_HELPDESK_LIVE = {
+    "acme.tickets": {
+        "node": "String",
+        "repo": "String",
+        "n": "UInt32",
+        "private": "UInt8",
+    },
+    "acme.links": {"src": "String", "dst": "String", "kind": "String"},
+    "acme.cases": {"case_key": "String"},
+}
+
+
+def _helpdesk(*, upstream: bool = True) -> m.SourceMapping:
+    ref = {"concat": ["repo", {"lit": "#"}, "n"]}
+    cols: dict[str, Any] = {"source_id": ref, "number": "n", "is_private": "private"}
+    if upstream:
+        cols["upstream_id"] = "node"
+    return m.parse(
+        {
+            "tables": {
+                "github_issues": {"source": "acme.tickets", "columns": cols},
+                "support_cases": {"source": "acme.cases", "columns": {"source_id": "case_key"}},
+                "edges": {
+                    "source": "acme.links",
+                    "columns": {
+                        "from_ref": "src",
+                        "to_ref": "dst",
+                        "from_type": "kind",
+                        "to_type": "kind",
+                        "rel_type": {"lit": "related_to"},
+                    },
+                },
+            }
+        }
+    )
+
+
+def _helpdesk_setup(tickets: list[tuple[str, str, int, int]], links=()) -> list[str]:
+    values = ", ".join(f"('{node}', '{repo}', {n}, {p})" for node, repo, n, p in tickets)
+    setup = [
+        "CREATE DATABASE acme",
+        "CREATE TABLE acme.tickets (node String, repo String, n UInt32, private UInt8) "
+        "ENGINE = Memory",
+        "CREATE TABLE acme.links (src String, dst String, kind String) ENGINE = Memory",
+        "CREATE TABLE acme.cases (case_key String) ENGINE = Memory",
+        "INSERT INTO acme.cases VALUES ('acme/escalations#8')",
+    ]
+    if tickets:
+        setup.append(f"INSERT INTO acme.tickets VALUES {values}")
+    if links:
+        setup.append(
+            "INSERT INTO acme.links VALUES "
+            + ", ".join(f"('{s}', '{d}', '{k}')" for s, d, k in links)
+        )
+    return setup
+
+
+def _mapped_ids(mp: m.SourceMapping, setup: list[str]) -> list[dict[str, Any]]:
+    sql = m.table_sql(
+        "github_issues", mp.tables["github_issues"], "acme", _HELPDESK_LIVE, final=False
+    )
+    return run(setup, f"SELECT source_id, toString(id) AS id FROM {sql} ORDER BY source_id")
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_a_mapped_item_keeps_its_id_through_a_visibility_change_or_a_move() -> None:
+    """The id follows the mapped upstream id, so the row of a private copy, a public one
+    and one moved to another repository is one item; with no upstream id it follows
+    `source_id`, and no visibility enters it either way."""
+    tickets = [
+        ("U1", "acme/widgets", 7, 0),
+        ("U1", "acme/widgets", 7, 1),
+        ("U1", "acme/moved", 3, 1),
+        ("", "acme/widgets", 9, 1),
+    ]
+    rows = _mapped_ids(_helpdesk(), _helpdesk_setup(tickets))
+    stable = str(item_id("issue", "U1"))
+    assert [r["id"] for r in rows if r["source_id"] != "acme/widgets#9"] == [stable] * 3
+    assert {"source_id": "acme/widgets#9", "id": str(item_id("issue", "acme/widgets#9"))} in rows
+    # unmapped, every id follows source_id, the private copy's included
+    unmapped = _mapped_ids(_helpdesk(upstream=False), _helpdesk_setup(tickets[:2]))
+    assert {r["id"] for r in unmapped} == {str(item_id("issue", "acme/widgets#7"))}
+
+
+@pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
+def test_a_mapped_edge_names_an_item_end_by_its_source_id_form_and_drops_private() -> None:
+    """An edge end's id is the item id over its reference, a `_private` type the public
+    one; an end of another type keeps the older formula, which a case's row id is."""
+    mp = _helpdesk()
+    links = [
+        ("acme/widgets#7", "acme/widgets#9", "github_issue_private"),
+        ("acme/widgets#7", "acme/escalations#8", "support_case"),
+    ]
+    setup = _helpdesk_setup([], links)
+    edges = m.table_sql("edges", mp.tables["edges"], "acme", _HELPDESK_LIVE, final=False)
+    rows = run(
+        setup,
+        f"SELECT from_type, toString(from_id) AS from_id, toString(to_id) AS to_id FROM {edges} "
+        "ORDER BY from_type",
+    )
+    assert rows == [
+        {
+            "from_type": "github_issue",
+            "from_id": str(item_id("issue", "acme/widgets#7")),
+            "to_id": str(item_id("issue", "acme/widgets#9")),
+        },
+        {
+            "from_type": "support_case",
+            "from_id": str(legacy_id("support_case", "acme/widgets#7")),
+            "to_id": str(legacy_id("support_case", "acme/escalations#8")),
+        },
+    ]
+    cases = m.table_sql(
+        "support_cases", mp.tables["support_cases"], "acme", _HELPDESK_LIVE, final=False
+    )
+    (case,) = run(setup, f"SELECT toString(id) AS id FROM {cases}")
+    assert case["id"] == rows[1]["to_id"]
+
+
+def test_a_mapped_upstream_id_is_read_as_present_and_an_unmapped_one_as_absent() -> None:
+    """A reader compares an item row with an edge end under its `source_id` form only
+    where the row's id may follow `upstream_id`, which the report says."""
+    mapped = rc.diff_mapped("acme", "acme", _helpdesk(), _HELPDESK_LIVE)
+    unmapped = rc.diff_mapped("acme", "acme", _helpdesk(upstream=False), _HELPDESK_LIVE)
+    assert mapped.has_column("github_issues", "upstream_id")
+    assert not unmapped.has_column("github_issues", "upstream_id")

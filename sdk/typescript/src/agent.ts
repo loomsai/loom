@@ -24,8 +24,9 @@
 import type { AccountClient } from "./account.js";
 import { checkOpName } from "./address.js";
 import { LoomClient, type LoomClientOptions, type OpInput, type OpOutput } from "./client.js";
-import type { OpName } from "./generated/ops.js";
+import { OP_BY_NAME, type OpName } from "./generated/ops.js";
 import { blockFor, searchRequest } from "./pointers.js";
+import { Publication, type PublicationOptions, publishedOnly } from "./publication.js";
 import { envVar, scriptName } from "./runtime.js";
 import { Session, type SessionOptions } from "./session.js";
 import { AgentTools, type AgentToolsOptions } from "./tools.js";
@@ -81,11 +82,6 @@ export function defaultAgentName(agent: string | undefined): string {
 function splitScope<T extends Scope>(scope: T): [Scope, Omit<T, keyof Scope>] {
   const { userId, sessionId, runId, agentId, ...rest } = scope;
   return [{ userId, sessionId, runId, agentId }, rest];
-}
-
-/** Reads span every agent unless the caller names one, as in the Python SDK and the server default. */
-function readScope(ids: Scope): Scope {
-  return { ...ids, agentId: ids.agentId ?? "*" };
 }
 
 export class Agent {
@@ -175,16 +171,21 @@ export class Agent {
   /**
    * Call any op with the identity filled in. Fields the op's input does not
    * declare are dropped by the server's model, so stamping all six is safe
-   * for every op; the ones you pass in `body` win. A `scope.runId` also labels
-   * the call (`X-Loom-Run-Id`), so an op with no `run_id` field is recorded under
-   * the run; `opts.runId` labels a call without putting the run in its body,
-   * where on a read it would filter to the run's own rows.
+   * for every op; the ones you pass in `body` win. A read whose `agent` defaults to
+   * every agent's rows (`memory.search`, `memory.ask`, `OpSpec.everyAgent`) is sent
+   * `"*"` there, not this Agent's name, unless `scope.agentId` or the body names one.
+   * A `scope.runId` also labels the call (`X-Loom-Run-Id`), so an op with no
+   * `run_id` field is recorded under the run; `opts.runId` labels a call without
+   * putting the run in its body, where on a read it would filter to the run's own rows.
    */
   async call<K extends OpName>(name: K, body: Body<K>, scope: Scope = {}, opts?: CallOptions): Promise<OpOutput<K>> {
     // Before the mentor brief can start: a refused name sends nothing.
     checkOpName(name);
     if (name !== "mentor.brief") this.startMentorBrief();
-    const input = { ...this.identity(scope), ...(body as object) } as OpInput<K>;
+    // An op whose `agent` defaults to every agent's rows (memory.search, memory.ask) reads
+    // them all, as the server's default does: this Agent's own name would narrow it.
+    const ids = OP_BY_NAME[name]?.everyAgent && !scope.agentId ? { ...scope, agentId: "*" } : scope;
+    const input = { ...this.identity(ids), ...(body as object) } as OpInput<K>;
     const runId = opts?.runId ?? scope.runId;
     return this.client.call(name, input, runId === undefined ? opts : { ...opts, runId });
   }
@@ -200,13 +201,13 @@ export class Agent {
   /** Semantic search over every agent's memories in the namespace (`memory.search`); `agentId` narrows. */
   recall(query: string, scope: Scope & Omit<Body<"memory.search">, "query"> = {}) {
     const [ids, rest] = splitScope(scope);
-    return this.call("memory.search", { query, ...rest } as Body<"memory.search">, readScope(ids));
+    return this.call("memory.search", { query, ...rest } as Body<"memory.search">, ids);
   }
 
   /** Grounded answer with citations, or an abstention (`memory.ask`); reads like `recall`. */
   ask(query: string, scope: Scope & Omit<Body<"memory.ask">, "query"> = {}) {
     const [ids, rest] = splitScope(scope);
-    return this.call("memory.ask", { query, ...rest } as Body<"memory.ask">, readScope(ids));
+    return this.call("memory.ask", { query, ...rest } as Body<"memory.ask">, ids);
   }
 
   /** Extract memories from a conversation's turns (`memory.set_from_messages`). */
@@ -276,5 +277,22 @@ export class Agent {
   /** Loom's verbs as the model's tools, bound to a scope: see `AgentTools`. */
   tools(scope: Scope = {}, opts: AgentToolsOptions = {}): AgentTools {
     return new AgentTools(this, scope, opts);
+  }
+
+  /**
+   * A set of writes readers see whole or not at all, in `opts.namespace` (by default this
+   * Agent's): parts first, then a marker at `opts.markerUri` (by default `publication/<id>`).
+   * See `Publication`.
+   */
+  publication(publicationId: string, opts: PublicationOptions = {}): Publication {
+    return new Publication(this, publicationId, opts);
+  }
+
+  /**
+   * `hits` less each one tagged `publication:<id>` whose publication has no marker or lists
+   * another revision of it: see `publishedOnly`.
+   */
+  publishedOnly<H extends object>(hits: readonly H[], opts: { namespace?: string } = {}): Promise<H[]> {
+    return publishedOnly(this, hits, opts);
   }
 }

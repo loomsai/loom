@@ -114,13 +114,16 @@ async def _history_route_units(
     with code_span("search.history_route", route=f"history_{intent.kind}") as sp:
         try:
             if intent.kind == "number":
-                st.history_section = history_section = await code_history.history_for_numbers(
+                st.result.history_as_caller = True
+                numbered = await code_history.history_for_numbers(
                     repo,
                     org,
                     ns,
                     intent.numbers,
                     max_prs=max_prs,
                 )
+                st.history_section = history_section = numbered.section
+                st.result.history_tracker = numbered.tracker
             else:
                 st.history_section = history_section = await code_history.history_for_phrase(
                     repo,

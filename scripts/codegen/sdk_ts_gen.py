@@ -232,6 +232,10 @@ def build() -> str:
         "  readonly readOnly: boolean;",
         "  /** The attempt timeout while the caller set none (`Operation.client_timeout_s`). */",
         "  readonly clientTimeoutMs?: number;",
+        '  /** The op\'s `agent` defaults to every agent\'s rows (`"*"`): `Agent.call` sends `"*"` there, not its own name, unless the caller names an agent. */',  # noqa: E501
+        "  readonly everyAgent?: boolean;",
+        "  /** `false`: the server keeps no answer of a keyed call (`Operation.replays`), so a resend under the same key runs the op again; absent, it keeps one unless the op is read-only. */",  # noqa: E501
+        "  readonly replays?: false;",
         "  /** The request fields that ask the op for another time; set where the answer carries `coverageField`. */",  # noqa: E501
         "  readonly timeFields?: readonly string[];",
         "  /** The answer field that holds the coverage block of an answer for another time. */",
@@ -270,6 +274,8 @@ def build() -> str:
                 f"audit: {_ts_bool(f.audit)}",
                 f"readOnly: {_ts_bool(f.read_only)}",
                 *([f"clientTimeoutMs: {f.client_timeout_s * 1000}"] if f.client_timeout_s else []),
+                *(["everyAgent: true"] if f.every_agent else []),
+                *([] if f.replays else ["replays: false"]),
                 *(
                     [
                         f"timeFields: {json.dumps(list(past_time[f.name][0]))}",

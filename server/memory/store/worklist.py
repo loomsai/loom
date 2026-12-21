@@ -17,20 +17,26 @@ from typing import Any
 from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client
 from server.identity.domain.read_scope import ReadFilters, scope_and
+from server.memory.domain.capture_review import VISIBLE_PROPOSAL_SQL
+from server.memory.domain.temporal_sql import DUPLICATE_SQL
 from server.memory.domain.trust import STALE_SQL
-from server.memory.domain.worklist import EVIDENCE_CHANGED
+from server.memory.domain.worklist import DUPLICATE, EVIDENCE_CHANGED
 from server.memory.store.served import BY_KEY_SQL
 
 # Kind → the predicate over a live `loom.memory` row that puts it in the kind. The names
 # and their order are those of the `row` kinds of `server.memory.domain.worklist.KINDS`,
 # without `EVIDENCE_CHANGED`: its predicate names the ids a call gives (`_statement`).
-# The conflict and proposal predicates are the Review queue badge's
-# (`conflicts.count_review`). A proposed row is never a stale verification; a conflicted
-# one can be, and is then a row of each kind.
+# The conflict and proposal predicates are those of the Review queue's count
+# (`conflicts.count_review`); the conflict kind counts rows, as its `total` does, and a
+# proposal another writer captured is left out where the caller sees only its own
+# (`_statement`, `VISIBLE_PROPOSAL_SQL`). The duplicate predicate is `memory.dedup_list`'s
+# (`DUPLICATE_SQL`). A proposed row is never a stale verification; a conflicted one can
+# be, and is then a row of each kind.
 KIND_SQL: dict[str, str] = {
     "conflict": "status = 'conflicted'",
     "stale_verification": "status IN ('active', 'conflicted') AND " + STALE_SQL,
     "proposal": "status = 'proposed'",
+    DUPLICATE: DUPLICATE_SQL,
 }
 
 # The limit binds as `lim`: the oldest supported native client refuses a parameter named
@@ -59,10 +65,14 @@ _RANKED_SQL = """
 """
 
 
-def _statement(scope_sql: str, evidence: Sequence[str] = ()) -> str:
+def _statement(scope_sql: str, evidence: Sequence[str] = (), *, own_captures: bool = False) -> str:
     """The ranking statement. `evidence` names the bound lists of ids that make the
-    changed-evidence kind; with none the statement leaves the kind out."""
+    changed-evidence kind; with none the statement leaves the kind out. `own_captures`
+    leaves out the proposals another actor captured, as `memory.proposals` does outside
+    the caller's own namespace: the bound `viewer` is the actor whose captures stay."""
     predicates = dict(KIND_SQL)
+    if own_captures:
+        predicates["proposal"] += f" AND {VISIBLE_PROPOSAL_SQL}"
     if evidence:
         predicates[EVIDENCE_CHANGED] = " OR ".join(
             f"memory_id IN {{{name}:Array(UUID)}}" for name in evidence
@@ -85,6 +95,7 @@ async def ranked(
     *,
     scope: ReadFilters,
     evidence_ids: Sequence[str] | None = None,
+    visible_to: str | None = None,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """At most `limit` waiting rows of each kind, ordered by the key's served reads on
@@ -94,13 +105,18 @@ async def ranked(
     `version` and `redacted_at`. `scope` bounds both reads of
     `loom.memory`: the waiting rows and the copies whose served reads are summed.
     `evidence_ids` are the rows of the changed-evidence kind; with none, the kind has no
-    row. They are bound in lists that each fit one form field."""
+    row. They are bound in lists that each fit one form field. `visible_to` is
+    `capture_review.visible_to`: None counts every proposal, else the proposals another
+    actor captured are left out and the captures of `visible_to` kept."""
     params: dict[str, Any] = {"org": org, "ns": namespace, "since": since, "lim": int(limit)}
+    if visible_to is not None:
+        params["viewer"] = visible_to
     evidence = []
     for n, ids in enumerate(chunks(list(evidence_ids or ()))):
         evidence.append(f"evidence_ids_{n}")
         params[evidence[-1]] = ids
     rows = await (ch or _default_client()).query_all(
-        _statement(scope_and(scope, params), evidence), params=params
+        _statement(scope_and(scope, params), evidence, own_captures=visible_to is not None),
+        params=params,
     )
     return [{**r, "org": org, "namespace": namespace} for r in rows]

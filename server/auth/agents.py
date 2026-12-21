@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from server.auth import machines
 from server.auth.grant_claims import account_change, bot_change
+from server.core import pg, pg_grants, pg_registry
 from server.core.ch import get_client
 from server.core.errors import GrantBusyError
 from server.observability import metrics
@@ -185,6 +186,7 @@ def agent_of(m: machines.Machine, claims: dict[str, Any]) -> str:
     return agent
 
 
+@pg_registry.landing()
 async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> str:
     """The agent's namespace, made on its first exchange, as an account is:
     the row names its one owner, the agent, and then its owner grant follows.
@@ -201,11 +203,14 @@ async def ensure_namespace(m: machines.Machine, agent: str, *, by: str = "") -> 
     org, ns, who = m["org"], namespace(m["name"], agent), subject(m["name"], agent)
     made = False
     async with account_change(org, ns):
-        row = await get_client().query_one(
-            "SELECT active, tags, owner_email FROM loom.namespaces FINAL "
-            "WHERE org = {org:String} AND namespace = {ns:String}",
-            params={"org": org, "ns": ns},
-        )
+        if pg.enabled():
+            row = await pg_registry.row(org, ns, ("active", "tags", "owner_email"))
+        else:
+            row = await get_client().query_one(
+                "SELECT active, tags, owner_email FROM loom.namespaces FINAL "
+                "WHERE org = {org:String} AND namespace = {ns:String}",
+                params={"org": org, "ns": ns},
+            )
         if row is not None:
             # Only the trust provisions its tag (a caller's is dropped at
             # register), and only for the agent it names.
@@ -292,6 +297,8 @@ def _token_checks(m: machines.Machine) -> tuple[Any, ...]:
 
 async def _granted(org: str, ns: str, who: str) -> bool:
     """Whether the agent's owner grant was ever written; revoked, it leaves a row."""
+    if pg.enabled():
+        return await pg_grants.exists("org = $1 AND namespace = $2 AND subject = $3", org, ns, who)
     row = await get_client().query_one(
         "SELECT 1 AS x FROM loom.namespace_grants WHERE org = {org:String} "
         "AND namespace = {ns:String} AND subject = {who:String} LIMIT 1",
@@ -319,6 +326,8 @@ async def _made(org: str, trust: str) -> int:
     """How many live agent namespaces the trust has: a released one gives its
     place back (its name is never made again), and only an operator releases,
     so an issuer naming agents without end still stops at the cap."""
+    if pg.enabled():
+        return await pg_registry.count("org = $1 AND $2 = ANY(tags) AND active", org, tag(trust))
     row = await get_client().query_one(
         "SELECT count() AS n FROM loom.namespaces FINAL "
         "WHERE org = {org:String} AND has(tags, {tag:String}) AND active = 1",

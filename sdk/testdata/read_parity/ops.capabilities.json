@@ -1,0 +1,114 @@
+{
+  "op": "ops.capabilities",
+  "request": {
+    "org": "acme"
+  },
+  "answer": {
+    "build_commit": "d763b824a5",
+    "schema_version": "1",
+    "ops": [
+      {
+        "name": "knowledge.list",
+        "path": "/v1/knowledge.list",
+        "mcp_tool": "loom_knowledge_list",
+        "mcp_tier": "extended",
+        "required_role": "VIEWER",
+        "budget_p99_ms": 150,
+        "shape_budgets_p99_ms": {
+          "directory": 300,
+          "deleted": 400
+        },
+        "held_budget_ms": 1500,
+        "held_shape_budgets_ms": {
+          "directory": 3000,
+          "deleted": 4000
+        },
+        "idempotent": true,
+        "audit": false,
+        "request_fields": [
+          "cause",
+          "cursor",
+          "deleted_only",
+          "delimiter",
+          "exclude_replaced",
+          "fields",
+          "has_open_draft",
+          "hidden_not_checked",
+          "holds_hidden_text",
+          "include_superseded",
+          "limit",
+          "mine",
+          "my_drafts",
+          "namespace",
+          "namespaces",
+          "order",
+          "org",
+          "property_equals",
+          "protected",
+          "repo",
+          "rests_on",
+          "since",
+          "stale",
+          "tags",
+          "tags_every",
+          "tags_none",
+          "until",
+          "uri_prefix"
+        ],
+        "response_fields": ["checked", "drafts", "mine_note", "next_cursor", "prefixes", "rows"],
+        "toolsets": ["all", "assistant"]
+      },
+      {
+        "name": "search.query",
+        "path": "/v1/search.query",
+        "mcp_tool": "loom_search",
+        "mcp_tier": "core",
+        "required_role": "VIEWER",
+        "budget_p99_ms": 3500,
+        "shape_budgets_p99_ms": {},
+        "held_budget_ms": 35000,
+        "held_shape_budgets_ms": {},
+        "idempotent": true,
+        "audit": false,
+        "request_fields": [
+          "agent",
+          "as_of",
+          "bodies",
+          "coverage",
+          "explain",
+          "include_scoped",
+          "include_turns",
+          "kinds_first",
+          "known_as_of",
+          "live",
+          "namespace",
+          "namespace_scope",
+          "org",
+          "page",
+          "phrase",
+          "query",
+          "recipe",
+          "reviewed_only",
+          "sections",
+          "since",
+          "tags",
+          "top_k",
+          "until"
+        ],
+        "response_fields": ["conversations", "coverage", "knowledge", "live", "memory", "profile", "tracker"],
+        "toolsets": ["all", "atomic", "coding", "core", "tasks", "tracker"]
+      }
+    ],
+    "consumer_field": "consumer",
+    "extractors": [
+      {
+        "setting": "LOOM_DOCUMENT_EXTRACTOR_URL",
+        "formats": ["docx", "html", "pdf"],
+        "hidden_text": true
+      }
+    ],
+    "hidden_text_unchecked": [],
+    "egress": "off"
+  },
+  "volatile": []
+}

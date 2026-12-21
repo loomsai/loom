@@ -37,6 +37,7 @@ from server.knowledge.domain.md_links import TextLinks
 from server.knowledge.domain.sections import DOCUMENT_KEY, SectionLookup, from_record
 from server.knowledge.store import document_parses
 from server.knowledge.store.documents import DocumentListRow, DocumentRow
+from tests.unit.embedder_tokens import window_spec
 
 BILLING = Repository("0123456789", "acme/billing", "acme-billing")
 HEAD = "c" * 40
@@ -144,7 +145,7 @@ async def _outline(
     marks: Sequence[tuple[str, MarkOut]] = (),
 ) -> Any:
     doc = doc or _doc()
-    chunks = chunk_document(doc.content, size=2_000, stride=2_000)
+    chunks = chunk_document(doc.content, spec=window_spec(500, 1.0))
     query = KnowledgeOutlineInput(org="acme", namespace="docs", source_uri=doc.source_uri)
     output = _outline_output(query, doc.title, chunks, {})
     return await anchor_views.outline(output, doc, chunks, found, marks)

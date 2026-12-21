@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
     from loom.agent import Agent
+    from loom.ops import MemoryGetOutput, MemoryListEntry
 
 
 # Default cap on a profile section's stringified value.
@@ -67,7 +68,7 @@ class ProfileClient:
         *,
         user_id: str | None = None,
         session_id: str | None = None,
-    ) -> dict[str, Any] | None:
+    ) -> MemoryGetOutput | None:
         """Read one profile section. Returns the memory.get response
         (including `value`, `char_limit`, `content_sha256`, `memory_type`)
         or None if absent."""
@@ -83,7 +84,7 @@ class ProfileClient:
         user_id: str | None = None,
         session_id: str | None = None,
         limit: int = 100,
-    ) -> list[dict[str, Any]]:
+    ) -> list[MemoryListEntry]:
         """All profile sections under this identity, ordered by memory_key.
 
         Returns the `entries` list directly — no envelope."""

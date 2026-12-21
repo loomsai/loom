@@ -10,12 +10,14 @@ from typing import Any
 from server.auth.context import current_auth
 from server.core import scan_slots, tenant_slots
 from server.core.ch import sequential_reads
+from server.core.read_envelope import Coverage, fanout_leg, present_coverage
 from server.embedding import get_embedder
 from server.identity.domain.read_scope import pin_read_filters
 from server.memory.api.models_search import MemorySearchInput, MemorySearchOutput
 from server.memory.app import scan_ceiling, serve_line
 from server.memory.app.search import (
     date_window,
+    overlay,
     past_time,
     pg_validation,
     review_filter,
@@ -28,6 +30,7 @@ from server.memory.app.search.budget import SearchBudget
 from server.memory.app.search.computed import (
     _computed_answer_inputs,
     _floor_and_computed_evidence,
+    aggregate_refused,
 )
 from server.memory.app.search.consistency import _consistency_reread, _fresh_namespace_reread
 from server.memory.app.search.context import SearchContext
@@ -65,7 +68,7 @@ from server.memory.app.search.ranking import (
     _apply_mention_boost,
     _run_external_rerank,
 )
-from server.memory.app.search.request import _resolve_search_input
+from server.memory.app.search.request import _resolve_search_input, _settle_scope
 from server.memory.app.search.scope import (
     _launch_scope_reads,
     _prelaunch_canonical_lookup,
@@ -88,7 +91,7 @@ from server.memory.app.search.telemetry import (
 from server.memory.app.search.vector_legs import _run_vector_legs
 from server.memory.app.search.verdict import _calibrate_final_hits, _verdict_after_guidance
 from server.memory.domain.search_sql import reads_whole_namespace
-from server.observability import degradations
+from server.observability import degradations, metrics
 
 
 async def _run_retrieval_stages(
@@ -205,7 +208,24 @@ async def handle_memory_search_op(input: MemorySearchInput) -> MemorySearchOutpu
     hits = [*out.results, *(out.taken_up_results or [])]
     if await serve_line.mark_ended(input.org, input.namespace, hits, op="memory.search"):
         render_reader_block_again(out)
+    if out.coverage is None:  # an answer for another time carries its own
+        out.coverage = _coverage(input, out)
+        metrics.record_coverage("memory.search", out.coverage)
     return out
+
+
+def _coverage(input: MemorySearchInput, out: MemorySearchOutput) -> Coverage:
+    """The coverage (`input.coverage`) of a memory.search answer: its memory leg searched,
+    or partly searched with the readable namespaces left unread, past the fan-out's limit
+    or, under `taken_up`, past the third or the scope ceiling. The scope is the one the
+    search settled (`_settle_scope`), so a `taken_up` request read as `all_mine` names the
+    fan-out's limit; a parked page, which keeps no settled input, settles the request's.
+    Every path that answers the op (a search, a parked page) passes here."""
+    settled = out._settled_input or _settle_scope(input)
+    reason = "scope_ceiling" if settled.namespace_scope == "taken_up" else "fanout_limit"
+    leg = fanout_leg("memory", out.namespaces_skipped, reason=reason, hits=len(out.results))
+    empty = not out.results and not out.taken_up_results
+    return present_coverage([leg], empty=empty, view=input.coverage)
 
 
 async def handle_memory_search(input: MemorySearchInput) -> MemorySearchOutput:
@@ -305,13 +325,7 @@ async def _search_pass(input: MemorySearchInput) -> MemorySearchOutput:
         ) = await _resolve_rerank_endpoint(input, search_plan, run, actual_work)
 
         search_plan, pool_top_k, retrieval_cost_estimate = _size_candidate_pool(
-            input,
-            search_plan,
-            run,
-            query_shape,
-            sub_queries,
-            endpoint,
-            actual_work,
+            input, search_plan, run, query_shape, sub_queries, endpoint, actual_work
         )
 
         # Assemble the shared pipeline state. From here on the stages read and mutate `ctx`
@@ -337,6 +351,7 @@ async def _search_pass(input: MemorySearchInput) -> MemorySearchOutput:
             query_vec=query_vec,
             search_plan=search_plan,
             namespaces=run.namespaces,
+            overlays=run.overlays,
             namespace_order_authoritative=run.order_authoritative,
             effective_entity_filter=run.effective_entity_filter,
             identity_by_ns=run.identity_by_ns,
@@ -423,10 +438,10 @@ async def _search_pass(input: MemorySearchInput) -> MemorySearchOutput:
             final_hits,
             _namespaces_searched,
             _unit_bodies,
-            # No computed leg runs under either filter (`_floor_and_computed_evidence`). The
+            # No aggregate runs under these filters (`_floor_and_computed_evidence`). The
             # last guard, as `keep_stamped` is for the hits: an aggregate a stage returns
-            # anyway is over rows the review or date check did not read.
-            None if input.reviewed_only or date_window.asked(input) else derived_aggregate,
+            # anyway is over rows the review, date or tag check did not read.
+            None if aggregate_refused(input) else derived_aggregate,
             calibration,
             abstain_verdict,
         )
@@ -470,13 +485,14 @@ async def _admit(
     query_vec: list[float] | None,
     model: str,
 ) -> None:
-    """The Postgres barrier (`pg_validation.admit`), then the term leg's launch. A
-    re-entrant pass (a fallback, a re-read) waits no longer than its parent's time left, a
-    first pass the barrier's own bound. The rest of the pass reads sequentially when the
-    barrier's statement found a delivery owed or an unconfirmed marker; a parked delivery
-    it found is named in `degraded`."""
+    """The search overlay's gap read (`overlay.admit`), then the term leg's launch. The
+    rest of the pass reads sequentially when the read found an unconfirmed marker or
+    waited. A namespace past the cap and holding an owed delivery waits as at the barrier
+    instead, a re-entrant pass (a fallback, a re-read) no longer than its parent's time
+    left, a first pass the barrier's own bound; a parked delivery is named in `degraded`."""
     cap_s = search_budget.wall_left_s() if getattr(input, "_pass_depth", 0) else None
-    if await pg_validation.admit(input.org, run.namespaces, cap_s, parked="heads"):
+    run.overlays, sequential = await overlay.admit(input.org, run.namespaces, cap_s)
+    if sequential:
         run.sequential_scope.enter_context(sequential_reads())
-    # Launched here, so its reads are sequential when the barrier says so.
+    # Launched here, so its reads are sequential when the gap read says so.
     run.term_task = term_leg.launch(input, query_vec, model)

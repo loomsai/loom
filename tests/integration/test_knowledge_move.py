@@ -1,5 +1,5 @@
 """knowledge.move: a document goes to another namespace whole (chunks, original,
-metadata), is deleted where it was, and comes back there with knowledge.restore."""
+metadata) and is deleted where it was, where knowledge.restore answers where it went."""
 
 from __future__ import annotations
 
@@ -78,7 +78,9 @@ async def test_a_moved_document_keeps_its_chunks_original_and_metadata(
         out = await _move(a, src, dst, [uri, uri])
         assert out["found"] is True
         assert out["to_namespace"] == dst
-        assert out["results"] == [{"source_uri": uri, "moved": True, "reason": ""}]
+        assert out["results"] == [
+            {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
+        ]
 
         # The same chunks, by the same author, now live in the new place only.
         assert _live(ch_client, dst, uri) == before
@@ -118,10 +120,15 @@ async def test_a_moved_document_keeps_its_chunks_original_and_metadata(
         )
         assert uri in {h["source_uri"] for h in hits["results"]}
 
-        # Deleted where it was, so a restore there brings it back.
-        restored = await a.knowledge.restore(uri)
-        assert restored["restored"] is True
-        assert _live(ch_client, src, uri) == before
+        # Deleted where it was; a restore there says where it went and brings nothing back,
+        # which would leave it live in both places.
+        refused = await a.knowledge.restore(uri)
+        assert (refused["restored"], refused["reason"], refused["moved_to"]) == (
+            False,
+            "moved",
+            dst,
+        )
+        assert _live(ch_client, src, uri) == []
 
 
 @pytest.mark.asyncio
@@ -133,7 +140,9 @@ async def test_a_retry_finds_nothing_left_to_move(control_plane_url: str) -> Non
         await a.knowledge.add(content="once", source_uri=uri, title="t")
         assert (await _move(a, src, dst, [uri]))["results"][0]["moved"] is True
         again = await _move(a, src, dst, [uri])
-    assert again["results"] == [{"source_uri": uri, "moved": False, "reason": "not_found"}]
+    assert again["results"] == [
+        {"source_uri": uri, "moved": False, "reason": "not_found", "suppression_entry": ""}
+    ]
 
 
 @pytest.mark.asyncio
@@ -148,7 +157,9 @@ async def test_a_live_document_where_it_goes_is_not_overwritten(
     async with Agent(org=ORG, namespace=dst, agent="w", base_url=control_plane_url) as b:
         await b.knowledge.add(content="theirs there", source_uri=uri, title="there")
         out = await _move(b, src, dst, [uri])
-    assert out["results"] == [{"source_uri": uri, "moved": False, "reason": "exists"}]
+    assert out["results"] == [
+        {"source_uri": uri, "moved": False, "reason": "exists", "suppression_entry": ""}
+    ]
     assert [c[1] for c in _live(ch_client, dst, uri)] == ["theirs there"]
     assert [c[1] for c in _live(ch_client, src, uri)] == ["mine here"]
 
@@ -284,7 +295,9 @@ async def test_a_document_whose_metadata_was_edited_moves_with_its_chunks(
             {"org": ORG, "namespace": src, "source_uri": uri, "title": "Key rotation"},
         )
         out = await _move(a, src, dst, [uri])
-        assert out["results"] == [{"source_uri": uri, "moved": True, "reason": ""}]
+        assert out["results"] == [
+            {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
+        ]
         assert _live(ch_client, dst, uri) == before
         got = await a.transport.post(
             "/v1/knowledge.get", {"org": ORG, "namespace": dst, "source_uri": uri}
@@ -357,7 +370,7 @@ async def test_chunks_that_did_not_copy_whole_leave_nothing_where_it_goes(
 
     monkeypatch.setattr(move.chunks_repo, "copy_revision", short)
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": False, "reason": "busy"}
+        {"source_uri": uri, "moved": False, "reason": "busy", "suppression_entry": ""}
     ]
     assert _live(ch_client, dst, uri) == [] and _live_rows(ch_client, dst, uri) == 0
     assert _live(ch_client, src, uri) != [] and _live_rows(ch_client, src, uri) == 1
@@ -412,7 +425,7 @@ async def test_an_erasure_registered_while_it_copied_takes_the_copy_back(
 
     monkeypatch.setattr(move.chunks_repo, "copy_revision", then_erased)
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": False, "reason": "erased"}
+        {"source_uri": uri, "moved": False, "reason": "erased", "suppression_entry": ""}
     ]
     assert _live(ch_client, dst, uri) == [] and _live_rows(ch_client, dst, uri) == 0
     # Taken back before the delete: it stays where it was.
@@ -456,7 +469,7 @@ async def test_a_moved_row_is_the_documents_but_for_its_place_and_its_mover(
     mover = pipeline_actor_var.set("service:mover")
     try:
         assert await _move_here(move, src, dst, uri) == [
-            {"source_uri": uri, "moved": True, "reason": ""}
+            {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
         ]
     finally:
         pipeline_actor_var.reset(mover)
@@ -512,7 +525,7 @@ async def test_a_copy_that_lands_after_its_take_back_does_not_serve(
     monkeypatch.setattr(move, "_remove_copy", take_back_then_land)
     monkeypatch.setattr(move, "_head_is", refused)  # a write of the source meanwhile
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": False, "reason": "busy"}
+        {"source_uri": uri, "moved": False, "reason": "busy", "suppression_entry": ""}
     ]
     assert late == [True]  # the late rows are there, retired
     assert _live(ch_client, dst, uri) == [] and _live_rows(ch_client, dst, uri) == 0
@@ -538,7 +551,7 @@ async def test_a_table_that_did_not_copy_whole_leaves_nothing_where_it_goes(
 
     monkeypatch.setattr(move.datasets_repo, "copy_snapshot", short)
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": False, "reason": "busy"}
+        {"source_uri": uri, "moved": False, "reason": "busy", "suppression_entry": ""}
     ]
     assert _live(ch_client, dst, uri) == [] and _live_rows(ch_client, dst, uri) == 0
     from tests.integration._eventually import eventually
@@ -574,7 +587,7 @@ async def test_a_delete_whose_table_cleanup_fails_after_its_tombstone_is_a_move(
     monkeypatch.setattr(move.datasets_repo, "forget_published", failed)
     # Deleted where it was, so the copy is the document now: moved, and it stays.
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": True, "reason": ""}
+        {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
     ]
     assert _live_rows(ch_client, src, uri) == 0
     assert _live_rows(ch_client, dst, uri) == 1 and _live(ch_client, dst, uri) == before
@@ -605,7 +618,7 @@ async def test_a_retry_onto_a_copy_with_its_chunks_gone_copies_it_again(
     assert _live_rows(ch_client, dst, uri) == 1 and _live(ch_client, dst, uri) == []
 
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": True, "reason": ""}
+        {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
     ]
     assert _live(ch_client, dst, uri) == before and _live_rows(ch_client, src, uri) == 0
 
@@ -641,7 +654,7 @@ async def test_a_retry_onto_a_copy_with_its_chunks_and_tables_gone_copies_it_aga
     assert _live_rows(ch_client, dst, uri) == 1
 
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": True, "reason": ""}
+        {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
     ]
     assert _live(ch_client, dst, uri) == before and _live_rows(ch_client, src, uri) == 0
     rows = ch_client.query(
@@ -686,7 +699,9 @@ def test_a_place_the_token_cannot_write_answers_found_false_and_moves_nothing(
             json={"org": ORG, "namespace": src, "to_namespace": dst, "source_uris": [uri]},
             headers=headers,
         )
-    assert allowed.json()["results"] == [{"source_uri": uri, "moved": True, "reason": ""}]
+    assert allowed.json()["results"] == [
+        {"source_uri": uri, "moved": True, "reason": "", "suppression_entry": ""}
+    ]
 
 
 async def _moves_audited(a: Any, ns: str) -> list[dict[str, Any]]:
@@ -790,7 +805,7 @@ async def test_an_erased_move_leaves_an_original_a_concurrent_write_of_its_bytes
 
     monkeypatch.setattr(move.chunks_repo, "copy_revision", concurrent_write_then_erasure)
     assert await _move_here(move, src, dst, uri) == [
-        {"source_uri": uri, "moved": False, "reason": "erased"}
+        {"source_uri": uri, "moved": False, "reason": "erased", "suppression_entry": ""}
     ]
     stored = ch_client.query(
         "SELECT hex(data) FROM loom.document_blobs WHERE org = {org:String}"

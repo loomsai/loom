@@ -897,9 +897,10 @@ async def test_erasure_export_names_only_the_members_the_reader_can_list(
 
     monkeypatch.setattr(erasure.erasure_exports, "export_audit_by_subject_substring", by_subject)
     with acting_as(BOB):
-        (row,), _, _ = await erasure._export_audit_log(
+        read, _, _ = await erasure._export_audit_log(
             ORG, "user_id", "u-1", limit=10, shown=erasure.erasure_exports.Shown()
         )
+        _events, (row,) = await erasure._as_the_caller_reads(ORG, [], read)
     exported = json.loads(str(row["subject"]))
     assert exported["members"] == ["billing", "orders", "pending"]
     assert exported["hidden_members"] == 2 and "secret" not in str(row)

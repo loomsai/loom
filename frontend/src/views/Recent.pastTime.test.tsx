@@ -400,18 +400,19 @@ describe("Memories at another time", () => {
     expect(window.location.search).toBe("?known_as_of=2030-01-01T09%3A00%3A00Z");
   });
 
-  it("keeps Another time out of a phone's toolbar and offers it in the row under it", async () => {
+  it("keeps Another time out of a narrow page's toolbar and offers it in the row under it", async () => {
     vi.mocked(listMemories).mockResolvedValue({ entries: [], truncated: false, total: 0, today: 0 });
     at("");
     render(<Recent />);
-    // The toolbar's button is drawn from the `sm` width up: a phone's toolbar holds the search.
+    // The toolbar's button is drawn on a page of 960 px or more: a narrower page's toolbar,
+    // a phone's or one beside the Ask AI dock, holds the search.
     const toolbar = await screen.findByRole("button", { name: "Another time" });
-    expect(toolbar).toHaveClass("hidden", "sm:inline-flex");
+    expect(toolbar).toHaveClass("hidden", "@min-[960px]/memories:inline-flex");
     fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     const both = screen.getAllByRole("button", { name: "Another time" });
     expect(both).toHaveLength(2);
     const phone = both.find((button) => button !== toolbar) as HTMLElement;
-    expect(phone.closest(".sm\\:hidden")).not.toBeNull();
+    expect(phone.closest('[class~="@min-[960px]/memories:hidden"]')).not.toBeNull();
     // A button in the tab order, which opens the same control and says so.
     expect(phone.tagName).toBe("BUTTON");
     expect(phone).not.toHaveAttribute("tabindex", "-1");

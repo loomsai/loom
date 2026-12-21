@@ -1,0 +1,23 @@
+{
+  "opens": {
+    "a": [
+      "a5012dd8-d4e0-5af6-ab7f-2cac51e33a21",
+      "71cfe98c-7e3f-50fe-9850-478d06547ad5",
+      "a8267622-4d09-5cbf-acf3-89ef2fe37142"
+    ],
+    "b": ["a8267622-4d09-5cbf-acf3-89ef2fe37142", "b3306165-c920-5945-bf25-e6df8b2948aa"]
+  },
+  "exposed": {
+    "item": "b3306165-c920-5945-bf25-e6df8b2948aa",
+    "by": "b",
+    "denied": "a"
+  },
+  "revoked": {
+    "person": "a",
+    "item": "a5012dd8-d4e0-5af6-ab7f-2cac51e33a21"
+  },
+  "invariant": {
+    "item": "a8267622-4d09-5cbf-acf3-89ef2fe37142",
+    "persons": ["a", "b"]
+  }
+}

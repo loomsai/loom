@@ -2,7 +2,7 @@
 
 Smaller chunks help accurate retrieval and hurt long-range understanding
 (an agent-memory bench shows both): one chunk size cannot serve both. Loom chunks by
-section (1,500 characters) for the long-range case. This module gives
+section, in windows of a few hundred tokens, for the long-range case. This module gives
 needle-shaped reads the small-chunk benefit at read time, without re-ingesting:
 the retrieved chunk is split into short sentence windows, the windows are
 embedded in one batch, and the window nearest the query is returned as the hit's `span` beside the

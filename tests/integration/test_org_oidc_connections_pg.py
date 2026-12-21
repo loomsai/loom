@@ -148,11 +148,21 @@ async def test_reseal_seals_the_secret_again_under_the_new_root(
     monkeypatch.setattr(settings, "jwt_secret_previous", settings.jwt_secret)
     monkeypatch.setattr(settings, "jwt_secret", "replacement-root-sealing-secret-long-enough")
     key = "loom.org_oidc_connections.client_secret_sealed"
-    assert await secrets.reseal_postgres(dry_run=False) == ({key: 1}, {})
+    # None of the others in this database.
+    others = dict.fromkeys(
+        (
+            "loom.signing_keys.sealed_key",
+            "loom.code_repos.github_token_enc",
+            "loom.provider_configuration.envelope",
+            "loom.provider_configuration.progress",
+        ),
+        0,
+    )
+    assert await secrets.reseal_postgres(dry_run=False) == ({**others, key: 1}, {})
     monkeypatch.setattr(settings, "jwt_secret_previous", "")
     sealed = await pg.fetchval(
         "SELECT client_secret_sealed FROM loom.org_oidc_connections WHERE org = $1", "acme"
     )
     assert sealed != written.client_secret_sealed
     assert unseal(org_connections.SECRET_PURPOSE, sealed, warn=False) == "s3cret"
-    assert await secrets.reseal_postgres(dry_run=False) == ({key: 0}, {})
+    assert await secrets.reseal_postgres(dry_run=False) == ({**others, key: 0}, {})

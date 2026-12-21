@@ -2,9 +2,9 @@
  * Loom as tools for Mastra agents.
  *
  * `loomTools` returns Loom's agent verbs (`loom_remember`, `loom_recall`,
- * `loom_ask`, `loom_offload`, `loom_fetch`, `loom_note`) as Mastra tools built
- * with `createTool`, keyed by name as a Mastra `Agent` takes them, so the model
- * keeps and reads long-term memory in Loom during a run:
+ * `loom_ask`, `loom_offload`, `loom_read_parked`, `loom_note`) as Mastra tools
+ * built with `createTool`, keyed by name as a Mastra `Agent` takes them, so the
+ * model keeps and reads long-term memory in Loom during a run:
  *
  *     const assistant = new Agent({ id: "assistant", name: "assistant", model, instructions, tools: loomTools(bot, { userId: "alice" }) });
  *

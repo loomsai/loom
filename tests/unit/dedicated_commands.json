@@ -1,0 +1,169 @@
+[
+  {
+    "cli": "sdk",
+    "words": ["docs", "cat"],
+    "ops": ["knowledge.get"],
+    "json": true,
+    "refusal_exit": 2,
+    "example": ["docs", "cat", "doc:census-a", "--namespace", "docs", "--json"],
+    "answers": "tests/unit/fixtures/parity/census/answers.json"
+  },
+  {
+    "cli": "sdk",
+    "words": ["docs", "search"],
+    "ops": ["knowledge.search"],
+    "json": true,
+    "refusal_exit": 2,
+    "example": ["docs", "search", "signing key rotation", "--namespace", "docs", "--json"],
+    "answers": "tests/unit/fixtures/parity/census/answers.json"
+  },
+  {
+    "cli": "sdk",
+    "words": ["erasure", "speaker", "preview"],
+    "ops": ["erasure.speaker_preview"],
+    "json": true,
+    "refusal_exit": 1,
+    "example": [
+      "erasure",
+      "speaker",
+      "preview",
+      "--namespace",
+      "eng",
+      "--email",
+      "ana@acme.com",
+      "--upstream-id",
+      "github:octo",
+      "--json"
+    ],
+    "answers": {
+      "erasure.speaker_preview": {
+        "namespaces": [],
+        "preview_id": "sp_1",
+        "preview_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+        "leads_with_unchecked": false,
+        "as_of": "2026-11-02T10:00:00Z",
+        "search_forms": ["ana@acme.com", "octo"]
+      }
+    }
+  },
+  {
+    "cli": "sdk",
+    "words": ["parity", "run"],
+    "ops": ["/v1/whoami", "knowledge.get", "knowledge.search"],
+    "json": true,
+    "refusal_exit": 1,
+    "example": [
+      "parity",
+      "run",
+      "--recording",
+      "tests/unit/fixtures/parity/census/recording.jsonl",
+      "--map",
+      "tests/unit/fixtures/parity/census/idmap.csv",
+      "--out",
+      "{tmp}/parity",
+      "--json"
+    ],
+    "answers": "tests/unit/fixtures/parity/census/answers.json"
+  },
+  {
+    "cli": "sdk",
+    "words": ["sources", "held"],
+    "ops": ["knowledge.source.held"],
+    "json": true,
+    "refusal_exit": 1,
+    "example": ["sources", "held", "--namespace", "eng", "--name", "wiki", "--json"],
+    "answers": {
+      "knowledge.source.held": {
+        "items": [
+          {
+            "item_id": "0123456789abcdef01234567",
+            "source_uri": "kb://acme/runbook.md",
+            "title": "Runbook",
+            "kind": "api_key",
+            "revision": 2,
+            "chunk_idx": 0,
+            "preview": "deploy with [secret held: api_key 0a1b2c3d]",
+            "held_at": "2026-11-02T10:00:00Z"
+          }
+        ],
+        "next_cursor": ""
+      }
+    }
+  },
+  {
+    "cli": "sdk",
+    "words": ["sources", "retention"],
+    "ops": ["knowledge.source.set_retention", "knowledge.source.inspect"],
+    "json": true,
+    "refusal_exit": 1,
+    "example": [
+      "sources",
+      "retention",
+      "--namespace",
+      "legal",
+      "--name",
+      "board-calls",
+      "--retention-days",
+      "30",
+      "--dry-run",
+      "--json"
+    ],
+    "answers": {
+      "knowledge.source.set_retention": {
+        "name": "board-calls",
+        "retention_days": 30,
+        "retention_scope": "discussions",
+        "changed": false
+      },
+      "knowledge.source.inspect": { "name": "board-calls", "kind": "recording" }
+    }
+  },
+  {
+    "cli": "sdk",
+    "words": ["sources", "rules", "add"],
+    "ops": ["knowledge.source.inspect", "knowledge.source.set_rules"],
+    "json": true,
+    "refusal_exit": 1,
+    "example": [
+      "sources",
+      "rules",
+      "add",
+      "--namespace",
+      "eng",
+      "--name",
+      "eng-chat",
+      "--author",
+      "U0123ABCD",
+      "--dry-run",
+      "--json"
+    ],
+    "answers": {
+      "knowledge.source.set_rules": {
+        "name": "eng-chat",
+        "previews": [{ "index": 0, "kind": "author", "matches": 0 }],
+        "changed": false
+      },
+      "knowledge.source.inspect": { "name": "eng-chat", "kind": "slack" }
+    }
+  },
+  {
+    "cli": "sdk",
+    "words": ["worklist"],
+    "ops": ["namespace.worklist"],
+    "json": true,
+    "refusal_exit": 1,
+    "example": ["worklist", "--namespace", "team", "--json"],
+    "answers": {
+      "namespace.worklist": {
+        "org": "acme",
+        "namespace": "team",
+        "computed_at": "2026-11-02T10:00:00Z",
+        "window_days": 30,
+        "kinds": [],
+        "items": [],
+        "served_recorded": true,
+        "served_covers": ""
+      }
+    }
+  }
+]

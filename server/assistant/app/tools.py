@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import KW_ONLY, dataclass
 from typing import Any
 
 import httpx
 
+from server.assistant.domain import context
+from server.clients._http import new_client
 from server.core import request_work, shielded
-from server.core.errors import AssistantUpstreamError, AuthInsufficientError
+from server.core.errors import AssistantUpstreamError
+from server.llm import endpoint_posture
 from server.observability.cost_accumulator import CostWatch, watch_costs
 from server.operations.toolsets import (
     ASSISTANT_DROPPED_ARGS,
@@ -50,6 +53,13 @@ _INPUTS = frozenset(
         "kinds",
     }
 )
+# What a cut result's `cut.next` names so the model can read on: accepted as it is sent on
+# an op whose input declares it, and never offered to the model. `reply_chars` is always
+# the host's bound (`Tools.call`); `page` reads the hits a cut search reply left out, and
+# `cursor` the rows after those a cut `knowledge.list` reply kept.
+_CONTINUED = frozenset({"reply_chars", "reply_offset", "reply_set", "page", "cursor"})
+# The inputs of a search that read a later page of its hits.
+_PAGES = ("page", "cursor")
 
 
 def set_app(app: Any) -> None:
@@ -65,6 +75,12 @@ class Receipt:
     origin: str
     duration_ms: int
     cost_usd: float = 0.0
+    _: KW_ONLY
+    # The (org, namespace) pairs whose stored text `result` may hold beyond the answer's
+    # namespace, and the kinds of record whose namespace the call named, noted inside the
+    # call (`endpoint_posture.watch_quotes`).
+    quoted: frozenset[tuple[str, str]] = frozenset()
+    quoted_records: frozenset[endpoint_posture.RecordKind] = frozenset()
 
 
 class Tools:
@@ -77,7 +93,9 @@ class Tools:
             op.mcp_tool_name: op for op in assistant_ops() if sql or op.name != "insights.query"
         }
         self.receipts: list[Receipt] = []
-        self.seen: set[str] = set()
+        # Each completed request's signature, mapped to the signature of the search it
+        # reads a page of (its own for any other request).
+        self.seen: dict[str, str] = {}
 
     def descriptors(self, names: set[str]) -> list[dict[str, Any]]:
         tools: list[dict[str, Any]] = []
@@ -111,17 +129,30 @@ class Tools:
                     "type": "function",
                     "function": {
                         "name": name,
-                        "description": (op.handler.__doc__ or op.name).strip(),
+                        "description": context.DESCRIPTIONS[op.name],
                         "parameters": schema,
                     },
                 }
             )
         return tools
 
+    def code_scope(self) -> tuple[str, str]:
+        """The (org, namespace) a code read finds its text in: the default code namespace
+        a call naming none reads, in the answer's org (`call` sends no namespace);
+        `endpoint_posture.UNNAMED` where that default is refused or not read yet."""
+        from server.code.domain.index.repos import RegistryUnread, default_code_namespace
+        from server.core.errors import ValidationError
+        from server.llm.endpoint_posture import UNNAMED
+
+        try:
+            return self.org, default_code_namespace(self.org) or UNNAMED
+        except (RegistryUnread, ValidationError):
+            return self.org, UNNAMED
+
     async def call(self, name: str, raw: dict[str, Any], *, origin: str) -> Receipt:
         op = self.operations.get(name)
         if op is None:
-            raise AuthInsufficientError("this answer cannot call that tool")
+            raise AssistantUpstreamError("this answer cannot call that tool", reason="model_failed")
         hidden = {
             "org",
             "namespace",
@@ -129,14 +160,20 @@ class Tools:
             *ASSISTANT_DROPPED_ARGS,
             *ASSISTANT_FORCED_ARGS.get(op.name, {}),
         }
-        if set(raw) - _INPUTS - hidden:
-            raise AssistantUpstreamError("a tool requested an input outside its bounded schema")
+        if set(raw) - _INPUTS - (_CONTINUED & op.input_model.model_fields.keys()) - hidden:
+            raise AssistantUpstreamError(
+                "a tool requested an input outside its bounded schema", reason="model_failed"
+            )
         if len(self.receipts) >= settings.assistant_max_tool_calls:
-            raise AssistantUpstreamError("the answer exceeded its tool budget")
+            raise AssistantUpstreamError(
+                "the answer exceeded its tool budget", reason="tool_budget"
+            )
         if any(
             k in raw and raw[k] != v for k, v in (("org", self.org), ("namespace", self.namespace))
         ):
-            raise AuthInsufficientError("a tool cannot change this answer's scope")
+            raise AssistantUpstreamError(
+                "a tool cannot change this answer's scope", reason="model_failed"
+            )
         args = {k: v for k, v in raw.items() if k not in ASSISTANT_DROPPED_ARGS}
         # Code reads use MCP's configured plane target and existing caller grants.
         # A memory namespace would point them at a different, empty index.
@@ -146,7 +183,15 @@ class Tools:
             args["token_budget"] = settings.assistant_max_tool_result_chars // 8
         # A list the call left out is sent as an empty one, so the receipt records it.
         if cap_assistant_lists(op.name, args) is not None:
-            raise AssistantUpstreamError("a tool requested an input outside its bounded schema")
+            raise AssistantUpstreamError(
+                "a tool requested an input outside its bounded schema", reason="model_failed"
+            )
+        # A long answer comes back cut to the result bound, with the call that reads on.
+        # The bound replaces any `reply_chars` the call names, a `cut.next`'s included,
+        # so the model never raises it.
+        args.pop("reply_chars", None)
+        if op.read_only and "reply_chars" in op.input_model.model_fields:
+            args["reply_chars"] = settings.assistant_max_tool_result_chars
         args.update(ASSISTANT_FORCED_ARGS.get(op.name, {}))
         args.update(
             {
@@ -156,26 +201,36 @@ class Tools:
                 and (k != "namespace" or not op.name.startswith("code."))
             }
         )
-        dedup = args
+        # A search repeats one by its query whatever its other arguments, and a page of
+        # its hits is another request.
+        dedup, page = args, {}
         if op.name.endswith(".search") and isinstance(args.get("query"), str):
             dedup = {"query": " ".join(args["query"].casefold().split())}
-        signature = json.dumps([op.name, dedup], sort_keys=True, separators=(",", ":"))
+            page = {k: args[k] for k in _PAGES if args.get(k)}
+        search = _signature(op.name, dedup)
+        signature = _signature(op.name, {**dedup, **page})
         if signature in self.seen:
-            raise AssistantUpstreamError("the answer repeated a completed tool request")
-        self.seen.add(signature)
+            raise AssistantUpstreamError(
+                "the answer repeated a completed tool request", reason="model_failed"
+            )
+        self.seen[signature] = search
         started = time.monotonic()
 
         # ASGI requests bind fresh auth, work and cost context. A child task prevents
         # their ContextVars replacing those of the answer after the request returns. The
         # tool's cost and its waits on model providers are the answer's too.
-        async def requested() -> tuple[dict[str, Any], CostWatch]:
-            with watch_costs() as watch, request_work.watch_provider_waits():
+        async def requested() -> tuple[dict[str, Any], CostWatch, endpoint_posture.Quotes]:
+            with (
+                watch_costs() as watch,
+                request_work.watch_provider_waits(),
+                endpoint_posture.watch_quotes() as quoted,
+            ):
                 result = await self._request(name, args)
-            return result, watch
+            return result, watch, quoted
 
         task = asyncio.create_task(requested())
         try:
-            result, watch = await task
+            result, watch, quoted = await task
         finally:
 
             async def joined() -> None:
@@ -185,17 +240,32 @@ class Tools:
 
             await shielded.to_its_end(joined(), name="assistant.tool.close")
         if watch.unknown:
-            raise AssistantUpstreamError("an assistant tool used an unpriced model")
+            raise AssistantUpstreamError(
+                "an assistant tool used an unpriced model", reason="tool_failed"
+            )
         receipt = Receipt(
-            op.name, args, result, origin, int((time.monotonic() - started) * 1000), watch.cost_usd
+            op.name,
+            args,
+            result,
+            origin,
+            int((time.monotonic() - started) * 1000),
+            watch.cost_usd,
+            quoted=frozenset(quoted.scopes),
+            quoted_records=frozenset(quoted.records),
         )
         self.receipts.append(receipt)
+        # An expired page names the search to run again, whose pages may carry the same
+        # handles while its hits have not changed (`search_pages.store_page`): neither the
+        # search nor any of its pages is a completed request any more.
+        if result.get("reason") == "page_expired":
+            self.seen = {s: of for s, of in self.seen.items() if of != search}
         return receipt
 
     async def _request(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        async with httpx.AsyncClient(
+        async with new_client(
             transport=httpx.ASGITransport(app=_app, raise_app_exceptions=False),
-            # A host the auth-off DNS-rebinding check accepts (`server.main.web_refusal`).
+            # A host the auth-off DNS-rebinding check accepts (`server.main.web_refusal`), and
+            # loopback, which the egress check never refuses.
             base_url="http://localhost",
             headers={
                 "Authorization": f"Bearer {self.token}",
@@ -213,14 +283,20 @@ class Tools:
                 },
             )
         if response.status_code != 200:
-            raise AssistantUpstreamError("an assistant tool was refused")
+            raise AssistantUpstreamError("an assistant tool was refused", reason="tool_failed")
         if len(response.content) > settings.assistant_max_tool_result_chars * 4:
-            raise AssistantUpstreamError("a tool exceeded its response bound")
+            raise AssistantUpstreamError(
+                "a tool exceeded its response bound", reason="result_bound"
+            )
         try:
             envelope = response.json()
             result = envelope["result"]
+            if result.get("isError") and (answered := _answered_refusal(result)) is not None:
+                return answered
             if result.get("isError") or envelope.get("error"):
-                raise AssistantUpstreamError("an assistant tool failed or was refused")
+                raise AssistantUpstreamError(
+                    "an assistant tool failed or was refused", reason="tool_failed"
+                )
             structured = result["structuredContent"]
             if not isinstance(structured, dict):
                 raise ValueError("not an object")
@@ -228,7 +304,35 @@ class Tools:
                 len(json.dumps(structured, ensure_ascii=False))
                 > settings.assistant_max_tool_result_chars
             ):
-                raise AssistantUpstreamError("a tool exceeded its response bound")
+                raise AssistantUpstreamError(
+                    "a tool exceeded its response bound", reason="result_bound"
+                )
             return structured
         except (ValueError, TypeError, KeyError) as e:
-            raise AssistantUpstreamError("an assistant tool returned a malformed result") from e
+            raise AssistantUpstreamError(
+                "an assistant tool returned a malformed result", reason="tool_failed"
+            ) from e
+
+
+def _signature(op: str, arguments: dict[str, Any]) -> str:
+    """The key a request is compared by to the answer's completed ones."""
+    return json.dumps([op, arguments], sort_keys=True, separators=(",", ":"))
+
+
+def _answered_refusal(result: dict[str, Any]) -> dict[str, Any] | None:
+    """An `isError` result the model acts on as the tool's answer, as its text and reason:
+    a reply past its budget, which names how to narrow the call, and an expired page,
+    which names the fresh search to run. None for any other, which ends the answer."""
+    structured = result.get("structuredContent")
+    if not isinstance(structured, dict):
+        return None
+    if structured.get("reason") == "reply_budget_too_small":
+        reason = "reply_budget_too_small"
+    elif structured.get("abstain_code") == "page_expired":
+        reason = "page_expired"
+    else:
+        return None
+    text = " ".join(
+        str(c.get("text") or "") for c in result.get("content") or [] if isinstance(c, dict)
+    )
+    return {"tool_error": text, "reason": reason}

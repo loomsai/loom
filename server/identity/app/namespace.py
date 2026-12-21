@@ -13,20 +13,28 @@ import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from clickhouse_connect.driver.exceptions import ClickHouseError
 
-from server.auth import identity_index
+from server.auth import identity_index, namespace_rows
 from server.auth.aliases import lowered, subject_aliases
 from server.auth.claim_codes import CLAIMED_TAG
 from server.auth.grant_claims import account_change, retention_clauses_change
 from server.auth.sharing import PERSONAL_ALIAS, is_collection, is_personal
-from server.core import grant_cache
-from server.core.ch import CHClient, get_client
+from server.core import (
+    governance_journal,
+    grant_cache,
+    pg,
+    pg_namespace_types,
+    pg_registry,
+    request_work,
+)
+from server.core.ch import CHClient, get_client, own_write_reads
+from server.core.ch_params import none_of
 from server.core.cursors import decode_bound_key, encode_bound_key
 from server.core.datetimes import naive_utc_now_seconds
 from server.core.errors import (
@@ -36,12 +44,15 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name, quoted_scope
 from server.core.naming import (
     RESERVED_REFUSED,
     SSO_NAMESPACE_PREFIX,
+    WILDCARD_REFUSED,
     is_reserved_name,
     reserved_for_sso,
 )
+from server.core.numbers import float32_shown
 from server.core.principals import COLLECTION_PREFIX
 from server.core.retention_stamps import EPOCH
 from server.identity.api.models import (
@@ -59,11 +70,16 @@ from server.identity.api.models import (
     _NamespaceEntry,
 )
 from server.identity.app import (
+    attribution_settings,
     capture_switches,
+    namespace_classification,
     namespace_kinds,
+    namespace_lifecycle,
     registration,
     retention_stamp,
 )
+from server.identity.app.namespace_autoregister import refuse_new_name
+from server.identity.app.policy_gate import gate_row
 from server.identity.domain import join_policy as _jp
 from server.identity.domain.account_ties import owner_moved
 from server.identity.store import grants as grants_repo
@@ -79,8 +95,10 @@ from server.knowledge.app.sources import (
 )
 from server.knowledge.domain.legal_holds import HoldsUnreadable, unreadable_message
 from server.memory.app import namespace_retrieval_defaults as _rd
+from server.memory.app.namespace_types import declared_row
+from server.memory.app.provenance import writer_actor
 from server.memory.domain import code_change, curator, review_policy
-from server.observability import audit, budget
+from server.observability import audit, budget, degradations
 from server.observability.budget_shape import note_budget_shape
 from server.operations.base import Role, grant_rank
 
@@ -118,16 +136,38 @@ def resolve_subject(input_subject: str | None = None) -> str:
     )
 
 
-async def _is_admin(auth: AuthInfo | None, org: str, namespace: str, caller: str) -> bool:
+async def _is_admin(
+    auth: AuthInfo | None, org: str, namespace: str, caller: str, *, hides_answer: bool = True
+) -> bool:
     """ADMIN on (org, namespace). An authenticated caller is decided by the
     canonical check, so a scoped token's ns_roles entry is its ceiling there;
-    with auth off the caller's own grant decides, as it always has."""
+    with auth off the caller's own grant decides, as it always has. `hides_answer`
+    as `row_in_scope` reads it."""
     from server.auth.authz import _lookup_grant, row_in_scope
 
     if auth is not None:
-        return await row_in_scope(org, namespace, Role.ADMIN)
+        return await row_in_scope(org, namespace, Role.ADMIN, hides_answer=hides_answer)
     grant_role = await _lookup_grant(org, namespace, caller)
     return grant_role is not None and grant_role.value >= Role.ADMIN.value
+
+
+async def scoped_token_reaches(org: str, namespace: str, required_role: Role) -> bool:
+    """Whether a token with a role map (`ns_roles`) holds `required_role` on (org, namespace)
+    by the gate's own check (`row_in_scope`: its map entry, its write claim and its
+    subject's grant cap), and whether a token without one writes there by its write claim
+    (`ns_write`). True for any other caller, whom the path's own check decides. A scoped
+    token is its own ceiling: it registers a new name, restores into a new target or
+    completes a first write's registration only where its map or its write claim reaches,
+    as `collection.create` does."""
+    from server.auth.authz import row_in_scope
+    from server.auth.context import current_auth
+
+    auth = current_auth()
+    if auth is None:
+        return True
+    if not auth.has_ns_roles():
+        return not auth.write_namespaces or auth.can_write(org, namespace)
+    return await row_in_scope(org, namespace, required_role)
 
 
 async def insert_admin_grant(ch: CHClient, org: str, namespace: str, subject: str) -> None:
@@ -177,14 +217,25 @@ def registry_row(
     # the namespace as bench, so the namespace gc worker retires it by idleness.
     # Lazy: the auto-register module imports the operation registry, which imports this one.
     from server.auth.agents import TAG_PREFIX as MACHINE_TAG
-    from server.identity.app.namespace_autoregister import classify_kind
+    from server.identity.app.namespace_autoregister import AUTO_REGISTER_TAG, classify_kind
 
     # A workload trust's mark is the trust's to give, and an agent claim's mark the
     # claim's: dropped from the form, carried forward from the row. Only a trust's
     # mark binds the owner.
     stored = [str(t) for t in (existing or {}).get("tags") or [] if str(t).startswith(MACHINE_TAG)]
     trust_made = [t for t in stored if t != CLAIMED_TAG]
-    tags = [t for t in input.tags if not str(t).startswith(MACHINE_TAG)] + stored
+    # Omitted tags keep the row's; a list sent replaces them.
+    sent = input.tags if input.tags is not None else (existing or {}).get("tags") or []
+    tags = [str(t) for t in sent if not str(t).startswith(MACHINE_TAG)] + stored
+    owner = existing["owner_email"] if existing and trust_made else input.owner_email
+    if existing:
+        # The `auto-registered` marker, the owner a first write named's right to edit the
+        # row (`owner_completes`), is the row's like a machine mark: never taken from the
+        # form, carried forward until the owner changes, as a corrected owner does not
+        # inherit the right of the one a first write named.
+        marked = AUTO_REGISTER_TAG in (existing.get("tags") or [])
+        kept = marked and owner == str(existing.get("owner_email") or "")
+        tags = [t for t in tags if t != AUTO_REGISTER_TAG] + ([AUTO_REGISTER_TAG] if kept else [])
     kind = input.kind
     if input.traffic_class:
         from server.observability.traffic_class import TAG_PREFIX
@@ -202,11 +253,13 @@ def registry_row(
         if input.conversation_logging_enabled is not None
         else (bool(existing["conversation_logging_enabled"]) if existing else False)
     )
+    stored_classification = str((existing or {}).get("classification") or "standard")
+    classification = input.classification or stored_classification
     return {
         "org": input.org,
         "namespace": input.namespace,
         # An agent's namespace is bound to the agent (its exchange checks it).
-        "owner_email": existing["owner_email"] if existing and trust_made else input.owner_email,
+        "owner_email": owner,
         "description": _set_or_stored(input.description, existing, "description", ""),
         # A collection's title is collection.create's to set; never from this form.
         "title": str((existing or {}).get("title") or ""),
@@ -215,16 +268,15 @@ def registry_row(
         # to it second lands the same row as the bare write would.
         "kind": kind or (existing or {}).get("kind") or classify_kind(input.namespace),
         "tags": tags,
-        # The classification is carried forward, never set from the form. A restricted row
-        # stays restricted through every settings write; widening is a separate, audited
-        # operator step.
-        "classification": str((existing or {}).get("classification") or "standard"),
+        # The classification is carried forward, and set from the form only to restrict
+        # (`admit_restrict` judged it). A restricted row stays restricted through every
+        # settings write; widening is a separate, audited operator step.
+        "classification": classification,
         # The join policy is carried forward unless the form set it; a settings-only write
-        # never resets how a namespace is joined.
-        "join_policy": (
-            input.join_policy
-            if input.join_policy is not None
-            else str((existing or {}).get("join_policy") or "inherit")
+        # never resets how a namespace is joined. The write that restricts the row leaves
+        # it closed or approval.
+        "join_policy": _join_policy(
+            input, existing, restricts=classification != stored_classification
         ),
         # The retrieval defaults are carried forward unless the form set them; `{}` (all
         # knobs unset) stores '' and clears them.
@@ -236,7 +288,7 @@ def registry_row(
         # …and a restricted row is never public, whatever the form said.
         "visibility": (
             "private"
-            if str((existing or {}).get("classification") or "standard") == "restricted"
+            if classification == "restricted"
             else _set_or_stored(input.visibility, existing, "visibility", "private")
         ),
         "active": _set_or_stored(input.active, existing, "active", True),
@@ -320,6 +372,12 @@ def registry_row(
         "contact_email": ((existing or {}).get("contact_email") or ""),
         "password_hash": ((existing or {}).get("password_hash") or ""),
         "released_aliases": list((existing or {}).get("released_aliases") or []),
+        # An omitted lifecycle field keeps the stored column (`namespace_lifecycle.patch_of`).
+        **namespace_lifecycle.stored(existing),
+        **namespace_lifecycle.patch_of(input),
+        # Changed only by a confirmed opt-out change (`attribution_settings`), which the
+        # handler sets on this row; every other write carries the stored list.
+        "attribution_opt_out": str((existing or {}).get("attribution_opt_out") or "[]"),
         # Not on the form: a re-register keeps the namespace's own override and birth date.
         "duplicate_threshold": (existing or {}).get("duplicate_threshold"),
         "created_at": (existing or {}).get("created_at") or now,
@@ -469,6 +527,68 @@ def refuse_curator_mode(row: dict[str, Any]) -> None:
         )
 
 
+def _join_policy(
+    input: NamespaceRegisterInput, existing: dict[str, Any] | None, *, restricts: bool
+) -> str:
+    """The join policy a write stores: the form's, else the stored one; the write that
+    restricts the row (`restricts`) stores `approval` unless that is `closed` or
+    `approval`."""
+    policy = (
+        input.join_policy
+        if input.join_policy is not None
+        else str((existing or {}).get("join_policy") or "inherit")
+    )
+    return policy if not restricts or policy in ("closed", "approval") else "approval"
+
+
+async def admit_restrict(input: NamespaceRegisterInput, existing: dict[str, Any] | None) -> str:
+    """Refuse turning `existing` restricted unless it is a registered namespace whose
+    classification this op writes (not a repository's or a tracker's), a person on a server that
+    requires sign-in sends it, and that person would pass the restricted gate at admin
+    once it is restricted: a token that names the namespace and a live direct admin grant
+    of their own. Answers the person's actor, which the change's audit row names. The
+    caller has passed `require_admin_of_existing`. Nothing is written on a refusal."""
+    from server.auth.authz import restricted_refusal
+    from server.auth.context import current_auth
+    from server.core.errors import AuthInsufficientError
+    from server.identity.app import reviewers
+    from server.memory.domain import trust
+    from server.settings import settings
+
+    if existing is None:
+        raise ValidationError(
+            "register the namespace first; classification restricts a registered namespace",
+            reason="restrict_unregistered",
+        )
+    kind = str(existing.get("kind") or "")
+    if kind == "code":
+        raise ValidationError(
+            "a repository's namespace is restricted with code.repo.set_access, the one writer "
+            "of its classification",
+            reason="restrict_repository",
+        )
+    if kind == "tracker":
+        raise ValidationError(
+            "a tracker namespace is restricted by its tracker source's namespace mapping "
+            "(tracker.source.set_mapping, restricted), the one writer of its classification",
+            reason="restrict_tracker",
+        )
+    person = reviewers.person()
+    if person is None or not settings.auth_actually_required():
+        auth = current_auth()
+        if settings.auth_actually_required() and auth is not None and auth.subject:
+            raise AuthInsufficientError("Only a person can restrict a namespace.")
+        raise ValidationError("Sign in to restrict a namespace.", reason="signed_out")
+    refused = await restricted_refusal(person, Role.ADMIN, input.org, input.namespace)
+    if refused is not None:
+        raise AuthInsufficientError(
+            f"restricting {quoted_name(input.namespace)} needs a token that names it and a "
+            "direct admin grant of your own there; with this token you would lose access",
+            reason="restrict_would_lock_out",
+        ) from refused
+    return trust.actor_for(person.subject, is_service_account=False)
+
+
 async def admit_review_policy_change(after: str, ch: CHClient) -> str:
     """Refuse a change of the namespace's review rule to the stored `after` unless a
     person makes it, and a turn-on unless the server requires sign-in and every live
@@ -524,12 +644,17 @@ async def require_admin_of_existing(
 ) -> None:
     """Refuse `caller` unless it may rewrite the registered (active or soft-deleted) row
     `existing`: the check `namespace.register` and `namespace.restore` both apply.
-    `owner_may_complete=False` (a restore, which writes grants) refuses the
-    auto-registered owner who holds no admin: completing the registration grants
-    nothing, a restore would grant them, and anyone else, any role."""
+    `owner_may_complete=False` refuses the auto-registered owner who holds no admin. A
+    restore passes it, since it writes grants (completing the registration grants
+    nothing); so does a change of the attribution opt-out list, which only an admin
+    reads."""
     from server.auth.context import current_auth
 
     auth = current_auth()
+    # A token with a role map that names no role here is refused first, in the words a
+    # free or standard name gets: a restricted row's own refusal would tell it apart.
+    if auth is not None and auth.has_ns_roles() and auth.effective_role(org, namespace) is None:
+        raise await registration.not_admin_error(org, namespace, caller)
     # A restricted row is updated only by a principal who passes the two-factor ADMIN
     # check for it — a flat admin whose claim is `*`, the auto-registered owner and an
     # inherited grant do not qualify — and it never becomes public.
@@ -542,24 +667,51 @@ async def require_admin_of_existing(
         ):
             # Where wielding a held platform_admin would pass, the gate says so.
             noted = isinstance(refused, UnwieldedRefusal)
-            refusal = f"{caller!r} cannot update {org}/{namespace}"
+            refusal = f"{quoted_name(caller)} cannot update {quoted_scope(org, namespace)}"
             raise AuthInsufficientError(unwielded_note(refusal, noted, auth)) from refused
         if visibility == "public":
             raise AuthInsufficientError(
-                f"{org}/{namespace} is restricted and cannot be made public"
+                f"{quoted_scope(org, namespace)} is restricted and cannot be made public"
             )
-    # A first write's row names its writer owner (none on a name in use), who may complete
-    # the form while nobody else holds a live grant there (the form sets who may join);
-    # anyone else needs admin.
-    owner_completes = (
-        owner_may_complete
-        and _is_auto_registered_owner(existing, caller)
-        and not await grants_repo.held_by_another(
-            org, namespace, await subject_aliases(org, caller), ch=get_client()
-        )
-    )
-    if not owner_completes and not await _is_admin(auth, org, namespace, caller):
+    completes = owner_may_complete and await owner_completes(existing, org, namespace, caller)
+    if not completes and not await _is_admin(auth, org, namespace, caller):
         raise await registration.not_admin_error(org, namespace, caller)
+
+
+async def owner_completes(existing: dict[str, Any], org: str, namespace: str, caller: str) -> bool:
+    """Whether `caller` may complete the registration of `existing` without admin
+    (`owners_complete`, for one row)."""
+    return namespace in await owners_complete(org, {namespace: existing}, caller)
+
+
+async def owners_complete(org: str, rows: dict[str, dict[str, Any]], caller: str) -> set[str]:
+    """The namespaces of `rows` (registry rows by name) whose registration `caller` may
+    complete without admin. A first write's row names the person who used the token as
+    owner (none on a name in use, or for a service account's token:
+    `namespace_autoregister.row_owner`), who may complete the form while nobody else holds
+    a live grant there (the form sets who may join), one read for every row. A restricted
+    row is never completed so: only its two-factor admin updates it. Only a token its
+    principal uses itself completes it (`principal_own`): a role map, a delegated token, a
+    subject acted for and a third-party client's session reach no further than their
+    claim. A write claim bounds it as it bounded the first write."""
+    from server.auth.context import current_auth
+
+    auth = current_auth()
+    if auth is not None and not auth.principal_own:
+        return set()
+    asked = [
+        ns
+        for ns, row in rows.items()
+        if _is_auto_registered_owner(row, caller)
+        and str(row.get("classification") or "standard") != "restricted"
+        and await scoped_token_reaches(org, ns, Role.WRITER)
+    ]
+    if not asked:
+        return set()
+    held = await grants_repo.held_by_others(
+        org, asked, await subject_aliases(org, caller), ch=get_client()
+    )
+    return set(asked) - held
 
 
 def refuse_sso_name(namespace: str) -> None:
@@ -574,7 +726,9 @@ def refuse_unwritable_name(namespace: str) -> None:
     """A collection, an end user's personal one included, is reached only through its
     grants; no namespace operation writes its rows. `@me` names one only once the gate
     maps it, so the literal name is refused too. A mirror's or a code store's name is the
-    index's alone."""
+    index's alone. `*` names every namespace a token reaches, never one."""
+    if namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
     if is_collection(namespace) or namespace == PERSONAL_ALIAS:
         raise ValidationError("a collection is changed with the collection operations only")
     if is_reserved_name(namespace):
@@ -585,7 +739,7 @@ async def _refuse_foreign_inboxes(input: NamespaceRegisterInput) -> None:
     """Refuse an inbox setting that names anything but a task inbox this namespace owns:
     whoever reads the inbox reads what the namespace sends there. An ownership read that
     fails raises, so an inbox that cannot be checked is not stored."""
-    from server.tasks.app.budget_notifications import inbox_owned_by
+    from server.tasks.app.inbox_notices import inbox_owned_by
 
     for field in ("budget_alert_inbox", "reminder_inbox"):
         inbox = getattr(input, field)
@@ -740,11 +894,51 @@ def _reactivated(existing: dict[str, Any] | None, row: dict[str, Any]) -> dict[s
     return existing if existing.get("contact_email") else None
 
 
+async def refuse_taken_name(org: str, namespace: str, caller: str, ch: Any) -> None:
+    """Refuse a first registration of, or a restore into, a name a scoped token does not
+    write, one single sign-on reserves, one in use, or one of another alphabet than the
+    rule's that holds no rows (`refuse_new_name`). The scoped token's refusal comes first
+    and gives the in-use answer, so it does not tell whether the name is in use, a
+    reserved name included."""
+    if not await scoped_token_reaches(org, namespace, Role.WRITER):
+        raise await registration.not_admin_error(org, namespace, caller)
+    refuse_sso_name(namespace)
+    if await registration.refused_as_in_use(org, namespace, ch=ch):
+        raise await registration.not_admin_error(org, namespace, caller)
+    await refuse_new_name(org, namespace, ch=ch)
+
+
+async def _write_registered(
+    ch: CHClient,
+    org: str,
+    row: dict[str, Any],
+    types: list[dict[str, Any]],
+    *,
+    rule_changed: bool,
+) -> None:
+    """Write a registered row. Under Postgres the claim cap's account ties and the call's
+    types commit with it, and it waits for its mirror row at the end of the handler
+    (`pg_registry.landing`); ClickHouse-only writes the types after the admin grant. A
+    changed rule is in the table before the call answers: the next write, through any
+    replica, reads it."""
+    if pg.enabled():
+        # The types are written inside the row's write (`beside`): before governed_write
+        # records a narrowing that never commits.
+        pg_namespace_types.refuse(types)
+    await namespace_rows.write(
+        org,
+        [row],
+        grants=True,
+        ch=ch,
+        settings={"async_insert": 0, "wait_for_async_insert": 1} if rule_changed else None,
+        beside=lambda conn: pg_namespace_types.put(conn, types),
+    )
+
+
+@pg_registry.landing()
 async def handle_namespace_register(
     input: NamespaceRegisterInput,
 ) -> NamespaceRegisterOutput:
-    from server.auth.authz import identity_write
-
     ch = get_client()
     caller = resolve_subject()
     refuse_unwritable_name(input.namespace)
@@ -758,9 +952,21 @@ async def handle_namespace_register(
         existing = await namespaces_repo.fetch_row(input.org, input.namespace, ch=ch)
 
         if existing is not None:
+            # Only an admin reads the attribution opt-out list (`namespace.get`), so only
+            # an admin changes it: the owner completing the registration may not.
             await require_admin_of_existing(
-                existing, input.org, input.namespace, caller, visibility=input.visibility
+                existing,
+                input.org,
+                input.namespace,
+                caller,
+                visibility=input.visibility,
+                owner_may_complete=not attribution_settings.changes(input),
             )
+            # The check admitted the caller on this namespace: its history rules judge the
+            # update before a row is written, and the call's ledger row is filed there. A
+            # first registration admits the caller on no namespace and asks none.
+            request_work.note_row_namespace(input.org, input.namespace)
+            await gate_row("namespace.register")
             if owner_moved(existing, input.owner_email):
                 # The account's login signs in as its owner, and the claim cap ties the
                 # owner to the email: neither may move to someone else here.
@@ -771,25 +977,41 @@ async def handle_namespace_register(
                     "which ends its grants and its login."
                 )
         else:
-            refuse_sso_name(input.namespace)
-            if await registration.refused_as_in_use(input.org, input.namespace, ch=ch):
-                raise await registration.not_admin_error(input.org, input.namespace, caller)
+            await refuse_taken_name(input.org, input.namespace, caller, ch)
 
+        # A previewed change (the attribution opt-out list) is planned before anything is
+        # judged or written: its dry run, or a call sent without the dry run's value,
+        # answers the preview and writes nothing at all.
+        opt_out = await attribution_settings.plan(input, existing, ch, actor=writer_actor(caller))
+        if input.dry_run or (opt_out is not None and not opt_out.confirmed):
+            return _dry_run(input, existing, opt_out)
         await _refuse_foreign_inboxes(input)
         await _refuse_warm_days_without_a_volume(input, ch)
         await _refuse_table_ttl_under_holds(input, existing)
         now = naive_utc_now_seconds()
+        # The call's per-tag config registry; the underlying column is `memory_type`.
+        types = [declared_row(input.org, input.namespace, cfg, now) for cfg in input.tag_registry]
         lowers, lengthens = await _judge_retention(input, existing, ch)
         row = registry_row(
             input, existing, now, retention_lowered=lowers, retention_lengthened=lengthens
         )
+        if opt_out is not None:
+            row.update(opt_out.column())
         refuse_curator_mode(row)
+        await namespace_lifecycle.admit(input.namespace, namespace_lifecycle.patch_of(input), ch)
         for switch in capture_switches.SWITCHES:
             await switch.admit(input, existing, ch)
         rule_was = str((existing or {}).get("review_policy") or "")
         rule_by = (
             await admit_review_policy_change(row["review_policy"], ch)
             if row["review_policy"] != rule_was
+            else ""
+        )
+        # A row already restricted changes nothing and writes no audit row.
+        restricted_by = (
+            await admit_restrict(input, existing)
+            if input.classification == "restricted"
+            and str((existing or {}).get("classification") or "standard") != "restricted"
             else ""
         )
         # resolved and judged first: a repository the caller cannot read, or a change
@@ -813,14 +1035,24 @@ async def handle_namespace_register(
         async with retention_admitted(row, existing, lengthens, ch), indexed:
             if revived:
                 await identity_index.account_reactivated(revived, input.org)
-            with identity_write(input.org):
-                # A changed rule is in the table before the call answers: the next
-                # write, through any replica, reads it.
-                await ch.insert(
-                    "loom.namespaces",
-                    [row],
-                    settings={"async_insert": 0, "wait_for_async_insert": 1} if rule_by else None,
-                )
+            # A changed rule or opt-out list is in the table before the call answers.
+            await _write_registered(
+                ch,
+                input.org,
+                row,
+                types,
+                rule_changed=bool(rule_by or restricted_by) or opt_out is not None,
+            )
+        if restricted_by:
+            # This process enforces at once; every other within the classification's TTL.
+            namespace_classification.note_restricted(input.org, input.namespace)
+            await audit.emit(
+                "namespace.classification",
+                org=input.org,
+                namespace=input.namespace,
+                actor=restricted_by,
+                subject={"from": "standard", "to": "restricted", "join_policy": row["join_policy"]},
+            )
         if rule_by:
             await audit.emit(
                 "namespace.review_policy",
@@ -832,46 +1064,11 @@ async def handle_namespace_register(
                     "to": review_policy.served(row["review_policy"]),
                 },
             )
-    retention_stamp.forget(input.org, input.namespace)
-    # The claim cap reads which accounts tie a person's spellings from this table.
-    await grant_cache.changed(input.org)
-    if existing is not None and existing.get("active") and not row["active"]:
-        await identity_index.account_gone(str(existing.get("contact_email") or ""), input.org)
-    # The class this row implies is what the next request in this process runs as — no
-    # re-read.
-    from server.identity.app.traffic_class_registry import note_registered
-
-    note_registered(input.org, input.namespace, row)
-    # The next search in this process runs the defaults just written — no re-read, no wait
-    # for the cache to expire.
-    _rd.note_registered(input.org, input.namespace, row)
-
-    if existing is None:
-        await insert_admin_grant(ch, input.org, input.namespace, caller)
-
-    # Per-tag config registry; the underlying column is `memory_type`.
-    if input.tag_registry:
-        rows = [
-            {
-                "org": input.org,
-                "namespace": input.namespace,
-                "memory_type": cfg.memory_type,
-                "retention_days": cfg.retention_days,
-                "dedup_threshold": cfg.dedup_threshold,
-                "hot_quota": cfg.hot_quota,
-                "conflict_policy": cfg.conflict_policy or "",
-                "created_at": now,
-                "updated_at": now,
-            }
-            for cfg in input.tag_registry
-        ]
-        await ch.insert(
-            "loom.namespace_types",
-            rows,
-            settings={"async_insert": 0, "wait_for_async_insert": 1},
+    if opt_out is not None:
+        await attribution_settings.after_write(
+            input.org, input.namespace, opt_out, actor=writer_actor(caller)
         )
-
-    _forget_cached_settings(input.org, input.namespace)
+    await _after_registered(ch, input, existing, row, types, caller)
 
     # Per-namespace TTL policy is NOT re-applied here. The namespace row is the source of
     # truth; the supervisor's retention_reconcile worker recomposes the table TTLs on its
@@ -884,9 +1081,69 @@ async def handle_namespace_register(
         namespace=input.namespace,
         updated_at=now,
         visibility=row["visibility"],
+        classification=row["classification"],
         retention_applies_by=await _applies_by(ch, input.org, lowers, lengthens),
         review_policy=review_policy.served(row["review_policy"]),
         document_rules=await _document_rules_set(input, change, setter),
+        attribution_preview=opt_out.preview() if opt_out is not None else None,
+    )
+
+
+async def _after_registered(
+    ch: Any,
+    input: NamespaceRegisterInput,
+    existing: dict[str, Any] | None,
+    row: dict[str, Any],
+    types: list[dict[str, Any]],
+    caller: str,
+) -> None:
+    """What follows a registered row: this process's caches, the router's email index,
+    the creator's admin grant and, under ClickHouse alone, the tag registry's rows."""
+    retention_stamp.forget(input.org, input.namespace)
+    if not pg.enabled():
+        # The claim cap reads which accounts tie a person's spellings from this table.
+        await grant_cache.changed(input.org)
+    if existing is not None and existing.get("active") and not row["active"]:
+        await identity_index.account_gone(str(existing.get("contact_email") or ""), input.org)
+    # Drop this process's class for the name; `note_registered` says when it keeps the row's.
+    from server.identity.app.traffic_class_registry import note_registered
+
+    note_registered(input.org, input.namespace, row)
+    # Under ClickHouse-only the next search in this process runs the defaults just written;
+    # under Postgres the commit dropped the entry and the next search reads the head.
+    _rd.note_registered(input.org, input.namespace, row)
+
+    if existing is None:
+        await insert_admin_grant(ch, input.org, input.namespace, caller)
+
+    # Under Postgres the types committed with the namespace's row.
+    if types and not pg.enabled():
+        await ch.insert(
+            "loom.namespace_types",
+            types,
+            settings={"async_insert": 0, "wait_for_async_insert": 1},
+        )
+
+    _forget_cached_settings(input.org, input.namespace)
+
+
+def _dry_run(
+    input: NamespaceRegisterInput,
+    existing: dict[str, Any] | None,
+    opt_out: attribution_settings.Change | None,
+) -> NamespaceRegisterOutput:
+    """A dry run's answer: the preview of the call's previewed change, nothing written."""
+    stored = existing or {}
+    return NamespaceRegisterOutput(
+        registered=False,
+        namespace=input.namespace,
+        updated_at=stored.get("updated_at") or naive_utc_now_seconds(),
+        visibility="public" if str(stored.get("visibility") or "") == "public" else "private",
+        classification=(
+            "restricted" if str(stored.get("classification") or "") == "restricted" else "standard"
+        ),
+        review_policy=review_policy.served(str(stored.get("review_policy") or "")),
+        attribution_preview=opt_out.preview() if opt_out is not None else None,
     )
 
 
@@ -907,40 +1164,88 @@ async def _document_rules_set(
     )
 
 
-async def handle_namespace_list(input: NamespaceListInput) -> NamespaceListOutput:
-    from server.auth.context import collection_clause
+# The columns `namespace.list` answers with, read from either store.
+_LISTED = (
+    "namespace",
+    "kind",
+    "owner_email",
+    "description",
+    "tags",
+    "active",
+    "conversation_logging_enabled",
+    "capture_generation_io",
+    "coverage_sweep",
+    "consolidation_enabled",
+    "daily_cost_cap_usd",
+    "daily_user_cost_cap_usd",
+    "budget_alert_inbox",
+    "reminder_inbox",
+    "conflict_threshold",
+    "retention_days",
+    "warm_days",
+    "visibility",
+    "curator_mode",
+    "review_policy",
+    "user_corrections",
+    "link_suggestions",
+    "classification",
+    "created_at",
+    "updated_at",
+)
 
-    # A collection shows only to whom its grants reach, org admins included;
-    # a platform admin sees every one.
-    collections_where, params = await collection_clause(input.org)
-    where = ["org = {org:String}" + collections_where]
-    params.update({"org": input.org, "lim": input.limit + 1})
-    scope = ("namespace.list", input.org, str(input.active_only), *input.tags)
-    if input.cursor:
+
+async def _listed_in_head(
+    input: NamespaceListInput, readable: list[str] | None, hidden: list[str], after: str | None
+) -> list[dict[str, Any]]:
+    """`namespace.list`'s page from the Postgres head, and one row past it."""
+    args: list[Any] = [input.org]
+
+    def bound(value: Any) -> str:
+        args.append(value)
+        return f"${len(args)}"
+
+    where = ["org = $1"]
+    if readable is not None:
+        prefix, names = bound(COLLECTION_PREFIX), bound(readable)
+        where.append(f"(NOT starts_with(namespace, {prefix}) OR namespace = ANY({names}::text[]))")
+    where.append(f"namespace <> ALL({bound(hidden)}::text[])")
+    if after is not None:
+        where.append(f"namespace > {bound(after)}")
+    if input.active_only:
+        where.append("active")
+    if input.tags:
+        where.append(f"tags && {bound(input.tags)}::text[]")
+    return await pg_registry.select(
+        _LISTED, " AND ".join(where), *args, order=("namespace",), limit=input.limit + 1
+    )
+
+
+async def _listed_in_clickhouse(
+    input: NamespaceListInput, readable: list[str] | None, hidden: list[str], after: str | None
+) -> list[dict[str, Any]]:
+    """`namespace.list`'s page from ClickHouse, and one row past it."""
+    from server.auth.context import collections_where
+
+    collections, params = collections_where(readable)
+    # Always bound, the empty list included, so a list that fits one parameter adds no
+    # second statement text.
+    not_hidden, bound = none_of("namespace", hidden, "ns_hidden")
+    where = ["org = {org:String}" + collections, not_hidden]
+    params.update({"org": input.org, "lim": input.limit + 1, **bound})
+    if after is not None:
         where.append("namespace > {after:String}")
-        params["after"] = decode_bound_key(input.cursor, scope)
+        params["after"] = after
     if input.active_only:
         where.append("active = true")
     if input.tags:
         where.append("hasAny(tags, {tags:Array(String)})")
         params["tags"] = input.tags
-    rows = await get_client().query_all(
+    columns = ", ".join(
+        f"toString({c}) AS {c}" if c in ("visibility", "classification") else c for c in _LISTED
+    )
+    return await get_client().query_all(
         f"""
-        SELECT namespace, kind, owner_email, description, tags, active,
-               conversation_logging_enabled,
-               capture_generation_io,
-               coverage_sweep,
-               consolidation_enabled,
-               daily_cost_cap_usd, daily_user_cost_cap_usd, budget_alert_inbox,
-               reminder_inbox,
-               conflict_threshold,
-               retention_days, warm_days,
-               toString(visibility) AS visibility,
-               curator_mode,
-               review_policy,
-               user_corrections,
-               link_suggestions,
-               created_at, updated_at
+        SELECT {columns}
         FROM loom.namespaces FINAL
         WHERE {" AND ".join(where)}
         ORDER BY namespace
@@ -948,6 +1253,30 @@ async def handle_namespace_list(input: NamespaceListInput) -> NamespaceListOutpu
         """,
         params=params,
     )
+
+
+async def handle_namespace_list(input: NamespaceListInput) -> NamespaceListOutput:
+    from server.auth.context import readable_collections, restricted_namespaces_hidden_from
+    from server.code.domain.index.repos import derived_once
+
+    # A restricted namespace shows only to whom its gate admits at viewer, org and
+    # platform admins included. Asked first, so with the restricted set unread nothing
+    # else is read.
+    with derived_once():  # the gate is asked of each restricted namespace
+        hidden = await restricted_namespaces_hidden_from(input.org)
+    if hidden == ["*"]:
+        # The answer lists no namespace; the note tells it from a filter nothing matches.
+        degradations.partial("identity", "restricted_unread")
+        return NamespaceListOutput(rows=[])
+    # A collection shows only to whom its grants reach, org admins included;
+    # a platform admin sees every one.
+    readable = await readable_collections(input.org)
+    scope = ("namespace.list", input.org, str(input.active_only), *input.tags)
+    after = decode_bound_key(input.cursor, scope) if input.cursor else None
+    if pg.enabled():
+        rows = await _listed_in_head(input, readable, hidden, after)
+    else:
+        rows = await _listed_in_clickhouse(input, readable, hidden, after)
     page = rows[: input.limit]
     next_cursor = None
     if len(rows) > input.limit:
@@ -976,6 +1305,9 @@ async def handle_namespace_list(input: NamespaceListInput) -> NamespaceListOutpu
                 review_policy=review_policy.served(r.get("review_policy")),
                 user_corrections=_switch(r.get("user_corrections")),
                 link_suggestions=_switch(r.get("link_suggestions")),
+                classification=(
+                    "restricted" if r.get("classification") == "restricted" else "standard"
+                ),
                 created_at=r["created_at"],
                 # An auto-registered row's version is the epoch; it was last changed when made.
                 updated_at=max(r["updated_at"], r["created_at"]),
@@ -987,8 +1319,58 @@ async def handle_namespace_list(input: NamespaceListInput) -> NamespaceListOutpu
     )
 
 
-async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
-    row = await get_client().query_one(
+# The registry columns namespace.get answers, as its ClickHouse statement reads them.
+_GET_COLUMNS = (
+    "namespace",
+    "kind",
+    "owner_email",
+    "description",
+    "tags",
+    "active",
+    "conversation_logging_enabled",
+    "conversation_logging_set_at",
+    "capture_generation_io",
+    "coverage_sweep",
+    "consolidation_enabled",
+    "daily_cost_cap_usd",
+    "daily_user_cost_cap_usd",
+    "budget_alert_inbox",
+    "reminder_inbox",
+    "conflict_threshold",
+    "retention_days",
+    "warm_days",
+    "visibility",
+    "requires_approval",
+    "join_policy",
+    "retrieval_defaults",
+    "rerank_endpoint",
+    "classify_endpoint",
+    "default_conflict_policy",
+    "captured_conflict_policy",
+    "captured_conflict_confidence",
+    "proposal_policy",
+    "code_change_policy",
+    "curator_mode",
+    "review_policy",
+    "user_corrections",
+    "link_suggestions",
+    "classification",
+    "archived_on",
+    "preferred_namespaces",
+    "archived_down_rank_factor",
+    "attribution_opt_out",
+    "created_at",
+    "updated_at",
+)
+
+
+async def _registry_row(org: str, namespace: str) -> dict[str, Any] | None:
+    """The namespace's registry row with its org's default retention days
+    (`org_retention_days`); under the Postgres authority, the head's row and the org's
+    default from one Postgres statement."""
+    if pg.enabled():
+        return await pg_registry.row(org, namespace, (*_GET_COLUMNS, pg_registry.ORG_DAYS))
+    return await get_client().query_one(
         """
         SELECT namespace, kind, owner_email, description, tags, active,
                conversation_logging_enabled, conversation_logging_set_at,
@@ -1015,6 +1397,8 @@ async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
                user_corrections,
                link_suggestions,
                toString(classification) AS classification,
+               archived_on, preferred_namespaces, archived_down_rank_factor,
+               attribution_opt_out,
                created_at, updated_at,
                (SELECT any(retention_days) FROM loom.org_retention FINAL
                 WHERE org = {org:String}) AS org_retention_days
@@ -1022,8 +1406,14 @@ async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
         WHERE org = {org:String} AND namespace = {ns:String}
         LIMIT 1
         """,
-        params={"org": input.org, "ns": input.namespace},
+        params={"org": org, "ns": namespace},
     )
+
+
+async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
+    # Sequential: a replica a save has not reached answers the row from before it.
+    with own_write_reads():
+        row = await _registry_row(input.org, input.namespace)
     if row is None:
         return NamespaceGetOutput(found=False, namespace=input.namespace)
     # Per-tag registry rows live on a sibling table (loom.namespace_types).
@@ -1040,12 +1430,17 @@ async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
         or max(0, settings.retention_conversations_days)
     )
 
-    tag_registry, guides, ownership, rules = await asyncio.gather(
+    tag_registry, guides, ownership, rules, completes, preferred = await asyncio.gather(
         list_type_configs(input.org, input.namespace),
         namespace_guides.summaries(input.org, [input.namespace]),
         _ownership(input.org, input.namespace, row),
         document_rules.served_of(input.org, input.namespace),
+        _caller_completes(input.org, input.namespace, row),
+        namespace_lifecycle.served_preferred(
+            row.get("preferred_namespaces") or [], namespace_lifecycle.reach_of(input.org)
+        ),
     )
+    admin = await _caller_administers(input.org, input.namespace)
     guide = guides.get(input.namespace) or {"revision": 0, "summary": ""}
     rules_note = await document_rules.rules_note(input.org, input.namespace, rules)
     return NamespaceGetOutput(
@@ -1072,6 +1467,7 @@ async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
         conversation_logging_set_at=int(row.get("conversation_logging_set_at") or 0),
         own=ownership.own,
         own_with_personal_token=ownership.own_with_personal_token,
+        completes_registration=completes,
         logging_never_set=ownership.logging_never_set,
         consolidation_enabled=bool(row.get("consolidation_enabled") or False),
         daily_cost_cap_usd=float(row.get("daily_cost_cap_usd") or 0.0),
@@ -1106,9 +1502,27 @@ async def handle_namespace_get(input: NamespaceGetInput) -> NamespaceGetOutput:
         guide_summary=str(guide["summary"]),
         document_rules=rules,
         document_rules_note=rules_note,
+        archived_on=row.get("archived_on"),
+        preferred_namespaces=preferred,
+        archived_down_rank_factor=float32_shown(row.get("archived_down_rank_factor")),
+        attribution_opt_out=attribution_settings.read_back(row) if admin else None,
         created_at=row["created_at"],
         updated_at=max(row["updated_at"], row["created_at"]),
     )
+
+
+async def _caller_administers(org: str, namespace: str) -> bool:
+    """Whether the caller administers the namespace, which shows them its attribution
+    opt-out list; False when that cannot be read. A refusal decides only that field, so
+    it never marks the answer unverified."""
+    from server.auth.context import current_auth
+
+    try:
+        caller = resolve_subject()
+        return await _is_admin(current_auth(), org, namespace, caller, hides_answer=False)
+    except Exception as e:  # noqa: BLE001 — the settings answer without the opt-out list
+        degradations.partial("namespace.get", "admin_unread", e)
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1116,6 +1530,68 @@ class _Ownership:
     own: bool
     own_with_personal_token: bool
     logging_never_set: bool
+
+
+async def _caller_completes(org: str, namespace: str, row: dict[str, Any]) -> bool:
+    """Whether the caller may complete the registration of `row` without admin
+    (`owner_completes`). With sign-in off, for a token with no subject, and when the
+    grants cannot be read, False: `namespace.register` decides again."""
+    from server.auth.context import current_auth
+
+    auth = current_auth()
+    if auth is None or not auth.subject:
+        return False
+    try:
+        return await owner_completes(row, org, namespace, auth.subject)
+    except Exception as e:  # noqa: BLE001 — the settings answer without the owner's flag
+        degradations.partial("namespace.get", "owner_unread", e)
+        return False
+
+
+# The ops the owner a first write named calls with no role while it may complete the
+# registration: it reads the row `namespace.register` lets it update.
+OWNER_READ_OPS = frozenset({"namespace.get"})
+
+
+async def owner_reads(auth: Any, op_name: str, org: str | None, namespace: str | None) -> bool:
+    """True when `auth` is the owner a first write named who may complete the registration
+    of (org, namespace)'s live row (`owner_completes`), calling an op that reads it. Asked
+    once the role gate refused; the token must still pass the gate on the org alone at
+    the viewer role, as `namespace.register` does, so every refusal but the namespace's
+    stands (another org, an ended subject, an end user). An unread row admits nobody, and
+    the refusal is counted as the server's (`fail_closed.note_unreadable`)."""
+    from server.auth.authz import check_authorized
+    from server.auth.fail_closed import note_unreadable
+    from server.auth.gateway import is_end_user
+    from server.core.errors import IdentityIncompleteError
+
+    if auth is None or not org or not namespace or op_name not in OWNER_READ_OPS:
+        return False
+    # Only a token its principal uses itself (`owners_complete`), asked of `auth` itself.
+    if auth.org != org or not auth.subject or is_end_user(auth) or not auth.principal_own:
+        return False
+    try:
+        await check_authorized(auth, Role.VIEWER, org=org, deployment_scoped=True)
+    except (PermissionError, IdentityIncompleteError):
+        return False
+    try:
+        row = await _registry_row(org, namespace)
+        return (
+            row is not None
+            and bool(row.get("active"))
+            and await owner_completes(row, org, namespace, auth.subject)
+        )
+    except Exception as e:  # noqa: BLE001 — an unread owner admits nobody: the refusal stands
+        from server.core.logging_config import log_value
+
+        note_unreadable()
+        log.warning(
+            "namespace owner read check failed for %s/%s: %s",
+            log_value(org),
+            log_value(namespace),
+            log_value(e),
+        )
+        return False
 
 
 async def _ownership(org: str, namespace: str, row: dict[str, Any]) -> _Ownership:
@@ -1205,22 +1681,41 @@ async def handle_namespace_delete(
         raise ValidationError("a personal collection goes only with its user's erasure")
     if is_collection(input.namespace):
         raise ValidationError("a collection is deleted with collection.delete, with what it holds")
-    return await delete_namespace(input.org, input.namespace)
+    return await delete_namespace(input.org, input.namespace, record=True)
 
 
-async def delete_namespace(org: str, namespace: str) -> NamespaceDeleteOutput:
-    """`namespace.delete`'s write, and `collection.delete`'s once its purge ran."""
-    from server.auth.authz import identity_write
+@pg_registry.landing()
+async def delete_namespace(
+    org: str, namespace: str, *, record: bool = False
+) -> NamespaceDeleteOutput:
+    """`namespace.delete`'s write, which `record`s its removal, and `collection.delete`'s
+    once its purge ran, inside that op's removal."""
 
     ch = get_client()
     # The sources lease first, as code.repo.remove takes it, so an add sees the delete.
-    async with sources_lease(org, namespace), account_change(org, namespace):
+    async with (
+        sources_lease(org, namespace),
+        account_change(org, namespace),
+        AsyncExitStack() as recorded,
+    ):
         # Read under the lock a placement writes under: a hold placed first refuses the
         # delete, and one placed after finds the namespace removed (`namespace_gc` then
         # skips it while the hold is active).
         from server.knowledge.app.legal_holds import assert_namespace_not_held
 
         await assert_namespace_not_held(org, namespace, removal="delete")
+        if record:
+            # Once no hold refuses the delete, before its first write. namespace_gc deletes
+            # what the namespace holds once it is idle: this record covers it.
+            await recorded.enter_async_context(
+                governance_journal.removal(
+                    "namespace.delete",
+                    org=org,
+                    namespace=namespace,
+                    body={"namespace": namespace},
+                    actor=writer_actor(),
+                )
+            )
         # SELECT * so the soft-delete row mirrors EVERY column forward; a
         # partial RMT insert would reset omitted columns to schema defaults.
         existing = await namespaces_repo.fetch_row(org, namespace, ch=ch)
@@ -1238,12 +1733,20 @@ async def delete_namespace(org: str, namespace: str) -> NamespaceDeleteOutput:
             )
         active = bool(existing.get("active", False))
         if active:
-            row = dict(existing)
-            row["active"] = False
             # Never behind the row it replaces: on a tie the row inserted last wins.
-            row["updated_at"] = max(now, existing["updated_at"])
-            with identity_write(org):
-                await ch.insert("loom.namespaces", [row])
+            closed_row = {
+                **existing,
+                "active": False,
+                "updated_at": max(now, existing["updated_at"]),
+            }
+            # The claim cap reads which accounts tie a person's spellings from this row.
+            await namespace_rows.write(
+                org,
+                [closed_row],
+                edit=lambda held: held and {**held, "active": False},
+                grants=True,
+                ch=ch,
+            )
             namespace_kinds.forget(org, namespace)  # its fan-outs here stop reading it at once
         if existing.get("kind") == "collection":
             # The tree last, and on every delete: only it decides access, so a
@@ -1256,8 +1759,9 @@ async def delete_namespace(org: str, namespace: str) -> NamespaceDeleteOutput:
             return NamespaceDeleteOutput(
                 deleted=False, namespace=namespace, updated_at=now, sources_retired=retired
             )
-    # The claim cap reads which accounts tie a person's spellings from this table.
-    await grant_cache.changed(org)
+    if not pg.enabled():
+        # The claim cap reads which accounts tie a person's spellings from this table.
+        await grant_cache.changed(org)
     await identity_index.account_gone(str(existing.get("contact_email") or ""), org)
     return NamespaceDeleteOutput(
         deleted=True, namespace=namespace, updated_at=now, sources_retired=retired
@@ -1272,15 +1776,24 @@ async def _my_standing(org: str, subject: str) -> dict[str, tuple[_Standing, str
     their spellings, the rows `namespace.join` counts as theirs (`holds_live_row`; under
     their own spelling alone when the directory cannot be read, `subject_aliases`):
     `member` with the highest role for an active grant, `pending` for a request alone."""
-    rows = await get_client().query_all(
-        """
+    subjects = lowered(await subject_aliases(org, subject))
+    if pg.enabled():
+        rows = await pg.fetch_rows(
+            "SELECT namespace, role, status FROM loom.namespace_grants"
+            " WHERE org = $1 AND lower(subject) = ANY($2) AND revoked_at IS NULL",
+            org,
+            subjects,
+        )
+    else:
+        rows = await get_client().query_all(
+            """
         SELECT namespace, role, ifNull(status, '') AS status
         FROM loom.namespace_grants FINAL
         WHERE org = {org:String} AND lower(subject) IN {subjects:Array(String)}
           AND revoked_at IS NULL
         """,
-        params={"org": org, "subjects": lowered(await subject_aliases(org, subject))},
-    )
+            params={"org": org, "subjects": subjects},
+        )
     out: dict[str, tuple[_Standing, str]] = {}
     for r in rows:
         ns, role = str(r["namespace"]), str(r.get("role") or "")
@@ -1341,6 +1854,167 @@ _APPROVAL_SQL = (
 )
 
 
+_PG_APPROVAL_SQL = (
+    "(n.join_policy = 'approval' OR (n.join_policy = 'inherit' "
+    "AND NOT (n.visibility = 'public' AND NOT n.requires_approval)))"
+)
+
+
+@dataclass(frozen=True)
+class _BrowseFilter:
+    """What a directory page of `handle_namespace_browse` lists, rendered for either store."""
+
+    org: str
+    limit: int
+    # The repositories their config restricts.
+    config_restricted: list[str]
+    # The closed rows the caller may see; None: every closed row.
+    closed_shown: list[str] | None
+    query: str
+    # The restricted names, whose guide summaries a query does not match; None: unread, and
+    # no summary matches.
+    hidden: list[str] | None
+    kinds: list[str]
+
+
+async def _clickhouse_browse(f: _BrowseFilter) -> list[dict[str, Any]]:
+    """The directory page in ClickHouse."""
+    where = [
+        "n.org = {org:String}",
+        "n.active = true",
+        "(toString(n.visibility) = 'public' OR (ifNull(n.kind, 'memory') = 'code'))",
+        # A restricted row stays out of the directory, as the join answers a stranger there,
+        # except a restricted *repository* whose rule resolves to approval
+        # (`join_policy.listed_when_restricted`), so a person can find it and ask; its
+        # contents stay behind the grant. Restricted by its directory row or, as the join
+        # reads it too, its repository config.
+        "((toString(n.classification) != 'restricted' "
+        "AND n.namespace NOT IN {config_restricted:Array(String)}) "
+        f"OR (ifNull(n.kind, 'memory') = 'code' AND {_APPROVAL_SQL}))",
+        # A collection is never joined (its grants open it), so it is not in the directory.
+        "NOT startsWith(n.namespace, {col_prefix:String})",
+    ]
+    params: dict[str, Any] = {
+        "org": f.org,
+        "lim": f.limit,
+        "col_prefix": COLLECTION_PREFIX,
+        "config_restricted": f.config_restricted,
+    }
+    if f.closed_shown is not None:
+        where.append(
+            "(toString(n.join_policy) != 'closed' OR n.namespace IN {closed_shown:Array(String)})"
+        )
+        params["closed_shown"] = f.closed_shown
+    if f.query:
+        match = [
+            "positionCaseInsensitive(n.namespace, {q:String}) > 0",
+            "positionCaseInsensitive(n.description, {q:String}) > 0",
+        ]
+        # A guide summary matches only where the row shows it, in SQL, before the LIMIT:
+        # whether a row (or a page's other rows) comes back must not spell out a summary the
+        # caller may not see. Unknown restrictions match none.
+        if f.hidden is not None:
+            not_hidden, bound = none_of("n.namespace", f.hidden, "hidden")
+            match.append(
+                "(toString(n.visibility) = 'public' "
+                f"AND {not_hidden} "
+                f"AND n.namespace IN ({namespace_guides.SUMMARY_MATCH_SQL}))"
+            )
+            params.update(bound)
+        where.append("(" + " OR ".join(match) + ")")
+        params["q"] = f.query
+    if f.kinds:
+        where.append("ifNull(n.kind, 'memory') IN {kinds:Array(String)}")
+        params["kinds"] = f.kinds
+    return await get_client().query_all(
+        f"""
+        SELECT
+            n.namespace AS namespace,
+            n.description AS description,
+            n.kind AS kind,
+            n.owner_email AS owner_email,
+            n.requires_approval AS requires_approval,
+            toString(n.visibility) AS visibility,
+            toString(n.join_policy) AS join_policy,
+            n.created_at AS created_at,
+            ifNull(g.member_count, 0) AS member_count
+        FROM (SELECT * FROM loom.namespaces FINAL) AS n
+        LEFT JOIN (
+            SELECT org, namespace, count(DISTINCT subject) AS member_count
+            FROM loom.namespace_grants FINAL
+            WHERE revoked_at IS NULL
+            GROUP BY org, namespace
+        ) AS g
+        ON g.org = n.org AND g.namespace = n.namespace
+        WHERE {" AND ".join(where)}
+        ORDER BY member_count DESC, namespace
+        LIMIT {{lim:UInt32}}
+        """,
+        params=params,
+    )
+
+
+async def _pg_browse(f: _BrowseFilter) -> list[dict[str, Any]]:
+    """The directory page on the Postgres heads, as `_clickhouse_browse` filters it. A guide
+    summary match is read from ClickHouse first and bound."""
+    args: list[Any] = []
+
+    def arg(value: Any) -> str:
+        args.append(value)
+        return f"${len(args)}"
+
+    org = arg(f.org)
+    where = [
+        f"n.org = {org}",
+        "n.active",
+        "(n.visibility = 'public' OR n.kind = 'code')",
+        f"((n.classification <> 'restricted' AND n.namespace <> ALL({arg(f.config_restricted)}))"
+        f" OR (n.kind = 'code' AND {_PG_APPROVAL_SQL}))",
+        f"NOT starts_with(n.namespace, {arg(COLLECTION_PREFIX)})",
+    ]
+    if f.closed_shown is not None:
+        shown = arg(f.closed_shown)
+        where.append(f"(n.join_policy <> 'closed' OR n.namespace = ANY({shown}))")
+    if f.query:
+        # positionCaseInsensitive folds ASCII letters alone, as lower() on "C" text does.
+        q = f'lower({arg(f.query)}::text COLLATE "C")'
+        match = [
+            f"strpos(lower(n.namespace), {q}) > 0",
+            f'strpos(lower(n.description COLLATE "C"), {q}) > 0',
+        ]
+        if f.hidden is not None:
+            guided = await get_client().query_all(
+                namespace_guides.SUMMARY_MATCH_SQL, params={"org": f.org, "q": f.query}
+            )
+            hidden = arg(f.hidden)
+            matched = arg([str(r["namespace"]) for r in guided])
+            match.append(
+                f"(n.visibility = 'public' AND n.namespace <> ALL({hidden})"
+                f" AND n.namespace = ANY({matched}))"
+            )
+        where.append("(" + " OR ".join(match) + ")")
+    if f.kinds:
+        where.append(f"n.kind = ANY({arg(f.kinds)})")
+    return await pg.fetch_rows(
+        f"""
+        SELECT n.namespace, n.description, n.kind, n.owner_email, n.requires_approval,
+               n.visibility, n.join_policy, n.created_at,
+               coalesce(g.member_count, 0) AS member_count
+        FROM loom.namespaces AS n
+        LEFT JOIN (
+            SELECT namespace, count(DISTINCT subject) AS member_count
+            FROM loom.namespace_grants
+            WHERE org = {org} AND revoked_at IS NULL
+            GROUP BY namespace
+        ) AS g ON g.namespace = n.namespace
+        WHERE {" AND ".join(where)}
+        ORDER BY member_count DESC, n.namespace
+        LIMIT {arg(f.limit)}
+        """,
+        *args,
+    )
+
+
 async def handle_namespace_browse(
     input: NamespaceBrowseInput,
 ) -> NamespaceBrowseOutput:
@@ -1361,27 +2035,6 @@ async def handle_namespace_browse(
     as `code.repos` reports them. Member counts come from a LEFT JOIN against
     `namespace_grants FINAL`, so an empty namespace shows `0` rather than omitting the row.
     """
-    where = [
-        "n.org = {org:String}",
-        "n.active = true",
-        "(toString(n.visibility) = 'public' OR (ifNull(n.kind, 'memory') = 'code'))",
-        # A restricted row stays out of the directory, as the join answers a stranger there,
-        # except a restricted *repository* whose rule resolves to approval
-        # (`join_policy.listed_when_restricted`), so a person can find it and ask; its
-        # contents stay behind the grant. Restricted by its directory row or, as the join
-        # reads it too, its repository config.
-        "((toString(n.classification) != 'restricted' "
-        "AND n.namespace NOT IN {config_restricted:Array(String)}) "
-        f"OR (ifNull(n.kind, 'memory') = 'code' AND {_APPROVAL_SQL}))",
-    ]
-
-    # A collection is never joined (its grants open it), so it is not in the directory.
-    where.append("NOT startsWith(n.namespace, {col_prefix:String})")
-    params: dict[str, Any] = {
-        "org": input.org,
-        "lim": input.limit,
-        "col_prefix": COLLECTION_PREFIX,
-    }
     from server.auth.context import current_auth
     from server.auth.directory import directory
     from server.code.domain.index.repos import RegistryUnread, derived_once, repo_for_namespace
@@ -1401,63 +2054,24 @@ async def handle_namespace_browse(
     # an absent name, so it is kept in SQL, before the LIMIT, as a restricted one is: a
     # page's length must not tell one is there either. A flat admin sees them all (adopt),
     # and so does a caller with auth off, as `code.repos` lists every entry to one.
+    closed_shown = None
     if not (input.include_closed and (auth is None or auth.has_role(Role.ADMIN))):
-        where.append(
-            "(toString(n.join_policy) != 'closed' OR n.namespace IN {closed_shown:Array(String)})"
-        )
-        params["closed_shown"] = (
+        closed_shown = (
             sorted(set(gate_standing) | set(own_standing)) if input.include_closed else []
         )
     # the restricted names, then each code row is asked for its entry
     with derived_once():
         hidden = await _restricted_names(input.org)
-        params["config_restricted"] = sorted(directory().restricted_code_namespaces(input.org))
-        if input.query:
-            match = [
-                "positionCaseInsensitive(n.namespace, {q:String}) > 0",
-                "positionCaseInsensitive(n.description, {q:String}) > 0",
-            ]
-            # A guide summary matches only where the row shows it, in SQL, before the
-            # LIMIT: whether a row (or a page's other rows) comes back must not spell out
-            # a summary the caller may not see. Unknown restrictions match none.
-            if hidden is not None:
-                match.append(
-                    "(toString(n.visibility) = 'public' "
-                    "AND n.namespace NOT IN {hidden:Array(String)} "
-                    f"AND n.namespace IN ({namespace_guides.SUMMARY_MATCH_SQL}))"
-                )
-                params["hidden"] = sorted(hidden)
-            where.append("(" + " OR ".join(match) + ")")
-            params["q"] = input.query
-        if input.kinds:
-            where.append("ifNull(n.kind, 'memory') IN {kinds:Array(String)}")
-            params["kinds"] = list(input.kinds)
-        rows = await get_client().query_all(
-            f"""
-            SELECT
-                n.namespace AS namespace,
-                n.description AS description,
-                n.kind AS kind,
-                n.owner_email AS owner_email,
-                n.requires_approval AS requires_approval,
-                toString(n.visibility) AS visibility,
-                toString(n.join_policy) AS join_policy,
-                n.created_at AS created_at,
-                ifNull(g.member_count, 0) AS member_count
-            FROM (SELECT * FROM loom.namespaces FINAL) AS n
-            LEFT JOIN (
-                SELECT org, namespace, count(DISTINCT subject) AS member_count
-                FROM loom.namespace_grants FINAL
-                WHERE revoked_at IS NULL
-                GROUP BY org, namespace
-            ) AS g
-            ON g.org = n.org AND g.namespace = n.namespace
-            WHERE {" AND ".join(where)}
-            ORDER BY member_count DESC, namespace
-            LIMIT {{lim:UInt32}}
-            """,
-            params=params,
+        browse = _BrowseFilter(
+            org=input.org,
+            limit=input.limit,
+            config_restricted=sorted(directory().restricted_code_namespaces(input.org)),
+            closed_shown=closed_shown,
+            query=input.query or "",
+            hidden=None if hidden is None else sorted(hidden),
+            kinds=list(input.kinds or []),
         )
+        rows = await (_pg_browse(browse) if pg.enabled() else _clickhouse_browse(browse))
         guides = await namespace_guides.summaries(input.org, [str(r["namespace"]) for r in rows])
 
         out: list[_BrowseEntry] = []

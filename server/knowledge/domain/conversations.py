@@ -103,6 +103,11 @@ def shows_titler_work(title: str, raw_metadata: object) -> bool:
 # projection. Each job names the thread's namespace and, under `users`, the head's user.
 THREAD_PUBLISH_KIND = "conversation_threads.publish"
 
+# The jobs kind that publishes conversation message heads to their ClickHouse projection.
+# Each job names one thread of one namespace at the payload's top level, its keys, and
+# under `users` the one saver its writes left on them ('-' none).
+STATE_PUBLISH_KIND = "conversation_states.publish"
+
 
 def without_title_refused(raw_metadata: str) -> str:
     """The thread metadata as JSON without the `TITLE_REFUSED` mark; as stored when it has
@@ -112,3 +117,15 @@ def without_title_refused(raw_metadata: str) -> str:
         return raw_metadata
     del meta[TITLE_REFUSED]
     return json.dumps(meta, sort_keys=True)
+
+
+def title_user(turns: list[dict[str, Any]]) -> str:
+    """The user a title of a thread with no head is written for: the user of the first of
+    `turns` (its plain opening turns, oldest first) that names one; '-' when none does."""
+    return next((str(t["user_id"]) for t in turns if str(t["user_id"]) != "-"), "-")
+
+
+def storable_title(title: str) -> str:
+    """A model's title without the characters Postgres cannot store: NUL and lone
+    surrogates."""
+    return "".join(c for c in title if c != "\x00" and not 0xD800 <= ord(c) <= 0xDFFF)

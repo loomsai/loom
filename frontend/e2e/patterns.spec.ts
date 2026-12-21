@@ -205,15 +205,15 @@ test("a deep link to 119601 draws 116490 below as a related issue — not a dupl
   await page.goto("/graph?mode=patterns&issue=119601");
   const svg = page.locator("svg.tracker-graph-svg");
   await expect(svg).toBeVisible();
-  // The fixture graph relates 116490 to 119601 (`related_to`); the picture draws it below
+  // The fixture graph has 119601 reference 116490 (`references`); the picture draws it below
   // the seed and labels the edge for what it is.
   await expect(svg.locator('.graph-node[data-id="116490"][data-role="linked"]')).toHaveCount(1);
-  await expect(svg.locator('.tracker-edge[data-rel="related_to"][data-from="119601"][data-to="116490"]')).toHaveCount(
+  await expect(svg.locator('.tracker-edge[data-rel="references"][data-from="119601"][data-to="116490"]')).toHaveCount(
     1,
   );
-  await expect(svg.locator('.tracker-edge[data-rel="related_to"]')).toHaveCount(2);
+  await expect(svg.locator('.tracker-edge[data-rel="references"]')).toHaveCount(2);
   await expect(svg.locator('.tracker-edge[data-rel="duplicate_of"]')).toHaveCount(0);
-  await expect(svg.locator('.tracker-edge[data-to="116490"] .graph-edge-note')).toHaveText("related to");
+  await expect(svg.locator('.tracker-edge[data-to="116490"] .graph-edge-note')).toHaveText("references");
   await expect.poll(() => calls.qa.filter((c) => c.op === "answer" && c.question === "duplicates").length).toBe(1);
   expect(calls.qa.find((c) => c.op === "answer" && c.question === "duplicates")).toMatchObject({
     anchors: { numbers: [119601], words: ["similar"] },

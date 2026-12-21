@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen } from "../../test/rtl";
 import { axeViolations } from "../../test/axe";
 import { entry } from "../../test/libraryCollections";
 import { ApiError } from "../../lib/errors";
+import { ROLLOUT_LINE } from "../../lib/errorWords";
 import * as rulesApi from "../../api/documentRules";
 import type { DocumentRulesOut, KnowledgeEntry } from "../../api";
 import { ProtectDialog } from "./ProtectDialog";
@@ -93,6 +94,30 @@ it("lists each refused document and stays open", async () => {
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Protect" })));
   expect(screen.getByRole("alert")).toHaveTextContent("a.md: Only a person can protect a document.");
   expect(close).not.toHaveBeenCalled();
+});
+
+// Fails if a refusal that waits for every server to run the release shows the server's words
+// here, where every other page shows the upgrade's line.
+it("words a refusal that waits for every server to run the release as the upgrade's line", async () => {
+  vi.mocked(rulesApi.storedDocumentRules).mockResolvedValue(NO_RULES);
+  vi.mocked(rulesApi.setCollectionDocumentRules).mockRejectedValue(
+    new ApiError({
+      status: 503,
+      code: "OVERLOADED",
+      message: "Not every replica runs this version yet. Finish the rollout, then retry.",
+      detail: { reason: "rollout_incomplete", retry_after_s: 30, retryable: true, category: "capacity" },
+    }),
+  );
+  render(
+    <ProtectDialog
+      org="o"
+      target={{ kind: "collection", collection: entry("col-plans"), children: [] }}
+      onClose={vi.fn()}
+    />,
+  );
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Protect" })));
+  expect(screen.getByRole("alert")).toHaveTextContent(ROLLOUT_LINE);
+  expect(screen.getByRole("alert")).not.toHaveTextContent("Finish the rollout");
 });
 
 it("protects every document of a collection through its prefix and names the collections inside it", async () => {

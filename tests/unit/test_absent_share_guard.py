@@ -29,6 +29,9 @@ from tests.unit.test_source_worker_ops import world as world  # the fixture
 # What one commit carries at most: the engine's page of observations.
 PAGE = 40
 FULL_INTERVAL = 86_400
+# Why a commit's `absence_cut` is refused.
+UNCHECKED = "absence_cut: only with `done`, where an `absent` observation is accepted"
+REPORTED = "absence_cut: not from a turn that reported a copy `absent`"
 
 
 def _ids(count: int, start: int = 0) -> list[str]:
@@ -87,7 +90,7 @@ def _shown(monkeypatch: pytest.MonkeyPatch) -> Any:
     async def accepts(org: str, namespace: str) -> None:
         return None
 
-    monkeypatch.setattr(source_ops, "_source_refusal", accepts)
+    monkeypatch.setattr(source_ops, "place_refusal", accepts)
 
     async def listed() -> Any:
         with acting_as(principal("viewer", subject="vera", namespaces=(ops.HOME,))):
@@ -318,8 +321,10 @@ def test_only_the_registrant_or_an_operator_may_accept(world: ops._World) -> Non
 def test_a_recovered_listing_clears_the_held_count(
     world: ops._World, library: ops._Library, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Fails when a full turn whose listing names every copy again leaves the held count
-    of the turn before, or a turn that lists only what changed clears it."""
+    """Fails when a full turn whose listing names every copy again and whose absence
+    check ran leaves the held count of the turn before, or when a turn that lists only
+    what changed, or a full listing resumed from a checkpoint, which ends with no
+    absence check, clears it."""
     _source(world, library, 40)
     claim = ops._claim().claim
     _report(claim, _ids(30), declared=30)
@@ -331,9 +336,15 @@ def test_a_recovered_listing_clears_the_held_count(
     ops._done(turn.claim, counts={"listed": 2})
     assert (world.detail()["absent_held"], _shown(monkeypatch).absent_held) == (30, 30)
     world.tick(FULL_INTERVAL)
+    for listing in ("partial", "complete"):
+        turn = ops._claim()
+        assert turn.source.full is True
+        ops._done(turn.claim, counts={"listed": 20}, listing=listing)
+    assert (world.detail()["absent_held"], _shown(monkeypatch).absent_held) == (30, 30)
+    world.tick(FULL_INTERVAL)
     turn = ops._claim()
     assert turn.source.full is True
-    ops._done(turn.claim, counts={"listed": 40})
+    ops._done(turn.claim, counts={"listed": 40}, absence_checked=True)
     sync = _shown(monkeypatch)
     assert (world.detail()["absent_held"], sync.absent_held, sync.copies) == (0, 0, 0)
 
@@ -354,12 +365,182 @@ def test_a_listing_that_names_nothing_keeps_the_held_count(
     ops._done(turn.claim, counts={"listed": 0})
     sync = _shown(monkeypatch)
     assert (world.detail()["absent_held"], sync.absent_held, sync.copies) == (30, 30, 40)
-    # The sentinel: the next full turn, whose listing names documents, clears it.
+    # The sentinel: the next full turn, whose listing names documents and whose absence
+    # check runs, clears it.
     world.tick(FULL_INTERVAL)
     turn = ops._claim()
     assert turn.source.full is True
-    ops._done(turn.claim, counts={"listed": 40})
+    ops._done(turn.claim, counts={"listed": 40}, absence_checked=True)
     assert world.detail()["absent_held"] == 0
+
+
+def test_a_cut_absence_check_keeps_the_held_count_and_answers_the_acceptance(
+    world: ops._World, library: ops._Library, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fails when a full turn whose complete listing ended with `absence_cut` clears the
+    held count, keeps the request that accepts it, or does not show `absence_check` as
+    its cut reason until a turn whose check ran ends. A kept request starts the next turn
+    at once and full, so a source whose absence check never fits in one turn would run
+    full turns back to back, with no back-off and nothing retired: two cut turns in a row
+    each answer their acceptance and leave the source due an interval later."""
+    src = _source(world, library, 40)
+    claim = ops._claim().claim
+    _report(claim, _ids(30), declared=30)
+    ops._done(claim, 2, counts={"listed": 10, "absent": 30})
+    world.tick(FULL_INTERVAL)
+    turn = ops._claim()
+    assert turn.source.full is True
+    ops._done(turn.claim, counts={"listed": 10}, absence_cut=True)
+    sync = _shown(monkeypatch)
+    assert (world.detail()["absent_held"], sync.absent_held, sync.copies) == (30, 30, 40)
+    assert sync.cut_reason == "absence_check"
+    for _ in range(2):
+        world.tick(1)
+        _sync_now(_registrant(), accept_absent=True)
+        turn = ops._claim()
+        assert (turn.status, turn.source.full) == ("claimed", True)
+        answer = ops._done(turn.claim, counts={"listed": 10}, absence_cut=True)
+        assert (answer.retired, answer.next_due_s) == (0, ops.INTERVAL)
+        after = world.detail()
+        assert not after.keys() & {"requested_at", "full", "accept_absent"}
+        sync = _shown(monkeypatch)
+        assert (after["absent_held"], sync.absent_held, sync.copies) == (30, 30, 40)
+        assert sync.cut_reason == "absence_check"
+        world.tick(1)
+        assert ops._claim().status == "none"
+    assert len(library.copies(src.source_id)) == 40
+    # The sentinel: an acceptance sent again, whose turn's check runs, retires the copies.
+    _sync_now(_registrant(), accept_absent=True)
+    turn = ops._claim()
+    (applied,) = _report(turn.claim, _ids(30), declared=30)
+    assert (applied.retired, applied.absent_held) == (30, 0)
+    ops._done(turn.claim, 2, counts={"listed": 10, "absent": 30})
+    assert "accept_absent" not in world.detail()
+    assert len(library.copies(src.source_id)) == 10
+    assert _shown(monkeypatch).cut_reason == ""
+
+
+@pytest.mark.parametrize("left", ["held", "cut"])
+def test_a_listing_whose_absence_check_left_copies_keeps_the_profile_mark(
+    world: ops._World, library: ops._Library, left: str
+) -> None:
+    """Fails when the mark of a changed field profile goes with a complete full listing
+    whose absence check left copies made under the earlier profile: the share guard
+    holds their retirement, or the turn's time cut the check. The sentinel: the next
+    full listing, which names every copy again, clears it."""
+    _source(world, library, 40)
+    ops._done(ops._claim().claim, counts={"listed": 40}, fields_digest="")
+    world.tick(FULL_INTERVAL)
+    claim = ops._claim().claim
+    ops._commit(claim, 1, counts={"listed": 5}, fields_digest="cd" * 32)
+    assert world.detail()["profile_changed"]["from"] == ""
+    if left == "held":
+        (held,) = _report(claim, _ids(30), declared=30, seq=2)
+        assert held.absent_held == 30
+        ops._done(claim, 3, counts={"listed": 10, "absent": 30})
+    else:
+        ops._done(claim, 2, counts={"listed": 10}, absence_cut=True)
+    assert world.detail()["profile_changed"]["from"] == ""
+    world.tick(FULL_INTERVAL)
+    turn = ops._claim()
+    assert turn.source.full is True
+    ops._done(turn.claim, counts={"listed": 40, "uploaded": 40}, absence_checked=True)
+    assert "profile_changed" not in world.detail()
+
+
+def test_a_rewrite_that_spans_turns_keeps_the_profile_mark_until_an_absence_check_runs(
+    world: ops._World, library: ops._Library
+) -> None:
+    """Fails when the mark of a changed field profile goes with a complete full listing
+    whose absence check did not run: the last turn of a listing resumed from a
+    checkpoint, which no reader lists whole, as when a worker sends 40 documents a turn
+    and 100 are rewritten, or a listing that names no document. A copy such a listing
+    did not name keeps what the earlier profile let leave. The sentinel: the next full
+    listing, whose check ran, clears it."""
+    _source(world, library, 100)
+    ops._done(ops._claim().claim, counts={"listed": 100}, fields_digest="", absence_checked=True)
+    world.tick(FULL_INTERVAL)
+    for listed, listing in ((40, "partial"), (40, "partial"), (20, "complete")):
+        turn = ops._claim()
+        assert turn.source.full is True
+        counts = {"listed": listed, "uploaded": listed}
+        ops._done(turn.claim, counts=counts, listing=listing, fields_digest="cd" * 32)
+        assert world.detail()["profile_changed"]["from"] == ""
+    world.tick(FULL_INTERVAL)
+    turn = ops._claim()
+    assert turn.source.full is True
+    ops._done(turn.claim, counts={"listed": 0}, absence_checked=True)
+    assert world.detail()["profile_changed"]["from"] == ""
+    world.tick(FULL_INTERVAL)
+    turn = ops._claim()
+    assert turn.source.full is True
+    ops._done(turn.claim, counts={"listed": 100, "unchanged": 100}, absence_checked=True)
+    assert "profile_changed" not in world.detail()
+
+
+def test_absence_cut_is_refused_where_no_absence_check_was_cut(
+    world: ops._World, library: ops._Library
+) -> None:
+    """Fails when `absence_cut` is taken on a commit that is not `done` with a listing an
+    `absent` observation is accepted on (`listing: complete`, no `error`, a document
+    listed), or from a turn that reported a copy `absent` in that commit or an earlier
+    one: such a commit would keep a held count it has no reason to keep."""
+    src = _source(world, library, 40)
+    _sync_now(_registrant(), accept_absent=True)
+    claim = ops._claim().claim
+    writes = world.state_writes
+    absent = [{"document_id": "doc-0000", "kind": "absent"}]
+    for bad, message in (
+        ({"done": False}, UNCHECKED),
+        ({"listing": "partial"}, UNCHECKED),
+        ({"error": "timeout"}, UNCHECKED),
+        ({"counts": {"listed": 0}}, UNCHECKED),
+        ({"observations": absent}, REPORTED),
+    ):
+        last = {"done": True, "listing": "complete", "counts": {"listed": 10, "absent": 1}}
+        with pytest.raises(LoomServerError) as refused:
+            ops._commit(claim, 1, absence_cut=True, **{**last, **bad})
+        error = refused.value
+        assert (error.status_code, error.to_detail()["message"]) == (422, message), bad
+    assert world.state_writes == writes and len(library.copies(src.source_id)) == 40
+    # An earlier commit of the turn reported a copy absent.
+    (applied,) = _report(claim, _ids(1), declared=1)
+    assert applied.retired == 1
+    writes, before = world.state_writes, world.detail()
+    with pytest.raises(LoomServerError) as refused:
+        ops._done(claim, 2, counts={"listed": 10, "absent": 1}, absence_cut=True)
+    error = refused.value
+    assert (error.status_code, error.to_detail()["message"]) == (422, REPORTED)
+    assert (world.state_writes, world.detail()) == (writes, before)
+    # The sentinel: the same last commit without the flag ends the turn.
+    assert ops._done(claim, 2, counts={"listed": 10, "absent": 1}).status == "ok"
+    assert "requested_at" not in world.detail()
+
+
+@pytest.mark.parametrize("selection", ["selected", "listed"])
+def test_absence_cut_is_refused_where_the_listing_runs_no_absence_check(
+    world: ops._World, library: ops._Library, selection: str
+) -> None:
+    """Fails when `absence_cut` is taken from a turn whose listing is no evidence that a
+    copy is absent, any turn of a `selected` source or a `listed` source's turn that is
+    not full: its engine runs no absence check, so the source would show a cut check that
+    never ran."""
+    if selection == "listed":
+        _source(world, library, 40)
+        ops._done(ops._claim().claim, counts={"listed": 10})
+        world.tick(ops.INTERVAL)
+    else:
+        world.assign()
+    turn = ops._claim()
+    assert turn.source.full is (selection == "selected")
+    writes = world.state_writes
+    with pytest.raises(LoomServerError) as refused:
+        ops._done(turn.claim, counts={"listed": 2}, absence_cut=True)
+    error = refused.value
+    assert (error.status_code, error.to_detail()["message"]) == (422, UNCHECKED)
+    assert world.state_writes == writes
+    # The sentinel: the same last commit without the flag ends the turn.
+    assert ops._done(turn.claim, counts={"listed": 2}).status == "ok"
 
 
 def test_the_setting_at_one_turns_the_guard_off(

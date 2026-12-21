@@ -734,3 +734,105 @@ async def test_a_revisions_audit_row_names_the_caller_not_the_earlier_writer(
     assert out.updated
     [row] = _audit_rows(ch)
     assert row["actor"] == (trust.actor_for("bob", is_service_account=False) if token else "-")
+
+
+# ---- a keyed update applies once ---------------------------------------------------
+
+_BOUND = ("scoped-key", "body-hash")
+
+
+@pytest.fixture
+def keyed(monkeypatch: pytest.MonkeyPatch):
+    """A request whose idempotency key missed the stored answers (`bind_row_key`), and
+    the keyed revisions the history holds."""
+    from contextvars import ContextVar
+
+    from server.core import idempotency
+
+    monkeypatch.setattr(idempotency, "_row_key", ContextVar("keyed_test_row", default=_BOUND))
+    found: dict[str, Any] = {"revision": None, "asked": []}
+
+    async def _revision(head: MemoryRow, key: str, *, since: int) -> Any:
+        found["asked"].append((head.memory_id, key, since))
+        if isinstance(found["revision"], Exception):
+            raise found["revision"]
+        return found["revision"]
+
+    monkeypatch.setattr("server.memory.store.revision_by_client_op", _revision)
+    return found
+
+
+def _update(**overrides: Any) -> MemoryUpdateInput:
+    return MemoryUpdateInput(
+        org="test",
+        namespace="personal",
+        memory_key="deploy_day",
+        value="Deploys happen on Thursday",
+        **overrides,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_keyed_update_names_its_key_on_its_revision(wired, keyed) -> None:
+    ch = wired([_cand(_ID_A)], _row())
+    out = await update_mod.handle_memory_update(_update())
+    assert out.updated and out.idempotent_replay == ""
+    [(memory_id, key, since)] = keyed["asked"]
+    assert (memory_id, key) == (_ID_A, "scoped-key") and since > 0
+    [written] = [r for table, rows in ch.inserts if table == "loom.memory" for r in rows]
+    assert written["client_op_id"] == "scoped-key.body-hash"
+
+
+@pytest.mark.asyncio
+async def test_a_resend_answers_the_keyed_revision_and_writes_nothing(wired, keyed) -> None:
+    from server.core import request_work
+
+    ch = wired([_cand(_ID_A)], _row())
+    keyed["revision"] = (120, "a" * 64, "body-hash")
+    bag = request_work.begin()
+    # Its precondition held for the first send; the revision since moved the head past it.
+    out = await update_mod.handle_memory_update(_update(if_match_sha256="b" * 64))
+    assert (out.updated, out.memory_id, out.memory_key) == (True, _ID_A, "deploy_day")
+    assert (out.new_version, out.content_sha256) == (120, "a" * 64)
+    assert out.idempotent_replay == "committed"
+    assert ch.inserts == []
+    # Answered as a replay: the transports mark it, and the usage meter bills it once.
+    assert bag.replayed and bag.idempotent_replay == "committed"
+
+
+@pytest.mark.asyncio
+async def test_a_resend_with_another_body_is_refused(wired, keyed) -> None:
+    from server.core.errors import IdempotentConflictError
+
+    ch = wired([_cand(_ID_A)], _row())
+    keyed["revision"] = (120, "a" * 64, "other-body-hash")
+    with pytest.raises(IdempotentConflictError) as refused:
+        await update_mod.handle_memory_update(_update())
+    assert refused.value.status_code == 409 and ch.inserts == []
+
+
+@pytest.mark.asyncio
+async def test_a_history_that_cannot_answer_refuses_the_keyed_update(wired, keyed) -> None:
+    from server.core.errors import BackendUnavailableError
+
+    ch = wired([_cand(_ID_A)], _row())
+    keyed["revision"] = ConnectionError("replica down")
+    with pytest.raises(BackendUnavailableError) as refused:
+        await update_mod.handle_memory_update(_update())
+    assert refused.value.extra["retryable"] is True and ch.inserts == []
+
+
+@pytest.mark.asyncio
+async def test_a_pipeline_revision_under_a_keyed_request_names_no_key(wired, keyed) -> None:
+    ch = wired([], _row())
+    out = await update_mod.revise_as_pipeline(
+        "test",
+        "personal",
+        _ID_A,
+        "Deploys happen on Thursday",
+        if_match_sha256=served_content_sha256("Deploys happen on Tuesday"),
+        if_match_files=[],
+    )
+    assert out.updated and keyed["asked"] == []
+    [written] = [r for table, rows in ch.inserts if table == "loom.memory" for r in rows]
+    assert written["client_op_id"] == ""

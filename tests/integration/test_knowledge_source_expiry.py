@@ -628,20 +628,42 @@ async def test_an_owner_only_source_is_never_counted(
     worker_source_org: Any,
     connected: Any,
 ) -> None:
-    """Fails when a worker-marked source whose copies only its owner reads is counted by
-    the pass or by the list: its sync state would be silent and expired this week were
-    it an assigned source, as the one beside it shows."""
+    """Fails when a source worker's registration, whose copies only its owner reads, is
+    counted by the pass or by the list: its sync state would be silent and expired this
+    week were it an assigned source, as the one beside it shows."""
     from server.knowledge.app import source_retirements as cleanup
-    from server.knowledge.domain.sources import MIRRORED_ACCESS
+    from server.knowledge.domain.mcp_identity import ResourceIdentity
+    from server.knowledge.domain.mcp_worker_source import (
+        WORKER_SOURCE_VERSION,
+        WorkerSourceConfig,
+        encode_worker_source,
+    )
     from server.knowledge.store import sources as store
 
     org = worker_source_org(unique_org("expiry-owner-only"))
     assigned = dataclasses.replace(_row(org, "11111111-2222-4333-8444-666666666666"), name="seen")
     await store.insert_assigned_source(assigned)
-    private = dataclasses.replace(_row(org), access=MIRRORED_ACCESS)
-    assert private.worker_history is not None
-    columns = store._history_columns(private, private.worker_history)
-    await store._insert(private, columns, ch=None)
+    config = WorkerSourceConfig(
+        version=WORKER_SOURCE_VERSION,
+        worker_id=uuid.UUID(int=3),
+        profile_digest=DIGEST,
+        approval_generation=1,
+        owner_connection_id=uuid.UUID(int=4),
+        owner_connection_generation=1,
+        selection_generation=1,
+        mode="snapshot",
+        reader_policy="owner_only",
+    )
+    private = encode_worker_source(
+        org=org,
+        namespace=HOME,
+        name="notes",
+        source_id=uuid.uuid4(),
+        owner="vera",
+        config=config,
+        selection=(ResourceIdentity(type="resource", id="page-1"),),
+    )
+    await store.insert_worker_registration(private)
     expired = (datetime.now(UTC) - timedelta(days=1)).replace(microsecond=0).isoformat()
     for name in ("notes", "seen"):
         _left(ch_client, org, name, "ok", timedelta(days=2), copies_expired_at=expired)

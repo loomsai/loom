@@ -1,7 +1,9 @@
 // The Library shows a lock on each protected document and lists only protected documents
 // under the Protected filter; a server a release behind ignores the filter, which is then
 // dropped and said.
+import userEvent from "@testing-library/user-event";
 import { act, cleanup, fireEvent, render, screen } from "../test/rtl";
+import { filterChoice, inForce } from "../test/libraryFilters";
 import { afterEach, expect, it, vi } from "vitest";
 import { useStore } from "../lib/state";
 import { toast } from "../components/Toast";
@@ -79,14 +81,14 @@ it("locks the protected row and lists only protected documents under the filter"
   await settle();
   expect(screen.getByText("Under rfc/ (protected)")).toHaveClass("sr-only");
   expect(screen.getByText("Notes B")).toBeInTheDocument();
-  const filter = screen.getAllByRole("button", { name: "Protected only" })[0];
-  expect(filter).toHaveAttribute("aria-pressed", "false");
-  fireEvent.click(filter);
+  const filter = await filterChoice("Protected only");
+  expect(filter).toHaveAttribute("aria-checked", "false");
+  await userEvent.click(filter);
   await settle();
   expect(lists.at(-1)).toMatchObject({ protected: true });
   expect(lists[0]).not.toHaveProperty("protected");
   expect(screen.queryByText("Notes B")).toBeNull();
-  expect(screen.getAllByRole("button", { name: "Protected only" })[0]).toHaveAttribute("aria-pressed", "true");
+  expect(await filterChoice("Protected only")).toHaveAttribute("aria-checked", "true");
 });
 
 it("drops the filter and says why when the server ignores it", async () => {
@@ -95,10 +97,10 @@ it("drops the filter and says why when the server ignores it", async () => {
   render(<Documents />);
   await settle();
   ignored = ["protected"];
-  fireEvent.click(screen.getAllByRole("button", { name: "Protected only" })[0]);
+  await userEvent.click(await filterChoice("Protected only"));
   await settle();
   expect(toast).toHaveBeenCalledWith("The Protected filter is not available on this deployment yet.", "info");
-  expect(screen.getAllByRole("button", { name: "Protected only" })[0]).toHaveAttribute("aria-pressed", "false");
+  expect(inForce()).toBe(false);
 });
 
 // During a rolling upgrade the filtered first page can come from a server that reads the
@@ -110,14 +112,14 @@ it("drops the filter when a later page ignores it", async () => {
   useStore.setState({ identity: { org: "acme", namespace: "team", agent: "loom-ui" }, view: "knowledge" });
   render(<Documents />);
   await settle();
-  fireEvent.click(screen.getAllByRole("button", { name: "Protected only" })[0]);
+  await userEvent.click(await filterChoice("Protected only"));
   await settle();
   fireEvent.click(screen.getByRole("button", { name: "Load more" }));
   await settle();
   expect(toast).toHaveBeenCalledWith("The Protected filter is not available on this deployment yet.", "info");
   expect(screen.queryByText("Draft C")).toBeNull();
   // The list starts again without the filter.
-  expect(screen.getAllByRole("button", { name: "Protected only" })[0]).toHaveAttribute("aria-pressed", "false");
+  expect(inForce()).toBe(false);
   expect(lists.at(-1)).not.toHaveProperty("protected");
   expect(lists.at(-1)).not.toHaveProperty("cursor");
   expect(screen.getByText("Notes B")).toBeInTheDocument();

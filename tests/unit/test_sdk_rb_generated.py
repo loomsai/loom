@@ -3,6 +3,7 @@ the registry and the server's error codes; this fails when a checked-in file is 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -62,6 +63,8 @@ def test_a_method_comment_says_only_what_the_registry_declares() -> None:
             traits.append("read-only")
         if op.idempotent and not op.read_only:
             traits.append("Idempotency-Key")
+        if not op.replays and not op.read_only:
+            traits.append("no replay")
         if op.maturity != "stable":
             traits.append(op.maturity)
         assert f"# `{op.name}` ({', '.join(traits)})." in lines, op.name
@@ -80,6 +83,24 @@ def test_session_content_table_matches_every_registered_operation() -> None:
     names = [line.strip().rstrip(",").strip('"') for line in rows.splitlines()]
     assert names == sorted(op.name for op in ALL_OPERATIONS if op.session_content)
     assert "memory.set" in names and "memory.get" not in names
+
+
+def test_applied_fields_table_is_the_servers_in_order() -> None:
+    # Fails when the table the client checks answers by drifts from the server's: the
+    # client would then miss a field an older server dropped, or name its fields in
+    # another order than every other SDK.
+    from scripts.codegen.common import applied_fields
+
+    rows = (
+        sdk_rb_gen.build_ops()
+        .split("      APPLIED_FIELDS = {\n", 1)[1]
+        .split("      }.freeze", 1)[0]
+    )
+    emitted = {
+        name: re.findall(r'"([^"]+)" => "([^"]*)"', pairs)
+        for name, pairs in re.findall(r'^ {8}"([^"]+)" => \{ (.*) \}\.freeze,$', rows, re.M)
+    }
+    assert emitted == {name: list(fields.items()) for name, fields in applied_fields().items()}
 
 
 def test_ruby_method_names_follow_the_python_sdk_and_skip_object_methods() -> None:

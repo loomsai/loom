@@ -131,8 +131,10 @@ async def test_session_start_and_the_stack_leave_refuted_and_set_aside_rows_out(
     async def same_rows(_org: str, rows: list[Any]) -> tuple[list[Any], int]:
         return rows, 0
 
-    async def no_guidance(_org: str, rows: list[Any]) -> tuple[list[Any], list[Any], list[Any]]:
-        return [None] * len(rows), [None] * len(rows), [None] * len(rows)
+    async def no_guidance(
+        _org: str, rows: list[Any]
+    ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
+        return [None] * len(rows), [None] * len(rows), [None] * len(rows), [None] * len(rows)
 
     monkeypatch.setattr(stack, "current_file_rows", same_rows)
     monkeypatch.setattr(stack, "recall_guidance_with_events", no_guidance)

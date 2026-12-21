@@ -1,0 +1,11 @@
+{
+  "op": "live.source.list",
+  "request": {
+    "org": "acme",
+    "namespace": "team"
+  },
+  "answer": {
+    "sources": []
+  },
+  "volatile": []
+}

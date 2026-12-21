@@ -2,12 +2,14 @@ package loom
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type authAttemptsKey struct{}
@@ -62,13 +64,21 @@ func requestError(err error, op, requestID string) error {
 }
 
 func (c *clientTransport) sendAuthenticated(
-	req *http.Request, op string, requestID *string, redirects *redirectState,
+	req *http.Request, op string, requestID *string, redirects *redirectState, requireCodedRefusal bool,
 ) (*http.Response, error) {
 	if c.protectionErr != nil {
 		return nil, fmt.Errorf("%s: %w", op, c.protectionErr)
 	}
 	if c.authErr != nil {
 		return nil, authenticationError(c.authErr, op, *requestID)
+	}
+	// No token is read or renewed for an address that holds an "@", and nothing is sent
+	// to it. Any other address the HTTP client is not handed keeps errBaseURL, below.
+	if httpURLWithHost(req.URL) && strings.Contains(c.baseURL, "@") {
+		if req.URL.User != nil {
+			return nil, fmt.Errorf("%s: %w", op, errBaseURLAt)
+		}
+		return nil, fmt.Errorf("%s: %w%s", op, errBaseURLAt, atInPathAdvice)
 	}
 	ctx, attempts := withAuthAttempts(req.Context(), 0)
 	req = req.WithContext(ctx)
@@ -92,7 +102,7 @@ func (c *clientTransport) sendAuthenticated(
 			return nil, err
 		}
 		// The HTTP client is handed a request only for an http(s) URL with a host.
-		if scheme := req.URL.Scheme; scheme != "http" && scheme != "https" || req.URL.Host == "" {
+		if !httpURLWithHost(req.URL) {
 			return nil, fmt.Errorf("%s: %w", op, errBaseURL)
 		}
 		resp, err := c.http.Do(req)
@@ -114,17 +124,26 @@ func (c *clientTransport) sendAuthenticated(
 		if c.auth == nil || resp.StatusCode != http.StatusUnauthorized || redirects.followed {
 			return resp, nil
 		}
-		if attempts.resent {
-			raw, readErr := io.ReadAll(io.LimitReader(resp.Body, credentialResponseLimit))
+		if attempts.resent || requireCodedRefusal {
+			var raw []byte
+			var readErr error
+			if requireCodedRefusal {
+				raw, readErr = readResponseWithLimit(resp.Body, credentialResponseLimit)
+			} else {
+				raw, readErr = io.ReadAll(io.LimitReader(resp.Body, credentialResponseLimit))
+			}
 			_ = resp.Body.Close()
 			if refused := c.observe(op, raw, readErr, resp.StatusCode); refused != nil {
 				return nil, refused
 			}
 			failure := errorFromResponse(op, resp.StatusCode, raw, *requestID, resp.Header.Get("Retry-After"))
 			failure.authTerminal, failure.Retryable, failure.cause = true, false, readErr
-			return nil, failure
+			if attempts.resent || readErr != nil || !isCodedAuthRefusal(raw) {
+				return nil, failure
+			}
+		} else {
+			_ = resp.Body.Close()
 		}
-		_ = resp.Body.Close()
 		attempts.refused = strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer ")
 		// Keep the original body and key; only a direct 401 proves refusal.
 		token, err := c.auth.token(ctx, attempts.refused)
@@ -143,4 +162,12 @@ func (c *clientTransport) sendAuthenticated(
 		next.Header.Set("Authorization", "Bearer "+token)
 		req = next
 	}
+}
+
+// Only the server's coded refusal proves that it did not open the answer.
+func isCodedAuthRefusal(raw []byte) bool {
+	var refusal struct {
+		Detail errorDetail `json:"detail"`
+	}
+	return utf8.Valid(raw) && json.Unmarshal(raw, &refusal) == nil && refusal.Detail.Code == "AUTH_INVALID"
 }

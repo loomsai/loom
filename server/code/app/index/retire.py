@@ -112,7 +112,7 @@ async def refresh_code_views(ch: Any) -> list[str]:
 
 
 async def deactivate_registry_row(ch: Any, org: str, namespace: str) -> bool:
-    """code_repos row → active = false, every column mirrored (RMT)."""
+    """code_repos row → active = false, every column but the fetch token mirrored (RMT)."""
     from server.code.store.index import CodeRepo
 
     return await CodeRepo(ch).deactivate_code_repo(org, namespace)

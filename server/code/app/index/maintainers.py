@@ -58,6 +58,7 @@ from contextlib import (
 from datetime import datetime
 from typing import Any
 
+from server.core import governance_journal, pg, pg_grants
 from server.core.ch import sequential_reads
 from server.core.datetimes import naive_utc_now
 from server.core.errors import GrantBusyError
@@ -234,6 +235,13 @@ def _row(
 async def _grant_rows(client: Any, org: str, branches: list[str]) -> list[dict[str, Any]]:
     """Every subject's grant row on `branches`, of any role: a branch where a
     maintainer was lowered holds a non-admin row for them."""
+    if pg.enabled():
+        return await pg.fetch_rows(
+            f"SELECT {_PG_COLUMNS} FROM loom.namespace_grants "
+            "WHERE org = $1 AND namespace = ANY($2::text[])",
+            org,
+            list(branches),
+        )
     rows: list[dict[str, Any]] = await client.query_all(
         """
         SELECT namespace, subject, role, ifNull(toString(status), 'active') AS status,
@@ -264,6 +272,25 @@ _GRANT_ROW_SQL = """
     FROM loom.namespace_grants FINAL
     WHERE org = {org:String} AND namespace = {ns:String} AND subject = {sub:String}
 """
+# The same columns of the Postgres head.
+_PG_COLUMNS = "namespace, subject, role, status, revoked_at, granted_at, granted_by, version"
+
+
+async def _grant_row(client: Any, org: str, ns: str, subject: str) -> dict[str, Any] | None:
+    """One grant row, read now."""
+    if pg.enabled():
+        found = await pg.fetch_rows(
+            f"SELECT {_PG_COLUMNS} FROM loom.namespace_grants "
+            "WHERE org = $1 AND namespace = $2 AND subject = $3",
+            org,
+            ns,
+            subject,
+        )
+        return found[0] if found else None
+    row: dict[str, Any] | None = await client.query_one(
+        _GRANT_ROW_SQL, params={"org": org, "ns": ns, "sub": subject}
+    )
+    return row
 
 
 # A branch's live admins: the code plane reads grants itself, not through the identity store.
@@ -278,6 +305,15 @@ async def _holds_operator_admin(client: Any, org: str, subject: str, config: lis
     entries in `config`, read now."""
     if not config:
         return False
+    if pg.enabled():
+        return await pg_grants.exists(
+            "org = $1 AND namespace = ANY($2::text[]) AND subject = $3"
+            f" AND NOT starts_with(granted_by, $4) AND role = 'admin' AND {LIVE_GRANT}",
+            org,
+            config,
+            subject,
+            GRANTED_BY_PREFIX,
+        )
     row = await client.query_one(
         "SELECT count() AS n FROM loom.namespace_grants FINAL WHERE org = {org:String}"
         " AND namespace IN {ns:Array(String)} AND subject = {sub:String}"
@@ -322,10 +358,7 @@ async def _mirror_wanted(
 async def _source_row(client: Any, org: str, row: dict[str, Any]) -> dict[str, Any] | None:
     """The grant row a planned copy copies, read now."""
     source_ns = row["granted_by"].removeprefix(GRANTED_BY_PREFIX)
-    source: dict[str, Any] | None = await client.query_one(
-        _GRANT_ROW_SQL, params={"org": org, "ns": source_ns, "sub": row["subject"]}
-    )
-    return source
+    return await _grant_row(client, org, source_ns, row["subject"])
 
 
 async def _copy_wanted(
@@ -407,8 +440,16 @@ async def _still_admin(
     read = seen.get((row["namespace"], row["subject"]))
     if read is None or not _live_admin(now) or _version(now) != _version(read):
         return None
-    admins = await client.query_one(_ADMINS_SQL, params={"org": org, "ns": row["namespace"]})
-    return row if int((admins or {}).get("n") or 0) > 1 else None
+    if pg.enabled():
+        admins = await pg_grants.count(
+            f"org = $1 AND namespace = $2 AND role = 'admin' AND {LIVE_GRANT}",
+            org,
+            row["namespace"],
+        )
+    else:
+        found = await client.query_one(_ADMINS_SQL, params={"org": org, "ns": row["namespace"]})
+        admins = int((found or {}).get("n") or 0)
+    return row if admins > 1 else None
 
 
 # (client, org, planned row, current row, the plan's rows) -> the row to write, or None.
@@ -467,7 +508,6 @@ async def _write_subject(
     is never taken, and a copy so that a restriction, written under that claim,
     lands before its classification is read or after its write."""
     from server.auth.grant_claims import admins_change, grant_change
-    from server.core import grant_cache
 
     rows.sort(key=lambda r: r["namespace"])
     async with AsyncExitStack() as held:
@@ -480,22 +520,36 @@ async def _write_subject(
         wanted = []
         for row in rows:
             ns = row["namespace"]
-            now = await client.query_one(
-                _GRANT_ROW_SQL, params={"org": org, "ns": ns, "sub": subject}
-            )
+            now = await _grant_row(client, org, ns, subject)
             write = await still_wanted(client, org, row, now, seen)
             if write is not None:
                 wanted.append(write)
         if wanted:
-            try:
-                await client.insert(
-                    "loom.namespace_grants",
-                    wanted,
-                    settings={"async_insert": 0, "wait_for_async_insert": 1},
-                )
-            finally:
-                await grant_cache.changed(org, [subject])
+            if pg.enabled():
+                # Before governed_write records a narrowing that never commits.
+                pg_grants.refuse(wanted, versioned=True)
+            await governance_journal.governed_write(
+                "loom.namespace_grants", wanted, lambda: _write_grants(client, org, subject, wanted)
+            )
     return len(wanted)
+
+
+async def _write_grants(client: Any, org: str, subject: str, wanted: list[dict[str, Any]]) -> None:
+    from server.core import grant_cache
+
+    if pg.enabled():
+        # At their own versions, as ClickHouse keeps them: a stray's revoke stays older
+        # than a grant made after the plan's read (`_revoke_row`).
+        await pg_grants.write_versioned(wanted)
+        return
+    try:
+        await client.insert(
+            "loom.namespace_grants",
+            wanted,
+            settings={"async_insert": 0, "wait_for_async_insert": 1},
+        )
+    finally:
+        await grant_cache.changed(org, [subject])
 
 
 def _plan_mirrors(
@@ -894,6 +948,16 @@ async def holds_own_admin(client: Any, org: str, namespace: str, subject: str) -
     config = [b for b, source in sources.items() if source == "config"]
     spellings = lowered(await subject_aliases(org, subject))
     # The live admin rows, as the gate counts them.
+    if pg.enabled():
+        rows = await pg.fetch_rows(
+            "SELECT subject, granted_by FROM loom.namespace_grants WHERE org = $1"
+            " AND namespace = $2 AND lower(subject) = ANY($3::text[]) AND role = 'admin'"
+            f" AND {LIVE_GRANT}",
+            org,
+            namespace,
+            spellings,
+        )
+        return any(not _not_from_config(r, config) for r in rows)
     rows = await client.query_all(
         "SELECT subject, granted_by FROM loom.namespace_grants FINAL WHERE org = {org:String}"
         " AND namespace = {ns:String} AND lower(subject) IN {subs:Array(String)}"

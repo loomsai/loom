@@ -37,7 +37,7 @@ from server.code.domain.index.compiler_tiers import WATERMARK_KEYS
 from server.code.domain.index.epistemic import Envelope
 from server.code.domain.index.state import NAME_TABLE_KEY
 from server.code.domain.mermaid import TEXT_BUDGET, MEdge, MNode, MSubgraph
-from server.code.domain.units import MCP_REPLY_MAX_CHARS, reply_chars, utf16_len
+from server.code.domain.units import reply_chars, reply_max_chars, utf16_len
 from server.core.errors import (
     LoomServerError,
     NotFoundError,
@@ -457,7 +457,7 @@ def test_the_worst_case_reply_fits_inline_within_bounded_renders(
     real = h.render_flowchart
     monkeypatch.setattr(h, "render_flowchart", lambda *a, **k: renders.append(1) or real(*a, **k))
     out = h.fit_to_reply(_worst(path_char, name, path_len=path_len), as_of=SHA, comment="c")
-    assert _served_chars(out) <= MCP_REPLY_MAX_CHARS
+    assert _served_chars(out) <= reply_max_chars()
     assert utf16_len(out.mermaid) <= TEXT_BUDGET
     assert out.truncated and "dropped to fit the reply size" in out.summary
     assert out.node_index[-1].label.endswith("more not shown")
@@ -475,13 +475,13 @@ def test_a_reply_that_fits_only_without_its_trace_run_id_is_cut():
         return DiagramGraph(nodes=nodes, edges=[MEdge("a", "b", "")], symbol_ids=ids)
 
     unserved = reply_chars(h._output(graph(0), as_of=SHA, comment="c").model_dump())
-    tight = graph(MCP_REPLY_MAX_CHARS - 10 - unserved)
+    tight = graph(reply_max_chars() - 10 - unserved)
     assert reply_chars(h._output(tight, as_of=SHA, comment="c").model_dump()) == (
-        MCP_REPLY_MAX_CHARS - 10
+        reply_max_chars() - 10
     )
     out = h.fit_to_reply(tight, as_of=SHA, comment="c")
     assert out.truncated and out.nodes == 1
-    assert _served_chars(out) <= MCP_REPLY_MAX_CHARS
+    assert _served_chars(out) <= reply_max_chars()
 
 
 def test_trim_keeps_a_prefix_and_drops_a_subgraph_left_empty():
@@ -500,7 +500,7 @@ def test_the_fitted_reply_is_what_is_stored(env, monkeypatch):
     monkeypatch.setattr(h, "build_calls", big)
     out = _call(kind="calls", name="f")
     assert out.truncated and env["repo"].inserts == ["diagram"]
-    assert len(out.trace_run_id) == 32 and reply_chars(out.model_dump()) <= MCP_REPLY_MAX_CHARS
+    assert len(out.trace_run_id) == 32 and reply_chars(out.model_dump()) <= reply_max_chars()
     stored = json.loads(next(iter(env["repo"].rows.values())))
     assert stored == out.model_dump(exclude={"cached", "trace_run_id"})
 
@@ -547,6 +547,6 @@ def test_any_graph_fits_both_caps_without_the_floor_branch(graph):
         out = h.fit_to_reply(graph, as_of=SHA, comment="c")
     finally:
         h.logger.error = real  # type: ignore[method-assign]
-    assert _served_chars(out) <= MCP_REPLY_MAX_CHARS
+    assert _served_chars(out) <= reply_max_chars()
     assert utf16_len(out.mermaid) <= TEXT_BUDGET
     assert errors == []

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -34,12 +35,31 @@ WRITTEN = datetime(2026, 1, 2, 0, 0, 0)
 ALICE, BOB = "user:alice", "user:bob"
 
 
+class _BlockingLockTable:
+    """The blocking client a lease's renewal thread sends from, over the same table."""
+
+    def __init__(self, table: FakeLockTable) -> None:
+        self.table = table
+
+    def command(self, sql: str, parameters: dict[str, Any]) -> None:
+        asyncio.run(self.table.execute(sql, parameters))
+
+    def query(self, sql: str, parameters: dict[str, Any]) -> Any:
+        rows = asyncio.run(self.table.query_all(sql, parameters))
+        return SimpleNamespace(result_rows=[tuple(r.values()) for r in rows])
+
+    def close(self) -> None:
+        pass
+
+
 @pytest.fixture
 def kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> KeptCH:
     monkeypatch.setattr(run_feedback, "naive_utc_now", lambda: NOW)
-    # Every claim on the lease table as Keeper keeps it (clickhouse-local has no Keeper).
+    # Every claim on the lease table as Keeper keeps it (clickhouse-local has no Keeper),
+    # renewed from each lease's thread as the deployment's own client is.
     table = FakeLockTable()
     monkeypatch.setattr(leases, "_client", lambda ch: table)
+    monkeypatch.setattr("server.core.schema.migrate.client", lambda **_: _BlockingLockTable(table))
     return KeptCH(
         tmp_path,
         ddl("memory_usage_events"),

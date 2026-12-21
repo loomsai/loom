@@ -15,6 +15,7 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 from server.settings import settings
 
@@ -59,6 +60,8 @@ def repo_dir_mode(gid: int) -> int:
 
 def lock_file_mode(path: str) -> int:
     """Grant group access only when the new file will belong to the shared group."""
+    if os.name == "nt":
+        return PRIVATE_LOCK_MODE
     parent = os.stat(os.path.dirname(os.path.abspath(path)))
     inherits_group = bool(parent.st_mode & stat.S_ISGID) or parent.st_gid == os.getegid()
     return SHARED_LOCK_MODE if _shared(parent.st_gid) and inherits_group else PRIVATE_LOCK_MODE
@@ -70,6 +73,25 @@ def prepare_lock_file(path: str) -> int:
     return lock_file_mode(path)
 
 
-def set_repo_dir_mode(path: str) -> None:
-    """`repo_dir_mode` on the directory `path`. Sync: callers run it in a thread."""
-    os.chmod(path, repo_dir_mode(os.stat(path).st_gid))
+def set_repo_dir_mode(path: str) -> int:
+    """Set and return the mode of the directory whose group we checked.
+
+    A checkout can move between the group lookup and the mode change. Keep the
+    descriptor for both, and drop trailing slashes so O_NOFOLLOW sees the final name.
+    """
+    directory = Path(path)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(directory, flags)
+    except PermissionError:
+        # A directory without owner read permission must still lose outside access.
+        from server.code.app.index.tier_caches import _chmod_dir
+
+        _chmod_dir(directory, PRIVATE_DIR_MODE)
+        fd = os.open(directory, flags)
+    try:
+        want = repo_dir_mode(os.fstat(fd).st_gid)
+        os.fchmod(fd, want)
+        return want
+    finally:
+        os.close(fd)

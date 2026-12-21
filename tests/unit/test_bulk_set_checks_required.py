@@ -123,6 +123,7 @@ async def test_a_held_entry_is_left_out_before_rows_are_built(
         "passed": 1,
         "failed": 2,
         "unavailable": 0,
+        "drifted": 0,
         "content_sha256": sha256_value(held_text),
     }
     assert [r["memory_key"] for r in ch.rows_for("loom.memory")] == ["coffee"]
@@ -274,6 +275,7 @@ async def test_a_narrowed_token_lists_the_entry_with_no_state_and_no_counts(
         "passed": None,
         "failed": None,
         "unavailable": None,
+        "drifted": None,
         "content_sha256": sha256_value(held_text),
     }
 

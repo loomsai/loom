@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.integration._eventually import acl_change_adopted_async
+from tests.integration._eventually import acl_change_adopted_async, eventually
+from tests.integration._resources import unique_org
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "sdk" / "python"))
@@ -252,3 +253,69 @@ async def test_org_lists_page_through_every_user_and_namespace(
         first = await adm.call("admin.users", limit=1, include_service_accounts=True)
         with pytest.raises(ValidationError):
             await adm.call("admin.users", limit=1, cursor=first["next_cursor"])
+
+
+@pytest.mark.asyncio
+async def test_admin_users_tells_a_person_from_a_service_account_by_evidence(
+    control_plane_url,
+    mint_test_token,
+) -> None:
+    """A person granted on the team before their first call gets no provisioned namespace,
+    and is listed without `include_service_accounts`, as neither kind until a write of
+    theirs records them as a person. One whose first call comes before any grant gets the
+    namespace Loom provisions for a person, and is one. A service account granted there is
+    listed, as one, only with `include_service_accounts`. The listing is the team's (the
+    SDK names the agent's namespace)."""
+    from loom import Agent
+
+    org = unique_org("people")
+    team = f"team-{uuid.uuid4().hex[:6]}"
+    admin_tok = mint_test_token(
+        org=org, namespaces=["*"], roles=["org_admin", "admin"], subject="admin@x"
+    )
+
+    def person(subject: str) -> str:
+        return mint_test_token(
+            org=org, namespaces=[team], roles=["writer"], subject=subject, is_service_account=False
+        )
+
+    def as_person(subject: str) -> Agent:
+        return Agent(
+            org=org, namespace=team, agent="p", base_url=control_plane_url, api_key=person(subject)
+        )
+
+    async with Agent(
+        org=org, namespace=team, agent="adm", base_url=control_plane_url, api_key=admin_tok
+    ) as adm:
+
+        async def kinds(**kw: object) -> dict[str, object]:
+            out = await adm.call("admin.users", **kw)
+            return {u["subject"]: u["is_service_account"] for u in out["users"]}
+
+        await adm.call("namespace.register", namespace=team, owner_email="admin@x")
+        await adm.call("grants.create", subject="sa:bot", role="writer", granted_by="admin@x")
+        # Granted first: no provisioned namespace, so nothing shows a person yet.
+        await adm.call("grants.create", subject="gil@x", role="writer", granted_by="admin@x")
+        async with as_person("gil@x") as gil:
+            mine = await gil.call("namespace.list_mine")
+            assert not any(r["namespace"].startswith("personal-") for r in mine["rows"]), mine
+            before = await kinds()
+            await gil.call("memory.set", memory_key="k", value="v")
+        # A first call before any grant provisions the person's namespace.
+        async with as_person("pat@x") as pat:
+            mine = await pat.call("namespace.list_mine")
+        assert any(r["namespace"].startswith("personal-") for r in mine["rows"]), mine
+        await adm.call("grants.create", subject="pat@x", role="writer", granted_by="admin@x")
+
+        # The memory write's audit row (`human:gil@x`) lands with the write, or with the
+        # next flush of the audit queue under the Postgres authority.
+        async def people_known() -> dict[str, object] | None:
+            found = await kinds()
+            return found if found.get("gil@x") is False and found.get("pat@x") is False else None
+
+        people = await eventually(people_known, description="gil's write shows a person")
+        everyone = await kinds(include_service_accounts=True)
+
+    assert before["gil@x"] is None
+    assert people["gil@x"] is False and people["pat@x"] is False
+    assert "sa:bot" not in people and everyone["sa:bot"] is True

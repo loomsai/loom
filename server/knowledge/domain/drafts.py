@@ -369,6 +369,7 @@ def open_draft(
 
 
 def review_path(namespace: str, source_uri: str, draft_id: str, *, collection: bool) -> str:
-    """Where a person reviews the draft in the Library."""
+    """Where a person reviews the draft on the Documents page."""
     scope = "collection" if collection else "namespace"
+    # every build serves /library; the page moves it to /documents
     return "/library?" + urlencode({scope: namespace, "doc": source_uri, "draft": draft_id})

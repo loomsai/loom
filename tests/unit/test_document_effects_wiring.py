@@ -25,7 +25,7 @@ EFFECTS_IN_CALLER = {
     "server/knowledge/app/writes.py:_carry_and_edit": "_edit_under_claim",
     "server/knowledge/app/writes.py:_store_edit": "_edit_under_claim",
     "server/knowledge/app/writes.py:_commit_bulk_rows": "_store_bulk_under_claim",
-    "server/knowledge/app/ingest_run.py:_insert_document": "_publish",
+    "server/knowledge/app/ingest_run.py:_insert_document": "_row_effects",
     # The copy and the source's tombstone: their effects run once the move stands.
     "server/knowledge/app/move.py:_copy": "_delete_and_record",
     "server/knowledge/app/move.py:_delete_source": "_delete_and_record",

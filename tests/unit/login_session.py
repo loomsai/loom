@@ -114,8 +114,8 @@ def refreshes(monkeypatch: pytest.MonkeyPatch, answer: Any = "T2") -> list[dict[
 def bearer_server(
     monkeypatch: pytest.MonkeyPatch, accepts: set[str], answer: bytes = b'{"ok": true}'
 ) -> list[tuple[str, str]]:
-    """A server behind `urllib` that answers 200 with `answer` to a bearer in `accepts`
-    and 401 to any other; every request's (URL, bearer) is returned."""
+    """A server in place of `_client.open_request` that answers 200 with `answer` to a
+    bearer in `accepts` and 401 to any other; every request's (URL, bearer) is returned."""
     seen: list[tuple[str, str]] = []
 
     def urlopen(req: urllib.request.Request, timeout: float = 0) -> Any:
@@ -128,5 +128,5 @@ def bearer_server(
         reply.status = 200  # type: ignore[attr-defined]
         return reply
 
-    monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(_client, "open_request", urlopen)
     return seen

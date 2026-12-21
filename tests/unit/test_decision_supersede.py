@@ -155,9 +155,21 @@ def world(monkeypatch: pytest.MonkeyPatch) -> _World:
     return w
 
 
+def _asked(*keys: str, user_id: str = "u1", session_id: str = "s1") -> ds.Supersession:
+    """The keys a call names, as the new decision's writer."""
+    return ds.Supersession(
+        org="o",
+        namespace="n",
+        agent="claude",
+        user_id=user_id,
+        session_id=session_id,
+        supersedes=list(keys),
+    )
+
+
 async def _supersede(*keys: str, user_id: str = "u1", session_id: str = "s1") -> ds.SupersedeResult:
-    inp = record_input(supersedes=list(keys), user_id=user_id, session_id=session_id)
-    return await ds.supersede_keys(inp, new_key=_NEW, new_row=_NEW_ROW, follows=[])
+    asked = _asked(*keys, user_id=user_id, session_id=session_id)
+    return await ds.supersede_keys(asked, new_key=_NEW, new_row=_NEW_ROW, follows=[])
 
 
 def _skipped(result: ds.SupersedeResult) -> dict[str, tuple[str, str]]:
@@ -262,14 +274,113 @@ async def test_the_new_decision_ranks_as_stored_with_no_read_of_it(
     monkeypatch.setattr(row_standing, "behind", standing_behind)
     monkeypatch.setattr(store, "get_by_id", unread)
     world.rows = [_row("team-d", _D, source_class="asserted")]
-    inp = record_input(supersedes=[_D], user_id="u1", session_id="s1")
     new_row = {**_NEW_ROW, "source_class": source_class}
-    result = await ds.supersede_keys(inp, new_key=_NEW, new_row=new_row, follows=[])
+    result = await ds.supersede_keys(_asked(_D), new_key=_NEW, new_row=new_row, follows=[])
     assert world.retired == retired and [k["memory_id"] for k in world.kept] == kept
     if retired:
         assert result.superseded_keys == [_D] and result.skipped == []
     else:  # an external decision stands below the asserted one it names
         assert _skipped(result) == {_D: ("not_permitted", ds._OUTRANKED)}
+
+
+async def test_a_retirement_a_person_chose_reads_no_standing(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A person read both decisions and chose the retirement (an accepted suggestion): a row
+    # above the new decision retires and nothing goes to review; a pin and a lock still hold.
+    from server.memory.app import standing as row_standing
+
+    async def unread(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("no row outranks a person's choice, so none is ranked")
+
+    monkeypatch.setattr(row_standing, "behind", unread)
+    world.rows = [
+        _row("trusted-d", _D, source_class="asserted"),
+        _row("pinned-e", _E, pinned=1),
+        _row("locked-f", _F),
+    ]
+    world.locked = {"locked-f"}
+    extracted = {**_NEW_ROW, "source_class": "extracted"}
+    result = await ds.supersede_keys(
+        _asked(_D, _E, _F),
+        new_key=_NEW,
+        new_row=extracted,
+        follows=[],
+        chosen={"trusted-d", "pinned-e", "locked-f"},
+    )
+    assert world.retired == ["trusted-d"] and world.kept == []
+    assert result.superseded_keys == [_D] and world.closed == [([_D], "superseded")]
+    assert _skipped(result) == dict.fromkeys([_E, _F], ("not_permitted", ds._PINNED_OR_LOCKED))
+
+
+@pytest.mark.parametrize("chosen", ["team-d", "other-d"])
+async def test_a_chosen_retirement_leaves_a_key_with_another_live_decision_whole(
+    world: _World, chosen: str
+) -> None:
+    # A team decision replaces the one a person was shown at _D, where another person's
+    # decision stands too. Fails when the team row retires anyway (whichever was shown)
+    # while the key answers not_permitted, its record open and no edge written.
+    world.rows = [_row("team-d", _D), _row("other-d", _D, user="u2")]
+    result = await ds.supersede_keys(
+        _asked(_D, user_id="-", session_id="-"),
+        new_key=_NEW,
+        new_row=_NEW_ROW,
+        follows=[],
+        chosen={chosen},
+    )
+    assert world.retired == [] and world.closed == []
+    assert _skipped(result) == {_D: ("not_permitted", ds._OTHERS)}
+
+
+async def test_a_chosen_retirement_retires_only_the_rows_shown(world: _World) -> None:
+    # The caller's own row at _E was not shown beside the team row chosen there: neither
+    # retires. _F holds only the row chosen, which retires and closes its record.
+    world.rows = [
+        _row("team-e", _E),
+        _row("own-e", _E, user="u1"),
+        _row("team-f", _F),
+    ]
+    result = await ds.supersede_keys(
+        _asked(_E, _F), new_key=_NEW, new_row=_NEW_ROW, follows=[], chosen={"team-e", "team-f"}
+    )
+    assert world.retired == ["team-f"] and world.closed == [([_F], "superseded")]
+    assert result.superseded_keys == [_F]
+    assert _skipped(result) == {_E: ("not_permitted", ds._UNCHOSEN)}
+
+
+async def test_a_chosen_decision_under_a_plain_key_never_retires(world: _World) -> None:
+    # A memory adopted as a decision through a kind suggestion keeps its own key. A person
+    # who chose it is answered as `decision.record` naming it is: nothing retires and no
+    # record closes, which is why the suggestion pass never suggests it replaced.
+    world.rows = [_row("adopted", "export/nightly-dump")]
+    result = await ds.supersede_keys(
+        _asked("export/nightly-dump"),
+        new_key=_NEW,
+        new_row=_NEW_ROW,
+        follows=[],
+        chosen={"adopted"},
+    )
+    unknown = ("unknown", "no live decision you can read at this key in n")
+    assert _skipped(result) == {"export/nightly-dump": unknown}
+    assert result.superseded_keys == [] and world.retired == [] and world.closed == []
+
+
+async def test_shared_keys_name_the_keys_a_chosen_retirement_leaves_whole(
+    world: _World,
+) -> None:
+    # The keys the suggestion pass leaves out: one holding another live decision beside
+    # the one shown, whoever's it is. A row of another type or one already superseded
+    # shares nothing, and a key not shaped as a decision key is not read.
+    world.rows = [
+        _row("team-d", _D),
+        _row("other-d", _D, user="u2"),
+        _row("team-e", _E),
+        _row("note-e", _E, memory_type="semantic"),
+        _row("team-f", _F),
+        _row("old-f", _F, status="superseded", superseded_by="x"),
+    ]
+    shown = {_D: "team-d", _E: "team-e", _F: "team-f", "not-a-key": "note"}
+    assert await ds.shared_keys("o", "n", shown, scope=WHOLE_NAMESPACE) == {_D}
 
 
 async def test_a_decision_stored_as_a_proposal_supersedes_nothing(
@@ -440,3 +551,26 @@ async def test_a_row_retyped_since_the_read_is_left_and_its_key_unknown(world: _
     result = await _supersede(_D)
     assert world.retired == [] and result.superseded_keys == []
     assert [s.reason for s in result.skipped] == ["unknown"]
+
+
+async def test_under_postgres_a_superseded_keys_records_close_through_their_heads(
+    world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under Postgres a decision's record is a head: the supersede closes the heads in
+    Postgres (`record_publish.retire`), whose job carries the closed versions to
+    ClickHouse, and sends ClickHouse no closing statement of its own."""
+    from server.core import pg
+    from server.memory.app import record_publish
+
+    retired: list[tuple[Any, ...]] = []
+
+    async def retire(org: str, namespace: str, keys: list[str], *, kind: str, status: str) -> None:
+        retired.append((org, namespace, list(keys), kind, status))
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(record_publish, "retire", retire)
+    world.rows = [_row("team-d", _D), _row("other-e", _E, user="u2")]
+    result = await _supersede(_D, _E)
+    assert result.superseded_keys == [_D]
+    assert retired == [("o", "n", [_D], "decision", "superseded")]
+    assert world.closed == []

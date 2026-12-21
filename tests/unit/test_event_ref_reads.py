@@ -24,6 +24,7 @@ from server.code.app.event_coverage import event_coverage
 from server.code.domain.index import repos
 from server.code.domain.index.remote import repo_tag
 from server.code.domain.index.repos import set_registry_repos
+from server.identity.domain.read_scope import WHOLE_NAMESPACE
 from server.memory.api.models_admin import MemoryHealthInput
 from server.memory.app import event_ref_reads as reads
 from server.memory.app.code_link_reads import head_of, memory_inputs
@@ -220,7 +221,9 @@ class Refs:
     async def code_namespaces_of(self, org: str, ns: str, *, limit: int) -> list[str]:
         return self.named[:limit]
 
-    async def heads_by_identity(self, org: str, memories: list[tuple]) -> list[dict[str, Any]]:
+    async def heads_by_identity(
+        self, org: str, memories: list[tuple], *, scope: Any
+    ) -> list[dict[str, Any]]:
         self.pages.append(len(memories))
         mids = {m[5] for m in memories}
         return [h for h in self.heads if h["mid"] in mids]
@@ -560,7 +563,10 @@ async def test_marked_head_keys() -> None:
         f"('o', 'personal', 'a', '-', '-', 'project/status/auth', '{mid}', '\"t\"', 'active', 1)",
     )
     (row,) = await link_store.heads_by_identity(
-        "o", [("personal", "a", "-", "-", "project/status/auth", mid)], ch=ch
+        "o",
+        [("personal", "a", "-", "-", "project/status/auth", mid)],
+        scope=WHOLE_NAMESPACE,
+        ch=ch,
     )
     assert tuple(row) == MARKED_HEAD_KEYS
     assert set(row) == set(marked_head())

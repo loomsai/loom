@@ -194,14 +194,20 @@ class _StubTextEmbedding:
 
     instantiated_with: list[str] = []
     loaded_from: list[str] = []
+    cached_in: list[str] = []
     calls: list[list[str]] = []
     batch_sizes: list[int] = []
 
     def __init__(
-        self, model_name: str, specific_model_path: str, threads: int | None = None
+        self,
+        model_name: str,
+        specific_model_path: str,
+        cache_dir: str,
+        threads: int | None = None,
     ) -> None:
         type(self).instantiated_with.append(model_name)
         type(self).loaded_from.append(specific_model_path)
+        type(self).cached_in.append(cache_dir)
         self.model_name, self.threads = model_name, threads
 
     def embed(self, texts, *, batch_size):
@@ -214,22 +220,54 @@ class _StubTextEmbedding:
             yield array.array("f", [3.0, 4.0] + [0.0] * 382)
 
 
+class _StubTokenizer:
+    """Stand-in for tokenizers.Tokenizer: a word is one id, and every encoding adds the
+    two special tokens the model sees. Records the file it was loaded from and the
+    calls that turn its truncation and padding off."""
+
+    loaded: list[str] = []
+    switched_off: list[str] = []
+
+    @classmethod
+    def from_file(cls, path: str) -> _StubTokenizer:
+        cls.loaded.append(path)
+        return cls()
+
+    def no_truncation(self) -> None:
+        type(self).switched_off.append("truncation")
+
+    def no_padding(self) -> None:
+        type(self).switched_off.append("padding")
+
+    def encode(self, text: str):
+        import types
+
+        return types.SimpleNamespace(ids=[101, *range(len(text.split())), 102])
+
+
 @pytest.fixture
 def _stub_fastembed(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    """Inject a stub `fastembed` module, and pinned files that need no fetch, so
-    LocalEmbedder loads offline."""
+    """Inject stub `fastembed` and `tokenizers` modules, and pinned files that need no
+    fetch, so LocalEmbedder loads offline."""
     from server.embedding import local_models
 
     _StubTextEmbedding.instantiated_with = []
     _StubTextEmbedding.loaded_from = []
+    _StubTextEmbedding.cached_in = []
     _StubTextEmbedding.calls = []
     _StubTextEmbedding.batch_sizes = []
+    _StubTokenizer.loaded = []
+    _StubTokenizer.switched_off = []
     monkeypatch.setattr(local_models, "model_dir", lambda alias: tmp_path / alias)
+    monkeypatch.setattr(local_models, "tokenizer_dir", lambda alias: tmp_path / alias)
     import types
 
     stub = types.ModuleType("fastembed")
     stub.TextEmbedding = _StubTextEmbedding  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "fastembed", stub)
+    tokenizers = types.ModuleType("tokenizers")
+    tokenizers.Tokenizer = _StubTokenizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "tokenizers", tokenizers)
     yield stub
 
 
@@ -255,6 +293,8 @@ async def test_local_embed_returns_unit_norm_vector_offline(
     # The stub loaded the right HF model id, and exactly once (lazy load).
     assert _StubTextEmbedding.instantiated_with == ["BAAI/bge-small-en-v1.5"]
     assert _StubTextEmbedding.loaded_from[0].endswith("bge-small")
+    # The library's cache directory is the model's own: it makes none of its choosing.
+    assert _StubTextEmbedding.cached_in == _StubTextEmbedding.loaded_from
 
 
 @pytest.mark.asyncio
@@ -284,6 +324,60 @@ async def test_local_embed_many_is_one_inference_call_over_the_raw_texts(
     await e.embed("a  b")
     assert _StubTextEmbedding.calls[-1] == ["a b"]
     assert _StubTextEmbedding.batch_sizes == [batch_size, batch_size]
+
+
+def _words(n: int) -> str:
+    return " ".join(f"w{i}" for i in range(n))
+
+
+def test_the_tokenizer_counts_whole_texts_with_their_special_tokens(_stub_fastembed) -> None:
+    """Truncation and padding are off, or a tokenizer file that states a truncation
+    would cap every count at the limit and hide every input past it."""
+    e = local_mod.LocalEmbedder(spec="local")
+    assert e.count_tokens(_words(600)) == 602
+    (loaded,) = _StubTokenizer.loaded
+    assert loaded.endswith("bge-small/tokenizer.json")
+    assert sorted(_StubTokenizer.switched_off) == ["padding", "truncation"]
+    e.count_tokens("again")
+    assert len(_StubTokenizer.loaded) == 1  # loaded once
+
+
+def test_the_limit_is_the_pin_and_reads_no_file(_stub_fastembed) -> None:
+    from server.embedding import local_models
+
+    e = local_mod.LocalEmbedder(spec="local:bge-small")
+    assert e.max_input_tokens == local_models.PINNED["bge-small"].max_input_tokens == 512
+    assert local_mod.LocalEmbedder(spec="local:minilm").max_input_tokens == 256
+    assert _StubTokenizer.loaded == []
+
+
+@pytest.mark.asyncio
+async def test_embed_many_refuses_a_text_past_the_limit_before_any_inference(
+    _stub_fastembed,
+) -> None:
+    from server.embedding._provider import EmbedderInputTooLarge
+
+    e = local_mod.LocalEmbedder(spec="local")
+    with pytest.raises(EmbedderInputTooLarge, match="513 tokens"):
+        await e.embed_many(["short", _words(511)])
+    assert _StubTextEmbedding.calls == []
+    await e.embed_many([_words(510)])  # 512 tokens with the special ones
+    assert _StubTextEmbedding.calls == [[_words(510)]]
+
+
+@pytest.mark.asyncio
+async def test_embed_cuts_a_query_past_the_limit_with_the_mark(
+    _stub_fastembed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.core.token_counter import TRUNCATION_MARK
+    from tests.unit.embedder_tokens import count_embed_inputs
+
+    counted = count_embed_inputs(monkeypatch)
+    e = local_mod.LocalEmbedder(spec="local")
+    await e.embed(_words(598))
+    ((sent,),) = _StubTextEmbedding.calls
+    assert sent.endswith(TRUNCATION_MARK.strip()) and e.count_tokens(sent) <= 512
+    assert counted["cut"] == [{"path": "query"}]
 
 
 @pytest.mark.asyncio

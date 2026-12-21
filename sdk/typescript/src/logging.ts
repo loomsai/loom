@@ -4,7 +4,8 @@
  * `info`, retries at `warn`, final failures at `error`, and headers and
  * body sizes at `debug`. Credentials never reach the sink: `redactHeaders`
  * is the single place a header value is prepared for a log line, and a header
- * is a credential by the end of its name (`CREDENTIAL_SUFFIXES`).
+ * is a credential by the end of its name (`CREDENTIAL_SUFFIXES`), or when its
+ * name is not an HTTP token.
  */
 
 import { LoomError } from "./errors.js";
@@ -71,20 +72,28 @@ export function writesDebug(log: Logger): boolean {
 }
 
 /**
- * A credential header is one whose name, trimmed and in lower case, ends in one of these
- * words (`X-Api-Key`, `Proxy-Authorization`, `X-Auth-Token`, `apikey`): at most the last
- * four characters of the last word of its value survive, and for a name that ends in
- * `authorization` a scheme word of `SCHEMES`.
+ * A credential header is one whose name, in lower case, ends in one of these words
+ * (`X-Api-Key`, `Proxy-Authorization`, `X-Auth-Token`, `apikey`), or whose name is not an
+ * HTTP token (`HEADER_NAME`): at most the last four characters of the last word of its
+ * value survive, and for a name that ends in `authorization` a scheme word of `SCHEMES`.
+ * A name is read as given: its ends are not trimmed, so a name with a space at an end is
+ * not a token.
  */
 const CREDENTIAL_SUFFIXES = ["authorization", "cookie", "key", "secret", "token"] as const;
 
 /** The one name that ends in such a word and is shown: a replay label, read to tell which send a retry repeats. */
 const NOT_A_CREDENTIAL = "idempotency-key";
 
-/** A name that is not a string is a credential header: what cannot be read is not shown. */
+/** A header name: one or more HTTP token characters. */
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+/**
+ * A name that is not a string, or that is not an HTTP token, is a credential header: what
+ * cannot be read as a header name is not shown.
+ */
 function isCredentialHeader(name: unknown): boolean {
-  if (typeof name !== "string") return true;
-  const lower = name.trim().toLowerCase();
+  if (typeof name !== "string" || !HEADER_NAME.test(name)) return true;
+  const lower = name.toLowerCase();
   return lower !== NOT_A_CREDENTIAL && CREDENTIAL_SUFFIXES.some((word) => lower.endsWith(word));
 }
 
@@ -108,9 +117,11 @@ export function redactHeaderValue(name: string, value: string): string {
   const words = value.trim().split(/\s+/);
   const secret = redactSecret(words[words.length - 1]);
   const scheme = words[0].toLowerCase();
-  const keepsScheme = name.trim().toLowerCase().endsWith("authorization") && SCHEMES.has(scheme);
+  const keepsScheme = name.toLowerCase().endsWith("authorization") && SCHEMES.has(scheme);
+  // A Basic credential decodes to a user name and a password: it shows no character under
+  // any credential header, and its scheme word only where a name keeps one.
+  if (words.length > 1 && scheme === "basic" && !keepsScheme) return "…";
   if (words.length < 2 || !keepsScheme) return secret;
-  // A Basic credential decodes to a user name and a password: no character of it is shown.
   return scheme === "basic" ? `${words[0]} …` : `${words[0]} ${secret}`;
 }
 

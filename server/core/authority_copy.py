@@ -1,24 +1,27 @@
 """The Postgres copy `loom authority migrate --precopy` keeps of a ClickHouse-authority
-deployment's memory (docs/architecture/authority-migration.md), as the rest of Loom
-sees it: which Postgres tables the copy holds, the ClickHouse marker that says a copy
-exists, and the removal an erasure or a redaction makes from it.
+deployment's memory (docs/architecture/authority-migration.md), as the rest of Loom sees it:
+which Postgres tables the copy holds, the ClickHouse marker that says a copy exists, and the
+removal an erasure, a redaction, a privacy purge of documents or an org's deletion makes
+from it.
 
-While the marker is set, an erasure and a redaction under the ClickHouse authority also
-delete what they erase from the copy, whole namespaces at a time, and mark those
-namespaces for the next pass to copy again. A process that cannot reach the copy's
-Postgres fails that step, to be retried. Under the Postgres authority the copy is the
-authority, and the marker means nothing."""
+While the marker is set, an erasure, a redaction and a privacy purge under the ClickHouse
+authority also delete what they remove from the copy, whole namespaces at a time, and mark
+those namespaces for the next pass to copy again; an org's deletion deletes all the org's
+rows from it, its refusals too. A process that cannot reach the copy's Postgres fails that
+step, to be retried. Under the Postgres authority the copy is the authority, and the marker
+means nothing."""
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from clickhouse_connect.driver.exceptions import DatabaseError
 
-from server.core import pg
+from server.core import governance_journal, pg
+from server.core.cell_ch import WHOLE_SETTINGS
 from server.core.ch_errors import error_code
 from server.settings import settings
 
@@ -29,24 +32,45 @@ TABLE_CLASSES: Mapping[str, str] = {
     "authority": "mover record",
     "scope_generations": "derived at the switch",
     "cache_generations": "empty by design",
+    "mirror_deliveries": "empty by design",
+    "namespaces": "empty by design",
+    "code_repos": "empty by design",
+    "code_repos_changes": "empty by design",
+    "namespace_grants": "empty by design",
+    "principal_groups": "empty by design",
+    "principal_group_members": "empty by design",
+    "collections": "empty by design",
+    "runtime_overrides": "empty by design",
+    "provider_configuration": "empty by design",
+    "org_model_calls": "empty by design",
+    "namespace_types": "empty by design",
+    "org_retention": "empty by design",
+    "sql_access": "empty by design",
+    "instances": "empty by design",
     "memory_current": "copied, scope unit",
-    "memory_revisions": "copied, scope unit",
     "memory_deliveries": "empty by design",
     "memory_unconfirmed": "empty by design",
     "memory_journal": "empty by design",
-    "memory_journal_floor": "empty by design",
+    # The mover copies no control documents: the feature writes its document again in Postgres.
+    "control_state": "empty by design",
+    "memory_journal_floor": "copied, scope summary",
     "memory_vector_stage": "empty by design",
     "memory_redactions": "empty by design",
     "content_keys": "empty by design",
+    "content_key_rewrites": "empty by design",
+    "content_seal": "empty by design",
     "memory_usage_counters": "empty by design",
-    "namespace_write_stamps": "empty by design",
     "graph_inflight": "empty by design",
     "graph_writes": "empty by design",
     "org_scan_slots": "empty by design",
     "leases": "empty by design",
+    "upstream_budgets": "empty by design",
     "cell_heartbeats": "empty by design",
     "budget_warning_claims": "empty by design",
     "run_claims": "empty by design",
+    "tasks": "empty by design",
+    "task_counts": "empty by design",
+    "task_outbox": "empty by design",
     "suite_revisions": "empty by design",
     "suite_result_sets": "empty by design",
     "suite_drafts": "empty by design",
@@ -60,23 +84,67 @@ TABLE_CLASSES: Mapping[str, str] = {
     "chunk_vector_state": "empty by design",
     "conversation_threads": "empty by design",
     "threads_backfill": "empty by design",
+    "saved_states_backfill": "empty by design",
+    "content_deliveries": "empty by design",
+    "knowledge_schema_checks": "empty by design",
+    "auth_attempts": "empty by design",
+    "auth_attempt_slots": "empty by design",
+    "oauth_signin_state": "empty by design",
+    "signing_keys": "empty by design",
+    "shared_current": "empty by design",
+    "shared_sources": "empty by design",
+    "working_memory": "empty by design",
+    "document_catalog": "empty by design",
+    "document_uploaders": "empty by design",
+    "service_accounts": "empty by design",
+    "machine_identities": "empty by design",
+    "namespace_invites": "empty by design",
+    "conflict_allowlist": "empty by design",
+    "namespace_calibration": "empty by design",
+    "embedder_calibration": "empty by design",
+    "conversation_states": "empty by design",
+    "erased_messages": "empty by design",
+    "conversation_marks": "empty by design",
+    "revoked_tokens": "empty by design",
+    "oauth_state": "empty by design",
+    "revocation_seq": "empty by design",
+    "knowledge_sources": "empty by design",
+    "knowledge_source_push": "empty by design",
+    "knowledge_mirrors": "empty by design",
+    "knowledge_source_retirements": "empty by design",
+    "knowledge_source_exclusions": "empty by design",
+    "scim_users": "empty by design",
+    "sso_links": "empty by design",
+    "person_aliases": "empty by design",
+    "context_offloads": "empty by design",
+    "offloads_backfill": "empty by design",
+    "record_schemas": "empty by design",
+    "records": "empty by design",
+    "record_fields": "empty by design",
+    "knowledge_reports": "empty by design",
+    "corrections": "empty by design",
     "idempotency": "copied in the window",
     "idempotency_fences": "empty by design",
     "erased_memories": "empty by design",
     "erasure_ledger": "copied in the window, org unit",
+    "speaker_erasure_items": "empty by design",
     "audit_outbox": "empty by design",
+    "governance_outbox": "empty by design",
     "knowledge_heads": "copied, scope unit",
     "knowledge_deliveries": "empty by design",
     "erased_documents": "empty by design",
     "knowledge_jobs": "drained first",
     "knowledge_uploads": "empty by design",
+    "code_coverage_watches": "empty by design",
     "jobs": "empty by design",
     "job_users": "empty by design",
     "job_memories": "empty by design",
+    "job_part_hashes": "empty by design",
+    "job_headers": "empty by design",
     "learning_candidates": "empty by design",
     "learning_supporters": "empty by design",
-    "knowledge_datasets": "copied, org unit",
-    "memory_refusals": "copied, scope unit",
+    "knowledge_datasets": "copied, scope unit",
+    "memory_refusals": "copied, org unit",
     "cell_first": "empty by design",
     "tenancy_mode": "empty by design",
     "tenancy": "empty by design",
@@ -89,6 +157,7 @@ TABLE_CLASSES: Mapping[str, str] = {
     "org_sync_state": "empty by design",
     "org_usage_counts": "empty by design",
     "org_oidc_connections": "empty by design",
+    "org_scim_tokens": "empty by design",
     "org_token_issuers": "empty by design",
     "cell_readers": "empty by design",
     "mcp_worker_enrollment_challenges": "empty by design",
@@ -99,23 +168,39 @@ TABLE_CLASSES: Mapping[str, str] = {
     "authority_mover_copy": "mover state",
 }
 
-# The tables the pre-copy fills between passes, each keyed by (org, namespace) with a
-# user_id: what an erasure or a redaction removes from the copy. The window's copies run
-# with every writer fenced, so no erasure meets them. A refusal survives an erasure under
-# the Postgres authority too (`PG_NO_MEMORY_CONTENT`), so the copy keeps it.
-FORGOTTEN_TABLES = tuple(
-    t
-    for t, c in TABLE_CLASSES.items()
-    if c in ("copied, scope unit", "copied, org unit") and t != "memory_refusals"
-)
+# The tables a scope's copy replaces and an erasure, a redaction or a privacy purge removes
+# from the copy, each keyed by (org, namespace) with a user_id. Refusals are an org unit and
+# survive an erasure, as under the Postgres authority (`PG_NO_MEMORY_CONTENT`); only the
+# org's deletion removes them (`forget_org`). The window's copies run with every writer
+# fenced, so no erasure meets them.
+SCOPE_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, scope unit")
+ORG_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, org unit")
+# The tables in which a scope's copy writes one row of the scope, keyed by (org, namespace)
+# with no user and no content: the journal floor. Removed with the scope's rows, but neither
+# an erasure's count of the rows it removed nor a residue, which find a user's rows.
+SUMMARY_TABLES = tuple(t for t, c in TABLE_CLASSES.items() if c == "copied, scope summary")
+# The tables with a `source_uri` column, whose rows below a privacy purge's floors it counts
+# by address (`address_residue`): a head below the address's revision floor, live or not, as
+# the copy may hold a version from before the removal, and a catalog row below its version
+# floor (the Postgres authority's purge, `pg_documents.delete_pg_knowledge_by_uris`).
+_BELOW_FLOOR = {
+    "knowledge_heads": "t.revision < f.floor",
+    "knowledge_datasets": "t.doc_version < f.vfloor",
+}
+ADDRESS_TABLES = tuple(t for t in SCOPE_TABLES if t in _BELOW_FLOOR)
+# The table whose rows (a document head's `row`) name people beside their writer: a user's
+# erasure blanks the user's name there on the documents of any writer.
+PEOPLE_TABLE = "knowledge_heads"
 
-# A mover row an erasure or a redaction marked: its namespace is copied again by the next
-# pass. Not a verified fingerprint, so its partitions are read again.
+# A mover row an erasure, a redaction, a privacy purge or an org's deletion marked: its
+# namespace, or its org's refusals, are copied again by the next pass. Not a verified
+# fingerprint, so its partitions are read again.
 FORGOTTEN = "forgotten"
 
-# The advisory lock class (`pg_advisory_xact_lock(int, int)`, with the org's hash) a
-# scope's copy and a removal from the copy take: a copy that read ClickHouse before an
-# erasure commits before the erasure's removal runs, never after it.
+# The advisory lock class (`pg_advisory_xact_lock(int, int)`, with the org's hash) a copy (a
+# scope's or an org's refusals), the promotion of its mover rows and a removal from the copy
+# take: a copy that read ClickHouse before an erasure, a redaction, a privacy purge or an
+# org's deletion commits before that removal runs, never after it.
 ORG_LOCK = 0x6C6D6F76  # "lmov"
 
 MARKER = "loom.authority_copy"
@@ -145,14 +230,15 @@ async def mark(ch: Any, copy: Marker) -> None:
 
 
 class TwoMarkers(RuntimeError):
-    """The marker names two pre-copies: two first passes raced, each with its own
-    Postgres, and an erasure cannot tell which one the move will switch to."""
+    """The marker names two pre-copies: two first passes raced, each with its own Postgres,
+    and an erasure, a redaction, a privacy purge or an org's deletion cannot tell which one
+    the move will switch to."""
 
 
 async def marker(ch: Any | None = None) -> Marker | None:
-    """The pre-copy an erasure or a redaction must also reach, when the marker is set
-    and this process is not on the Postgres authority. Raises `TwoMarkers` when it
-    names two, so an erasure's step fails closed and a pass refuses."""
+    """The pre-copy an erasure, a redaction, a privacy purge or an org's deletion must also
+    reach, when the marker is set and this process is not on the Postgres authority. Raises
+    `TwoMarkers` when it names two, so their step fails closed and a pass refuses."""
     if pg.enabled():
         return None
     if ch is None:
@@ -162,7 +248,7 @@ async def marker(ch: Any | None = None) -> Marker | None:
     try:
         row = await ch.query_one(
             "SELECT groupUniqArray(3)((deployment_id, copy_id)) AS m "
-            f"FROM {MARKER} SETTINGS select_sequential_consistency = 1"
+            f"FROM {MARKER} SETTINGS select_sequential_consistency = 1, {WHOLE_SETTINGS}"
         )
     except DatabaseError as e:
         if error_code(e) != 60:  # UNKNOWN_TABLE: a schema before the marker's migration
@@ -200,37 +286,93 @@ async def _bound(conn: Any, copy: Marker) -> None:
         raise RuntimeError(
             f"LOOM_PG_DSN does not name the `loom authority migrate` pre-copy "
             f"{copy.copy_id} of deployment {copy.deployment_id}: set it to the mover's "
-            "Postgres so this erasure or redaction removes what it erases from the copy too"
+            "Postgres so this erasure, redaction, document purge or org deletion reaches "
+            "the copy too"
         )
 
 
 @asynccontextmanager
-async def _copy(copy: Marker, org: str) -> AsyncIterator[Any]:
-    """A transaction on the copy's Postgres, bound to `copy`, holding the org's lock:
-    any copy of the org in flight has committed."""
+async def _session(wait_s: float | None = None) -> AsyncIterator[Any]:
+    """A connection to the copy's Postgres, its place waited for at most `wait_s` seconds
+    when given."""
     if not settings.pg_dsn:
         raise RuntimeError(
             "a `loom authority migrate` pre-copy exists: set LOOM_PG_DSN to its Postgres "
-            "so this erasure or redaction removes what it erases from the copy too"
+            "so this erasure, redaction, document purge or org deletion reaches the copy too"
         )
-    # Work on the copy with no statement timeout: a long place. Its callers have
-    # committed their own writes, so a request waits for it as background work does.
+    # A long place: no statement timeout but the one an org's deletion sets from the time it
+    # has left. Its callers have committed their own writes, so a request waits for it as
+    # background work does.
     with pg.background_waits():
-        async with pg.dedicated(session_class="long") as conn, conn.transaction():
-            await _bound(conn, copy)
-            await lock_org(conn, org)
+        async with pg.dedicated(session_class="long", wait_s=wait_s) as conn:
             yield conn
+
+
+class OutOfTime(Exception):
+    """A removal or a count of an org ran out of the time its caller had left, before a
+    transaction or in one of its statements: most often waiting for a copy of the org in
+    flight."""
+
+
+def _ms_left(org: str, left_s: Callable[[], float]) -> int:
+    """The milliseconds `left_s()` says are left. `OutOfTime` under one, which as a timeout
+    would mean none."""
+    ms = int(left_s() * 1000)
+    if ms <= 0:
+        raise OutOfTime(org)
+    return ms
+
+
+@asynccontextmanager
+async def _locked(
+    conn: Any, copy: Marker, org: str, left_s: Callable[[], float] | None = None
+) -> AsyncIterator[None]:
+    """A transaction on `conn`, bound to `copy`, holding the org's lock: any copy of the org
+    in flight has committed. With `left_s`, it runs only while `left_s()` says time is left:
+    the binding's read of the record, the wait for the org's lock and the one statement of
+    its body each run at most the time left when they start, and `OutOfTime` is raised past
+    that. A cancel the COMMIT raises rolls the transaction back and is `OutOfTime` too;
+    Postgres does not bound the COMMIT itself by the time left."""
+    import asyncpg
+
+    async def limit() -> None:
+        if left_s is not None:
+            await conn.execute(f"SET LOCAL statement_timeout = {_ms_left(org, left_s)}")
+
+    # Around the transaction, so a cancel its COMMIT raises is caught too.
+    try:
+        async with conn.transaction():
+            await limit()
+            await _bound(conn, copy)
+            await limit()  # less the time its wait took
+            await lock_org(conn, org)
+            await limit()
+            yield
+    except asyncpg.exceptions.QueryCanceledError as e:
+        if left_s is None:
+            raise
+        raise OutOfTime(org) from e
+
+
+@asynccontextmanager
+async def _copy(copy: Marker, org: str) -> AsyncIterator[Any]:
+    async with _session() as conn, _locked(conn, copy, org):
+        yield conn
 
 
 async def _forget(conn: Any, org: str, names: list[str]) -> int:
     removed = 0
-    for table in FORGOTTEN_TABLES:
-        status = await conn.execute(
-            f"DELETE FROM loom.{table} WHERE org = $1 AND namespace = ANY($2::text[])",
-            org,
-            names,
-        )
-        removed += int(status.split()[-1])
+    # The delete scan does not follow a loop over a tuple built at import: a test holds the
+    # path's tables to the ones deleted here.
+    with governance_journal.not_journalled("authority.copy_forget"):
+        for table in SCOPE_TABLES:
+            status = await conn.execute(
+                f"DELETE FROM loom.{table} WHERE org = $1 AND namespace = ANY($2::text[])",
+                org,
+                names,
+            )
+            removed += int(status.split()[-1])
+    await forget_summaries(conn, org, names)
     await conn.execute(
         "UPDATE loom.authority_mover_scopes SET fingerprint = $3, parts = '' "
         "WHERE org = $1 AND namespace = ANY($2::text[])",
@@ -239,6 +381,17 @@ async def _forget(conn: Any, org: str, names: list[str]) -> int:
         FORGOTTEN,
     )
     return removed
+
+
+async def forget_summaries(conn: Any, org: str, names: Sequence[str]) -> None:
+    """Delete the namespaces' rows of `SUMMARY_TABLES`, outside any journal path: they hold
+    no content."""
+    for table in SUMMARY_TABLES:
+        await conn.execute(
+            f"DELETE FROM loom.{table} WHERE org = $1 AND namespace = ANY($2::text[])",
+            org,
+            list(names),
+        )
 
 
 async def forget(copy: Marker, org: str, namespaces: Sequence[str]) -> int:
@@ -251,23 +404,48 @@ async def forget(copy: Marker, org: str, namespaces: Sequence[str]) -> int:
         return await _forget(conn, org, names)
 
 
-async def forget_user(copy: Marker, org: str, user_id: str) -> int:
-    """`forget` every namespace in which the copy holds a row of `user_id`, found under
-    the org's lock, so a copy in flight that read the user's rows is among them.
-    Returns the user's own rows deleted: the other rows of those namespaces go only to
-    be copied again. A namespace where the copy holds none of the user's rows is not
-    forgotten; the next pass that copies it brings its rows up to date."""
-    if pg.unstorable((org, user_id)):
+def _of_user(table: str, named: str) -> str:
+    """A row of the user (`$2`), or for a document head one whose `row` names the user
+    (`named`, over the spellings `$3`)."""
+    return f"(user_id = $2 OR {named})" if table == PEOPLE_TABLE else "user_id = $2"
+
+
+async def forget_user(
+    copy: Marker,
+    org: str,
+    user_id: str,
+    *,
+    spellings: Sequence[str],
+    named: str,
+    encoded: str,
+) -> int:
+    """`forget` every namespace in which the copy holds a row of `user_id`, or a document
+    head of any writer whose `row` names the user (`named`: a predicate over it with the
+    user's lower-cased `spellings` as `$3`), found under the org's lock, so a copy in flight
+    that read them is among them. Returns those rows deleted: the other rows of those
+    namespaces go only to be copied again. A namespace where the copy holds none of them is
+    not forgotten; the next pass that copies it brings its rows up to date. A spelling
+    Postgres cannot store is kept in base64 in a copied head, where no spelling matches it:
+    while the user has one, every head holding a name in base64 (`encoded`) goes too, to be
+    copied again, blanked, from ClickHouse."""
+    if pg.unstorable(org):
         return 0
+    named_by = [s for s in spellings if not pg.unstorable(s)]
+    if len(named_by) < len(spellings):
+        named = f"({named} OR {encoded})"
+    # A user id Postgres cannot store was never copied, so no row holds it: NULL matches
+    # none.
+    uid = None if pg.unstorable(user_id) else user_id
     async with _copy(copy, org) as conn:
         rows = await conn.fetch(
             " UNION ALL ".join(
                 f"SELECT namespace, count(*) AS n FROM loom.{t} WHERE org = $1 "
-                "AND user_id = $2 GROUP BY namespace"
-                for t in FORGOTTEN_TABLES
+                f"AND {_of_user(t, named)} GROUP BY namespace"
+                for t in SCOPE_TABLES
             ),
             org,
-            user_id,
+            uid,
+            named_by,
         )
         names = sorted({r["namespace"] for r in rows})
         if names:
@@ -275,34 +453,214 @@ async def forget_user(copy: Marker, org: str, user_id: str) -> int:
         return sum(int(r["n"]) for r in rows)
 
 
-async def residue(
-    org: str, scope_type: str, scope_value: str | Sequence[str], *, ch: Any | None = None
-) -> dict[str, int]:
-    """Rows of the scope the copy still holds, per table (`copy:loom.<table>`), while a
-    copy exists; nothing otherwise. Counted under the org's lock, so a copy in flight
-    counts once it commits. The marker is read through `ch`, the census's client."""
-    copy = await marker(ch)
-    if copy is None:
+# The primary key after `org` of each table an org's removal walks, with its types. A batch
+# reads the org's rows in key order past the last key the batch before it removed, as the
+# org's deletion does in Postgres (`org_scope.PG_ORG_BATCHES`): while a pass's long
+# transaction is open, the index keeps every row removed, and a batch that read from the
+# org's first key would read all of them again.
+_KEYS: Mapping[str, tuple[tuple[str, str], ...]] = {
+    "memory_current": tuple(
+        (c, "text") for c in ("namespace", "agent", "user_id", "session_id", "memory_key")
+    ),
+    "knowledge_heads": (("namespace", "text"), ("source_uri", "text")),
+    "knowledge_datasets": (
+        ("namespace", "text"),
+        ("source_uri", "text"),
+        ("doc_version", "bigint"),
+        ("dataset_id", "text"),
+    ),
+    "memory_journal_floor": (("namespace", "text"),),
+    "memory_refusals": (
+        ("scope_kind", "text"),
+        ("scope_value", "text"),
+        ("user_id", "text"),
+        ("kind", "text"),
+        ("units", "integer"),
+        ("digest", "text"),
+    ),
+    "authority_mover_scopes": (
+        ("namespace", "text"),
+        ("source_table", "text"),
+        ("partition_id", "text"),
+    ),
+}
+
+_MOVER_SCOPES = "authority_mover_scopes"
+
+
+def _batch_sql(table: str, after: bool) -> str:
+    """The statement that removes the next rows of an org ($1, at most $2) from `table`,
+    with `after`, past a key bound as text from $3, and answers how many and the last key,
+    as text. A mover row is marked forgotten ($3, its key then from $4) rather than deleted,
+    and one marked already is passed over."""
+    keys = _KEYS[table]
+    cols = ", ".join(k for k, _ in keys)
+    marks = table == _MOVER_SCOPES
+    first = 4 if marks else 3
+    pick = f"SELECT {cols} FROM loom.{table} WHERE org = $1"
+    if marks:
+        pick += " AND fingerprint <> $3"
+    if after:
+        casts = ", ".join(f"${first + i}::text::{t}" for i, (_, t) in enumerate(keys))
+        pick += f" AND ({cols}) > ({casts})"
+    joined = " AND ".join(f"d.{k} = b.{k}" for k, _ in keys)
+    change = (
+        f"UPDATE loom.{table} d SET fingerprint = $3, parts = '' FROM batch b"
+        if marks
+        else f"DELETE FROM loom.{table} d USING batch b"
+    )
+    last = ", ".join(f"{k}::text" for k, _ in keys)
+    descending = ", ".join(f"{k} DESC" for k, _ in keys)
+    return (
+        f"WITH batch AS ({pick} ORDER BY org, {cols} LIMIT $2), "
+        f"done AS ({change} WHERE d.org = $1 AND {joined} RETURNING 1) "
+        "SELECT (SELECT count(*) FROM done) AS n, "
+        f"(SELECT ARRAY[{last}] FROM batch ORDER BY {descending} LIMIT 1) AS last"
+    )
+
+
+async def forget_org(copy: Marker, org: str, left_s: Callable[[], float]) -> None:
+    """Delete every row the copy holds of `org`, its refusals first, so a pass meanwhile
+    finds no refusal ClickHouse no longer holds for long: the org's deletion removed its
+    ClickHouse rows, and a pass only ever adds refusals. Then mark all its mover rows to be
+    copied again, last, so a mover row a copy recorded meanwhile is marked too. In
+    transactions of at most `org_delete_batch_rows` rows each, each table walked in key
+    order. Raises `OutOfTime` once `left_s()` runs out, before a transaction or in one of
+    its statements: a call again goes on from the rows not removed yet."""
+    if pg.unstorable(org):
+        return
+    limit = settings.org_delete_batch_rows
+    # On the org deletion's path, which the delete scan cannot match to this loop either: a
+    # test holds each batch to a path naming every content table, as `org.delete` does.
+    with governance_journal.journalled_by("org.delete"):
+        for table in (*ORG_TABLES, *SCOPE_TABLES, *SUMMARY_TABLES, _MOVER_SCOPES):
+            marked = [FORGOTTEN] if table == _MOVER_SCOPES else []
+            n, after = limit, None
+            while n == limit:  # fewer rows than a batch: none of them left
+                # No session once the time ran out, nor a wait for one past it.
+                wait_s = _ms_left(org, left_s) / 1000
+                # A session a transaction: the long place is free between them for an
+                # erasure's, a redaction's or a privacy purge's removal from the copy.
+                async with _session(wait_s) as conn, _locked(conn, copy, org, left_s):
+                    row = await conn.fetchrow(
+                        _batch_sql(table, after is not None), org, limit, *marked, *(after or [])
+                    )
+                n, after = int(row["n"]), row["last"]
+
+
+async def org_residue(copy: Marker, org: str, left_s: Callable[[], float]) -> dict[str, int]:
+    """The rows the copy still holds of `org`, per table that holds some
+    (`copy:loom.<table>`). Counted under the org's lock, so a copy in flight counts once it
+    commits; `OutOfTime` as for `forget_org`."""
+    if pg.unstorable(org):
         return {}
+    wait_s = _ms_left(org, left_s) / 1000
+    tables = (*ORG_TABLES, *SCOPE_TABLES, *SUMMARY_TABLES)
+    async with _session(wait_s) as conn, _locked(conn, copy, org, left_s):
+        counts = await conn.fetchrow(
+            "SELECT "
+            + ", ".join(f"(SELECT count(*) FROM loom.{t} WHERE org = $1) AS {t}" for t in tables),
+            org,
+        )
+    return {f"copy:loom.{t}": int(counts[t]) for t in tables if counts[t]}
+
+
+async def residue(
+    copy: Marker,
+    org: str,
+    scope_type: str,
+    scope_value: str | Sequence[str],
+    *,
+    spellings: Sequence[str] = (),
+    named: str,
+    held: Sequence[tuple[str, str]] = (),
+) -> dict[str, int]:
+    """Rows of the scope the copy holds, per table (`copy:loom.<table>`), counted under the
+    org's lock, so a copy in flight counts once it commits: for a user, a document head
+    whose `row` names the user too (`named`, over their lower-cased `spellings` as `$3`), as
+    `forget_user` removes them; the rows of `held`, the (namespace, address) of each
+    document a legal hold keeps, never, as the erasure keeps them in ClickHouse."""
     arg: Any
+    named_by = [s for s in spellings if not pg.unstorable(s)]
+    # A value Postgres cannot store was never copied, so no row holds it, and a statement
+    # binding it would fail the census. A user id is bound as NULL, which matches no row,
+    # while a head that names the user under a storable spelling can still be held. A head
+    # holding a spelling in base64 is not counted, as the Postgres authority's residue does
+    # not count it; `forget_user` takes every such head out.
     if scope_type == "namespace":
         names = [scope_value] if isinstance(scope_value, str) else list(scope_value)
-        pred, arg = "namespace = ANY($2::text[])", [n for n in names if not pg.unstorable(n)]
+        arg = [n for n in names if not pg.unstorable(n)]
+        nothing = arg == []
     else:
-        pred, arg = "user_id = $2", scope_value
-    # Never copied, so held by no row: a statement binding it would fail the census.
-    if pg.unstorable(org) or pg.unstorable(arg) or arg == []:
+        arg = None if pg.unstorable(scope_value) else scope_value
+        nothing = arg is None and not named_by
+    if pg.unstorable(org) or nothing:
         return dict.fromkeys(residue_tables(), 0)
+    kept = [(n, u) for n, u in held if not pg.unstorable((n, u))]
     out: dict[str, int] = {}
     async with _copy(copy, org) as conn:
-        for table in FORGOTTEN_TABLES:
+        for table in SCOPE_TABLES:
+            args = [org, arg]
+            if scope_type == "namespace":
+                where = "namespace = ANY($2::text[])"
+            else:
+                where = _of_user(table, named)
+                if table == PEOPLE_TABLE:
+                    args.append(named_by)
+            if kept and table in ADDRESS_TABLES:
+                n = len(args)
+                where += (
+                    f" AND (namespace, source_uri) NOT IN "
+                    f"(SELECT * FROM unnest(${n + 1}::text[], ${n + 2}::text[]))"
+                )
+                args += [[k[0] for k in kept], [k[1] for k in kept]]
             out[f"copy:loom.{table}"] = int(
                 await conn.fetchval(
-                    f"SELECT count(*) FROM loom.{table} WHERE org = $1 AND {pred}", org, arg
+                    f"SELECT count(*) FROM loom.{table} WHERE org = $1 AND {where}", *args
                 )
             )
     return out
 
 
 def residue_tables() -> list[str]:
-    return [f"copy:loom.{t}" for t in FORGOTTEN_TABLES]
+    return [f"copy:loom.{t}" for t in SCOPE_TABLES]
+
+
+async def address_residue(
+    copy: Marker,
+    org: str,
+    namespace: str,
+    uris: Sequence[str],
+    floors: Sequence[int],
+    version_floors: Sequence[int],
+) -> list[tuple[str, str, int]]:
+    """The rows the copy still holds of these addresses of `(org, namespace)` below each
+    address's revision floor and version floor, in each table of `ADDRESS_TABLES`:
+    `(source_uri, "copy:loom.<table>", n)` for each with some. A head written since the
+    purge read its floors numbers above them and stays. Counted under the org's lock, so a
+    copy in flight counts once it commits. An org, a namespace or an address Postgres cannot
+    store was never copied: it counts nothing."""
+    kept = [
+        (uri, floor, version)
+        for uri, floor, version in zip(uris, floors, version_floors, strict=True)
+        if not pg.unstorable(uri)
+    ]
+    if not kept or pg.unstorable((org, namespace)):
+        return []
+    out: list[tuple[str, str, int]] = []
+    async with _copy(copy, org) as conn:
+        for table in ADDRESS_TABLES:
+            rows = await conn.fetch(
+                f"SELECT t.source_uri, count(*) AS n FROM loom.{table} t"
+                " JOIN unnest($3::text[], $4::bigint[], $5::bigint[])"
+                " AS f(source_uri, floor, vfloor) ON t.source_uri = f.source_uri"
+                f" WHERE t.org = $1 AND t.namespace = $2 AND {_BELOW_FLOOR[table]}"
+                " GROUP BY t.source_uri",
+                org,
+                namespace,
+                [uri for uri, _, _ in kept],
+                [floor for _, floor, _ in kept],
+                [version for _, _, version in kept],
+            )
+            out += [(str(r["source_uri"]), f"copy:loom.{table}", int(r["n"])) for r in rows]
+    return out

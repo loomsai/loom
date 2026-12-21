@@ -38,6 +38,7 @@ from server.memory.workers import extraction_queue as worker
 from server.observability import cost_accumulator, degradations
 from server.observability.budget import budget_snapshot
 from server.workers.status import get_registry
+from tests.fixtures.ledger_rows import insert_sql
 from tests.unit.clickhouse_local import CLICKHOUSE, KeptCH, ddl
 from tests.unit.principals import principal
 
@@ -177,6 +178,24 @@ async def test_handler_defer_enqueue_failure_is_503(monkeypatch: pytest.MonkeyPa
         await mx.handle_memory_set_from_messages(_input(defer=True))
     assert ei.value.status_code == 503
     assert ei.value.detail["code"] == "EXTRACTION_QUEUE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_blacklisted_values")
+async def test_handler_defer_refused_by_the_queue_is_its_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request the queue refuses (content its writer deleted, a name the store cannot
+    hold) answers that refusal, not a 503 that invites a resend."""
+    import server.memory.app.extract.handler as mx
+    from server.core.errors import ValidationError
+
+    async def _enqueue(input, *, scope, rule_agent="", ch=None):
+        raise ValidationError("refused", reason="forgotten")
+
+    monkeypatch.setattr(q, "enqueue", _enqueue)
+    with pytest.raises(ValidationError, match="refused"):
+        await mx.handle_memory_set_from_messages(_input(defer=True))
 
 
 def test_defer_defaults_off() -> None:
@@ -991,8 +1010,8 @@ async def test_a_replays_stored_row_is_spend_of_its_namespace_and_its_user(
     tables = ("agent_events", "agent_events_private", "agent_spend_hourly", "namespaces")
     ch = KeptCH(tmp_path, *(ddl(t) for t in tables))
     (row,) = (event.to_row() for event in emitted)
-    del row["args"]  # empty, the column's default: the local insert cannot type an empty map
-    await ch.insert("loom.agent_events", [row])
+    # typed by the table's columns: JSON inference reads `cost_by_model`'s tuples as arrays
+    ch.create(insert_sql("loom.agent_events", [row]))
 
     monkeypatch.setattr("server.core.ch.get_client", lambda: ch)
 

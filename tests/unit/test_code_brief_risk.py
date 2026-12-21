@@ -34,6 +34,8 @@ from tests.unit.test_code_review_brief_sections import (
     _tracker_not_bound,
 )
 
+pytestmark = pytest.mark.usefixtures("seed_relations")
+
 NOW = datetime(2026, 9, 16, 12, 0, 0)
 
 
@@ -323,12 +325,11 @@ async def test_tracker_reader_carries_the_privacy_predicate_and_the_label_rule(
     from server.tracker.store import source as src
     from server.tracker.store.source import qa_intel as qi
 
-    monkeypatch.setattr(settings, "tracker_org", ORG, raising=False)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
         tracker_sources_json(
-            json.dumps({"ClickHouse/ClickHouse": "tracker-clickhouse"}), restricted=""
+            json.dumps({"ClickHouse/ClickHouse": "tracker-clickhouse"}), restricted="", org=ORG
         ),
         raising=False,
     )
@@ -379,10 +380,34 @@ async def test_tracker_reader_carries_the_privacy_predicate_and_the_label_rule(
         ORG, "tracker-clickhouse", months=12
     )
     sql, params, kw = seen[0]
-    assert "is_private = 0 AND is_merged = 1" in sql and "is_backport_pr = 0" in sql
-    assert "rel_type = 'reverts'" in sql and "rel_type = 'caused_by'" in sql
+    assert (
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} "
+        "AND is_merged = 1"
+    ) in sql and "is_backport_pr = 0" in sql
+    # an edge labels a PR only from a row the namespace reads, under the relation's spellings
+    flat = " ".join(sql.split())
+    for rel, table in (("reverts", "github_prs"), ("caused_by", "github_issues")):
+        assert (
+            f"rel_type IN {{{rel}:Array(String)}} AND from_id IN "
+            f"(SELECT f FROM qa_intelligence.{table} FINAL ARRAY JOIN "
+        ) in flat, rel
+    assert (
+        flat.count(
+            "AS f WHERE is_private = 0 AND splitByChar('#', source_id)[1] IN "
+            "{scope_repos:Array(String)}"
+        )
+        == 2
+    )
+    # each label's edges are one `IN` over the PR's two forms
+    assert flat.count("arrayExists(form -> form IN (SELECT to_id FROM") == 2
     assert "FINAL" in sql and "PREWHERE" not in sql and "ORDER BY closed_at" in sql
-    assert params == {"months": 12, "repos": ["ClickHouse/ClickHouse"], "limit": 20000}
+    assert params == {
+        "months": 12,
+        "scope_repos": ["ClickHouse/ClickHouse"],
+        "limit": 20000,
+        "reverts": ["reverts"],
+        "caused_by": ["caused_by"],
+    }
     assert kw.get("max_execution_s") == pytest.approx(6.0)  # the scan budget, not the point read's
     assert [(r["pr_number"], r["label"], r["reverted"], r["caused"]) for r in rows] == [
         (1, 1, 1, 0),

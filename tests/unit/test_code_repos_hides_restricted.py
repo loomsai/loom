@@ -522,6 +522,7 @@ async def test_a_request_under_the_callers_verified_email_is_listed_and_joined_a
         tmp_path,
         ddl("namespaces"),
         ddl("sso_links"),
+        ddl("person_aliases"),
         ddl("namespace_grants"),
         "INSERT INTO loom.namespaces (org, namespace, kind, join_policy, active, created_at,"
         f" updated_at) VALUES ('{ORG}', '{ns_name}', 'code', 'open', 1, now(), now())",

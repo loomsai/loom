@@ -17,6 +17,7 @@ import pytest
 
 from loom_extractor import parquetfile, tabular
 from loom_extractor.source import ExtractionError, extract
+from tests.unit.embedder_tokens import window_spec
 
 
 def _file(table: Any, **kw: Any) -> bytes:
@@ -545,7 +546,7 @@ def test_a_file_whose_values_were_all_left_out_is_still_its_header_to_find() -> 
     # No row has text, so the names are its block, as for a table with no rows.
     assert [(b.text, b.locator.row_start) for b in a.blocks] == [("bin", 0)]
     served = parse_artifact(a.to_json(), fmt="parquet", max_bytes=1 << 24)
-    assert [c.text for c in chunk_artifact(served, size=760, stride=600)] == ["bin"]
+    assert [c.text for c in chunk_artifact(served, spec=window_spec(400, 0.8, "tables"))] == ["bin"]
     # A block of such rows is no block; one with text after it is the table's text.
     rows = tabular.ROWS_PER_BLOCK
     mixed = pa.table({"bin": [b"\x00"] * rows + [None], "s": [None] * rows + ["x"]})

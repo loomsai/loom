@@ -21,6 +21,11 @@ attempt spent.
 On by default: `defer` is opt-in per call, so an enabled worker with an
 empty queue costs one indexed SELECT per interval and no LLM call. Turning
 the worker off while callers defer strands their saves as `pending`.
+
+Under the Postgres authority the requests are jobs (`server/core/jobs.py`). At its turn a
+claimed job is renewed and its turn recorded, which finds a job an erasure or another claim
+took since, and its content checked against the refusal policy; its replay then runs while
+the job is held, and its ClickHouse writes stop before the lease an erasure waits out ends.
 """
 
 from __future__ import annotations
@@ -29,19 +34,21 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
 from server.clients._retry import last_failure
-from server.core import org_quota, org_registry
+from server.core import jobs, org_quota, org_registry, pg, pg_lease
 from server.core.errors import QuotaExceededError, caller_text
 from server.llm.anthropic import CacheTtl, cache_ttl
 from server.llm.gateway import GatewayUnavailable
 from server.memory.app import extraction_queue as q
+from server.memory.store import pg_extraction_jobs as pg_jobs
+from server.memory.store.refusals import ErasureUnfinished, RefusalLocked
 from server.observability import cost_accumulator
 from server.workers.cost_event import emit_worker_cost_event_for
 from server.workers.holds import hold_seconds
@@ -88,6 +95,11 @@ class ExtractionQueueResult:
     expired: int = 0
     # Requests of a switched-off org dropped after LOOM_MODEL_CALLS_OFF_MAX_WAIT_DAYS.
     dropped: int = 0
+    # Under the Postgres authority: jobs deleted past the queue's TTL, and claimed jobs
+    # whose turn came too late, taken by another claim or an erasure, or whose scope an
+    # erasure holds, left to their lease.
+    swept: int = 0
+    left: int = 0
 
     @property
     def done_count(self) -> int:
@@ -150,7 +162,7 @@ def _local_server_timeout(e: BaseException) -> bool:
         return False
     # Under the local root as httpx sends it (lower-case host, no default port), so a
     # hosted model behind the same gateway host is not taken for it.
-    root = str(httpx.URL(settings.local_llm_base_url.rstrip("/")))
+    root = str(httpx.URL(settings.local_llm_root().rstrip("/")))
     return str(url).startswith(root + "/")
 
 
@@ -239,6 +251,69 @@ async def _claim(
     return rows, refused
 
 
+async def _run_job(
+    row: dict[str, Any],
+    replay: Callable[[dict[str, Any]], Awaitable[None]],
+    result: ExtractionQueueResult,
+    lease_seconds: int,
+) -> None:
+    """Under the Postgres authority, a claimed job at its turn, unless the turn came past its
+    claim's deadline: renewed with its turn recorded, dropped if its content is now refused,
+    else replayed while held. One a fence or another claim took, at its turn or during its
+    replay, is left, and the group goes on to its next job."""
+    job: jobs.Job = row[q.JOB_KEY]
+    if time.monotonic() >= job.deadline:
+        result.left += 1
+        return
+    try:
+        row = {**row, q.JOB_KEY: await pg_jobs.take_turn(job, lease_seconds)}
+        if await q.drop_refused(row):
+            result.failures.append(f"{row['queue_id']}: {q.STATUS_FAILED}")
+            return
+        async with jobs.renewed(row[q.JOB_KEY], lease_seconds) as hold:
+            with pg_lease.leased(hold.job.deadline):
+                await replay({**row, q.HELD_KEY: hold})
+    except (jobs.JobLost, RefusalLocked, ErasureUnfinished) as e:
+        log.info("extraction job %s left to its lease: %s", row["queue_id"], e)
+        result.left += 1
+
+
+async def _spend_cancelled(row: dict[str, Any], max_attempts: int, ch: Any) -> None:
+    """A cancelled replay's attempt spent. A job an erasure or another claim took meanwhile
+    is left to them, and the cancel goes on."""
+    with suppress(jobs.JobLost):
+        await q.mark_error(row, error="cancelled", max_attempts=max_attempts, ch=ch)
+
+
+async def _expire(cfg: ExtractionQueueConfig, ch: Any, result: ExtractionQueueResult) -> None:
+    """Whatever still waits on its last day before the table's TTL is dropped with a
+    record, never removed unseen; under the Postgres authority the jobs past the TTL are
+    then deleted, as the table's TTL removes its rows."""
+    result.expired = await q.drop_expiring(
+        ch=ch, org_filter=cfg.org_filter, namespace_filter=cfg.namespace_filter
+    )
+    if pg.enabled():
+        result.swept = await q.sweep_jobs()
+
+
+def _outcome(claimed: int, result: ExtractionQueueResult) -> dict[str, Any]:
+    """What the pass's status row reports; under the Postgres authority also the jobs
+    swept past the TTL and those left to their lease."""
+    outcome = {
+        "claimed": claimed,
+        "done": result.done_count,
+        "written_memories": result.written_memories,
+        "failed": len(result.failures),
+        "skipped": result.skipped,
+        "unreachable": result.unreachable,
+        "dropped": result.dropped,
+        "expired": result.expired,
+    }
+    if pg.enabled():
+        outcome.update(swept=result.swept, left=result.left)
+    return outcome
+
+
 async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueResult:
     """One pass; the supervisor calls it with no config, which reads the
     `extraction_queue_*` settings at pass time."""
@@ -262,9 +337,7 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
             # server spends an attempt, so a capture too long for the machine ends
             # `failed` instead of being claimed again each time its lease runs out.
             if _local_provider():
-                await asyncio.shield(
-                    q.mark_error(row, error="cancelled", max_attempts=cfg.max_attempts, ch=ch)
-                )
+                await asyncio.shield(_spend_cancelled(row, cfg.max_attempts, ch))
             raise
         except held as e:
             # Held until the org is back on, the switch or identity is read, the
@@ -323,7 +396,11 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
                 # The next replay with the same system prompts can start more than
                 # five minutes later.
                 with _billed_to(row), cache_ttl(cfg.prompt_cache_ttl):
-                    await _replay_one(row)
+                    await (
+                        _run_job(row, _replay_one, result, cfg.lease_seconds)
+                        if pg.enabled()
+                        else _replay_one(row)
+                    )
 
     with record_pass("extraction_queue") as rec:
         # A switched-off org's requests stay pending until it is switched back
@@ -354,21 +431,8 @@ async def run_pass(cfg: ExtractionQueueConfig | None = None) -> ExtractionQueueR
                 log.error("extraction_queue group %s/%s failed", org, ns, exc_info=o)
         if errors:
             raise errors[0]
-        # Whatever still waits on its last day before the table's TTL is dropped with
-        # a record, never removed unseen.
-        result.expired = await q.drop_expiring(
-            ch=ch, org_filter=cfg.org_filter, namespace_filter=cfg.namespace_filter
-        )
-        rec.outcome = {
-            "claimed": len(rows),
-            "done": result.done_count,
-            "written_memories": result.written_memories,
-            "failed": len(result.failures),
-            "skipped": result.skipped,
-            "unreachable": result.unreachable,
-            "dropped": result.dropped,
-            "expired": result.expired,
-        }
+        await _expire(cfg, ch, result)
+        rec.outcome = _outcome(len(rows), result)
 
     if result.done_count or result.failures:
         log.info(

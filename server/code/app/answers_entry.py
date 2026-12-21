@@ -181,9 +181,11 @@ def cache_hit_threshold(model: str) -> float:
 # Bump when the cache gate or the answer policy changes in a way the prompt
 # text does not show (what is memoized, what is cited).
 _ANSWER_POLICY = (
-    "policy-3: incomplete retrieval or synthesis, coverage-none and non-public memory "
-    "context are never memoized; synthesis keeps provider-bounded output without a "
-    "character cut; memory excerpts are scoped and stamped on the entry"
+    "policy-4: incomplete retrieval or synthesis, coverage-none, non-public memory "
+    "context and a history read under the caller's tracker grant are never memoized, "
+    "nor is an abstain on such a history; "
+    "synthesis keeps provider-bounded output without a character cut; memory excerpts are "
+    "scoped and stamped on the entry"
 )
 
 
@@ -192,6 +194,20 @@ _ANSWER_POLICY = (
 _BUDGET_BUCKETS = (1000, 2000, 4000, 8000, 12000)
 # The search arguments that change what the synthesis is shown.
 _SCOPE_ARGS = ("path_prefix", "path_globs", "exclude_globs", "langs", "pattern", "top_k")
+# The retrieval thresholds the search applies, which code.ask passes through
+# `search_kwargs` next to the scope args (see `_ask_search_kwargs`). Unlike a
+# scope arg, an absent threshold is a key of its own, not an omission: an ask
+# that resolved no calibration row must not be served an entry a calibrated
+# row wrote. Cosines live in [0, 1], so the negative sentinel cannot collide.
+_THRESHOLD_ARGS = ("abstain_threshold", "noise_floor", "confident_similarity")
+_UNRESOLVED_THRESHOLD = -1.0  # not a setting: a sentinel stored in cache keys, never a threshold
+
+
+def _threshold_arg(search_kwargs: dict[str, Any], name: str) -> float:
+    raw = search_kwargs.get(name)
+    if raw is None or raw == "":
+        return _UNRESOLVED_THRESHOLD
+    return float(raw)
 
 
 def prompt_version() -> str:
@@ -237,7 +253,12 @@ def token_budget_bucket(budget: Any) -> int:
 @dataclass(frozen=True)
 class CacheKey:
     """Every input besides the question, the namespace and the embedding
-    model (row columns the lookup filters on) that shapes an answer."""
+    model (row columns the lookup filters on) that shapes an answer.
+    `thresholds` is (abstain_threshold, noise_floor, confident_similarity)
+    as `resolve_code_thresholds` resolved them for this ask: a
+    `code.calibrate` moves them, and the excerpts, the retrieval
+    confidence and the abstain verdict an entry holds were computed with
+    the row in force when it was written."""
 
     scope: str
     rerank: str
@@ -245,6 +266,7 @@ class CacheKey:
     synth_model: str
     prompt_version: str
     memory_namespace: str
+    thresholds: tuple[float, float, float]
 
     def digest(self) -> str:
         blob = json.dumps(
@@ -255,6 +277,7 @@ class CacheKey:
                 self.synth_model,
                 self.prompt_version,
                 self.memory_namespace,
+                list(self.thresholds),
             ],
             separators=(",", ":"),
         )
@@ -267,6 +290,16 @@ def cache_key_for(search_kwargs: dict[str, Any], synth_model: str) -> CacheKey:
         for k in _SCOPE_ARGS
         if (v := search_kwargs.get(k)) not in (None, "", [], ())
     }
+    # A threshold as the verdict compares it: `finalize_abstain` switches on
+    # `top_similarity < abstain_threshold`, so two values inside the fourth decimal
+    # are two verdicts for a top hit between them, and an entry computed under one
+    # must not be served under the other. `float` normalises a Decimal or a numpy
+    # scalar to the double its comparison used; json writes a float's repr, which
+    # round-trips.
+    abstain_arg, noise_arg, confident_arg = (
+        _threshold_arg(search_kwargs, name) for name in _THRESHOLD_ARGS
+    )
+    thresholds = (abstain_arg, noise_arg, confident_arg)
     return CacheKey(
         scope=json.dumps(scope, sort_keys=True, separators=(",", ":"), default=str),
         rerank=str(search_kwargs.get("rerank_endpoint") or ""),
@@ -274,6 +307,7 @@ def cache_key_for(search_kwargs: dict[str, Any], synth_model: str) -> CacheKey:
         synth_model=synth_model,
         prompt_version=prompt_version(),
         memory_namespace=settings.code_ask_memory_namespace.strip(),
+        thresholds=thresholds,
     )
 
 

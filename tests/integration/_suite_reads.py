@@ -17,7 +17,12 @@ from server.knowledge.store import pg_suites
 
 # Each Postgres read, by the ClickHouse table the same read takes under the ClickHouse
 # authority.
-_PG_READS = {"heads": "suites", "newest_counts": "results", "sets_for": "results"}
+_PG_READS = {
+    "heads": "suites",
+    "pinned_cases": "suites",
+    "newest_counts": "results",
+    "sets_for": "results",
+}
 
 
 def _tagged(logged: str, tag: str) -> bool:

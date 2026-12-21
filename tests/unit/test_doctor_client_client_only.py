@@ -151,6 +151,19 @@ def test_stale_loom_token_shadowing_the_config_file_is_named(tmp_path: Path) -> 
     assert "grep -l LOOM_API_KEY" in d
 
 
+def test_the_shadow_check_names_the_config_file_the_run_read(tmp_path: Path) -> None:
+    """Fails when the check names `~/.loom/config.json` for a token held by the file
+    `LOOM_CONFIG_FILE` names. The name is all this case holds: a token whose source is
+    that file is the file's own, so the check reports no second token for it whichever
+    name its source is compared with."""
+    work = tmp_path / "work.json"
+    work.write_text(json.dumps({"token": "fresh"}))
+    env = {"LOOM_CONFIG_FILE": str(work), "LOOM_API_KEY": "stale"}
+    out = dc.token_shadow_check("stale", "LOOM_API_KEY", tmp_path, env)
+    detail = _detail(out, "client:token-shadow")
+    assert detail.startswith(f"{work} `token` hold(s) a different token")
+
+
 def test_claude_code_settings_env_token_is_seen_even_when_this_shell_lacks_it(
     tmp_path: Path,
 ) -> None:

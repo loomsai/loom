@@ -36,18 +36,6 @@ def split_source(source_id: str) -> tuple[str, int]:
     return split_source_id(source_id)
 
 
-def ids_of(refs: list[str], private: bool) -> dict[str, tuple[str, str]]:
-    """Derived document id → (ref, kind) for the issue and the PR a ref may
-    name (a number is one or the other; both ids are cheap and one matches)."""
-    from server.tracker.domain.namespaces import doc_id, item_kinds
-
-    out: dict[str, tuple[str, str]] = {}
-    for ref in refs:
-        for kind in item_kinds(private):
-            out[doc_id(kind, ref)] = (ref, kind)
-    return out
-
-
 _ITEM_COMMON = """
     source_id, url, title, author, labels, assignees, primary_component, severity_level,
     is_private, created_at, updated_at, closed_at

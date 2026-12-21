@@ -89,7 +89,9 @@ from typing import Any
 from loom import cli_output
 from loom.cli_apply import APPLY_HINT, add_apply_flags
 from loom.cli_declaration import agent_options
+from loom.cli_default_namespace import command_name, take_identity
 from loom.cli_output import _entries, notes, print_notes
+from loom.credentials import SERVER_HELP
 from loom.errors import LoomError
 
 # The sections `curator.status` computes, in the server's order: the names `--section`
@@ -339,7 +341,7 @@ def _session_options(p: argparse.ArgumentParser, **keywords: Any) -> None:
     p.add_argument("--org", help="its org (default: the token's)", **keywords)
     p.add_argument(
         "--server",
-        help="server URL (default: LOOM_BASE_URL, else the one `loom login` signed in to)",
+        help=SERVER_HELP,
         **keywords,
     )
     p.add_argument(
@@ -348,8 +350,17 @@ def _session_options(p: argparse.ArgumentParser, **keywords: Any) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _session(args: argparse.Namespace, base_url: str | None) -> AsyncIterator[Any]:
-    """An agent on `--namespace` with the stored session, closed on the way out."""
+async def _session(
+    args: argparse.Namespace,
+    base_url: str | None,
+    *,
+    defaults_namespace: bool = False,
+    quiet: bool = False,
+) -> AsyncIterator[Any]:
+    """An agent on `--namespace` with the stored session, closed on the way out. The org
+    is `--org`, else the token's (`take_identity`); the namespace, when not given, is the
+    token's default only where `defaults_namespace`, said on standard error unless
+    `quiet`."""
     from loom.agent import Agent
 
     agent = Agent(
@@ -361,10 +372,14 @@ async def _session(args: argparse.Namespace, base_url: str | None) -> AsyncItera
         **agent_options(),
     )
     try:
-        if not args.org:
-            # The org, from the token unless given, as `loom call` reads it.
-            claims = agent.transport.token_claims()
-            agent.org = (claims.org if claims else None) or "dev"
+        await take_identity(
+            agent,
+            command_name(args),
+            org=args.org or "",
+            namespace=args.namespace or "",
+            defaults=defaults_namespace,
+            quiet=quiet,
+        )
         yield agent
     finally:
         await agent.close()
@@ -393,7 +408,7 @@ async def _register_setting(
     args: argparse.Namespace, base_url: str | None, field: str, value: str
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """The `namespace.register` row that sets one field on `--namespace`: the stored owner
-    and tags, which a register replaces, and the field; then the answer of sending it,
+    and tags, and the field; then the answer of sending it,
     None for a dry run, which sends nothing."""
     # Imported here: `cli_namespace` imports this module when it loads.
     from loom.cli_namespace import register_row, stored_row
@@ -1017,8 +1032,9 @@ def _age_days(at: object, now: datetime) -> int | None:
 def _reports(reports: object, now: datetime, asked: int) -> list[str]:
     """The lines of the namespace's open problem reports, under the flagged facts: one
     per reported document, with the cut line when they are as many as the limit
-    `asked`, then the open reports by kind with the age of the oldest in
-    whole days at `now`, then how many reported items are not listed. With more reported
+    `asked`, then the open reports by kind, removal requests only when one is open, with
+    the age of the oldest in whole days at `now`, then how many reported items are not
+    listed. With more reported
     items than the server lists, the counts line says so. Reports that were not read
     print the code and no number. No line for a server that sends no reports, and none
     when no report is open."""
@@ -1031,8 +1047,9 @@ def _reports(reports: object, now: datetime, asked: int) -> list[str]:
     incorrect, outdated, missing = (
         _count(reports.get(kind)) for kind in ("incorrect", "outdated", "missing")
     )
+    removals = _count(reports.get("remove"))
     unlisted = _count(reports.get("not_listed"))
-    if not (code or incorrect or outdated or missing or documents or unlisted):
+    if not (code or incorrect or outdated or missing or removals or documents or unlisted):
         return []
     out = [
         f"  Reported document ({_count(d.get('count'))}): {_line(d.get('source_uri'))} "
@@ -1041,6 +1058,8 @@ def _reports(reports: object, now: datetime, asked: int) -> list[str]:
     ]
     out += _cut(len(documents), asked, what=" reported documents")
     said = f"reports: {incorrect} incorrect, {outdated} outdated, {missing} missing knowledge"
+    if removals:
+        said += f", {removals} removal request" + ("" if removals == 1 else "s")
     age = _age_days(reports.get("oldest_at"), now)
     if age is not None:
         said += f"; oldest {age} days"

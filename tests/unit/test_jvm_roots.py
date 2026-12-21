@@ -9,6 +9,7 @@ import ast
 import hashlib
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,7 +27,8 @@ jvm_roots = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = jvm_roots
 _SPEC.loader.exec_module(jvm_roots)
 
-_NOT_BUILT = "not built by this Loom version"
+# A Gradle root without its wrapper: the skipped root these cases put beside the others.
+_NO_WRAPPER = "no gradlew wrapper; Gradle is not installed for the tier"
 
 
 def _git(work: Path, *args: str, data: bytes | None = None) -> bytes:
@@ -226,9 +228,9 @@ def test_sibling_roots(tmp_path: Path) -> None:
         ),
         (
             {"build.gradle": "plugins {}\n", "build.sbt": "x\n"},
-            jvm_roots.Root("gradle", ".", _NOT_BUILT),
+            jvm_roots.Root("gradle", ".", _NO_WRAPPER),
             [
-                f">> jvm root skipped: ./ (gradle: {_NOT_BUILT})",
+                f">> jvm root skipped: ./ (gradle: {_NO_WRAPPER})",
                 ">> jvm root skipped: ./ (sbt: gradle takes this directory)",
             ],
         ),
@@ -274,9 +276,42 @@ def test_reactor_dirs(tmp_path: Path) -> None:
             "out/pom.xml": _pom("out"),
         },
     )
+    root = jvm_roots.Root("maven", "r", "")
+    poms = jvm_roots._pom_dirs(root, tree.paths)
+    assert poms == {"r", "r/j", "r/j/deep", "r/k", "r/k/m4", "r/p", "r/bad", "r/bad/c"}
     with jvm_roots.CommitReader(str(tree.work), tree.head) as reader:
-        reactor = jvm_roots.reactor_dirs(jvm_roots.Root("maven", "r", ""), tree.paths, reader.read)
+        reactor = jvm_roots.reactor_dirs(root, poms, reader.read)
     assert reactor == {"r", "r/j", "r/j/deep", "r/k", "r/k/m4", "r/bad"}
+
+
+def test_langs_reads_only_the_root_s_own_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`langs` hands reactor_langs the root's own paths, as find_roots hands maven_skip,
+    never every tracked path of the repository: a sibling root's, or one whose directory
+    only starts with the root's name."""
+    tree = _Tree(
+        tmp_path,
+        {
+            "a/pom.xml": _pom("a"),
+            "a/src/main/java/A.java": "class A {}\n",
+            "ab/pom.xml": _pom("ab"),
+            "ab/src/main/scala/B.scala": "object B\n",
+        },
+    )
+    seen: list[list[str]] = []
+    real = jvm_roots.reactor_langs
+
+    def spy(root: object, paths: list[str], read: object) -> set[str]:
+        seen.append(list(paths))
+        return real(root, paths, read)
+
+    monkeypatch.setattr(jvm_roots, "reactor_langs", spy)
+    tracked = str(_nul(tmp_path / "tracked_all.txt", tree.paths))
+    argv = ["langs", "--root", "a", "--paths", tracked, "--repo", str(tree.work)]
+    assert jvm_roots.main([*argv, "--commit", tree.head]) == 0
+    assert seen == [["a/pom.xml", "a/src/main/java/A.java"]]
+    assert capsys.readouterr().out == "java\n"
 
 
 def test_langs_default_reactor(tmp_path: Path) -> None:
@@ -349,8 +384,10 @@ def test_maven_root_with_neither_language_skipped(tmp_path: Path) -> None:
     """A Maven root whose default reactor holds no Java or Scala source outside resources
     while it owns one is skipped, since no build of it would write a document: Java only
     in a profile's module, or Kotlin and Java only as a resource. Its sources move to the
-    deletions, and the note line names it. A root with Scala alone builds."""
+    deletions, and the note line names it, a root with Kotlin told that Kotlin is not
+    indexed under Maven. A root with Scala alone builds."""
     skip = "no Java or Scala source in its default reactor"
+    kotlin = f"{skip}; Kotlin under Maven is not indexed"
     tree = _Tree(
         tmp_path,
         {
@@ -366,17 +403,17 @@ def test_maven_root_with_neither_language_skipped(tmp_path: Path) -> None:
     )
     assert tree.roots == [
         jvm_roots.Root("maven", "e", skip),
-        jvm_roots.Root("maven", "k", skip),
+        jvm_roots.Root("maven", "k", kotlin),
         jvm_roots.Root("maven", "s", ""),
     ]
     assert tree.lines() == [
         f">> jvm root skipped: e (maven: {skip})",
-        f">> jvm root skipped: k (maven: {skip})",
-        f">> jvm: sources left out of the build: e (maven: {skip}); k (maven: {skip})",
+        f">> jvm root skipped: k (maven: {kotlin})",
+        f">> jvm: sources left out of the build: e (maven: {skip}); k (maven: {kotlin})",
     ]
     assert _names(tmp_path / "roots.bin") == [
         *("maven", "e", f"skip:{skip}"),
-        *("maven", "k", f"skip:{skip}"),
+        *("maven", "k", f"skip:{kotlin}"),
         *("maven", "s", "build"),
     ]
     assert tree.langs("e") == ""
@@ -452,6 +489,65 @@ def test_touched(tmp_path: Path) -> None:
     assert tree.touched([]) == []
 
 
+def test_an_sbt_root_builds_only_for_its_scala(tmp_path: Path) -> None:
+    """sbt's SemanticDB covers Scala alone and the meta-build is not converted: a window
+    that changes only an sbt root's Java retires it without a build, and an sbt root
+    whose only source is Java is skipped with its reason, which the note names, so a
+    full run builds nothing there. A Maven root builds for its Java as before."""
+    tree = _Tree(
+        tmp_path,
+        {
+            **_sbt(None, "svc/"),
+            "svc/src/main/java/J.java": "class J {}\n",
+            "svc/project/Deps.scala": "object Deps\n",
+            "lib/build.sbt": 'scalaVersion := "2.13.16"\n',
+            "lib/src/main/java/L.java": "class L {}\n",
+            "app/pom.xml": _pom("app"),
+            "app/src/main/java/A.java": "class A {}\n",
+        },
+    )
+    assert [(root.dir, root.skip) for root in tree.roots] == [
+        ("app", ""),
+        ("lib", _SBT_NO_SCALA),
+        ("svc", ""),
+    ]
+    assert tree.lines() == [
+        f">> jvm root skipped: lib (sbt: {_SBT_NO_SCALA})",
+        f">> jvm: sources left out of the build: lib (sbt: {_SBT_NO_SCALA})",
+    ]
+    java = {"svc/src/main/java/J.java": "class J { }\n", "app/src/main/java/A.java": "class A{}\n"}
+    changed, deleted = tree.window(java)
+    assert (changed, deleted) == (["app/src/main/java/A.java"], ["svc/src/main/java/J.java"])
+    assert tree.touched(changed) == ["maven", "app"]
+    # a full run: every source, and the Java-only sbt root `lib` builds nothing
+    assert tree.touched(tree.listed("sources")) == ["maven", "app", "sbt", "svc"]
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {"src/main/java/J.java": "class J {}\n"},
+        {"project/Deps.scala": "object Deps\n", "src/main/java/J.java": "class J {}\n"},
+        {"src/main/resources/Gen.scala": "object Gen\n"},
+    ],
+    ids=["java", "meta-build", "resource"],
+)
+def test_an_sbt_root_without_scala_outside_project_is_skipped(
+    tmp_path: Path, files: dict[str, str | bytes]
+) -> None:
+    """An sbt root that owns a source but no Scala outside its project/ and resources (a
+    Java project built with sbt, Scala only in the meta-build) is skipped with a reason,
+    so the nothing-built note names it instead of the entry recording ok with no compiler
+    row; its sources retire. One that owns no source at all builds nothing and is not
+    skipped."""
+    tree = _Tree(tmp_path, {"build.sbt": "\n", **files})
+    assert tree.roots == [jvm_roots.Root("sbt", ".", _SBT_NO_SCALA)]
+    assert tree.lines()[-1] == f"{jvm_roots.NOTHING_BUILT}./ (sbt: {_SBT_NO_SCALA})"
+    assert tree.window({path: "// edited\n" for path in files}) == ([], sorted(files))
+    (tmp_path / "empty").mkdir()
+    assert _Tree(tmp_path / "empty", {"build.sbt": "\n"}).roots == [jvm_roots.Root("sbt", ".", "")]
+
+
 def test_modules_only(tmp_path: Path) -> None:
     """`modules --only` lists the modules of the roots a pass built alone; a list that is
     not `touched`'s is a usage error."""
@@ -478,9 +574,9 @@ def test_modules_only(tmp_path: Path) -> None:
     assert "not a list of built roots" in done.stderr
 
 
-def test_gradle_root_not_built_yet(tmp_path: Path) -> None:
-    """A Gradle root is skipped; a pom below it is no module, and its source is still a
-    source of a full run, which retires it since no build documents it."""
+def test_gradle_root_without_a_wrapper_skipped(tmp_path: Path) -> None:
+    """A Gradle root without its wrapper is skipped; a pom below it is no module, and its
+    source is still a source of a full run, which retires it since no build documents it."""
     tree = _Tree(
         tmp_path,
         {
@@ -489,9 +585,573 @@ def test_gradle_root_not_built_yet(tmp_path: Path) -> None:
             "lib/pom.xml": _pom("lib"),
         },
     )
-    assert tree.roots == [jvm_roots.Root("gradle", ".", _NOT_BUILT)]
+    assert tree.roots == [jvm_roots.Root("gradle", ".", _NO_WRAPPER)]
     assert tree.listed("sources") == ["app/src/main/java/A.java"]
     assert tree.listed("modules") == []
+
+
+def _wrapper(d: str = ".", url: str | None = None) -> dict[str, str | bytes]:
+    """The wrapper of a Gradle root at `d`: `gradlew` and its properties, whose
+    distributionUrl is `url` (Gradle 8.14.3's, escaped as `gradle wrapper` writes it)."""
+    top = "" if d == "." else d + "/"
+    if url is None:
+        url = r"https\://services.gradle.org/distributions/gradle-8.14.3-bin.zip"
+    return {
+        f"{top}gradlew": "#!/bin/sh\n",
+        f"{top}gradle/wrapper/gradle-wrapper.properties": (
+            f"distributionBase=GRADLE_USER_HOME\ndistributionUrl={url}\nzipStoreBase=GRADLE_USER_HOME\n"
+        ),
+    }
+
+
+_KOTLIN_APP: dict[str, str | bytes] = {
+    "settings.gradle.kts": 'rootProject.name = "g"\ninclude("app")\n',
+    "app/build.gradle.kts": 'plugins { kotlin("jvm") version "2.1.21" }\n',
+    "app/src/main/kotlin/com/acme/Item.kt": "package com.acme\nclass Item\n",
+}
+_GRADLE_SCALA_ONLY = "no Java or Kotlin source; Scala under Gradle is not indexed"
+_NO_VERSION = "no readable Gradle version in gradle-wrapper.properties"
+_DISTS = "https://services.gradle.org/distributions"
+
+
+@pytest.mark.parametrize(
+    ("url", "skip"),
+    [
+        (r"https\://services.gradle.org/distributions/gradle-8.5-all.zip", ""),
+        ("https://services.gradle.org/distributions/gradle-9.0.0-rc-1-bin.zip", ""),
+        ("https://services.gradle.org/distributions/gradle-8.14.3-bin.zip", ""),
+        (
+            "https://services.gradle.org/distributions/gradle-8.4-bin.zip",
+            "Gradle 8.4 is older than 8.5, the first Gradle that runs on JDK 21",
+        ),
+        (
+            "https://services.gradle.org/distributions/gradle-7.6.4-all.zip",
+            "Gradle 7.6 is older than 8.5, the first Gradle that runs on JDK 21",
+        ),
+        ("https://mirror.example/dists/gradle.zip", _NO_VERSION),
+        ("", _NO_VERSION),
+        # a version part past six digits: `int()` refuses one past 4300, and a long one
+        # would write a skip reason past the note's bound
+        pytest.param(f"{_DISTS}/gradle-8.{'9' * 6}-bin.zip", "", id="6-digits"),
+        pytest.param(f"{_DISTS}/gradle-8.{'9' * 4301}-bin.zip", _NO_VERSION, id="4301-digits"),
+        pytest.param(f"{_DISTS}/gradle-7.{'9' * 7}-bin.zip", _NO_VERSION, id="7-digits"),
+    ],
+)
+def test_gradle_wrapper_version(tmp_path: Path, url: str, skip: str) -> None:
+    """A Gradle root builds through its wrapper at Gradle 8.5 or newer, read from the
+    distributionUrl's file name; an older one, or a URL that names no distribution, is
+    skipped."""
+    tree = _Tree(tmp_path, {**_KOTLIN_APP, **_wrapper(url=url)})
+    assert tree.roots == [jvm_roots.Root("gradle", ".", skip)]
+
+
+def test_gradle_root_without_wrapper_properties(tmp_path: Path) -> None:
+    files = {k: v for k, v in _wrapper().items() if k == "gradlew"}
+    tree = _Tree(tmp_path, {**_KOTLIN_APP, **files})
+    assert tree.roots == [jvm_roots.Root("gradle", ".", _NO_VERSION)]
+
+
+def test_gradle_root_without_a_wrapper_is_the_nothing_built_line(tmp_path: Path) -> None:
+    tree = _Tree(tmp_path, _KOTLIN_APP)
+    assert tree.lines() == [
+        ">> jvm root skipped: ./ (gradle: no gradlew wrapper; Gradle is not installed for "
+        "the tier)",
+        ">> jvm: no build root builds this tree: ./ (gradle: no gradlew wrapper; Gradle is "
+        "not installed for the tier)",
+    ]
+
+
+_ANDROID = "an Android build; the image has no Android SDK"
+
+
+@pytest.mark.parametrize(
+    ("files", "skip"),
+    [
+        ({"app/build.gradle.kts": 'plugins { id("com.android.application") }\n'}, _ANDROID),
+        ({"app/build.gradle": "apply plugin: 'com.android.library'\n"}, _ANDROID),
+        (
+            {
+                "gradle/libs.versions.toml": (
+                    '[plugins]\nandroid-app = { id = "com.android.dynamic-feature", '
+                    'version = "8.5.0" }\n'
+                )
+            },
+            _ANDROID,
+        ),
+        # a build script under `src` is data, as a root file there is
+        (
+            {
+                "app/src/test/resources/android-project/build.gradle": (
+                    "apply plugin: 'com.android.application'\n"
+                )
+            },
+            "",
+        ),
+    ],
+)
+def test_gradle_android_build_skipped(
+    tmp_path: Path, files: dict[str, str | bytes], skip: str
+) -> None:
+    """A build script or the version catalog that names an Android Gradle plugin makes
+    an Android build, which the image has no SDK for."""
+    tree = _Tree(tmp_path, {**_KOTLIN_APP, **_wrapper(), **files})
+    assert tree.roots == [jvm_roots.Root("gradle", ".", skip)]
+
+
+def test_gradle_root_with_kotlin_builds(tmp_path: Path) -> None:
+    """A `.kt` file is a source: a Gradle root with Kotlin alone builds, its sources are
+    a full run's, and a change to one is re-read and touches the root."""
+    tree = _Tree(tmp_path, {**_KOTLIN_APP, **_wrapper()})
+    assert jvm_roots.is_source("a/B.KT") and jvm_roots.is_kotlin("a/B.Kt")
+    assert tree.roots == [jvm_roots.Root("gradle", ".", "")]
+    assert tree.lines() == []
+    assert _names(tmp_path / "roots.bin") == ["gradle", ".", "build"]
+    kt = "app/src/main/kotlin/com/acme/Item.kt"
+    assert tree.listed("sources") == [kt]
+    assert tree.touched([kt]) == ["gradle", "."]
+    assert tree.window({kt: "package com.acme\nclass Item(val id: Long)\n"}) == ([kt], [])
+
+
+@pytest.mark.parametrize("fixture", [False, True])
+def test_gradle_scala_only_root_skipped(tmp_path: Path, fixture: bool) -> None:
+    """A Gradle root with a wrapper whose only sources are Scala is skipped: scip-java
+    does not index Scala under Gradle. A Java file under `src/test/resources/` is data,
+    so it changes nothing, and both retire."""
+    scala, java = "src/main/scala/S.scala", "src/test/resources/Fixture.java"
+    files = {"build.gradle": "plugins { id 'scala' }\n", scala: "object S\n", **_wrapper()}
+    if fixture:
+        files[java] = "class Fixture {}\n"
+    tree = _Tree(tmp_path, files)
+    assert tree.roots == [jvm_roots.Root("gradle", ".", _GRADLE_SCALA_ONLY)]
+    changed = {scala: "object S { val n = 1 }\n"} | (
+        {java: "class Fixture { }\n"} if fixture else {}
+    )
+    assert tree.window(changed) == ([], sorted(changed))
+    assert (
+        tree.lines()[-1]
+        == f">> jvm: no build root builds this tree: ./ (gradle: {_GRADLE_SCALA_ONLY})"
+    )
+
+
+def test_gradle_build_logic_is_not_a_source_for_the_scala_check(tmp_path: Path) -> None:
+    """Kotlin under `buildSrc/` or a build the settings file includes is build logic,
+    which scipCompileAll never indexes: a Scala root with it is still skipped. A Kotlin
+    source of the build's own makes it build, and a change to build logic re-reads the
+    root as a build file's change does, retiring the sources the build does not index."""
+    files: dict[str, str | bytes] = {
+        "build.gradle.kts": "plugins { scala }\n",
+        "src/main/scala/S.scala": "object S\n",
+        "buildSrc/src/main/kotlin/Conv.kt": "class Conv\n",
+        **_wrapper(),
+    }
+    tree = _Tree(tmp_path, files)
+    assert tree.roots == [jvm_roots.Root("gradle", ".", _GRADLE_SCALA_ONLY)]
+    included = {
+        "settings.gradle.kts": 'includeBuild("build-logic")\n',
+        "build-logic/src/main/kotlin/Conventions.kt": "class Conventions\n",
+    }
+    (tmp_path / "included").mkdir()
+    tree = _Tree(tmp_path / "included", files | included)
+    assert tree.roots == [jvm_roots.Root("gradle", ".", _GRADLE_SCALA_ONLY, ("build-logic",))]
+    (tmp_path / "builds").mkdir()
+    tree = _Tree(tmp_path / "builds", files | included | {"app/src/main/kotlin/A.kt": "class A\n"})
+    assert tree.roots == [jvm_roots.Root("gradle", ".", "", ("build-logic",))]
+    assert tree.window({"buildSrc/src/main/kotlin/Conv.kt": "class Conv2\n"}) == (
+        ["app/src/main/kotlin/A.kt"],
+        [
+            "build-logic/src/main/kotlin/Conventions.kt",
+            "buildSrc/src/main/kotlin/Conv.kt",
+            "src/main/scala/S.scala",
+        ],
+    )
+
+
+def test_include_build(tmp_path: Path) -> None:
+    """`includeBuild` with a literal directory, in Kotlin or Groovy and inside
+    `pluginManagement`, names a build whose files are the root's build files; one outside
+    the root and a computed argument are not read."""
+    settings = (
+        'pluginManagement {\n    includeBuild("build-logic")\n}\n'
+        'includeBuild("./tools/conventions")\nincludeBuild("../outside")\n'
+        'includeBuild(file("x"))\ninclude("app")\n'
+    )
+    files: dict[str, str | bytes] = {
+        "settings.gradle.kts": settings,
+        "app/src/main/java/A.java": "class A {}\n",
+        "build-logic/settings.gradle.kts": "\n",
+        "build-logic/src/main/kotlin/conventions.gradle.kts": "plugins { java }\n",
+        "x/README.md": "x\n",
+        **_wrapper(),
+    }
+    tree = _Tree(tmp_path, files)
+    [root] = tree.roots
+    assert root.included == ("build-logic", "tools/conventions")
+    sources = ["app/src/main/java/A.java"]
+    assert tree.window({"build-logic/src/main/kotlin/conventions.gradle.kts": "\n"}) == (
+        sources,
+        [],
+    )
+    assert tree.window({"tools/conventions/build.txt": "x\n"}) == (sources, [])
+    assert tree.window({"x/README.md": "y\n"}) == ([], [])
+    # through the CLI: roots.bin carries the included builds to `expand`
+    assert tree.expanded(["tools/conventions/settings.gradle"], []) == (sources, [])
+    groovy = {"settings.gradle": "includeBuild 'build-logic'\nincludeBuild('gen')\n"}
+    (tmp_path / "groovy").mkdir()
+    no_kts = {k: v for k, v in files.items() if k != "settings.gradle.kts"}
+    assert _Tree(tmp_path / "groovy", no_kts | groovy).roots[0].included == ("build-logic", "gen")
+
+
+@pytest.mark.parametrize(
+    "changed",
+    ["gradlew", "gradle.properties", "gradle/libs.versions.toml", "app/build.gradle", "buildSrc/x"],
+)
+def test_gradle_build_file_change_expands(tmp_path: Path, changed: str) -> None:
+    tree = _Tree(tmp_path, {**_KOTLIN_APP, **_wrapper(), "README.md": "r\n"})
+    assert tree.window({changed: "x\n"}) == (["app/src/main/kotlin/com/acme/Item.kt"], [])
+
+
+def test_kotlin_under_maven(tmp_path: Path) -> None:
+    """A Maven root with Kotlin alone is skipped with its reason; one that builds Java
+    and holds Kotlin outside resources is counted in the left-out line, five roots named
+    and the rest counted."""
+    kotlin_only = _Tree(tmp_path, {"pom.xml": _pom("k"), "src/main/kotlin/K.kt": "class K\n"})
+    assert kotlin_only.roots == [
+        jvm_roots.Root(
+            "maven",
+            ".",
+            "no Java or Scala source in its default reactor; Kotlin under Maven is not indexed",
+        )
+    ]
+    mixed: dict[str, str | bytes] = {
+        "pom.xml": _pom("m"),
+        "src/main/java/J.java": "class J {}\n",
+        "src/main/kotlin/A.kt": "class A\n",
+        "src/main/kotlin/B.kt": "class B\n",
+        "src/main/resources/Gen.kt": "class Gen\n",
+    }
+    for n, (files, entry) in enumerate(
+        [
+            (mixed, "2 Kotlin sources"),
+            ({k: v for k, v in mixed.items() if k != "src/main/kotlin/B.kt"}, "1 Kotlin source"),
+        ]
+    ):
+        (tmp_path / str(n)).mkdir()
+        tree = _Tree(tmp_path / str(n), files)
+        assert tree.roots == [jvm_roots.Root("maven", ".", "")]
+        assert tree.lines() == [
+            f">> jvm: sources left out of the build: {entry} under the Maven root ./; Kotlin "
+            "under Maven is not indexed"
+        ]
+    seven: dict[str, str | bytes] = {}
+    for n in range(1, 8):
+        seven |= {
+            f"m{n}/pom.xml": _pom(f"m{n}"),
+            f"m{n}/J.java": "class J {}\n",
+            f"m{n}/K.kt": "class K\n",
+        }
+    (tmp_path / "seven").mkdir()
+    line = _Tree(tmp_path / "seven", seven).lines()[-1]
+    assert line == jvm_roots.LEFT_OUT + "; ".join(
+        [
+            *(
+                f"1 Kotlin source under the Maven root m{n}; Kotlin under Maven is not indexed"
+                for n in range(1, 6)
+            ),
+            "and 2 more Maven roots with Kotlin",
+        ]
+    )
+    assert scip_jvm_delta._note(line + "\n") == (
+        "jvm_partly_built",
+        line.removeprefix(jvm_roots.LEFT_OUT),
+    )
+
+
+_MAVEN_MIXED: dict[str, str | bytes] = {
+    "pom.xml": _pom("m"),
+    "src/main/java/J.java": "class J {}\n",
+    "src/main/kotlin/A.kt": "class A\n",
+    "src/main/resources/Gen.java": "class Gen {}\n",
+}
+_GRADLE_MIXED: dict[str, str | bytes] = {
+    "build.gradle.kts": "plugins { java; scala }\n",
+    "src/main/java/J.java": "class J {}\n",
+    "src/main/scala/S.scala": "object S\n",
+    "src/test/resources/F.kt": "class F\n",
+    **_wrapper(),
+}
+
+
+@pytest.mark.parametrize(
+    ("files", "path"),
+    [
+        (_MAVEN_MIXED, "src/main/kotlin/A.kt"),
+        (_MAVEN_MIXED, "src/main/resources/Gen.java"),
+        (_GRADLE_MIXED, "src/main/scala/S.scala"),
+        (_GRADLE_MIXED, "src/test/resources/F.kt"),
+    ],
+    ids=["maven-kotlin", "maven-resource", "gradle-scala", "gradle-resource"],
+)
+def test_a_source_its_root_does_not_index_retires_without_a_build(
+    tmp_path: Path, files: dict[str, str | bytes], path: str
+) -> None:
+    """A changed source the build of its root does not index (Kotlin under Maven, Scala
+    under Gradle, resources) retires at once: a window that changes it alone builds no
+    root, and one that changes Java beside it builds the root and still retires it."""
+    tree = _Tree(tmp_path, files)
+    assert [root.skip for root in tree.roots] == [""]
+    changed, deleted = tree.window({path: "// edited\n"})
+    assert (changed, deleted) == ([], [path])
+    assert tree.touched(changed) == []
+    assert tree.expanded([path], []) == ([], [path])
+    java = "src/main/java/J.java"
+    assert tree.window({path: "// again\n", java: "class J { }\n"}) == ([java], [path])
+    assert tree.touched([java]) == [tree.roots[0].tool, "."]
+
+
+def test_note_line_fits_the_record_with_every_kind(tmp_path: Path) -> None:
+    """Every kind of entry with long names: the entries stay within 550 characters, the
+    first root's entry whole and the no-root entry there; Kotlin entries go before roots,
+    and the counts add up to what is not named, the Kotlin count without "more" when no
+    Kotlin entry is named; no entry is cut in its middle."""
+    from datetime import UTC, datetime
+
+    from server.code.domain.index import tier_health
+
+    def long(name: str) -> str:
+        return name + "/" + "d" * (119 - len(name))
+
+    old = "https://services.gradle.org/distributions/gradle-8.4-bin.zip"
+    files: dict[str, str | bytes] = {}
+    for n in range(1, 6):  # Kotlin-only Maven roots
+        d = long(f"k{n}")
+        files |= {f"{d}/pom.xml": _pom("k"), f"{d}/src/main/kotlin/K.kt": "class K\n"}
+    for n in range(1, 3):  # Gradle older than 8.5
+        d = long(f"o{n}")
+        files |= {f"{d}/build.gradle": "\n", f"{d}/A.java": "class A {}\n", **_wrapper(d, old)}
+    d = long("p")  # Android
+    files |= {
+        f"{d}/build.gradle.kts": 'plugins { id("com.android.application") }\n',
+        f"{d}/A.kt": "class A\n",
+        **_wrapper(d),
+    }
+    for n in range(1, 8):  # Maven roots that build, with Kotlin
+        d = long(f"s{n}")
+        files |= {
+            f"{d}/pom.xml": _pom("s"),
+            f"{d}/J.java": "class J {}\n",
+            f"{d}/K.kt": "class K\n",
+        }
+    loose = "a" + "p" * 140 + "/Main.java"
+    files[loose] = "class M {}\n"
+    tree = _Tree(tmp_path, files)
+    line = tree.lines()[-1]
+    assert line.startswith(jvm_roots.LEFT_OUT)
+    entries = line.removeprefix(jvm_roots.LEFT_OUT)
+    assert len(entries) <= jvm_roots.NOTE_CHARS
+    parts = re.split(r"; (?=…|and |\d+ (?:(?:Kotlin )?sources?|Maven roots?) )", entries)
+    kotlin_reason = (
+        "no Java or Scala source in its default reactor; Kotlin under Maven is not indexed"
+    )
+    assert parts[0] == f"…{long('k1')[-60:]} (maven: {kotlin_reason})"
+    no_root = (
+        "1 source in no build root (no pom.xml, Gradle or sbt build file above it; "
+        f"first: …{loose[-60:]})"
+    )
+    assert no_root in parts
+    named_roots = [p for p in parts if p.startswith("…")]
+    named_kotlin = [p for p in parts if " Kotlin source" in p and "under the Maven root" in p]
+    [more_roots] = [p for p in parts if p.startswith("and ") and p.endswith(" more roots")]
+    assert named_kotlin == []  # dropped before any root
+    assert parts[-1] == "7 Maven roots with Kotlin, which Maven does not index"
+    assert len(named_roots) + int(more_roots.split()[1]) == 8
+    assert all(p.endswith(")") or p.startswith("and ") for p in parts[:-1])
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    assert (
+        tier_health.unavailable(None, "jvm", entries, now, kind="jvm_partly_built").error == entries
+    )
+
+
+def _jvmargs(tmp_path: Path, files: dict[str, str | bytes], d: str = ".") -> bytes:
+    """What `gradle-jvmargs` prints for the root at `d` of a commit of `files`."""
+    work = tmp_path / "repo"
+    head = _commit(work, files)
+    done = subprocess.run(
+        [sys.executable, str(_SCRIPT), "gradle-jvmargs", "--repo", str(work), "--commit", head]
+        + ["--dir", d],
+        capture_output=True,
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        (
+            b"org.gradle.jvmargs=-Xmx2g \\\n  -Dfile.encoding=UTF-8\n",
+            b"-Xmx2g -Dfile.encoding=UTF-8",
+        ),
+        (b"org.gradle.caching=true\n", b""),
+        (b"# org.gradle.jvmargs=-Xmx1g\n! org.gradle.jvmargs=-Xmx1g\n", b""),
+        (b"org.gradle.jvmargs : -Xmx1g\r\norg.gradle.jvmargs -Xmx3g\r\n", b"-Xmx3g"),
+        (b"org.gradle.jvmargs=-Dp=a\\\\\nnext=1\n", b"-Dp=a\\\\"),
+        (b"org.gradle\\.jvmargs=-Xmx1g\n", b""),
+        (b"org.gradle.jvmargs=-Dname=caf\xe9 -Dq=\\u00e9\n", b"-Dname=caf\xe9 -Dq=\\u00e9"),
+        (b"org.gradle.jvmargs=-Xmx1g \\", b"-Xmx1g "),
+    ],
+    ids=["continued", "absent", "comments", "last", "even", "escaped-key", "bytes", "eof"],
+)
+def test_gradle_jvmargs(tmp_path: Path, text: bytes, value: bytes) -> None:
+    """`gradle-jvmargs` prints the value as the properties file writes it: continuation
+    lines joined, escapes and bytes kept, the last of several; nothing without it."""
+    assert _jvmargs(tmp_path, {"g/gradle.properties": text}, "g") == value
+
+
+def test_gradle_jvmargs_reads_the_commit(tmp_path: Path) -> None:
+    """The value comes from the commit, never the tree an earlier build may have
+    changed: an edit in the tree, a file the commit lacks, a committed link and a file
+    above READ_LIMIT give nothing of their own."""
+    work = tmp_path / "repo"
+    head = _commit(
+        work,
+        {
+            "gradle.properties": "org.gradle.jvmargs=-Xmx1g\n",
+            "big/gradle.properties": b"org.gradle.jvmargs=-Xmx1g\n" + b"#" * jvm_roots.READ_LIMIT,
+            "real/gradle.properties": "org.gradle.jvmargs=-Xmx2g\n",
+        },
+    )
+    (work / "link").mkdir()
+    (work / "link/gradle.properties").symlink_to("../real/gradle.properties")
+    head = _commit(work, {})
+    (work / "gradle.properties").write_text("org.gradle.jvmargs=-Xmx9g\n")  # an edit in the tree
+    for d, expected in ((".", b"-Xmx1g"), ("big", b""), ("link", b""), ("missing", b"")):
+        done = subprocess.run(
+            [sys.executable, str(_SCRIPT), "gradle-jvmargs", "--repo", str(work)]
+            + ["--commit", head, "--dir", d],
+            capture_output=True,
+        )
+        assert done.returncode == 0, done.stderr
+        assert done.stdout == expected, d
+
+
+_MISSING = "sbt is not installed for the tier; LOOM_CODE_SCIP_JVM_BIN_DIR"
+_OLD_SBT = "sbt 1.8.3 is older than 1.9.0, the first sbt that runs on JDK 21"
+_SBT_NO_SCALA = "no Scala source outside project/ and resources; Java under sbt is not indexed"
+
+
+def _sbt(version: str | None, d: str = "") -> dict[str, str | bytes]:
+    """An sbt root at `d` with one Scala source, pinning `version` in its
+    project/build.properties (none without one)."""
+    files: dict[str, str | bytes] = {
+        f"{d}build.sbt": 'scalaVersion := "2.13.16"\n',
+        f"{d}src/main/scala/A.scala": "object A\n",
+    }
+    if version is not None:
+        files[f"{d}project/build.properties"] = f"sbt.version={version}\n"
+    return files
+
+
+@pytest.mark.parametrize(
+    ("version", "skip"),
+    [
+        ("1.8.3", _OLD_SBT),
+        # a pre-release comes before its release
+        ("1.9.0-RC1", "sbt 1.9.0-RC1 is older than 1.9.0, the first sbt that runs on JDK 21"),
+        ("1.9.0", ""),
+        ("1.9.1-RC1", ""),
+        ("1.13.2", ""),
+        ("2.0.0-M3", "sbt 2 is not supported"),
+        ("banana", "unreadable sbt.version 'banana'"),
+        ("1.10.11 and a long tail", "unreadable sbt.version '1.10.11 and a long t'"),
+        (None, ""),
+    ],
+)
+def test_sbt_version_decides(tmp_path: Path, version: str | None, skip: str) -> None:
+    """An sbt root builds on sbt 1.9.0 to 1.x, or on the tier's launcher when its
+    build.properties pins none; another pin skips it, a pre-release of 1.9.0 among them,
+    and an unreadable one is cut to its bound."""
+    tree = _Tree(tmp_path, _sbt(version, "svc/"))
+    assert tree.roots == [jvm_roots.Root("sbt", "svc", skip)]
+    want = "build" if not skip else f"skip:{skip}"
+    tree.lines()
+    assert _names(tmp_path / "roots.bin") == ["sbt", "svc", want]
+
+
+@pytest.mark.parametrize(
+    ("text", "version"),
+    [
+        ("sbt.version=1.9.0\n", "1.9.0"),
+        ("  sbt.version = 1.9.0  \r\n", "1.9.0"),
+        ("sbt.version:1.8.3\n", "1.8.3"),
+        ("# sbt.version=0.13.18\nsbt.version=1.9.0\n", "1.9.0"),
+        ("sbt.version=1.8.0\nsbt.version=1.10.0\n", "1.10.0"),
+        # a lone CR ends a line, as Java properties read it
+        ("sbt.version=1.9.0\rother=1\r", "1.9.0"),
+        ("other=1\rsbt.version=1.8.3\r", "1.8.3"),
+        # a line ending in a backslash goes on in the next
+        ("sbt.version=1.9.\\\n    0\n", "1.9.0"),
+        ("sbt.versions=1.0.0\n", None),
+        ("other=1\n", None),
+    ],
+)
+def test_sbt_version_reads_as_properties(text: str, version: str | None) -> None:
+    """The last `sbt.version` pin, its separator `=`, `:` or blank, a comment ignored, its
+    lines ended and continued as Java properties end and continue them."""
+    assert jvm_roots.sbt_version(text) == version
+
+
+def test_missing_sbt_skips_every_sbt_root(tmp_path: Path) -> None:
+    """`--missing sbt` skips each sbt root that would build, naming the operator's remedy;
+    a root its own check skips keeps that reason, and a Maven root beside them builds."""
+    tree = _Tree(
+        tmp_path,
+        {
+            "app/pom.xml": _pom("app"),
+            "app/src/main/java/A.java": "class A {}\n",
+            **_sbt(None, "svc/"),
+            **_sbt("1.8.3", "old/"),
+        },
+    )
+    done = tree.cli("roots", "--missing", "sbt")
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.splitlines() == [
+        f">> jvm root skipped: old (sbt: {_OLD_SBT})",
+        f">> jvm root skipped: svc (sbt: {_MISSING})",
+        f">> jvm: sources left out of the build: old (sbt: {_OLD_SBT}); svc (sbt: {_MISSING})",
+    ]
+    assert _names(tmp_path / "roots.bin") == [
+        *("maven", "app", "build"),
+        *("sbt", "old", f"skip:{_OLD_SBT}"),
+        *("sbt", "svc", f"skip:{_MISSING}"),
+    ]
+    assert tree.lines() == [
+        f">> jvm root skipped: old (sbt: {_OLD_SBT})",
+        f">> jvm: sources left out of the build: old (sbt: {_OLD_SBT})",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changed", "expands"),
+    [
+        ("svc/build.sbt", True),
+        ("svc/core/build.sbt", True),
+        ("svc/project/plugins.sbt", True),
+        ("svc/project/build.properties", True),
+        ("svc/project/Deps.scala", True),
+        ("svc/README.md", False),
+        ("svc/project/target/x.txt", False),
+    ],
+)
+def test_an_sbt_build_file_change_re_reads_the_root(
+    tmp_path: Path, changed: str, expands: bool
+) -> None:
+    """An `.sbt` file anywhere under the root, or a file right under its project/ (the
+    meta-build), can change what sbt compiles: the root's sources are re-read."""
+    tree = _Tree(tmp_path, {**_sbt(None, "svc/"), "app/pom.xml": _pom("app")})
+    got = tree.window({changed: "x\n"})
+    sources = ["svc/src/main/scala/A.scala"] if expands else []
+    # meta-build code is a source its root's build does not index: it retires
+    assert got == (sources, [changed] if changed.endswith(".scala") else [])
 
 
 _A_ROOT = {
@@ -693,8 +1353,8 @@ def test_left_out_line_names_a_skipped_root(tmp_path: Path) -> None:
         },
     )
     assert tree.lines() == [
-        f">> jvm root skipped: g (gradle: {_NOT_BUILT})",
-        f">> jvm: sources left out of the build: g (gradle: {_NOT_BUILT})",
+        f">> jvm root skipped: g (gradle: {_NO_WRAPPER})",
+        f">> jvm: sources left out of the build: g (gradle: {_NO_WRAPPER})",
     ]
 
 
@@ -720,7 +1380,7 @@ def test_a_name_never_breaks_its_line(tmp_path: Path) -> None:
             f"!/x\n{forged}.java": "class X {}\n",
         },
     )
-    root = f"g\\r{forged} (gradle: {_NOT_BUILT})"
+    root = f"g\\r{forged} (gradle: {_NO_WRAPPER})"
     done = tree.cli("roots")
     assert done.returncode == 0, done.stderr
     assert done.stdout.splitlines() == [
@@ -766,8 +1426,8 @@ def test_nothing_built_line(tmp_path: Path) -> None:
         tmp_path, {"settings.gradle.kts": "x\n", "app/src/main/java/A.java": "class A {}\n"}
     )
     assert tree.lines() == [
-        f">> jvm root skipped: ./ (gradle: {_NOT_BUILT})",
-        f">> jvm: no build root builds this tree: ./ (gradle: {_NOT_BUILT})",
+        f">> jvm root skipped: ./ (gradle: {_NO_WRAPPER})",
+        f">> jvm: no build root builds this tree: ./ (gradle: {_NO_WRAPPER})",
     ]
 
 
@@ -776,10 +1436,10 @@ def test_nothing_built_line_names_five(tmp_path: Path) -> None:
     files |= {f"g{n}/src/main/java/A{n}.java": "class A {}\n" for n in range(1, 8)}
     files |= {"tools/Main.java": "class M {}\n", "tools/Gen.java": "class G {}\n"}
     lines = _Tree(tmp_path, files).lines()
-    assert lines[:7] == [f">> jvm root skipped: g{n} (gradle: {_NOT_BUILT})" for n in range(1, 8)]
+    assert lines[:7] == [f">> jvm root skipped: g{n} (gradle: {_NO_WRAPPER})" for n in range(1, 8)]
     assert lines[7:] == [
         ">> jvm: no build root builds this tree: "
-        + "; ".join(f"g{n} (gradle: {_NOT_BUILT})" for n in range(1, 6))
+        + "; ".join(f"g{n} (gradle: {_NO_WRAPPER})" for n in range(1, 6))
         + "; and 2 more roots; 2 sources in no build root (no pom.xml, Gradle or sbt build "
         "file above them; first: tools/Gen.java)"
     ]
@@ -814,12 +1474,12 @@ def test_no_nothing_built_line_when_a_root_builds(tmp_path: Path) -> None:
     )
     lines = tree.lines()
     assert not any(line.startswith(jvm_roots.NOTHING_BUILT) for line in lines)
-    assert lines[-1] == f">> jvm: sources left out of the build: g (gradle: {_NOT_BUILT})"
+    assert lines[-1] == f">> jvm: sources left out of the build: g (gradle: {_NO_WRAPPER})"
 
 
 def test_no_note_line_without_a_source(tmp_path: Path) -> None:
     tree = _Tree(tmp_path, {"g/settings.gradle": "x\n", "README.md": "r\n"})
-    assert tree.lines() == [f">> jvm root skipped: g (gradle: {_NOT_BUILT})"]
+    assert tree.lines() == [f">> jvm root skipped: g (gradle: {_NO_WRAPPER})"]
 
 
 def test_no_left_out_line_when_every_source_builds(tmp_path: Path) -> None:
@@ -831,7 +1491,7 @@ def test_no_left_out_line_when_every_source_builds(tmp_path: Path) -> None:
             "g/build.gradle": "x\n",
         },
     )
-    assert tree.lines() == [f">> jvm root skipped: g (gradle: {_NOT_BUILT})"]
+    assert tree.lines() == [f">> jvm root skipped: g (gradle: {_NO_WRAPPER})"]
 
 
 def test_note_lines_are_the_ones_the_worker_reads() -> None:
@@ -1272,6 +1932,20 @@ def test_failure_sbt_resolution(tmp_path: Path) -> None:
 _SEMANTICDB = "(semanticdb-scalac has no release for this Scala version)"
 
 
+def test_failure_sbt_semanticdb_scalac_unresolved(tmp_path: Path) -> None:
+    """sbt's Ivy-style unresolved line for the plugin the tier asks for is the build's
+    to change (ThisBuild / semanticdbVersion), not a download to retry."""
+    log = (
+        "[error] sbt.librarymanagement.ResolveException: unresolved dependency: "
+        "org.scalameta#semanticdb-scalac_2.13.99;4.15.2: not found\n"
+        "[error] Total time: 3 s, completed 1 Jan 2026, 10:00:00\n"
+    )
+    assert _failure(tmp_path, log, files={"build.sbt": "x\n"}) == (
+        f">> jvm build failed: ./ {_SEMANTICDB}: [error] sbt.librarymanagement.ResolveException: "
+        "unresolved dependency: org.scalameta#semanticdb-scalac_2.13.99;4.15.2: not found"
+    )
+
+
 def test_failure_semanticdb_scalac(tmp_path: Path) -> None:
     """A semanticdb-scalac no registry publishes is the build's to change; the same
     artifact whose transfer failed is a download."""
@@ -1380,6 +2054,54 @@ def test_failure_toolchain(tmp_path: Path, words: str) -> None:
     log = f"[INFO] Compiling 3 source files\n[ERROR] {words}\n" + _TRAILER
     assert _failure(tmp_path, log) == (
         f">> jvm build failed: ./ (the build asks for a JDK the tier does not have): [ERROR] {words}"
+    )
+
+
+# Gradle 8.14.3's words for a toolchain no resolver can provide: the host's OS sits
+# between "machine" and "matching", under a dependency line of its own.
+_GRADLE_TOOLCHAIN = (
+    "> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED\n\n"
+    "FAILURE: Build failed with an exception.\n\n* What went wrong:\n"
+    "Could not determine the dependencies of task ':app:compileJava'.\n"
+    "> Could not resolve all dependencies for configuration ':app:compileClasspath'.\n"
+    "   > Failed to calculate the value of task ':app:compileJava' property 'javaCompiler'.\n"
+    "      > Cannot find a Java installation on your machine (Linux 6.1.0 x86_64) matching: "
+    "{languageVersion=17, vendor=any vendor, implementation=vendor-specific, "
+    "nativeImageCapable=false}. Toolchain download repositories have not been configured.\n"
+    + _GRADLE_TRY
+)
+
+
+@pytest.mark.parametrize(
+    ("log", "cause"),
+    [
+        (
+            _GRADLE_TOOLCHAIN,
+            "> Cannot find a Java installation on your machine (Linux 6.1.0 x86_64) matching: "
+            "{languageVersion=17, vendor=any vendor, implementation=vendor-specific, "
+            "nativeImageCapable=false}. Toolchain download repositories have not been "
+            "configured.",
+        ),
+        (
+            "* What went wrong:\nExecution failed for task ':app:compileJava'.\n"
+            "> Error while evaluating property 'javaCompiler' of task ':app:compileJava'.\n"
+            "   > Cannot find a Java installation on your machine matching this tasks "
+            "requirements: {languageVersion=17, vendor=any vendor, implementation=vendor-"
+            "specific} for LINUX on x86_64.\n"
+            "      > No locally installed toolchains match and toolchain download "
+            "repositories have not been configured.\n" + _GRADLE_TRY,
+            "> Cannot find a Java installation on your machine matching this tasks "
+            "requirements: {languageVersion=17, vendor=any vendor, implementation=vendor-"
+            "specific} for LINUX on x86_64.",
+        ),
+    ],
+    ids=["gradle-8.14", "gradle-8.5"],
+)
+def test_failure_gradle_toolchain(tmp_path: Path, log: str, cause: str) -> None:
+    """A Gradle build whose toolchain no resolver provides names the JDK why, not the
+    dependency line Gradle puts above it."""
+    assert _failure(tmp_path, log) == (
+        f">> jvm build failed: ./ (the build asks for a JDK the tier does not have): {cause}"
     )
 
 
@@ -1524,9 +2246,10 @@ def test_note_line_fits_the_record(tmp_path: Path) -> None:
             f"first: …{loose[0][-60:]})"
         )
         assert entries.endswith(f"; {no_root}")
-        parts = entries.removesuffix(f"; {no_root}").split("; ")
-        assert parts[0] == f"…{dirs[0][-60:]} (gradle: {_NOT_BUILT})"
-        named = [p for p in parts if p.endswith(f"(gradle: {_NOT_BUILT})")]
+        # the reason holds "; " too: an entry starts at a cut directory or a count
+        parts = re.split(r"; (?=…|and )", entries.removesuffix(f"; {no_root}"))
+        assert parts[0] == f"…{dirs[0][-60:]} (gradle: {_NO_WRAPPER})"
+        named = [p for p in parts if p.endswith(f"(gradle: {_NO_WRAPPER})")]
         more = [p for p in parts if p.startswith("and ")]
         assert len(more) == 1 and more[0].endswith(" more roots")
         assert len(named) + int(more[0].split()[1]) == 7
@@ -1544,7 +2267,7 @@ _END = "# root rules: end\n"
 # ROOT_RULES and the digest of the block it counts. An edit to the block fails
 # test_root_rules_pinned until the new digest is recorded here; raise ROOT_RULES with it
 # when a root an earlier release skipped can now build, or a skip reason changed.
-PINNED = (1, "57ca7ad6144adbcddc505fb22f7e5caefae52c8c54460b98dc2dc833191e3227")
+PINNED = (3, "7cf78351172e25cc71fb46e98af22ee072079b7f3acaa225466357f04369f03a")
 
 
 def _rules_digest(text: str) -> str:

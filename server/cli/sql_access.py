@@ -11,8 +11,6 @@ from typing import Any
 from server.cli._ch import OrgFree, reads, revokes, writes
 
 REFUSED = 2
-# not a setting: a few seconds for a replica to see a user just created, not a knob
-LOGIN_ATTEMPTS = 5
 
 
 def _scope(args: argparse.Namespace) -> Any:
@@ -37,27 +35,16 @@ def _login_check(user: str, password: str) -> str:
     tables that show every user's statements, which ClickHouse refuses only with
     `access_control_improvements.select_from_system_db_requires_grant` on.
     `system.processes` always exists, unlike `system.query_log`. A replica that
-    has not seen the new user yet refuses the login, so it is tried a few times."""
-    import time
-
-    import clickhouse_connect
-
+    has not seen the new user yet refuses the login a few times (`log_in`)."""
     from server.core.ch_errors import error_code, error_line
-    from server.core.ch_target import connection_kwargs
-    from server.core.schema.preflight import ACCESS_DENIED, AUTH_FAILED
+    from server.core.schema.preflight import ACCESS_DENIED
     from server.insights.app.sql_access import LoginUnchecked
+    from server.insights.store.sql_access import log_in
 
-    for attempt in range(LOGIN_ATTEMPTS):
-        try:
-            ch = clickhouse_connect.get_client(
-                **{**connection_kwargs(), "username": user, "password": password},
-                connect_timeout=10,
-            )
-            break
-        except Exception as e:  # re-raised: a login that cannot be checked is refused
-            if error_code(e) not in AUTH_FAILED or attempt == LOGIN_ATTEMPTS - 1:
-                raise LoginUnchecked(f"could not log in as it: {error_line(e, 160)}") from e
-            time.sleep(1)
+    try:
+        ch = log_in(user, password)
+    except Exception as e:  # re-raised: a login that cannot be checked is refused
+        raise LoginUnchecked(f"could not log in as it: {error_line(e, 160)}") from e
     try:
         ch.query("SELECT count() FROM system.processes")
     except Exception as e:  # re-raised unless it is the refusal wanted

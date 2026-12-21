@@ -331,13 +331,13 @@ async def _embed_chunks(embedder: Any, chunks: list[str]) -> list[list[float]]:
     A chunk whose embedding fails stays unembedded, without losing the value.
     """
     try:
-        return await document_vectors(embedder, chunks)
+        return await document_vectors(embedder, chunks, path="memory")
     except Exception as e:  # noqa: BLE001 — recover the remaining documents independently
         log.warning("memory.set chunks: batch embed failed; falling back serial: %s", e)
     serial: list[list[float]] = []
     for i, chunk in enumerate(chunks):
         try:
-            serial.append([float(x) for x in await document_vector(embedder, chunk)])
+            serial.append([float(x) for x in await document_vector(embedder, chunk, path="memory")])
         except Exception as e:  # noqa: BLE001 — that chunk stays unembedded
             log.warning("memory.set chunks: embed failed for chunk %d: %s", i, e)
             serial.append([])

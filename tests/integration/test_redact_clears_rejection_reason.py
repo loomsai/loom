@@ -12,6 +12,7 @@ import pytest
 
 from server.memory.domain.redaction_lineage import REDACTED_VALUE
 from tests.integration._resources import unique_org
+from tests.integration._stored_memory import stored_rows
 from tests.integration.past_time_scenarios._harness import AGENT, Place, Store, insert_version
 from tests.integration.test_pg_authority import pg_authority as pg_authority
 from tests.integration.test_pg_authority import pg_conn as pg_conn
@@ -61,14 +62,11 @@ async def _authority_reasons(pg_conn: Any, org: str) -> dict[str, list[str]]:
     """The rejection reasons the org's heads and revision journal hold, in version order."""
     return {
         table: [
-            row["reason"]
-            for row in await pg_conn.fetch(
-                f"SELECT row->>'rejection_reason' AS reason FROM loom.{table} WHERE org = $1 "
-                "AND coalesce(row->>'rejection_reason', '') <> '' ORDER BY version",
-                org,
-            )
+            stored["row"]["rejection_reason"]
+            for stored in await stored_rows(pg_conn, table, "org = $1", org, order="version")
+            if stored["row"] and stored["row"].get("rejection_reason")
         ]
-        for table in ("memory_current", "memory_revisions")
+        for table in ("memory_current", "memory_journal")
     }
 
 
@@ -186,21 +184,21 @@ async def test_a_redaction_clears_the_reason_in_the_postgres_heads_and_journal(
     first, second = _rejected(history, TEXT), _rejected(history, OTHER)
     assert await _authority_reasons(pg_conn, store.org) == {
         "memory_current": [OTHER_REASON],
-        "memory_revisions": [REASON, OTHER_REASON, OTHER_REASON],
+        "memory_journal": [REASON, OTHER_REASON, OTHER_REASON],
     }
 
     named = {"memory_id": wrote["memory_id"], "version": first["version_text"]}
     assert (await store.ok("memory.redact", **named, reason="quoted a figure"))["redacted"]
     assert await _authority_reasons(pg_conn, store.org) == {
         "memory_current": [OTHER_REASON],
-        "memory_revisions": [OTHER_REASON, OTHER_REASON],
+        "memory_journal": [OTHER_REASON, OTHER_REASON],
     }
 
     named["version"] = second["version_text"]
     assert (await store.ok("memory.redact", **named, reason="quoted a figure"))["redacted"]
     assert await _authority_reasons(pg_conn, store.org) == {
         "memory_current": [],
-        "memory_revisions": [],
+        "memory_journal": [],
     }
 
 

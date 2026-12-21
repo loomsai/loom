@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
-import hashlib
 import json
 import logging
 import time
@@ -23,6 +22,7 @@ from server.core.ch import write_limit_s
 from server.core.ch_errors import MEMORY_LIMIT_EXCEEDED_CODE, error_code
 from server.core.ch_names import split_table
 from server.core.datetimes import as_aware_utc, to_naive_utc
+from server.core.hashing import sha256_text
 from server.core.repo_base import _CHClient, _default_client
 from server.erasure.domain.held_scope import DocFilter, Kind
 from server.erasure.store.predicates import NS_EQ, NS_IN
@@ -137,9 +137,35 @@ def recorded_at() -> datetime:
     return to_naive_utc(recorded())
 
 
+# When the completed erasure a reconcile runs again completed. An erasure covers what its
+# user wrote by its completion: a step that would rewrite what the same user wrote in a
+# later second leaves it. A saga names none.
+_COMPLETED: contextvars.ContextVar[datetime | None] = contextvars.ContextVar(
+    "loom_erasure_completed", default=None
+)
+
+
+@contextlib.contextmanager
+def completed_scope(at: datetime) -> Iterator[None]:
+    """Inside the block, `completed()` is the second of `at`: when the erasure a replay
+    runs again completed, as its ledger row holds it."""
+    token = _COMPLETED.set(as_aware_utc(at).replace(microsecond=0))
+    try:
+        yield
+    finally:
+        _COMPLETED.reset(token)
+
+
+def completed() -> datetime | None:
+    """The second the erasure a replay runs again completed in; None in a saga, whose
+    steps bound nothing by it."""
+    return _COMPLETED.get()
+
+
 # The document tables an erasure's document steps change, by how a legal hold's filter
 # names their rows (server/erasure/domain/held_scope.py). Every census table with a
-# `source_uri` column is here or in DOC_FILTER_EXEMPT (tests/unit/test_doc_filter_coverage.py).
+# `source_uri` or `owner_uri` column is here or in DOC_FILTER_EXEMPT
+# (tests/unit/test_doc_filter_coverage.py).
 DOC_FILTER_KINDS: dict[str, Kind] = {
     "loom.documents": "doc",
     "loom.chunks": "doc",
@@ -155,9 +181,20 @@ DOC_FILTER_KINDS: dict[str, Kind] = {
     "loom.document_link_targets": "doc",
     "loom.datasets": "doc",
     "loom.dataset_rows": "doc",
+    "loom.knowledge_held_items": "doc",
     "loom.discussion_turns": "doc",
     # An agent's proposed edit of a document: a held document keeps its drafts too.
     "loom.document_drafts": "doc",
+    # A link, end or alias row belongs to the item that asserts it: a held owner keeps its
+    # rows, and links other items hold to it stay theirs.
+    "loom.item_links": "owner_doc",
+    "loom.item_link_ends": "owner_doc",
+    "loom.address_aliases": "owner_doc",
+    "loom.address_alias_owners": "owner_doc",
+    # An item's facet values and the record of what was derived from it.
+    "loom.document_facets": "doc",
+    "loom.document_facet_items": "doc",
+    "loom.item_derivations": "doc",
     "loom.chunk_terms": "version",
     "loom.document_blobs": "blob",
     "loom.blob_uploads": "blob",
@@ -165,11 +202,19 @@ DOC_FILTER_KINDS: dict[str, Kind] = {
     "loom.knowledge_ingestions": "pending",
     "loom.knowledge_ingest_cancels": "pending",
 }
-# Census tables with a `source_uri` column the hold filter does not apply to, and why.
+# Census tables with a `source_uri` or `owner_uri` column the hold filter does not apply
+# to, and why.
 DOC_FILTER_EXEMPT: dict[str, str] = {
     "loom.decision_sources": (
         "lineage of memory rows, which holds never cover; a decision mined from a held "
         "document follows the cascade's rules"
+    ),
+    "loom.decision_proposals": (
+        "versions of memory rows awaiting review, which holds never cover, as their lineage edges"
+    ),
+    "loom.link_audit_labels": (
+        "audit samples of a source's reference extractor: a sample is no document a hold "
+        "keeps, it names its item's addresses and a span of its text, not the text"
     ),
 }
 _DOC_FILTER: contextvars.ContextVar[DocFilter | None] = contextvars.ContextVar(
@@ -215,13 +260,18 @@ def mutation_tag(
     `mutation`/`where` or in the values bound to them (its slices); two steps may submit
     the same statement, and the step keeps their tags apart. Without a saga in context
     the tag is unique per call."""
-    saga = _SAGA_ID.get()
-    if not saga:
+    prefix = _saga_tags()
+    if not prefix:
         return f"erasure:{uuid.uuid4().hex}"
     bound = json.dumps(params or {}, sort_keys=True, default=str)
     statement = f"{_STEP.get()}\n{table}\n{mutation}\n{where}\n{bound}"
-    digest = hashlib.sha1(statement.encode()).hexdigest()[:12]
-    return f"erasure:{saga}:{digest}"
+    return f"{prefix}{sha256_text(statement)}"
+
+
+def _saga_tags() -> str:
+    """What the tag of every mutation of the running saga begins with ("" outside one)."""
+    saga = _SAGA_ID.get()
+    return f"erasure:{saga}:" if saga else ""
 
 
 def _mutation_sql(*, pending_only: bool, since: bool = False) -> str:
@@ -268,6 +318,23 @@ async def find_pending_mutation(
     ch = ch or _default_client()
     rows = await ch.query_all(_mutation_sql(pending_only=True), params=_mutation_params(table, tag))
     return cast("MutationRow", dict(rows[0])) if rows else None
+
+
+async def wait_for_saga_mutations(
+    table: str, *, ch: _CHClient | None = None, wait_s: float | None = None
+) -> None:
+    """Wait until the running saga has no command pending on `table`, under whichever
+    step name it was sent; nothing outside a saga or with none pending. For a step whose
+    runs name their commands apart, before a run sends its first: no run finds another's
+    command by its own tag, so this is how a run waits on the command of the run before
+    it, as `_submit_and_wait` does for a tag both runs share. One that keeps failing
+    fails the run with its reason (MutationFailed), and one that is slow is not sent
+    again behind itself. Every poll reads the pending commands alone: the saga's tags
+    also match the commands it finished on the table, and a finished one created in
+    the pending command's second may be the newest listed."""
+    tags = _saga_tags()
+    if tags:
+        await wait_for_mutation(table, tags, ch=ch, wait_s=wait_s, pending_only=True)
 
 
 async def _submit_and_wait(
@@ -370,13 +437,14 @@ async def kill_mutation(table: str, mutation_id: str, *, ch: _CHClient | None = 
 # included) at once, and their bytes stay in the part until a merge rewrites it or the
 # compaction pass (`erasure_reclaim`) applies the mask. The tables here are wide, hold
 # large rows (a vector, a document, a message, an offloaded blob), or are narrow but large
-# (`read_receipts` and `memory_exposures`, where one reader's rows sit in every monthly
-# part, and `chunk_terms`). Every other table keeps the mutation: its rewrite is cheap, and
-# the bytes leave when it finishes.
+# (both `read_receipts` stores and `memory_exposures`, where one reader's rows sit in
+# every monthly part, and `chunk_terms`). Every other table keeps the mutation: its
+# rewrite is cheap, and the bytes leave when it finishes.
 # No table here may carry a projection (tests/unit/test_clickhouse_mutation_inventory.py).
 LIGHTWEIGHT_PURGE_TABLES: frozenset[str] = frozenset(
     {
         "loom.read_receipts",
+        "loom.read_receipts_private",
         "loom.memory_exposures",
         "loom.memory_embeddings",
         "loom.memory_chunks",
@@ -386,15 +454,18 @@ LIGHTWEIGHT_PURGE_TABLES: frozenset[str] = frozenset(
         "loom.chunk_terms",  # narrow but the plane's largest: one row a term of a chunk
         "loom.code_chunks",
         "loom.code_summaries",
+        "loom.code_paths_parts",  # rows of up to 4 MiB of a shipped index's body
         "loom.session_summaries",
         "loom.entity_summaries",
         "loom.memory_evidence",
         # A session saga's turns: one session's rows sit in a few parts of a wide table.
         "loom.conversations",
         "loom.conversation_embeddings",
+        "loom.conversation_states",
         "loom.embedding_cache",
         "loom.instance_transfer_parts",  # rows of up to 4 MiB of a bundle's tar
         "loom.instance_transfers",  # a deleted transfer's older versions
+        "loom.speaker_suppressions",  # a namespace's entries, a few KB each
         # A code hook's events: one user's rows sit in every monthly part, and the
         # table has no projection.
         "loom.code_hook_events",
@@ -421,7 +492,24 @@ LIGHTWEIGHT_PURGE_TABLES: frozenset[str] = frozenset(
         "loom.document_drafts",
         # Wide rows (quotes of document text), no projection.
         "loom.decision_sources",
+        "loom.decision_proposals",
         "loom.erasure_hold_waits",  # a wait row goes by whole key
+        # Copies of a code namespace's declaration heads and member lines: every version
+        # goes at once, and the table has no projection.
+        "loom.ontology_code_refs",
+        # Links, aliases, facet values, derivation records and audit samples: unpartitioned,
+        # so a namespace's rows sit in every part and a mutation would rewrite them all; the
+        # user steps and the privacy purge delete them lightweight too. No projection, for
+        # good.
+        "loom.item_links",
+        "loom.item_link_ends",
+        "loom.address_aliases",
+        "loom.address_alias_owners",
+        "loom.document_facets",
+        "loom.document_facet_items",
+        "loom.item_derivations",
+        "loom.link_audit_labels",
+        "loom.live_handles",  # wide rows of upstream rows, no projection
     }
 )
 
@@ -453,6 +541,17 @@ async def run_lightweight_delete(
     )
 
 
+async def delete_counted(ch: _CHClient, table: str, where: str, params: dict[str, Any]) -> int:
+    """Count the rows of `table` matching `where`, then delete them with a lightweight
+    delete when there are any: a step that deletes by whole key, whose keys it read first.
+    The rows counted."""
+    row = await ch.query_one(f"SELECT count() AS n FROM {table} WHERE {where}", params)
+    n = int((row or {}).get("n") or 0)
+    if n:
+        await run_lightweight_delete(table, where=where, params=params, ch=ch)
+    return n
+
+
 async def run_keeper_delete(
     table: str, *, where: str, params: dict[str, Any], ch: _CHClient | None = None
 ) -> None:
@@ -470,8 +569,12 @@ async def wait_for_mutation(
     *,
     ch: _CHClient | None = None,
     wait_s: float | None = None,
+    pending_only: bool = False,
 ) -> MutationRow | None:
-    """Poll system.mutations until the command carrying `tag` is done."""
+    """Poll system.mutations until the command carrying `tag` is done. With
+    `pending_only` every poll reads the pending commands alone, and the wait ends at the
+    first that lists none, the first poll too: for a tag several commands carry (a
+    saga's prefix), where the newest command listed may be a finished one."""
     ch = ch or _default_client()
     budget = float(settings.erasure_mutation_wait_s if wait_s is None else wait_s)
     started = time.monotonic()
@@ -483,11 +586,13 @@ async def wait_for_mutation(
     last_reason = ""
     while True:
         rows = await ch.query_all(
-            _mutation_sql(pending_only=False), params=_mutation_params(table, tag)
+            _mutation_sql(pending_only=pending_only), params=_mutation_params(table, tag)
         )
         row = rows[0] if rows else None
         elapsed = time.monotonic() - started
         if row is None:
+            if pending_only:  # none was pending, or the last one is done
+                return None
             if seen or elapsed >= _MUTATION_FIRST_SEEN_GRACE_S:
                 if not seen:
                     log.warning(
@@ -499,6 +604,13 @@ async def wait_for_mutation(
                     )
                 return None
         else:
+            if pending_only and not seen:
+                log.info(
+                    "erasure: mutation %s on %s is still pending (parts_to_do=%s); waiting for it",
+                    row.get("mutation_id"),
+                    table,
+                    row.get("parts_to_do"),
+                )
             seen = True
             if int(row.get("is_done") or 0):
                 return cast("MutationRow", dict(row))

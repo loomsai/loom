@@ -6,6 +6,8 @@ builds the tools/list descriptors.
 
 from __future__ import annotations
 
+from server.core.read_envelope import ABSENCE_SENTENCE
+
 # The first step's one exception, in agent-instructions.md's words; each text naming the
 # step uses it.
 FIRST_STEP_HOOK = "a Loom hook already put Loom's context in this session"
@@ -89,8 +91,13 @@ HELP_ONLY_ARGS: dict[str, tuple[str, ...]] = {
     "memory.get": ("version",),
     "memory.history": ("since", "until", "cursor"),
     "memory.list": ("known_as_of", "cursor"),
+    "search.query": ("min_similarity",),
 }
 
+
+# What a search tool's description says of an empty answer, in one wording: its coverage
+# summary says what the search read and left out.
+EMPTY_RESULT_RULE = f"{ABSENCE_SENTENCE} Read coverage.summary before saying nothing exists."
 
 # On every text that serves decisions: a meeting or chat decision no person confirmed is a
 # lead, and the person confirms it from the decision itself (a queue page of the default
@@ -263,11 +270,12 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "ARGS: memory_key. Server fills identity."
     ),
     "memory.promote": (
-        "Copy a private memory to scope=shared so other agents in the same "
-        "namespace can see it. Call on 'share this with the team' / 'make "
-        "this visible to other bots'. A definition: promote its namespace-wide "
-        "row (agent='-') with approved_sha256 set to the content_sha256 "
-        "memory.get served."
+        "Copy a private memory into the namespace's shared layer; memory.demote undoes it. "
+        "Call on 'share this with the team', not so another agent finds it: loom_search "
+        "already finds a private memory for every agent of the namespace. A definition: "
+        "promote its namespace-wide row (agent='-') with approved_sha256 set to the "
+        "content_sha256 memory.get served, "
+        "and loom_search serves it first when a query names its term."
     ),
     "memory.demote": (
         "Revert a shared memory back to private. Call on 'unshare X' / 'make X private again'."
@@ -286,7 +294,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "behind it and your `confidence`. from_key is the subject. `contradicts` "
         "(two memories that cannot both hold) opens a conflict for review; "
         "`refutes` is evidence against to_key and opens none. "
-        "Pass `tombstone=True` to rescind a prior link. "
+        "A key never links to itself. Each author's edge is kept, and "
+        "`tombstone=True` rescinds only yours (other_authors counts the rest). "
         "`depends_on` and `derived_from` are watched (watches_upstream): when "
         "the memory at to_key changes, reads of the from_key memory say so; "
         "`from` is not a synonym. Writing an edge again whose upstream changed "
@@ -315,7 +324,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "any descriptive slug), optional `title`/`description`/`tags`. "
         "`expected_revision: 0` stores only when no document is live at `source_uri`. "
         "To attach the original binary file: tell the user to open the "
-        "Library page, find the row at the returned `source_uri`, and "
+        "Documents page, find the row at the returned `source_uri`, and "
         "click 'Attach file'."
     ),
     "knowledge.search": (
@@ -400,19 +409,24 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "erasure.request": (
         "Erase the rows about a user or namespace (the audit trail is kept). "
         "DESTRUCTIVE — only call on an explicit, unambiguous request to erase "
-        "a user's or namespace's data."
+        "a user's or namespace's data. Deprecated for scope_type speaker: a later minor "
+        "release refuses that scope over MCP (its other scopes stay), and a person confirms "
+        "that erasure on the dashboard's Erasures tab or with `loom erasure speaker erase`."
     ),
     "erasure.export": (
-        "Export the rows about a user or namespace, each section capped at `section_limit`."
+        "Export the rows about a user, a namespace or a list of namespaces, each section "
+        "capped at `section_limit`."
     ),
     # ---- Namespace lifecycle + membership ----
     "namespace.register": (
-        "Create a shared memory workspace within an org; caller (a "
-        "delegated token: its creator) becomes admin. `visibility` "
-        "defaults to private (members-only); pass "
+        "Create a shared memory workspace within an org; on a new name "
+        "the caller (a delegated token: its creator) becomes admin. The "
+        "owner a first write named completes that namespace's registration "
+        "while nobody else holds a live grant on it, and gains no role by "
+        "it. `visibility` defaults to private (members-only); pass "
         "`public` for org-wide discoverability via namespace.browse. "
         "On an existing namespace, every setting the call omits keeps its "
-        "stored value, except `tags`, which are replaced whole. "
+        "stored value; `tags`, when sent, replace the stored list whole. "
         "`retrieval_defaults` ({search_mode, top_k, auto_touch, "
         "include_tags, bodies, reinforcement_weight}) sets what a search "
         "that leaves those fields unset runs on this namespace; an "
@@ -424,11 +438,12 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "A person's own namespace takes only `off`."
     ),
     "namespace.list": (
-        "Enumerate every namespace the caller can see (own + granted + "
-        "public). Use this when the user wants the full inventory with "
-        "metadata; prefer namespace.list_mine when they only want what "
-        "they're a member of, or namespace.browse when they're looking "
-        "for namespaces to join."
+        "List the org's namespaces with their settings, but for the "
+        "collections and the restricted namespaces the caller cannot "
+        "read. Use this when the user wants every namespace they may "
+        "read, with metadata; prefer namespace.list_mine when they only "
+        "want what they're a member of, or namespace.browse when they're "
+        "looking for namespaces to join."
     ),
     "namespace.get": (
         "Fetch one namespace's metadata + settings (owner, visibility, "
@@ -451,7 +466,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "with grants.create."
     ),
     "namespace.join": (
-        "Self-join a namespace or ask its admins for a role, writer unless "
+        "Self-join a namespace or ask its admins for a role, viewer unless "
         "role names another. Viewer on an "
         "open namespace that is not restricted is granted at "
         "once, and a join for more than the caller holds waits for an admin's "
@@ -502,14 +517,22 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "on facts you know you wrote."
     ),
     "namespace.list_mine": (
-        "List namespaces the caller is a member of (own + granted). The "
-        "default answer to 'what are my workspaces' / 'where can I save "
-        "this'. Each row has an `is_new` flag — true when someone "
+        "List namespaces the caller is a member of (own + granted). "
+        "A scoped token may have less access than these memberships suggest. "
+        "Use namespace.list_accessible to check the token's access. "
+        "Each row has an `is_new` flag — true when someone "
         "granted access and the caller hasn't visited yet; surface "
         "those as newly shared. `in_sessions` says whether the caller "
         "took the namespace up: a memory namespace's guide and pinned "
         "memories then reach the caller's sessions, and a collection's "
         "documents the coding plugins' file hook."
+    ),
+    "namespace.list_accessible": (
+        "List namespaces the current token can read and its highest role in each. "
+        "To save a memory, look for writer or admin access. "
+        "`wildcard_role` gives the default role on standard namespaces covered by "
+        "a wildcard, including those absent from `rows`. Restricted namespaces "
+        "and collections have separate access rules."
     ),
     "namespace.mark_seen": (
         "Record a visit to a namespace, clearing its new mark. The "
@@ -895,7 +918,12 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "co-mentioned (the biggest) nodes, `specificity` the rarest. Every "
         "node carries `path` — the stored chain to it, from the seed or "
         "another spelling of it the graph holds — so you can "
-        "cite the route, not just the endpoint."
+        "cite the route, not just the endpoint. "
+        "`closure` follows one transitive relation from the seed in one "
+        "direction, out (what it reaches) or in (what reaches it), with the "
+        "chain of stored facts behind each node; it walks facts recorded in "
+        "memories, not code imports: for code dependencies use code.impact or "
+        "code.callers."
     ),
     "entity.history": (
         "Which names are the same entity: aliases, merges, splits, wrong joins, not an entity; "
@@ -1054,18 +1082,38 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "successor_key instead. A key in depends_on_unknown was never written: "
         "check it for a typo."
     ),
+    "hypothesis.record": (
+        "Record a hypothesis: a claim the team expects to test, with what would show it "
+        "wrong. Re-recording the key revises it; pass status only to change its status. "
+        "Experiments set its status through supports, validates or refutes links."
+    ),
+    "requirement.record": (
+        "Record a standing requirement with its reasons, source and exception. Not a run's "
+        "requirement (run.begin): this one stays until it is revised or deleted."
+    ),
+    "memory.set_aside": (
+        "Set aside a requirement, hypothesis, experiment or decision the team no longer "
+        "pursues, with a reason (priority, constraint, scope, premise, other) and a note. The "
+        "row stays served and findable with a set-aside label; it is not deleted and not "
+        "refuted. restore: true takes it back."
+    ),
+    "experiment.record": (
+        "Record an experiment: what was tried, under which conditions, and its result. tests "
+        "links it to each hypothesis it tests with supports, refutes or inconclusive; a "
+        "supports or refutes outcome sets the hypothesis's status, naming this experiment."
+    ),
+    "memory.chain": (
+        "Read the typed path behind a memory (why: what it rests on and the evidence "
+        "for and against it) or in front of it (impact: what rests on it), up to 4 "
+        "edges, with each row's kind, status and label. Suggestions come apart and "
+        "are never reasons."
+    ),
     "decision.precedents": (
         "BEFORE deciding, ask what was decided in similar situations: "
         "semantic search over past decisions (optionally within a category), "
         "each with its reasoning, rejected alternatives, and — when known — "
         "what actually happened afterwards. Set with_outcome_only to see only "
         "precedents whose outcome was later recorded. " + UNCONFIRMED_LEADS
-    ),
-    "decision.chain": (
-        "Trace a decision's chain: upstream (what caused or influenced it, and "
-        "what it depends_on or is derived_from) and/or downstream (what it went "
-        "on to cause, and what rests on it), up to 4 hops over the authored "
-        "graph. Nodes that are decisions come with their record."
     ),
     "decision.outcome": (
         "Close the loop on a decision once reality has answered: record what "
@@ -1096,8 +1144,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "on a completed run they also count as positive evidence. A PROCEDURE "
         "key in memories_used also records a run in that procedure's ledger "
         "(ok = the run's outcome), so following a procedure and reporting it "
-        "here is what lets it evolve. loom fills "
-        "in what the run wrote and recalled from the run_id itself. Add a "
+        "here is what lets it evolve. loom fills in what the run wrote from "
+        "the run_id itself, and what it recalled only where the search trace "
+        "log is on. A second call keeps your first close's status and credits "
+        "only memories that close did not report, as used. Add a "
         "`reflection` (what_worked / what_failed / assumptions / lessons / "
         "improvements) for PROCESS learning: it is stored apart from facts "
         "and never surfaces in a plain memory search — ask for it with "
@@ -1134,11 +1184,12 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "memory.copy_rule.list": (
         "List the namespace's copy rules: saved criteria for copying memories "
         "into it from another namespace of the org. Each carries its source "
-        "(`from_namespace`), `conditions`, `owner`, `revision` and whether it "
+        '(`from_namespace`, "" for a caller who does not read it), '
+        "`conditions`, `owner`, `revision` and whether it "
         "is `enabled`; `readable: false` marks conditions this server cannot "
         "evaluate. `schedule` is the interval its owner consented to (null: "
         "none; `live` false: not in force) and `executed_as` the `source_trace` "
-        "of its proposals. `last_run` is its newest unattended run (null: never "
+        "of its proposals. `last_run` is its newest run of any kind (null: never "
         "ran) with an `outcome`, counts and a `reason`, which is null unless "
         "the caller owns the rule or reads its source; `next_due` is when it "
         "is next due to run (null: no live schedule). `rule_id` reads one. "
@@ -1168,8 +1219,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "live and due without `revision`: the run is recorded and answers "
         "its `outcome` (`ran`, `waiting`, `refused`, `failed`) and `reason`. "
         "`source_counts: withheld` = the account does not read the source: "
-        "the counts over it and `reason` are null and `rows` lists the "
-        "proposals written alone."
+        '`from_namespace` is "", the counts over it and `reason` are null '
+        "and `rows` lists the proposals written alone."
     ),
     "memory.proposal_decide": (
         "Accept, reject or reopen pending proposals by key, only with a decision the "
@@ -1368,6 +1419,14 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "`cursor` to go on: an empty page can still be truncated. Copies of private sources "
         "are searched by loom_search only."
     ),
+    "knowledge.catalog": (
+        "Each active document source of the namespace, and of up to 20 more `namespaces` "
+        "you read, as one card: what it holds and how far to rely on it, its items, how it "
+        "is read and how current it is, then the repository and pushed document sets. Read "
+        "it to choose which source to search; a namespace you cannot read is left out. "
+        "`fields` fills only the card parts it names, and `include_items: false` lists no "
+        "items. When the answer has `next`, call it to read on."
+    ),
     "knowledge.covering": (
         "Which document sections describe a file or a symbol of a repository, nearest first "
         "(symbol anchors, file anchors, then globs), each with its stale mark. Not "
@@ -1394,8 +1453,9 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "knowledge.get": (
         "WHAT: Fetch one whole document by `source_uri` (the latest version; "
-        "`include_superseded=true` reads a soft-deleted one); `lines: {start, end}` "
-        "returns only those lines and `line_count`.\n"
+        "`include_superseded=true` reads a soft-deleted one); `lines: {start, end}` or "
+        "`chars: {start, end}` returns only that span. A text past the reply budget comes "
+        "a page at a time: call `cut.next` to read on.\n"
         "WHEN: loom_search returned a document hit, or the user named a "
         "document, and the task needs its full text.\n"
         "WHEN NOT: Finding documents by topic is loom_search. For a long "
@@ -2181,7 +2241,7 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "component / version / error-code boosts, fused with a "
         "position-decayed frame match, the items the text names and the "
         "nearest items by loom's own embeddings of the record; every hit "
-        "says `why` and `relation` (duplicate_of | related_to | fixed_by "
+        "says `why` and `relation` (duplicate_of | references | fixed_by "
         "| none — what the tracker graph records; the verdict is yours). "
         "`epistemic` is lower_bound — an empty list is 'nothing found', "
         "never 'no duplicate exists'; `tracker_unavailable` means nobody looked."
@@ -2361,9 +2421,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "namespace.tune": (
         "Drafts of changes to the settings that create a namespace's memories and cut "
         "its documents, read-only: extraction rules for the shapes the audit found, "
-        "categories for much-used tags, a guide naming the key layout, the chunk size and "
-        "stride (a sample of the documents cut again at the current and proposed values, "
-        "in `chunking` and each draft's `preview`), an extractor route per format that "
+        "categories for much-used tags, a guide naming the key layout, the window of the "
+        "documents' main content class (`knowledge_window_tokens_<class>`; a sample of the "
+        "documents cut again at the current and proposed values, in `chunking` and each "
+        "draft's `preview`), an extractor route per format that "
         "failed or lost structure, relation verbs for the ontology and, with "
         "`draft_entity_types` (one model call, admin only), entity types. Each proposal "
         "has its real target, current and proposed value, supporting rows (key, version, "
@@ -2419,7 +2480,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "order: conflicts, disputed definitions, facts whose cited document changed or is "
         "gone, memories resting on a memory that changed since, open problem reports "
         "(listed to an admin), rows whose verification went "
-        "stale, reviews that need a person, proposals, the curator's drafted answers (to "
+        "stale, reviews that need a person, meeting and chat decisions, proposals, "
+        "duplicates (to an admin), learnings, the curator's drafted answers (to "
         "an admin), skill drafts, then corrections that stopped or whose plan waits (a "
         "writer's own; all to an admin). A kind gives its total, why its "
         "rows wait, and the op and role that settle them (`settle_op`, `settle_role`). "
@@ -2437,7 +2499,8 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "recorded no served read, so the order is by last write. "
         "An item names its steward and who should act, and the runs its key was served to: "
         "`runs`, and `grades` over the `runs_readable` of the newest examined. A null run "
-        "number was not recorded; it is not 0."
+        "number was not recorded; it is not 0. Conflicts carry `open_conflicts`: two rows "
+        "that name each other are one."
     ),
     "namespace.findings_history": (
         "A namespace's stored finding counts by day, newest first, read-only: what the "
@@ -2540,7 +2603,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
     "memory.record.write": (
         "Write one typed record (schema name + fields, optional validity "
-        "window); a newer record for the same key supersedes the old."
+        "window); a newer record for the same key supersedes the old. Under the decision, "
+        "requirement, hypothesis and experiment schemas it restates the record from the "
+        "call, so a field left out is cleared, and under the last three it supersedes only "
+        "the same writer's (agent, user, session) record."
     ),
     "memory.record.query": (
         "Typed records of one schema by field filters and predicates, as of a time."
@@ -2553,7 +2619,16 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "window, grouped by model or another dimension."
     ),
     "namespace.register_ontology": (
-        "Register an entity type or relation verb for a namespace's graph (admin)."
+        "Register an entity type or relation verb for a namespace's graph, with usage notes "
+        "agents are told, code refs (<repo>:<path>#<Symbol>), aliases and transitive (admin)."
+    ),
+    "namespace.try_ontology": (
+        "Show which team vocabulary terms a prompt, or a read of a file, would give an agent, "
+        "with the exact text; reads no memory."
+    ),
+    "namespace.confirm_ontology": (
+        "Confirm that a possibly stale team vocabulary term still matches its code, at the "
+        "commits you read (admin)."
     ),
     "ops.capabilities": (
         "The server's surface: build, schema version, the operations this "
@@ -2579,6 +2654,49 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Dry run a hypothetical call against the policy rules: the decision "
         "and what enforce mode would do. Blocks nothing."
     ),
+    "org.sso.get": (
+        "The org's own OIDC sign-in connections, each with whether it signs people in now "
+        "and never its client secret; for the org's admins."
+    ),
+    "org.sso.delete": (
+        "Remove one of the org's OIDC sign-in connections; a platform admin, or an org "
+        "admin on a token of their own, may call it."
+    ),
+    "org.sso.set": (
+        "Create or change one of the org's OIDC sign-in connections; a platform admin, or "
+        "an org admin on a token of their own, may call it."
+    ),
+    "admin.users": (
+        "The org's users, each with their namespace grants, last activity and whether they "
+        "are an org or platform admin; for the org's admins."
+    ),
+    "calibration.get": (
+        "The search and write thresholds calibration gives this namespace, and whether its "
+        "own, the deployment's or the settings set them. The namespace's "
+        "`conflict_threshold` or a duplicate threshold stored on its row, a memory type's "
+        "`dedup_threshold` (its conflict threshold) and a search's `min_similarity`, or "
+        "the namespace's default for it, outrank them."
+    ),
+    "facts.related": (
+        "The entities that share a relation with `entity` in the namespace's fact graph, "
+        "ranked by how often the two occur together."
+    ),
+    "memory.import_curated": (
+        "Save each section of a curated markdown document as a memory, with a verdict per "
+        "section; a section a pinned memory contradicts is refused."
+    ),
+    "task.unblock": (
+        "Move a blocked task back to todo; the inbox's owner side, or the poster when the "
+        "task is blocked on the sender, may call it."
+    ),
+    "task.cancel": (
+        "Cancel an unfinished task with a reason and drop its lease; the inbox's owner "
+        "side, or the poster while nobody owns it, may call it."
+    ),
+    "task.reopen": (
+        "Move a failed, wont_do or cancelled task back to todo with a reason; only the "
+        "inbox's owner side may call it."
+    ),
 }
 
 
@@ -2588,6 +2706,14 @@ TOOL_DESCRIPTIONS["assistant.ask"] = (
     "what it holds, how it is used, counts over its rows, and how to write it better. "
     "It reads only what you may read, writes nothing, and spends from the namespace's "
     "daily model cost cap, so ask what one search or read would not answer."
+)
+
+# ---- search.query: listed as `loom_search`, whose descriptor is its own ----
+# The `loom_op` help row's purpose, the first sentence of a description: it names the
+# floor count, since `min_similarity` is hidden from the listing (`HELP_ONLY_ARGS`).
+TOOL_DESCRIPTIONS["search.query"] = (
+    "Search every plane of the caller's Loom content in one call; `min_similarity: 0` "
+    "serves the hits `coverage.trimmed.below_floor` counts."
 )
 
 # ---- tracker.*: addressed at a tracker namespace ----
@@ -2650,7 +2776,7 @@ TOOL_DESCRIPTIONS["tracker.duplicate_check"] = (
     "items (file it); `undecided` flags a gray-band top candidate in the "
     "same component. Every item carries `relation`, "
     "`relation_recorded` (the tracker graph's edge to `issue_number` — a recorded "
-    "related_to is never promoted to duplicate), `evidence` lines, `why` "
+    "reference is never promoted to duplicate), `evidence` lines, `why` "
     "(e.g. `fix_path`: a fix PR touched the draft's paths), `features` and "
     "`confidence`: a probability from the namespace's stored fit over the fused legs "
     "of `tracker.similar`; "
@@ -2661,7 +2787,7 @@ TOOL_DESCRIPTIONS["tracker.duplicate_check"] = (
     "`tracker_unavailable`: nobody read the record. With the judge on, a small model "
     "rereads a `related` verdict; one it labels the same defect is "
     "served as a duplicate (`judge` block); it never demotes and never overrides a "
-    "recorded related_to. "
+    "recorded reference. "
     "Give `paths`: PRs touching them (open too) and the issues they fix "
     "become candidates (`fix #N (open) touches …`) — how a symptom-level "
     "draft reaches its root-cause report. `answer`: reported? fixed by "
@@ -2829,6 +2955,17 @@ def coding_search_description(core_text: str) -> str:
     )
 
 
+def every_tag_to_document_search(text: str) -> str:
+    """The `loom_search` text of a listing whose schema leaves out `tags_every`: documents
+    carrying every tag come from knowledge.search, as those by date, folder, format or
+    block type do."""
+    return text.replace(
+        "format or block type: knowledge.search",
+        "format, block type or every tag: knowledge.search",
+        1,
+    )
+
+
 # Descriptions for the assistant toolset, where the tools these replace point at
 # `loom_search`, `loom_op` or code tools the connection does not carry. Each names only
 # tools the assistant listing has, and says what a citation takes from the result.
@@ -2859,7 +2996,7 @@ ASSISTANT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "that did not run. The `detail` names the op that would repair a hit; report it as "
         "a step for the person to review, never as something done."
     ),
-    # The connection lists five rows of one kind a call (`ASSISTANT_FORCED_ARGS`,
+    # The connection lists at most five rows of one kind a call (`ASSISTANT_FORCED_ARGS`,
     # `ASSISTANT_LIST_CAPS`), so the text offers no limit and sends the reader to each
     # kind's count.
     "namespace.worklist": (
@@ -2867,7 +3004,8 @@ ASSISTANT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "order: conflicts, disputed definitions, facts whose cited document changed or is "
         "gone, memories resting on a memory that changed since, open problem reports "
         "(listed to an admin), rows whose verification went "
-        "stale, reviews that need a person, proposals, the curator's drafted answers (to "
+        "stale, reviews that need a person, meeting and chat decisions, proposals, "
+        "duplicates (to an admin), learnings, the curator's drafted answers (to "
         "an admin), skill drafts, then corrections that stopped or whose plan waits (a "
         "writer's own; all to an admin). A call lists one kind at most: "
         "with no `kinds` it returns each "
@@ -2969,7 +3107,8 @@ ASSISTANT_TOOL_DESCRIPTIONS: dict[str, str] = {
         "Fetch one document by `source_uri` (latest version; `include_superseded=true` "
         "reads a soft-deleted one). Cite the source_uri with the revision it returns, "
         "and quote the passage you rely on. "
-        "`lines: {start, end}` returns only those lines and `line_count`."
+        "`lines: {start, end}` or `chars: {start, end}` returns only that span; a long "
+        "text comes a page at a time, and `cut.next` reads on."
     ),
     "code.search": (
         "Search the shared code index of a repository by concept ('quota enforcement'). "
@@ -2984,12 +3123,19 @@ ASSISTANT_TOOL_DESCRIPTIONS: dict[str, str] = {
     ),
 }
 
-# The assistant listing has no facts.related and no ingest ops, so these drop the
-# pointers the shared texts give (derived, so the rest cannot drift).
-ASSISTANT_TOOL_DESCRIPTIONS["facts.traverse"] = TOOL_DESCRIPTIONS["facts.traverse"].replace(
-    "Heavier than facts.related, which is single-hop only;",
-    "Heavier than a one-hop lookup;",
-    1,
+# The assistant listing has no facts.related, no code.impact or code.callers and no ingest
+# ops, so these drop the pointers the shared texts give (derived, so the rest cannot
+# drift).
+ASSISTANT_TOOL_DESCRIPTIONS["facts.traverse"] = (
+    TOOL_DESCRIPTIONS["facts.traverse"]
+    .replace(
+        "Heavier than facts.related, which is single-hop only;",
+        "Heavier than a one-hop lookup;",
+        1,
+    )
+    .replace(
+        "use code.impact or code.callers.", "use code.symbol, which leads with the callers.", 1
+    )
 )
 ASSISTANT_TOOL_DESCRIPTIONS["facts.path"] = TOOL_DESCRIPTIONS["facts.path"].replace(
     " and facts.related (one hop)", "", 1
@@ -3003,6 +3149,20 @@ TOOL_DESCRIPTIONS["insights.catalog"] = (
     "meaning, how to read the table correctly (one live row per key, or one row "
     "per event), and the caps a statement runs under. Call it before writing "
     "SQL for `insights.query`."
+)
+TOOL_DESCRIPTIONS["live.query"] = (
+    "Run approved live operations and get current rows from a namespace's live "
+    "sources. Each call names one operation as `<namespace>/<live source>/<operation>`, "
+    "exactly as a catalogue hit shows it, with `params` matching its typed parameters "
+    "(relative times such as `now-1h` are accepted). Calls in one request run in "
+    "parallel and answer in request order, each with its own `status`. A refused call "
+    "says why in `reason` and how to fix it in `rewrite`: `unknown_operation` lists "
+    "close matches you can read, and `param_invalid` names the parameter, its schema "
+    "and the value sent. Rows are live upstream data, read at `as_of`: cite the "
+    "operation and `as_of` with any figure you report. A large result returns a "
+    "preview of whole rows, a `handle` and a `next` that pages it. Call `next` as "
+    "given. `format: table` returns one header with constant columns in `constants`. "
+    "`receipt.digest` identifies the full result for a chart."
 )
 TOOL_DESCRIPTIONS["insights.sql_access"] = (
     "List the SQL users whose `loom sql-access` grant covers this namespace: "

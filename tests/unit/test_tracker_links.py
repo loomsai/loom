@@ -52,11 +52,10 @@ TRACE = """Crash in CHECK TABLE.
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', restricted=""),
+        tracker_sources_json(f'{{"{REPO}": "{NS}"}}', restricted="", org=ORG),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -323,7 +322,8 @@ async def test_candidate_statement_carries_the_trunk_predicate_window_number_tok
     sql, params, budget = up.calls[-1]
     assert "FROM qa_intelligence.github_prs FINAL" in sql and "PREWHERE" not in sql
     assert (
-        "is_private = 0 AND is_merged = 1 AND is_backport_pr = 0" in sql
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND is_merged = 1 AND is_backport_pr = 0"
+        in sql
         and "is_cherrypick_pr = 0" in sql
     )
     assert "merged_at >= {since:DateTime64(3)} AND merged_at < {until:DateTime64(3)}" in sql
@@ -408,7 +408,7 @@ async def test_issue_page_and_pr_vocabulary_statements(monkeypatch) -> None:
     assert "FROM qa_intelligence.github_issues FINAL" in sql and "is_private = 0 AND" in sql
     assert "created_at >= {since:DateTime64(3)}" in sql and "number < {before:UInt32}" in sql
     assert " state," not in sql  # the issue table has no `state` column
-    assert params == {"repos": [REPO], "since": T0, "limit": 400, "before": 100}
+    assert params == {"scope_repos": [REPO], "since": T0, "limit": 400, "before": 100}
     assert "ORDER BY number DESC" in sql and budget == pytest.approx(6.0)
     assert issues == [
         {
@@ -429,7 +429,10 @@ async def test_issue_page_and_pr_vocabulary_statements(monkeypatch) -> None:
     await s.pr_token_stats(ORG, NS)
     vocab = [c for c in up.calls if "HAVING df >= 3" in c[0]][-1]
     assert "FROM qa_intelligence.github_prs FINAL" in vocab[0]
-    assert "is_private = 0 AND is_merged = 1 AND is_backport_pr = 0" in vocab[0]
+    assert (
+        "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)} AND is_merged = 1 AND is_backport_pr = 0"
+        in vocab[0]
+    )
     assert "tokens(lower(" in vocab[0] and vocab[2] == pytest.approx(6.0)
 
 
@@ -675,6 +678,7 @@ async def test_pass_notes_a_namespace_outage_skips_restricted_and_runs_the_next(
         tracker_sources_json(
             f'{{"{REPO}": "{NS}", "ClickHouse/other": "tracker-other", "ClickHouse/p": "tracker-p"}}',
             restricted="tracker-p",
+            org=ORG,
         ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())

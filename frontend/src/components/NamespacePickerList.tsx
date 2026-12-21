@@ -18,7 +18,8 @@ import { listMine, isAuthDisabled, type MyNamespaceEntry, type WhoAmI } from "..
 import { invalidateShared, sharedMine } from "../lib/sharedReads";
 import { useStore } from "../lib/state";
 import { withdrawRequest } from "../lib/membership";
-import { WILDCARD_NAMESPACE, isCollectionName, roleWord, withdrawWords, withReached } from "../lib/namespace";
+import { WILDCARD_NAMESPACE, isCollectionName, roleWord, withReached } from "../lib/namespace";
+import { withdrawWords } from "../lib/namespaceUpdate";
 import { nameFamilies } from "../lib/nameFamilies";
 import { isSystemKind } from "../lib/format";
 import { parseChTime } from "../lib/chTime";
@@ -113,6 +114,7 @@ export function NamespacePickerList({
   // — and its code/QA rows carry their kind tag from the first paint.
   const stored = useStore((s) => s.myNamespaces);
   const reached = useStore((s) => s.reachedNamespaces);
+  const orgRows = useStore((s) => s.orgNamespaces);
   const [query, setQuery] = useState("");
   const [showSystem, setShowSystem] = useState(false);
   const [rows, setRows] = useState<MyNamespaceEntry[] | null>(null);
@@ -161,11 +163,12 @@ export function NamespacePickerList({
 
   const current = identity?.namespace || "—";
   // The stored rows until the panel's read lands, and again if it fails; the panel's read
-  // keeps the namespaces a platform admin reached by link or saved pick, as the stored rows do.
-  const known = useMemo(
-    () => (unread ? (stored ?? []) : rows ? withReached(rows, reached) : stored),
-    [unread, stored, rows, reached],
-  );
+  // keeps the namespaces the reach added (`reachedNamespaces`), as the stored rows do. An
+  // org admin's org namespaces (`orgNamespaces`) follow the rows that do not name them.
+  const known = useMemo(() => {
+    const own = unread ? (stored ?? []) : rows ? withReached(rows, reached) : stored;
+    return own && withReached(own, orgRows);
+  }, [unread, stored, rows, reached, orgRows]);
   const currentRow = known?.find((r) => r.namespace === current);
 
   // The search field takes the focus: the popover finds none to focus while this panel
@@ -222,10 +225,15 @@ export function NamespacePickerList({
   // server's `kind` alone (a name is free text); memory namespaces whose names share a
   // token prefix fold into one per prefix (`nameFamilies`). The names decide the groups, so
   // a keystroke in the search reworks none of them.
-  const memoryNames = listed.filter((r) => !kindGroup(r)).map((r) => r.namespace);
+  // A memory row the reach added (an org admin's org namespaces, a link it opened) is no
+  // claim or grant: those fold into a group of their own, before the name families.
+  const reachedRows = useMemo(() => new Set([...reached, ...orgRows]), [reached, orgRows]);
+  const memoryNames = listed.filter((r) => !kindGroup(r) && !reachedRows.has(r)).map((r) => r.namespace);
   const families = useMemo(() => nameFamilies(memoryNames), [memoryNames.join("\n")]);
-  const groupOf = (r: MyNamespaceEntry | undefined): string | null =>
-    kindGroup(r) ?? (r && families.get(r.namespace)) ?? null;
+  const groupOf = (r: MyNamespaceEntry | undefined): string | null => {
+    if (!r) return null;
+    return kindGroup(r) ?? (reachedRows.has(r) ? ORG_GROUP : (families.get(r.namespace) ?? null));
+  };
   const currentGroup = groupOf(listed.find((r) => r.namespace === current));
   // Each open starts folded, except the group the current namespace is in as it opens; a
   // group someone folds or opens keeps that (`openGroups`). Boot's rows decide that group at
@@ -277,11 +285,14 @@ export function NamespacePickerList({
   ];
   // A group is open while a search has matches in it (unless someone folded it), or once
   // someone opened it. Name families come first, by prefix: they are memory namespaces.
-  const groups = [...[...new Set(families.values())].sort(), ...KIND_GROUPS]
+  const groups = [...[...new Set(families.values())].sort(), ...KIND_GROUPS, ORG_GROUP]
     .map((g) => {
       const all = byGroup.get(g) ?? [];
       const rows = sortByName(all);
-      const expanded = q ? (searchOpen[g] ?? rows.length > 0) : (openGroups[g] ?? g === openAtFirst.current.group);
+      // The org's group starts open too: its first rows show, then "Show all N".
+      const expanded = q
+        ? (searchOpen[g] ?? rows.length > 0)
+        : (openGroups[g] ?? (g === openAtFirst.current.group || g === ORG_GROUP));
       const shown = expanded ? (showAll[g] ? rows : rows.slice(0, GROUP_CAP)) : [];
       return { g, all, rows, expanded, shown, more: expanded && rows.length > shown.length };
     })
@@ -533,7 +544,7 @@ export function NamespacePickerList({
             setView("knowledge");
           }}
         >
-          Open collections in the Library
+          Open collections in Documents
         </Button>
         {/* One line: a taller footer shrinks the list and gives it a scrollbar. The button above
             says where collections are. */}
@@ -545,9 +556,12 @@ export function NamespacePickerList({
 
 type KindGroup = "code" | "tracker";
 const KIND_GROUPS: KindGroup[] = ["code", "tracker"];
+/** The group of the rows the reach added; a name family's key ends in a hyphen. */
+const ORG_GROUP = "org";
 const GROUP_META: Record<string, { title: string; icon: IconName }> = {
   code: { title: "Repositories", icon: "code" },
   tracker: { title: "Tracker records", icon: "flag" },
+  [ORG_GROUP]: { title: "Other namespaces in your org", icon: "building" },
 };
 // An open group shows this many rows, then "Show all N".
 const GROUP_CAP = 8;
@@ -564,7 +578,7 @@ function inviteReason(
   const row = known.find((r) => r.namespace === namespace);
   if (!row && read.loading) return ROLE_LOADING;
   if (!row && read.unread) return unreadLine(false, namespace);
-  return manageLine(whoami, holdsDirectRow(known, namespace), row?.kind === "code", namespace);
+  return manageLine(whoami, holdsDirectRow(known, namespace), row?.kind === "code", namespace, row?.token_role);
 }
 
 /** The folded group a row belongs in, from the server's `kind`; a collection is set apart
@@ -706,7 +720,7 @@ function NamespaceRow({
         aria-current={active ? "true" : undefined}
         className="flex-1 min-w-0 text-left flex items-center gap-2 px-2 py-1.5 rounded-sm text-text"
       >
-        <RoleIcon role={r.role} kind={r.kind} status={r.status} />
+        <RoleIcon role={r.role} kind={r.kind} status={r.status} tokenRole={r.token_role} />
         <span className="flex-1 min-w-0">
           <span className="text-sm truncate block">{first}</span>
           {second && <span className="text-xs text-text-muted truncate block">{second}</span>}
@@ -741,10 +755,12 @@ function RoleIcon({
   role,
   kind,
   status,
+  tokenRole,
 }: {
   role: MyNamespaceEntry["role"];
   kind?: MyNamespaceEntry["kind"];
   status?: MyNamespaceEntry["status"];
+  tokenRole?: MyNamespaceEntry["token_role"];
 }) {
   // A request with no grant beside it gives no access until it is approved.
   if (status === "pending") {
@@ -753,7 +769,8 @@ function RoleIcon({
     );
   }
   const word = roleWord(kind, role);
-  const label = role === "jwt" ? "Your token's access" : `You're ${word === "admin" ? "an" : "a"} ${word}`;
+  const token = tokenRole ? `Your token's access: ${roleWord(kind, tokenRole)}` : "Your token's access";
+  const label = role === "jwt" ? token : `You're ${word === "admin" ? "an" : "a"} ${word}`;
   return (
     <Icon name={role === "admin" ? "star" : "user"} size="xs" color="var(--color-text-muted)" aria-label={label} />
   );

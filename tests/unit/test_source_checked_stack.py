@@ -458,7 +458,7 @@ def _noting():
     from server.memory.app import read_receipts as rr
 
     notes = {}
-    token = rr._notes.set(notes)
+    token = rr._notes.set(rr._Bag(notes))
     try:
         yield notes
     finally:
@@ -501,11 +501,12 @@ def test_a_hit_that_did_not_fit_carries_no_item():
 @pytest.mark.parametrize("stored", [11, 0])
 async def test_a_discarded_mirrored_stack_leaves_no_note_beside_the_ordinary_passage(world, stored):
     """A mirrored copy and the ordinary copy at its address share a revision and differ in
-    stored version. The mirrored stack is rendered under private work, where no note is
-    kept, and so is the stack that replaces it once its document is lost: the notes hold
-    nothing of either. The render outside private work is the control that notes were
-    open: it notes the ordinary passage at its own stored version. No served request
-    makes it: a marked plan renders under private work and its request has no receipt."""
+    stored version. The mirrored stack is rendered under private work, whose notes are
+    kept apart, and so is the stack that replaces it once its document is lost: the
+    notes made outside private work hold nothing of either. The render outside private
+    work notes the ordinary passage at its own stored version, and the answer's passage
+    takes that note over the mirrored copy's: a note made under private work names only
+    a revision no other note names."""
     from server.memory.app import read_receipts as rr
     from server.memory.domain.read_receipts import DOCUMENT, Item, Noted, receipts
 
@@ -522,14 +523,21 @@ async def test_a_discarded_mirrored_stack_leaves_no_note_beside_the_ordinary_pas
         return [(e.value, e._document) for e in output.entries if e.section == "knowledge"]
 
     asked = request()
-    with _noting() as notes:
+    bag = rr._Bag()
+    token = rr._notes.set(bag)
+    try:
         checked = await stack.run_checked_stack(asked, world.plan)
         assert shown(await checked.current())[0] == ("private", passage)
-        assert notes == {}
+        assert bag.notes == {}
         world.state.revoked = True
         assert shown(await checked.current()) == [("public copy", passage)]
-        assert checked.lost and notes == {}
+        assert checked.lost and bag.notes == {}
         output = await checked.ordinary()
+    finally:
+        rr._notes.reset(token)
     assert shown(output) == [("public copy", passage)]
-    assert notes == {(DOCUMENT, "docs", "gdrive:file"): {4: Noted(4, "", stored)}}
-    assert receipts(rr.stack_items(asked, output), notes) == [(passage, Noted(4, "", stored))]
+    assert bag.notes == {(DOCUMENT, "docs", "gdrive:file"): {4: Noted(4, "", stored)}}
+    assert bag.private  # the mirrored render noted its copy under private work
+    assert receipts(rr.stack_items(asked, output), bag.paired()) == [
+        (passage, Noted(4, "", stored))
+    ]

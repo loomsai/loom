@@ -24,7 +24,8 @@ interface Props {
  * The create-namespace dialog of the namespace picker and of Namespaces in your org.
  *
  * Anyone authenticated can create a namespace (`namespace.register` is
- * VIEWER-gated and the caller auto-becomes admin). Visibility defaults
+ * VIEWER-gated and makes the caller admin of a new name; on a name a first write
+ * registered, its owner completes the registration and gains no role). Visibility defaults
  * to private — public is the deliberate choice for team scratchpads.
  *
  * After creation the SPA switches identity to the new namespace so the
@@ -77,7 +78,7 @@ export function CreateNamespaceDialog({ open, onOpenChange, onCreated, onCloseAu
       );
       toast(`Created ${trimmed}`, "ok");
       // Switch to the freshly-created namespace, and read list_mine afresh wherever it is
-      // shown next (the picker, Namespaces in your org): it holds the new admin grant.
+      // shown next (the picker, Namespaces in your org): it holds a new name's admin grant.
       setIdentity({ ...identity, namespace: trimmed });
       setSavedNamespace(trimmed);
       invalidateShared("mine:");

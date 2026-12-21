@@ -21,6 +21,8 @@ const row = (namespace: string, cap: number): NamespaceInfo => ({
   consolidation_enabled: false,
   conflict_threshold: null,
   daily_cost_cap_usd: cap,
+  daily_user_cost_cap_usd: 0,
+  budget_alert_inbox: "",
   created_at: "",
   updated_at: "",
 });
@@ -134,6 +136,7 @@ it.each([
   const onOpenChange = vi.fn();
   await openDialog(onOpenChange);
   const field = screen.getByLabelText(label);
+  expect(field).toBeEnabled();
   field.focus();
   fireEvent.change(field, { target: { value: draft } });
   fireEvent.keyDown(field, { key: "Escape" });

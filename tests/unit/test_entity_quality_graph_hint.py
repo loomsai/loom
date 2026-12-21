@@ -20,6 +20,7 @@ from server.insights.app import mentor as m
 from server.insights.app import mentor_rules
 from server.memory.app.set_entities import set_entities_for_projection
 from server.memory.domain.transcript_rows import TRANSCRIPT_ROW_SQL, is_transcript_row
+from tests.unit.mentor_seed import seed_profile
 
 _STEP = (
     "Step 225/229 · After Bash `command=sed -n 840,910p tests/integration/helpers/"
@@ -138,7 +139,7 @@ def _call(op: str, session: str) -> tuple[str, str] | None:
 
 
 def test_the_graph_hint_rides_only_memory_context_and_facts_calls() -> None:
-    m._cache_put(("o", "ns", "a"), 10**12, _profile("facts_graph_unused"))
+    seed_profile(("o", "ns", "a"), 10**12, _profile("facts_graph_unused"))
     for op in ("knowledge.get", "code.search", "working_memory.set", "tracker.flaky"):
         assert _call(op, "g1") is None, op
     hint = _call("memory.search", "g1")
@@ -147,7 +148,7 @@ def test_the_graph_hint_rides_only_memory_context_and_facts_calls() -> None:
 
 
 def test_other_profile_hints_keep_every_carrier() -> None:
-    m._cache_put(("o", "ns", "a"), 10**12, _profile("runs_unused"))
+    seed_profile(("o", "ns", "a"), 10**12, _profile("runs_unused"))
     hint = _call("knowledge.get", "r1")
     assert hint is not None and hint[0] == "runs_unused"
 
@@ -217,9 +218,9 @@ def test_a_hint_another_worker_showed_is_already_said() -> None:
         facts={"shown_codes": ["facts_graph_unused"]},
         hints=p.hints,
     )
-    m._cache_put(("o", "ns", "a"), 10**12, seeded)
+    seed_profile(("o", "ns", "a"), 10**12, seeded)
     assert _call("memory.search", "w2") is None
-    m._cache_put(("o", "ns", "a"), 10**12, p)  # nothing in the ledger: said once
+    seed_profile(("o", "ns", "a"), 10**12, p)  # nothing in the ledger: said once
     hint = _call("memory.search", "w3")
     assert hint is not None and hint[0] == "facts_graph_unused"
 

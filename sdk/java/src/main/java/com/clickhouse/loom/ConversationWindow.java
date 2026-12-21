@@ -191,8 +191,13 @@ public final class ConversationWindow {
   public List<String> threadIds() {
     Set<String> ids = new LinkedHashSet<>();
     for (int offset = 0; offset <= THREADS_MAX_OFFSET; offset += THREADS_PAGE) {
-      List<ConversationThread> page =
-          client.conversationThreads(THREADS_WINDOW_DAYS, THREADS_PAGE, offset).threads();
+      Map<String, Object> asked =
+          Map.of(
+              "window_days", THREADS_WINDOW_DAYS,
+              "limit", THREADS_PAGE,
+              "offset", offset,
+              "agent", client.agent());
+      List<ConversationThread> page = client.conversationThreads(asked).threads();
       for (ConversationThread t : page) {
         ids.add(t.threadId());
       }

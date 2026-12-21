@@ -33,16 +33,13 @@ vi.mock("../api", async (importOriginal) => {
     removeCodeRepo: (...a: unknown[]) => removeCodeRepo(...a),
     removeCodeRepoAll: (...a: unknown[]) => removeCodeRepoAll(...a),
     getNamespace: async () => ({ namespace: "code-app", join_policy: "approval" }),
+    codeIndexStatus: async () => ({ org_readable: false }),
   };
 });
 const confirmAction = vi.fn(async (_opts: { message: string }) => true);
 vi.mock("../components/ConfirmDialog", () => ({
   confirmAction: (opts: { message: string }) => confirmAction(opts),
 }));
-vi.mock("../lib/sharedReads", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../lib/sharedReads")>();
-  return { ...actual, sharedIndexStatus: async () => ({ org_readable: false }) };
-});
 
 beforeEach(() => {
   useStore.setState({ whoami: { authenticated: true, subject: "alice", org: "dev", roles: ["ADMIN"] } });
@@ -491,6 +488,19 @@ describe("AccessTab's reasons for an unread or a scoped caller", () => {
     expect(await screen.findByTestId("access-locked")).toHaveTextContent(
       "The server decides this token's access to acme/app @ main; it does not show here.",
     );
+  });
+
+  it("keeps a maintainer's controls shut for a delegated token that acts as a reader there", async () => {
+    // alice maintains the repository (the readers list); this token acts within a reader's grant.
+    useStore.setState({
+      whoami: { authenticated: true, subject: "alice", org: "dev", roles: ["ADMIN"], delegated: true },
+      myNamespaces: [{ namespace: "code-app", role: "admin", status: "active", token_role: "viewer" }] as never,
+    });
+    render(<AccessTab id={{ org: "dev", namespace: "code-app" }} repo={repo} />);
+    expect(await screen.findByTestId("access-locked")).toHaveTextContent(
+      "Needs maintainer on acme/app @ main. This token acts as reader there: its own role, and any grant it acts within there, limit it.",
+    );
+    useStore.setState({ myNamespaces: null });
   });
 
   it("shows a reader Reader instead on a pending maintainer request, unavailable, and sends nothing", async () => {

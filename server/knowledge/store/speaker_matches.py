@@ -13,29 +13,34 @@ fold versions themselves (DISTINCT, GROUP BY) go without it.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from server.core.naming import not_reserved_sql
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
-from server.knowledge.domain.discussion import DISCUSSION_DOC_SQL
+from server.knowledge.domain.discussion import DISCUSSION_DOC_SQL, SLACK_ITEM_TYPES, speaker_key
 
 _DISCUSSION = DISCUSSION_DOC_SQL
 _NOT_RESERVED = not_reserved_sql("namespace")
 # not a setting: 500 namespaces x 200 sources, the most S3m answers
 _COUNT_ROWS = 100_000
 
+
 # S0: namespaces with a turn map, or with a discussion document live, deleted or not yet
 # mapped. No FINAL on documents: any stored version names its namespace.
-DISCUSSION_NAMESPACES = f"""SELECT namespace FROM (
+def discussion_namespaces_sql(view: str = "") -> str:
+    """S0, with `view` (a WHERE fragment over `namespace` starting with AND) appended."""
+    return f"""SELECT namespace FROM (
     SELECT namespace FROM loom.discussion_turns
     WHERE org = {{org:String}} AND {_NOT_RESERVED} GROUP BY namespace
     UNION DISTINCT
     SELECT namespace FROM loom.documents
     WHERE org = {{org:String}} AND {_NOT_RESERVED} AND {_DISCUSSION} GROUP BY namespace
 )
+WHERE 1{view}
 ORDER BY namespace LIMIT {{limit:UInt32}}"""
+
 
 # S1 / S1d: heads, live or deleted, whose map at the head's revision names a person key.
 # No FINAL on the maps (DISTINCT folds versions); the head join keeps a match at an older
@@ -137,12 +142,14 @@ ORDER BY items DESC, label LIMIT {per_source:UInt32} BY source_tag"""
 # participant's name is a `name:` key too, so the sample is a document where the label
 # speaks when one does: `spoken` holds the bound labels a map's turns speak under, its
 # distinct turn labels lower-cased and trimmed, which matches the Python normalization
-# for most names; a miss only costs the sample. Only bound labels are kept, so memory
-# grows with the candidates, not with every label of the maps read. At most one row a
-# label and source.
+# for most names; a miss only costs the sample. Of several such documents it is the last
+# by address, and rows that tie on count and label come in source order, so the same rows
+# give the same sample whatever order they are read in. Only bound labels are kept, so
+# memory grows with the candidates, not with every label of the maps read. At most one
+# row a label and source.
 LABEL_COUNTS = """SELECT arrayFirst(x -> startsWith(x, 'source:'), d.tags) AS source_tag, label,
        uniqExact(t.source_uri) AS items,
-       argMax(t.source_uri, has(t.spoken, label)) AS sample_uri
+       argMax(t.source_uri, (has(t.spoken, label), t.source_uri)) AS sample_uri
 FROM (
     SELECT source_uri,
            groupUniqArrayArray(arrayFilter(k -> has({labels:Array(String)}, k), speaker_keys))
@@ -161,7 +168,7 @@ INNER JOIN (
     WHERE org = {org:String} AND namespace = {ns:String} AND superseded_at IS NULL
 ) AS d ON d.source_uri = t.source_uri
 GROUP BY source_tag, label
-ORDER BY items DESC, label LIMIT {per_source:UInt32} BY source_tag"""
+ORDER BY items DESC, label, source_tag LIMIT {per_source:UInt32} BY source_tag"""
 
 # S5 / S5m: live discussion heads whose title or meeting topic holds a needle's words as
 # consecutive words (`title_pattern`), so the LIMIT counts titles that name the person
@@ -210,6 +217,34 @@ WHERE org = {org:String} AND namespace = {ns:String}
 GROUP BY source_uri, revision
 ORDER BY source_uri LIMIT {limit:UInt32}"""
 
+# S8: the member ids the chat maps store beside one of the person's emails on one
+# participant: what a preview's resolution takes as found by email. Per chat map it reads
+# the latest revision naming one of the emails (`speaker_keys` and its bloom index pick
+# them, the participants column unread), then that revision's participants by the primary
+# key, and expands only the participants holding one of the emails: a channel day the sync
+# rewrote many times is parsed once. DISTINCT folds unmerged versions, so no FINAL. Each
+# namespace answers at most `limit_by` rows, so a busy namespace never takes another's
+# share.
+STORED_IDS = """SELECT DISTINCT namespace, id, email FROM (
+    SELECT namespace,
+           JSONExtractString(p, 'store_id') AS id,
+           lower(JSONExtractString(p, 'email')) AS email
+    FROM loom.discussion_turns
+    ARRAY JOIN arrayFilter(
+        x -> has({emails:Array(String)}, lower(JSONExtractString(x, 'email'))),
+        JSONExtractArrayRaw(participants)) AS p
+    WHERE org = {org:String} AND namespace IN {nss:Array(String)}
+      AND item_type IN {chat_items:Array(String)}
+      AND (namespace, source_uri, revision) IN (
+          SELECT namespace, source_uri, max(revision) FROM loom.discussion_turns
+          WHERE org = {org:String} AND namespace IN {nss:Array(String)}
+            AND item_type IN {chat_items:Array(String)}
+            AND hasAny(speaker_keys, {keys:Array(String)})
+          GROUP BY namespace, source_uri)
+)
+WHERE id != ''
+ORDER BY namespace, id, email LIMIT {limit_by:UInt32} BY namespace"""
+
 # Not a word character, as `person_hash.text_names_person` splits words (`\w`: letters,
 # digits and `_`), in re2's syntax.
 _NOT_WORD = r"[^\pL\pN_]"
@@ -231,6 +266,15 @@ class LabelCount:
 
 
 @dataclass(frozen=True, slots=True)
+class StoredId:
+    """A chat member id a chat map stores beside one of the person's emails."""
+
+    namespace: str
+    id: str
+    email: str  # lower-cased
+
+
+@dataclass(frozen=True, slots=True)
 class TitleHit:
     source_uri: str
     title: str
@@ -243,10 +287,19 @@ def _client(ch: _CHClient | None) -> _CHClient:
     return ch or _default_client()
 
 
-async def discussion_namespaces(org: str, *, limit: int, ch: _CHClient | None = None) -> list[str]:
+async def discussion_namespaces(
+    org: str,
+    *,
+    limit: int,
+    where: str = "",
+    params: Mapping[str, Any] | None = None,
+    ch: _CHClient | None = None,
+) -> list[str]:
     """S0: the org's namespaces with a turn map or a discussion document, by name, never a
-    mirror's or a code store's."""
-    rows = await _client(ch).query_all(DISCUSSION_NAMESPACES, {"org": org, "limit": limit})
+    mirror's or a code store's; `where` and `params`, a caller's org-wide view
+    (`auth_context.every_namespace_scope`), keep only the namespaces it reads."""
+    sql = discussion_namespaces_sql(where)
+    rows = await _client(ch).query_all(sql, {**(params or {}), "org": org, "limit": limit})
     return [str(r["namespace"]) for r in rows]
 
 
@@ -406,6 +459,167 @@ async def titles_naming_org(
     return out
 
 
+async def stored_ids(
+    org: str,
+    namespaces: Sequence[str],
+    emails: Sequence[str],
+    *,
+    limit_by: int,
+    ch: _CHClient | None = None,
+) -> list[StoredId]:
+    """S8: the member ids the chat maps of `namespaces` store beside one of `emails`
+    (lower-cased) on one participant, each map at its latest revision naming one, at most
+    `limit_by` a namespace."""
+    if not namespaces or not emails:
+        return []
+    params = {
+        "org": org,
+        "nss": list(namespaces),
+        "chat_items": sorted(SLACK_ITEM_TYPES),
+        "keys": [speaker_key("email", e) for e in emails],
+        "emails": list(emails),
+        "limit_by": limit_by,
+    }
+    rows = await _client(ch).query_all(STORED_IDS, params)
+    return [StoredId(str(r["namespace"]), str(r["id"]), str(r["email"])) for r in rows]
+
+
+# S6: heads, live or deleted, whose map at the head's revision names one of a person's
+# hashed keys (`person_hash`): what a speaker saga finds beyond the preview's selection.
+# The kind is inside the hashed string, so a name key never matches an email hash. Under
+# the Postgres authority a head ClickHouse is still owed matches no `d` row: the caller adds
+# it from `owed_heads`. (revision, version): a map rewritten at the same revision leaves two
+# unmerged rows of one revision until the merge; the later version is the map, as FINAL
+# would read it. Read by address after `after`, a page at a time; a `kind` other than ''
+# keeps the heads whose map at that revision is of that kind.
+MATCHING_BY_HASH = """SELECT t.source_uri AS source_uri, t.revision AS revision,
+       arrayExists((k, h) -> startsWith(k, 'email:') AND has({emails:Array(String)}, h),
+                   t.keys, t.hashes) AS by_email,
+       arrayExists((k, h) -> startsWith(k, 'slack_id:') AND has({slack:Array(String)}, h),
+                   t.keys, t.hashes) AS by_slack,
+       arrayExists((k, h) -> startsWith(k, 'name:') AND has({names:Array(String)}, h),
+                   t.keys, t.hashes) AS by_name
+FROM (
+    SELECT source_uri, head_revision AS revision, keys,
+           arrayMap(k -> lower(hex(SHA256(concat({p:String}, k)))), keys) AS hashes
+    FROM (
+        SELECT source_uri, max(revision) AS head_revision,
+               argMax(speaker_keys, (revision, version)) AS keys,
+               argMax(kind, (revision, version)) AS map_kind
+        FROM loom.discussion_turns
+        WHERE org = {org:String} AND namespace = {ns:String} AND source_uri > {after:String}
+        GROUP BY source_uri
+    )
+    WHERE {kind:String} = '' OR map_kind = {kind:String}
+) AS t
+INNER JOIN (
+    SELECT source_uri, revision FROM loom.documents FINAL
+    WHERE org = {org:String} AND namespace = {ns:String} AND source_uri > {after:String}
+      AND (superseded_at IS NOT NULL) = {deleted:Bool}
+) AS d ON d.source_uri = t.source_uri AND d.revision = t.revision
+WHERE if({name_only:Bool}, by_name AND NOT by_email AND NOT by_slack, by_email OR by_slack)
+ORDER BY t.source_uri LIMIT {limit:UInt32}"""
+
+
+async def matching_by_hash(
+    org: str,
+    ns: str,
+    *,
+    prefix: str,
+    emails: Collection[str],
+    slack_ids: Collection[str],
+    names: Collection[str],
+    name_only: bool,
+    deleted: bool,
+    limit: int,
+    after: str = "",
+    kind: str = "",
+    ch: _CHClient | None = None,
+) -> list[tuple[str, int]]:
+    """S6: (source_uri, revision) of the heads whose map names the person by email or
+    Slack id, or (`name_only`) by a name alone, by address after `after`; with `kind`,
+    only maps of that kind. `prefix` is `person_hash.key_prefix`."""
+    if not (emails or slack_ids or names):
+        return []
+    params = {
+        "org": org,
+        "ns": ns,
+        "p": prefix,
+        "emails": sorted(emails),
+        "slack": sorted(slack_ids),
+        "names": sorted(names),
+        "name_only": name_only,
+        "deleted": deleted,
+        "limit": limit,
+        "after": after,
+        "kind": kind,
+    }
+    rows = await _client(ch).query_all(MATCHING_BY_HASH, params)
+    return [(str(r["source_uri"]), int(r["revision"])) for r in rows]
+
+
+# S6v: live heads whose meeting map names none of a person's hashed email and name keys
+# while a version below the head still does: what an attribution opt-out purges once the
+# person left the head, by its rewrite, by a meeting write that read the list, or by a
+# publication ClickHouse holds since. Each revision's map is its latest version, as FINAL
+# would read it; the head is the revision the versions below are purged under. Read by
+# address after `after`, a page at a time.
+VERSIONS_NAMING = """SELECT v.source_uri AS source_uri, v.head AS revision
+FROM (
+    SELECT source_uri, max(revision) AS head, argMax(named, revision) AS head_named,
+           max(named) AS any_named
+    FROM (
+        SELECT source_uri, revision,
+               argMax(kind, version) = 'meeting' AND arrayExists(
+                   k -> (startsWith(k, 'email:') AND has({emails:Array(String)},
+                                                         lower(hex(SHA256(concat({p:String}, k))))))
+                     OR (startsWith(k, 'name:') AND has({names:Array(String)},
+                                                        lower(hex(SHA256(concat({p:String}, k)))))),
+                   argMax(speaker_keys, version)) AS named
+        FROM loom.discussion_turns
+        WHERE org = {org:String} AND namespace = {ns:String} AND source_uri > {after:String}
+        GROUP BY source_uri, revision
+    )
+    GROUP BY source_uri
+    HAVING any_named AND NOT head_named
+) AS v
+INNER JOIN (
+    SELECT source_uri, revision FROM loom.documents FINAL
+    WHERE org = {org:String} AND namespace = {ns:String} AND source_uri > {after:String}
+      AND superseded_at IS NULL
+) AS d ON d.source_uri = v.source_uri AND d.revision = v.head
+ORDER BY v.source_uri LIMIT {limit:UInt32}"""
+
+
+async def versions_naming(
+    org: str,
+    ns: str,
+    *,
+    prefix: str,
+    emails: Collection[str],
+    names: Collection[str],
+    limit: int,
+    after: str = "",
+    ch: _CHClient | None = None,
+) -> list[tuple[str, int]]:
+    """S6v: (source_uri, head revision) of the live heads whose meeting map names the
+    person in a version below the head and not at it, by address after `after`. `prefix`
+    is `person_hash.key_prefix`."""
+    if not (emails or names):
+        return []
+    params = {
+        "org": org,
+        "ns": ns,
+        "p": prefix,
+        "emails": sorted(emails),
+        "names": sorted(names),
+        "limit": limit,
+        "after": after,
+    }
+    rows = await _client(ch).query_all(VERSIONS_NAMING, params)
+    return [(str(r["source_uri"]), int(r["revision"])) for r in rows]
+
+
 async def owed_map_keys(
     org: str, ns: str, pairs: Sequence[tuple[str, int]], *, ch: _CHClient | None = None
 ) -> dict[tuple[str, int], tuple[str, ...]]:
@@ -426,29 +640,36 @@ __all__ = [
     "CANDIDATE_URIS",
     "DELETED_CANDIDATE_COUNT",
     "DELETED_CANDIDATE_URIS",
-    "DISCUSSION_NAMESPACES",
     "LABEL_COUNTS",
+    "MATCHING_BY_HASH",
     "NAMESPACES_MATCHING",
     "OWED_MAP_KEYS",
     "PENDING_URIS",
+    "STORED_IDS",
     "TITLES_NAMING",
     "TITLES_NAMING_ORG",
     "TOP_LABELS",
     "UNCHECKED_COUNTS",
+    "VERSIONS_NAMING",
     "LabelCount",
     "Pending",
+    "StoredId",
     "TitleHit",
     "candidate_count",
     "candidate_uris",
     "deleted_candidate_uris",
     "discussion_namespaces",
+    "discussion_namespaces_sql",
     "label_counts",
+    "matching_by_hash",
     "namespaces_matching",
     "owed_map_keys",
     "pending_uris",
+    "stored_ids",
     "title_pattern",
     "titles_naming",
     "titles_naming_org",
     "top_labels",
     "unchecked_counts",
+    "versions_naming",
 ]

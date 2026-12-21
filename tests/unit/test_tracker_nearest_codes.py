@@ -15,7 +15,6 @@ import pytest
 
 from server.core.schema.vector_codec_ddl import CODED_TABLES, rewrite_statement
 from server.core.vectors import codes_state as vector_codes_state
-from server.core.vectors import quantized_setting
 from server.core.vectors.placeholders import PLACEHOLDER_COLUMNS
 from server.settings import settings
 from server.tracker.store import embed as qr
@@ -46,11 +45,8 @@ def _hit(kind: str, number: int, distance: float) -> dict[str, Any]:
 
 
 @pytest.fixture
-def _codes(monkeypatch: pytest.MonkeyPatch):
-    quantized_setting.set_quantized_codes_supported(True)
+def _codes(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "vector_search_quantized_codes", True)
-    yield
-    quantized_setting.set_quantized_codes_supported(None)
 
 
 @pytest.mark.asyncio

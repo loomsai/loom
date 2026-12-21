@@ -8,10 +8,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, Final
 
-from server.core import ch_params
+from server.core import ch_params, governance_journal
 from server.core.ch import sequential_reads
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.erasure.store.mutations import delete_scoped
+from server.erasure.store.steps_held import held_params_of
 from server.knowledge.domain.legal_holds import HELD_DOCUMENTS_SQL, HELD_TARGETS_SQL, covered_sql
 
 TABLE: Final = "loom.erasure_hold_waits"
@@ -19,8 +20,8 @@ TABLE: Final = "loom.erasure_hold_waits"
 # column in the WHERE of the same statement. `_texts` turns it into text.
 COLS: Final = (
     "org, namespace, erasure_id, source_uri, source_name, agent, "
-    "user_id, session_id, scope_type, reference, hold_ids, turns, suppression_entry, state, "
-    "created_at, finished_at, version"
+    "user_id, session_id, scope_type, reference, hold_ids, turns, suppression_entry, "
+    "decision_keys, state, created_at, finished_at, version"
 )
 INSERT_BATCH: Final = 1_000  # not a setting: rows a write sends at once
 WAIT_KEYS_PAGE: Final = 10_000  # not a setting: (org, namespace) keys a discovery read answers
@@ -67,7 +68,8 @@ async def write(rows: Sequence[Mapping[str, Any]], *, ch: _CHClient | None = Non
 
 
 # Waiting rows no active hold of their namespace covers: by the address, by any `source:`
-# tag of its head, or by the source the row names. `{held_ns}` is the one namespace.
+# tag of its head, or by the source the row names. `{held_ns}` is the one namespace, and
+# `{held_mirrors}` pairs it with its source's namespace when it is a mirror.
 _FREE: Final = f"NOT {covered_sql()}"
 
 
@@ -81,7 +83,11 @@ async def free_waiting_rows(
             f"SELECT {COLS} FROM {TABLE} FINAL WHERE org = {{org:String}} "
             f"AND namespace = {{ns:String}} AND state = 'waiting' AND {_FREE} "
             "ORDER BY erasure_id, source_uri LIMIT {lim:UInt32}",
-            params={"org": org, "ns": namespace, "held_ns": [namespace], "lim": limit},
+            params={
+                **await held_params_of(org, [namespace], ch=ch),
+                "ns": namespace,
+                "lim": limit,
+            },
         )
     return _texts(rows)
 
@@ -126,17 +132,18 @@ async def delete_done(
         for r in rows
         if int(r["version"]) <= done.get((str(r["erasure_id"]), str(r["source_uri"])), -1)
     )
-    for part in ch_params.chunks(triples):
-        await delete_scoped(
-            TABLE,
-            org=org,
-            scope_where=(
-                "namespace = {ns:String} AND (erasure_id, source_uri, version) "
-                "IN {rows:Array(Tuple(UUID, String, UInt64))}"
-            ),
-            params={"ns": namespace, "rows": list(part)},
-            ch=client,
-        )
+    with governance_journal.not_journalled("store.settled"):
+        for part in ch_params.chunks(triples):
+            await delete_scoped(
+                TABLE,
+                org=org,
+                scope_where=(
+                    "namespace = {ns:String} AND (erasure_id, source_uri, version) "
+                    "IN {rows:Array(Tuple(UUID, String, UInt64))}"
+                ),
+                params={"ns": namespace, "rows": list(part)},
+                ch=client,
+            )
     return len(triples)
 
 
@@ -197,9 +204,9 @@ async def waiting_rows_held_otherwise(
 ) -> list[dict[str, Any]]:
     """The waiting rows of the erasures in `namespaces` that an active hold of their
     namespace keeps otherwise than through the source they recorded: at a `document`
-    target, or through another `source:` tag of their head when no hold targets the
-    recorded source. The holds are read inside the statement, so only the namespaces are
-    bound."""
+    target, through another `source:` tag of their head when no hold targets the recorded
+    source, or in the document set of a `repository` target, whose rows record no source.
+    The holds are read inside the statement, so only the namespaces are bound."""
     if not erasure_ids or not namespaces:
         return []
     rows = await query_all_sliced(
@@ -212,7 +219,10 @@ async def waiting_rows_held_otherwise(
         "OR ((namespace, source_name) NOT IN (SELECT namespace, value FROM "
         f"({HELD_TARGETS_SQL}) WHERE kind = 'source') "
         f"AND (namespace, source_uri) IN ({HELD_DOCUMENTS_SQL})))",
-        {"org": org, "ids": list(erasure_ids), "held_ns": sorted(set(namespaces))},
+        {
+            **await held_params_of(org, sorted(set(namespaces)), ch=ch),
+            "ids": list(erasure_ids),
+        },
         "ids",
     )
     return _texts(rows)

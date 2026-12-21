@@ -4,9 +4,14 @@ answer to one, a JSON request, a bearer GET, a token exchange and a size-capped 
 Errors carry the HTTP status, never the vendor's response body, which can name
 documents, people or the vendor's own hosts. A rate limit raises `RateLimited`, a
 refused credential `CredentialRefused`, an id the credential cannot see `NotFound`,
-a body over the caller's size bound `TooLarge`, a request that got no answer
-`Unreachable`, and any other failure `VendorError`. Nothing here retries: the sync
-worker's next pass is the retry.
+a body over the caller's size bound or an export over the vendor's own `TooLarge`, a
+request that got no answer `Unreachable`, a redirect `Redirected`, and any other
+failure `VendorError`. An answer that is no success is never read as data. Nothing
+here retries: the sync worker's next pass is the retry.
+
+Every request but a token exchange draws from the upstream budget of the scope its
+entry point opened before it is sent, and reports its answer's rate-limit headers
+(`server.clients.upstream_draw`); a refused draw is `RateLimited`.
 
 Each helper takes the `httpx.AsyncClient` to send with, so a client module keeps
 its own `get_client` name and a test replaces it there.
@@ -20,8 +25,10 @@ from typing import Any
 
 import httpx
 
+from server.clients import upstream_draw
 from server.clients._checked_access import CheckedAccess, Credential
 from server.core.capped_body import read_capped
+from server.core.upstream_budget import Declared
 from server.settings import settings
 
 
@@ -59,6 +66,15 @@ class TooLarge(VendorError):
     pass
 
 
+class Redirected(VendorError):
+    """The vendor answered a redirect, and no request went to the address it names.
+    `location` is that address in absolute form; the message never holds it."""
+
+    def __init__(self, message: str, *, status: int, location: str) -> None:
+        super().__init__(message, status=status)
+        self.location = location
+
+
 # The `reason` (or `status`) an error body gives a 403 that is a rate limit, not a
 # refusal; compared lower-cased.
 _RATE_LIMIT_REASONS = {
@@ -69,6 +85,11 @@ _RATE_LIMIT_REASONS = {
     "rate_limit_exceeded",
     "resource_exhausted",
 }
+
+
+# The reason a 403 gives an export past the store's own size limit: the file is too
+# large, the credential is not refused.
+_TOO_LARGE_REASONS = {"exportsizelimitexceeded"}
 
 
 def _error_reasons(resp: httpx.Response) -> set[str]:
@@ -94,17 +115,48 @@ def _rate_limited(resp: httpx.Response) -> bool:
     )
 
 
+async def draw(what: str, documented: Declared | None = None) -> None:
+    """One call from the scope's upstream budget; RateLimited when it refuses."""
+    try:
+        await upstream_draw.draw(documented=documented)
+    except upstream_draw.BudgetDenied as e:
+        raise RateLimited(f"{what}: rate_limited", status=429) from e
+
+
+async def observe(
+    resp: httpx.Response, headers: httpx.Headers, documented: Declared | None = None
+) -> None:
+    """Report an answer to the budget; a 403 that is a rate limit counts as a 429."""
+    status = 429 if _rate_limited(resp) else resp.status_code
+    await upstream_draw.observed(status, headers, documented=documented)
+
+
 def raise_for_status(resp: httpx.Response, what: str) -> None:
     """The error an answer of 400 or more stands for; nothing for a success."""
     status = resp.status_code
     if _rate_limited(resp):
         raise RateLimited(f"{what}: rate_limited", status=status)
+    if status == 403 and _error_reasons(resp) & _TOO_LARGE_REASONS:
+        raise TooLarge(f"{what}: export_too_large", status=status)
     if status in (401, 403):
         raise CredentialRefused(f"{what}: http_{status}", status=status)
     if status == 404:
         raise NotFound(f"{what}: http_404", status=404)
     if status >= 400:
         raise VendorError(f"{what}: http_{status}", status=status)
+
+
+def raise_unless_success(resp: httpx.Response, what: str) -> None:
+    """The error any answer that is no success stands for: `raise_for_status`'s for 400
+    or more, `Redirected` for a redirect, VendorError for any other."""
+    raise_for_status(resp, what)
+    if resp.is_success:
+        return
+    message = f"{what}: http_{resp.status_code}"
+    if resp.has_redirect_location:
+        location = str(resp.url.join(resp.headers["Location"]))
+        raise Redirected(message, status=resp.status_code, location=location)
+    raise VendorError(message, status=resp.status_code)
 
 
 def json_object(body: bytes, what: str) -> dict[str, Any]:
@@ -126,18 +178,23 @@ async def request_json(
     *,
     checked: CheckedAccess | None = None,
     max_bytes: int | None = None,
+    documented: Declared | None = None,
     **kw: Any,
 ) -> dict[str, Any]:
-    """One request (`kw` goes to `client.request`) and its JSON object answer."""
+    """One request (`kw` goes to `client.request`) and its JSON object answer, drawn at
+    the upstream's `documented` rate unless the source declares one."""
+    await draw(what, documented)
+    oversized = False
     try:
         if checked is None:
             resp = await client.request(method, url, **kw)
+            headers = resp.headers
         else:
             async with asyncio.timeout_at(checked.deadline):
-                headers = dict(kw.pop("headers", {}) or {})
-                headers["Authorization"] = await checked.authorization(url)
+                request_headers = dict(kw.pop("headers", {}) or {})
+                request_headers["Authorization"] = await checked.authorization(url)
                 async with client.stream(
-                    method, url, headers=headers, follow_redirects=False, **kw
+                    method, url, headers=request_headers, follow_redirects=False, **kw
                 ) as resp:
                     body = await read_capped(
                         resp,
@@ -145,15 +202,16 @@ async def request_json(
                         if max_bytes is not None
                         else settings.knowledge_source_sync_max_file_bytes,
                     )
+                    headers = resp.headers
                 await checked.check()
-            if body is None:
-                raise TooLarge(f"{what}: body exceeds the source size bound")
-            resp = httpx.Response(resp.status_code, content=body)
+            oversized = body is None
+            resp = httpx.Response(resp.status_code, content=body or b"")
     except httpx.RequestError as e:
         raise Unreachable(f"{what}: {type(e).__name__}") from e
-    raise_for_status(resp, what)
-    if checked is not None and not resp.is_success:
-        raise VendorError(f"{what}: http_{resp.status_code}", status=resp.status_code)
+    await observe(resp, headers, documented)
+    if oversized:
+        raise TooLarge(f"{what}: body exceeds the source size bound")
+    raise_unless_success(resp, what)
     return json_object(resp.content, what)
 
 
@@ -177,7 +235,8 @@ async def exchange_token(
     client: httpx.AsyncClient, url: str, what: str, **kw: Any
 ) -> dict[str, Any]:
     """A token endpoint's answer to a POST (`kw` goes to `client.post`), which holds
-    an `access_token`."""
+    an `access_token`. An identity provider's token endpoint is no source's upstream:
+    it draws nothing."""
     try:
         resp = await client.post(url, **kw)
     except httpx.RequestError as e:
@@ -185,7 +244,7 @@ async def exchange_token(
     # A token endpoint answers an unknown or revoked credential with a 400 too.
     if resp.status_code == 400:
         raise CredentialRefused(f"{what}: http_400", status=400)
-    raise_for_status(resp, what)
+    raise_unless_success(resp, what)
     answer = json_object(resp.content, what)
     token = answer.get("access_token")
     if not isinstance(token, str) or not token:
@@ -196,14 +255,15 @@ async def exchange_token(
 async def get_capped(
     client: httpx.AsyncClient,
     url: str,
-    token: Credential,
+    token: Credential | None,
     what: str,
     *,
     max_bytes: int,
     params: dict[str, Any] | None = None,
 ) -> bytes:
-    """The body of a GET with `token` as the bearer credential, read up to
-    `max_bytes`; TooLarge past it."""
+    """The body of a GET with `token` as the bearer credential (None sends no
+    `Authorization`), read up to `max_bytes`; TooLarge past it."""
+    await draw(what)
     if isinstance(token, CheckedAccess):
         try:
             async with asyncio.timeout_at(token.deadline):
@@ -212,21 +272,23 @@ async def get_capped(
                     "GET", url, headers=headers, params=params, follow_redirects=False
                 ) as resp:
                     body = await read_capped(resp, max_bytes)
+                    answered = resp.headers
                 await token.check()
+            checked = httpx.Response(resp.status_code, content=body or b"")
+            await observe(checked, answered)
             if body is None:
                 raise TooLarge(f"{what}: over {max_bytes} bytes")
-            raise_for_status(httpx.Response(resp.status_code, content=body), what)
-            if not resp.is_success:
-                raise VendorError(f"{what}: http_{resp.status_code}", status=resp.status_code)
+            raise_unless_success(checked, what)
             return body
         except httpx.RequestError as e:
             raise Unreachable(f"{what}: {type(e).__name__}") from e
-    headers = {"Authorization": f"Bearer {token}"}
+    headers = {} if token is None else {"Authorization": f"Bearer {token}"}
     try:
         async with client.stream("GET", url, headers=headers, params=params) as resp:
             if resp.status_code >= 400:
                 await resp.aread()  # the error body tells a rate limit from a refusal
-                raise_for_status(resp, what)
+            await observe(resp, resp.headers)
+            raise_unless_success(resp, what)
             body = await read_capped(resp, max_bytes)
     except httpx.RequestError as e:
         raise Unreachable(f"{what}: {type(e).__name__}") from e

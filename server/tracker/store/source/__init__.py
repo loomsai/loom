@@ -4,12 +4,13 @@ request, on behalf of one tracker namespace, with that namespace's credential.
 Every reader here is addressed at `(org, namespace)`, the tracker namespace the
 transport (or the code-namespace binding) already authorized. The namespace's
 configuration (`server/tracker/domain/namespaces.py`) decides the predicate
-and the credential (one for every namespace): a standard namespace
-`is_private = 0` on every statement; a restricted namespace reads with the
-private user and only while its directory row says `restricted` (a row that
-is missing or standard would have let a wider gate through, so the source
-refuses — fail closed). The rows come back in the shape the tracker facts
-and handlers consume.
+and the credential (one for every namespace): every statement carries the
+scope predicate (`server/tracker/domain/scope.py`), the namespace's repositories
+and, for a standard namespace, `is_private = 0`; a restricted namespace reads the
+private rows its declared audience reaches, only while its directory row says
+`restricted` (a row that is missing or standard would have let a wider gate
+through, so the source refuses — fail closed), and nothing without an audience.
+The rows come back in the shape the tracker facts and handlers consume.
 
 Cost discipline: one bounded read per call (`LOOM_TRACKER_LIVE_BUDGET_MS`, the
 client's `max_execution_time` behind it), a per-credential breaker, and a

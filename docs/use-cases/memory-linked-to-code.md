@@ -26,6 +26,35 @@ the `memory_code_links` worker that keeps the links is on by default.
 To see the change in a read response, [save a lesson, edit its source and check the
 reported commit](#check-a-lesson-after-a-code-edit).
 
+### Find stale memories after the code changes
+
+1. Index the repository, and save lessons with its `repo:<id>` tag or in its code
+   namespace, so a lesson that names a function, class or file is linked to that
+   definition. The Claude Code and Codex plugins tag the lessons they extract.
+2. Commit and push the change to the indexed trunk. After the index and link worker
+   process the commit, a read that serves the lesson carries `code_state: "changed"`,
+   and `changed_since` names the commit. A pure move reads `moved`; removed code reads
+   `missing`.
+3. To list every stale lesson in a namespace at once, call the read-only
+   [`namespace.validate`](../reference/operations/namespace.md#namespacevalidate) report and review its
+   `code_links_stale` findings.
+4. Choose what happens next with `code_change_policy`: `retire_removed` (the default),
+   `flag` or `revise`. No policy rewrites the memory.
+
+### What happens when linked code changes?
+
+| Question                                      | Answer                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Pushed commit or uncommitted edit             | The `memory_code_links` worker rechecks a link against the repository's indexed head, after that commit is fetched and indexed. The index stores the configured branch's commits and reads nothing from an agent's checkout, so an uncommitted or unpushed edit leaves `code_state` as it was.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Modified, renamed or deleted symbol           | A definition whose fingerprint differs from the link's baseline reads `changed`, and `changed_since` is that indexed commit. The same fingerprint at another path or name reads `moved`, and a read names the new place. A method a renamed class carried reads `changed` even when its own text matches. A definition that is not found reads `missing`, or `unresolved` when the follow cannot tell which definition it became.                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Read-time warning, search drop or hard stop   | The read returns the memory with `code_state`. For `changed`, `unresolved` or `missing`, the line asks the caller to check the code, and `use_guidance.next_step` is `recheck_source`. A stale link does not fail the request. Search leaves the memory out only when every link is `missing`, the caps cut no mention or link, the namespace policy is `retire_removed` (the default) or `revise`, and the memory is not pinned, locked or verified by a person. `memory.ask` retrieves through that search, and a `context.pack` startup listing applies the same drop. `memory.get` returns the memory with its links. A `changed`, `unresolved` or `missing` memory that search still serves moves below the next three results on the first page (`LOOM_MEMORY_SEARCH_CODE_CHANGED_PLACES`). `flag` keeps every such memory in search. A `moved` memory keeps its rank. |
+| Who sees `possibly_stale` and the stale flags | Every caller who can read the memory sees its `code_state` on the read that serves it, over HTTP, MCP and the SDKs. A link into a code namespace the caller cannot read is left out of the served `code_state` and counted as live when search decides whether to drop the memory. `possibly_stale` is the trust class of a document mark, on `knowledge.get` `stale_sections` and `knowledge.list` `marks`, for every reader of the document. A caller who cannot read the repository still receives the mark and is told the section may be stale, with `change_readable: false` and no commit, author or place. Search keeps the section. A mark that ranks it lower moves the hit down the same three places.                                                                                                                                                            |
+
+[Link states and policies](../concepts/memory.md#memories-linked-to-code).
+What a document mark shows, and what an unreadable repository hides:
+[How a stale section ranks](../features/living-documents.md#how-a-stale-section-ranks) ·
+[A caller who cannot read the repository](../features/living-documents.md#a-caller-who-cannot-read-the-repository).
+
 ## When not to pick ClickHouse Loom
 
 Do not pick ClickHouse Loom when the lesson names no code. No code change can flag it. Uncommitted work in a checkout is not in the index. One person on one machine runs [Loom Lite](loom-lite.md). The package is not on PyPI yet.
@@ -35,6 +64,14 @@ Do not pick ClickHouse Loom when the lesson names no code. No code change can fl
   "@context": "https://schema.org",
   "@type": "FAQPage",
   "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "How do I detect stale memories in my coding agent after the code changes?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Link each memory to the code it names. In ClickHouse Loom, index the repository and save lessons with its repo tag or in its code namespace; the Claude Code and Codex plugins tag the lessons they extract. After a commit to the indexed trunk is processed, a read that serves the lesson carries code_state changed and changed_since names the commit; a pure move reads moved and removed code reads missing. To list every stale lesson in a namespace at once, call the read-only namespace.validate report and review its code_links_stale findings. The namespace policy code_change_policy (retire_removed by default, flag or revise) decides what happens next, and no policy rewrites the memory. Uncommitted editor changes do not trigger the check, and a lesson that names no code cannot be flagged."
+      }
+    },
     {
       "@type": "Question",
       "name": "How do I detect stale memories in a coding agent after a refactor?",

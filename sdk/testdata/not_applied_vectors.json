@@ -1,0 +1,265 @@
+{
+  "description": "Not-applied vectors: every Loom SDK checks a 2xx answer against the op's row of request field to proof field (applied, in order; \"\" when ignored_args alone tells, entries[].f for a field of each entries item). A field is sent when the payload carries it not null, entries[].f when some entry does, and audience also when the row names audience and headers carry a non-blank X-Loom-Audience, named in any case. A sent field is not applied when the answer's ignored_args names it (the bare name of entries[].f) or its proof is absent or null. raises is null when nothing is missing; else fields are the missing names in the row's order with entries[]. dropped, stored is the opposite of read_only, and message, when given, is the error's text. The Python and TypeScript SDKs raise OlderReplicaError, with words of its own, when expected_revision is among the fields.",
+  "vectors": [
+    {
+      "name": "an ignored top-level field on a read",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "person_email": "" },
+      "payload": { "person_email": "ada@example.com" },
+      "headers": {},
+      "answer": { "rows": [], "ignored_args": ["person_email"] },
+      "raises": {
+        "fields": ["person_email"],
+        "stored": false,
+        "message": "probe.read: this server does not support person_email; it answered without it"
+      }
+    },
+    {
+      "name": "the same read applied",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "person_email": "" },
+      "payload": { "person_email": "ada@example.com" },
+      "headers": {},
+      "answer": { "rows": [] },
+      "raises": null
+    },
+    {
+      "name": "a field not sent but named in ignored_args",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "person_email": "" },
+      "payload": { "status": "done" },
+      "headers": {},
+      "answer": { "rows": [], "ignored_args": ["person_email"] },
+      "raises": null
+    },
+    {
+      "name": "a null value is not sent",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "person_email": "" },
+      "payload": { "person_email": null },
+      "headers": {},
+      "answer": { "rows": [], "ignored_args": ["person_email"] },
+      "raises": null
+    },
+    {
+      "name": "a write stored without its proof",
+      "op": "probe.write",
+      "read_only": false,
+      "applied": { "read_back": "read_back" },
+      "payload": { "offers": false, "read_back": true },
+      "headers": {},
+      "answer": { "offers": false },
+      "raises": {
+        "fields": ["read_back"],
+        "stored": true,
+        "message": "probe.write: this server does not support read_back; it stored the write without it"
+      }
+    },
+    {
+      "name": "a false value is sent",
+      "op": "probe.write",
+      "read_only": false,
+      "applied": { "read_back": "read_back" },
+      "payload": { "read_back": false },
+      "headers": {},
+      "answer": { "offers": false },
+      "raises": {
+        "fields": ["read_back"],
+        "stored": true,
+        "message": "probe.write: this server does not support read_back; it stored the write without it"
+      }
+    },
+    {
+      "name": "a null proof proves nothing",
+      "op": "probe.write",
+      "read_only": false,
+      "applied": { "read_back": "read_back" },
+      "payload": { "read_back": true },
+      "headers": {},
+      "answer": { "offers": false, "read_back": null },
+      "raises": {
+        "fields": ["read_back"],
+        "stored": true,
+        "message": "probe.write: this server does not support read_back; it stored the write without it"
+      }
+    },
+    {
+      "name": "a proof present",
+      "op": "probe.write",
+      "read_only": false,
+      "applied": { "read_back": "read_back" },
+      "payload": { "offers": false, "read_back": true },
+      "headers": {},
+      "answer": { "offers": false, "read_back": true },
+      "raises": null
+    },
+    {
+      "name": "a write stored without two fields",
+      "op": "probe.write",
+      "read_only": false,
+      "applied": { "depends_on": "", "supersedes": "" },
+      "payload": { "depends_on": ["decision:a"], "supersedes": ["decision:b"] },
+      "headers": {},
+      "answer": { "written": true, "ignored_args": ["supersedes", "depends_on"] },
+      "raises": {
+        "fields": ["depends_on", "supersedes"],
+        "stored": true,
+        "message": "probe.write: this server does not support depends_on, supersedes; it stored the write without them"
+      }
+    },
+    {
+      "name": "an ignored field and a missing proof together",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "lines": "line_count", "delimiter": "" },
+      "payload": { "delimiter": "/", "lines": { "start": 1, "end": 2 } },
+      "headers": {},
+      "answer": { "rows": [], "ignored_args": ["delimiter"] },
+      "raises": {
+        "fields": ["lines", "delimiter"],
+        "stored": false,
+        "message": "probe.read: this server does not support lines, delimiter; it answered without them"
+      }
+    },
+    {
+      "name": "an entries field without its proof",
+      "op": "probe.bulk",
+      "read_only": false,
+      "applied": { "entries[].replaces": "replaces_linked" },
+      "payload": { "entries": [{ "source_uri": "a" }, { "source_uri": "b", "replaces": "c" }] },
+      "headers": {},
+      "answer": { "written": [] },
+      "raises": {
+        "fields": ["replaces"],
+        "stored": true,
+        "message": "probe.bulk: this server does not support replaces; it stored the write without it"
+      }
+    },
+    {
+      "name": "an entries field with its proof",
+      "op": "probe.bulk",
+      "read_only": false,
+      "applied": { "entries[].replaces": "replaces_linked" },
+      "payload": { "entries": [{ "source_uri": "b", "replaces": "c" }] },
+      "headers": {},
+      "answer": { "written": [], "replaces_linked": 1 },
+      "raises": null
+    },
+    {
+      "name": "an entries field named by its bare name",
+      "op": "probe.bulk",
+      "read_only": false,
+      "applied": { "entries[].replaces": "replaces_linked" },
+      "payload": { "entries": [{ "source_uri": "b", "replaces": "c" }] },
+      "headers": {},
+      "answer": { "written": [], "replaces_linked": 1, "ignored_args": ["replaces"] },
+      "raises": {
+        "fields": ["replaces"],
+        "stored": true,
+        "message": "probe.bulk: this server does not support replaces; it stored the write without it"
+      }
+    },
+    {
+      "name": "an entries field carried by no entry",
+      "op": "probe.bulk",
+      "read_only": false,
+      "applied": { "entries[].replaces": "replaces_linked" },
+      "payload": { "entries": [{ "source_uri": "a" }, { "source_uri": "b", "replaces": null }] },
+      "headers": {},
+      "answer": { "written": [] },
+      "raises": null
+    },
+    {
+      "name": "audience in the body with no echo",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "audience": "audience" },
+      "payload": { "query": "q", "audience": ["group:g1"] },
+      "headers": {},
+      "answer": { "results": [] },
+      "raises": {
+        "fields": ["audience"],
+        "stored": false,
+        "message": "probe.read: this server does not support audience; it answered without it"
+      }
+    },
+    {
+      "name": "audience in the body with its echo",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "audience": "audience" },
+      "payload": { "query": "q", "audience": ["group:g1"] },
+      "headers": {},
+      "answer": { "results": [], "audience": ["group:g1"] },
+      "raises": null
+    },
+    {
+      "name": "the audience header in mixed case with no echo",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "audience": "audience" },
+      "payload": { "query": "q" },
+      "headers": { "x-LOOM-audience": "group:g1" },
+      "answer": { "results": [] },
+      "raises": {
+        "fields": ["audience"],
+        "stored": false,
+        "message": "probe.read: this server does not support audience; it answered without it"
+      }
+    },
+    {
+      "name": "the audience header with its echo",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "audience": "audience" },
+      "payload": { "query": "q" },
+      "headers": { "X-Loom-Audience": "group:g1" },
+      "answer": { "results": [], "audience": ["group:g1"] },
+      "raises": null
+    },
+    {
+      "name": "a blank audience header",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "audience": "audience" },
+      "payload": { "query": "q" },
+      "headers": { "X-Loom-Audience": "  " },
+      "answer": { "results": [] },
+      "raises": null
+    },
+    {
+      "name": "an audience sent to an op whose row does not name it",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": { "since": "" },
+      "payload": { "query": "q", "audience": "group:g1" },
+      "headers": { "X-Loom-Audience": "group:g1" },
+      "answer": { "results": [] },
+      "raises": null
+    },
+    {
+      "name": "an op with no row",
+      "op": "probe.read",
+      "read_only": true,
+      "applied": {},
+      "payload": { "person_email": "ada@example.com" },
+      "headers": { "X-Loom-Audience": "group:g1" },
+      "answer": { "rows": [], "ignored_args": ["person_email"] },
+      "raises": null
+    },
+    {
+      "name": "expected_revision without its outcome",
+      "op": "probe.write",
+      "read_only": false,
+      "applied": { "expected_revision": "outcome" },
+      "payload": { "source_uri": "a", "expected_revision": 6 },
+      "headers": {},
+      "answer": { "deleted": true },
+      "raises": { "fields": ["expected_revision"], "stored": true }
+    }
+  ]
+}

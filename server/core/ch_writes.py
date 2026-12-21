@@ -186,8 +186,11 @@ def dedup_settings(token: str, base: dict[str, Any] | None) -> dict[str, Any]:
     synchronous whatever its caller asked for (`CHClient._insert_rows`). The two
     switches decide where `deduplicate_insert` is `backward_compatible_choice`, the
     value of a profile that sets it or of a `compatibility` level that predates the
-    default of `enable`."""
+    default of `enable`. Without a token, `base` alone: the client's per-batch token
+    stays."""
     out = dict(base or {})
+    if not token:
+        return out
     out.setdefault("insert_deduplication_token", token)
     if out.get("async_insert") == 1:
         out["async_insert_deduplicate"] = 1

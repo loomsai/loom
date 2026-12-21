@@ -76,6 +76,21 @@ function shim(tool, args, opts = {}) {
   return runRaw(process.execPath, [path.join(BIN, tool), ...args], { ...opts, env });
 }
 
+/** The code.enclosing answer to the request body `raw`: every location resolves to `<file>::fn<line>`. */
+function resolved(raw) {
+  const { locations = [] } = JSON.parse(raw || "{}");
+  const results = locations.map((loc) => {
+    const i = loc.lastIndexOf(":");
+    const p = loc.slice(0, i);
+    return {
+      path: p,
+      line: Number(loc.slice(i + 1)),
+      qualified_name: `${path.basename(p)}::fn${loc.slice(i + 1)}`,
+    };
+  });
+  return JSON.stringify({ results, as_of: { commit: "abc1234567" } });
+}
+
 /** A code.enclosing stand-in: every location resolves to `<file>::fn<line>`. */
 async function withServer(mode, fn) {
   const seen = [];
@@ -91,17 +106,7 @@ async function withServer(mode, fn) {
       }
       res.setHeader("content-type", "application/json");
       if (mode === "garbage") return res.end("{not json");
-      const { locations = [] } = JSON.parse(raw || "{}");
-      const results = locations.map((loc) => {
-        const i = loc.lastIndexOf(":");
-        const p = loc.slice(0, i);
-        return {
-          path: p,
-          line: Number(loc.slice(i + 1)),
-          qualified_name: `${path.basename(p)}::fn${loc.slice(i + 1)}`,
-        };
-      });
-      res.end(JSON.stringify({ results, as_of: { commit: "abc1234567" } }));
+      res.end(resolved(raw));
     });
   });
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -292,6 +297,66 @@ test("grep: received failures and an admitted stalled fetch give native output",
       assert.equal(seen.watchdogExpired, false, mode);
       assert.ok(got.ms < 3000, `${mode} took ${got.ms} ms`);
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A stand-in that answers `/v1/code.enclosing` with `status` and the `Location` that
+ * `to` gives for its own address, and any other path with results.
+ */
+async function withRedirect(status, to, fn) {
+  const seen = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => (raw += c));
+    req.on("end", () => {
+      seen.push({ method: req.method, url: req.url, auth: req.headers.authorization });
+      if (req.url !== "/v1/code.enclosing") {
+        res.setHeader("content-type", "application/json");
+        return res.end(resolved(raw));
+      }
+      res.statusCode = status;
+      res.setHeader("location", to(`http://127.0.0.1:${server.address().port}`));
+      res.end();
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  try {
+    return await fn(`http://127.0.0.1:${server.address().port}`, seen);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+}
+
+test("grep: a redirect answer is not followed and gives native output", {
+  skip: !NATIVE.grep && "no native grep on PATH",
+}, async () => {
+  const dir = checkout();
+  try {
+    const want = await runRaw(NATIVE.grep, ["-rn", "foo", "src"], { cwd: dir });
+    await withServer("ok", async (second, atSecond) => {
+      const cases = [
+        [307, "another origin", () => `${second}/v1/code.enclosing`],
+        [302, "another origin", () => `${second}/v1/code.enclosing`],
+        [307, "another path of the same origin", (own) => `${own}/moved/v1/code.enclosing`],
+      ];
+      for (const [status, where, to] of cases) {
+        const label = `${status} to ${where}`;
+        await withRedirect(status, to, async (first, atFirst) => {
+          const got = await shim("grep", ["-rn", "foo", "src"], {
+            cwd: dir,
+            env: { LOOM_API_KEY: "t", LOOM_BASE_URL: first, LOOM_GREP_SHIM_TIMEOUT_MS: "5000" },
+          });
+          assert.deepEqual(atFirst, [{ method: "POST", url: "/v1/code.enclosing", auth: "Bearer t" }], label);
+          assert.deepEqual(atSecond, [], label);
+          assert.equal(got.code, want.code, label);
+          assert.equal(got.out.equals(want.out), true, label);
+        });
+      }
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

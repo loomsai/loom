@@ -18,6 +18,11 @@ from server.knowledge.store import connected_accounts as store
 from server.settings import settings
 
 
+def connect_url(kind: str) -> str:
+    """The dashboard page where the caller connects an account of `kind`."""
+    return f"{settings.public_base_url.rstrip('/')}/settings/connected-accounts?kind={kind}"
+
+
 def _connect_available(kind: str) -> bool:
     try:
         accounts.client(kind)
@@ -45,7 +50,7 @@ async def handle_connection_list(input: ConnectionListInput) -> ConnectionListOu
                 if connected and account is not None
                 else None,
                 scopes=list(account.scopes) if connected and account is not None else [],
-                connect_url=f"{settings.public_base_url.rstrip('/')}/settings/connected-accounts?kind={kind}",
+                connect_url=connect_url(kind),
             )
         )
     return ConnectionListOutput(connections=entries)

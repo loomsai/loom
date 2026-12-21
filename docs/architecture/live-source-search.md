@@ -31,15 +31,37 @@ checks, not an atomic lock on a remote document.
 
 ## Work bounds and coverage
 
-One five-second deadline covers account discovery, credential checkout, native
-search and final assembly. The leg considers at most three eligible registrations
-in namespace/name order and returns at most ten hits in total. Each provider
-response is capped at the smaller of 256 KiB and the configured source response
-limit. There are no retries or pagination.
+Each registration searched is one live leg run by the [live broker](live-broker.md). Every
+leg starts at once, under its own deadline, breaker and share of the org's legs in flight,
+so one slow or failing registration cuts only its own hits. A leg's native calls, and the
+renewal of its hits, draw on the upstream budget the registration's sync turns draw on:
+its account connection's ([upstream budgets](upstream-budgets.md)).
 
-The `knowledge_live_search_*` settings can reduce the deadline, registration and
-hit counts, response bytes, source item count and Notion ancestor count. Their
-defaults are these ceilings; configuration cannot increase them.
+One deadline covers account discovery, credential checkout, native search and final
+assembly: `knowledge_live_search_timeout_s` (5 s), or the request's `live_deadline_ms` on
+`search.query`, at most `knowledge_live_search_timeout_max_s` (30 s); a larger value is
+served at that ceiling and named in the answer's `applied`. The legs stop halfway to the
+deadline. The hits are then renewed, every registration's at once and four hits of one
+registration at a time, for half the time left, which leaves the rest to the reply's own
+recheck and delivery. On `search.query` the live search is one of the search's sections,
+so it also ends at the search's deadline when that comes first
+([unified search](../features/unified-search.md#sections-the-deadline-and-coverage)). That
+deadline leaves out the waits on the providers, the searches', the renewals' and a leg's
+wait for a slot of its org's share, so a slow registration, or the org's other searches,
+cost only that registration's hits rather than cutting the section.
+
+The search reads at most `knowledge_live_search_max_sources` (16) eligible registrations
+in namespace/name order; a further one is not asked and its leg reads `skipped` with
+`source_limit`. It returns at most `knowledge_live_search_max_hits` (100) hits, the
+smaller of that and `top_k`: each registration asks for its share of that budget, and the
+hits are served in registration order until the budget is filled. Each provider response
+is capped at the smaller of `knowledge_live_search_response_max_bytes` (1 MiB) and the
+configured source response limit. A leg whose connection dropped runs once more while
+`live_leg_min_ms` is left; there is no pagination.
+
+The `knowledge_live_search_*` settings are admin limits, read at call time. Raise one only
+after every replica runs a build that accepts the new value: a build that still has the
+old bound (5 s, 3 registrations, 10 hits, 256 KiB) refuses a larger one.
 
 Drive uses native full-text search constrained to registered folders, shared
 drives or filters. At most four source items are searched. Folder searches cover
@@ -58,9 +80,39 @@ the request to the workspace. Ingestion project slugs alone do not authorize a
 live search; the registration must contain a project UUID.
 
 Live search runs only on the first page, without tags, for queries of at most
-1,000 characters. It ignores memory retrieval recipes. An unavailable or timed-out
-leg contributes no live section and leaves indexed sections unchanged. Cancellation
-or failure of indexed search cancels and joins its owned live task.
+1,000 characters. It ignores memory retrieval recipes. On `search.query` the live section
+reports a leg of its own, `live`, and one leg per registration, `live:<name>`
+(`live:<namespace>/<name>` when two share a name), with the registration's state, reason,
+hits and time:
+
+- `searched`: the registration answered; its `hits` count the hits served, 0 when the
+  registrations before it filled the hit budget, which leaves the answer complete;
+- `cut_off` with `deadline`: its leg ran out of time, or its hits could not be renewed in
+  time;
+- `unavailable`: the search failed (`upstream_error`, no cause given), its breaker is open
+  (`breaker_open`), its hits failed their renewal, or the caller's access could not be
+  verified (`reach_unverified`);
+- `rate_limited`: its upstream, or its credential's budget, refused the call;
+  `retry_after_s` gives the seconds until the budget lets the next call out, and the
+  answer's `degraded` lists `knowledge: live_rate_limited`;
+- `skipped`: `source_limit` past the registration limit, `budget` when too many live legs
+  of the org, or of the registration, ran at once.
+
+The `live` leg is `searched` when every registration's leg searched, `partial` when some
+did, and otherwise reads as the first registration's leg. The `summary` coverage view, the
+default, lists a registration's leg only when it did not search, so 16 registrations
+searched keep the block within its bound; `full` lists every one. A row the provider
+returned that the registration's scope does not hold is not served and is counted in
+`coverage.withheld.unplaceable`, which makes the answer incomplete: the row took a place
+in the provider's one page of results, so the registration may hold matches that were not
+returned. Notion's search covers the whole workspace, so a Notion registration whose
+workspace holds matching pages outside its scope reads incomplete. The `live` leg reads
+`skipped` with `not_configured` when the caller has no connected registration to search,
+and `unavailable` with `BACKEND_UNAVAILABLE` and no cause when the registrations cannot be
+listed. It runs beside the indexed sections: one of them that fails reports its own leg
+and leaves the live search running. The search's deadline cancels a live search still
+running, whose leg then reads `cut_off` with `deadline` while the finished sections are
+served, and the caller's cancellation cancels it with every other section.
 
 ## Named sources on `knowledge.search`
 
@@ -84,25 +136,27 @@ and the personal collection's own name included.
 
 Each outcome has a `status`, a count of `hits` and a `reason`:
 
-| `status`      | `reason`   | Meaning                                                                                                                                                                       |
-| ------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `searched`    |            | The source answered. `hits` counts its results in the section; 0 means it had none.                                                                                           |
-| `skipped`     | `kind`     | The source has no live search for this caller: a shared, crawled or worker source, a connection whose documents are not served per reader, or a kind without a native search. |
-| `skipped`     | `owner`    | The source is another person's connection.                                                                                                                                    |
-| `skipped`     | `inactive` | The caller's own registration is removed or no longer connected.                                                                                                              |
-| `skipped`     | `limit`    | More searchable sources were named than `knowledge_live_search_max_sources` allows.                                                                                           |
-| `cut_off`     | `hits`     | Earlier sources filled the hit budget, the smaller of `top_k` and `knowledge_live_search_max_hits`, so this one was not asked.                                                |
-| `cut_off`     | `time`     | The deadline passed. The section holds no hit.                                                                                                                                |
-| `unavailable` |            | The search could not be made, or its hits could not be confirmed. No cause is given.                                                                                          |
-| `not_found`   |            | No active source has that name in a namespace the request reads.                                                                                                              |
+| `status`       | `reason`   | Meaning                                                                                                                                                                       |
+| -------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `searched`     |            | The source answered. `hits` counts its results in the section; 0 means it had none.                                                                                           |
+| `skipped`      | `kind`     | The source has no live search for this caller: a shared, crawled or worker source, a connection whose documents are not served per reader, or a kind without a native search. |
+| `skipped`      | `owner`    | The source is another person's connection.                                                                                                                                    |
+| `skipped`      | `inactive` | The caller's own registration is removed or no longer connected.                                                                                                              |
+| `skipped`      | `limit`    | More searchable sources were named than `knowledge_live_search_max_sources` allows, or the org ran too many live legs at once.                                                |
+| `cut_off`      | `hits`     | Earlier sources filled the hit budget, the smaller of `top_k` and `knowledge_live_search_max_hits`, so none of this one's hits were served.                                   |
+| `cut_off`      | `time`     | This source ran out of time, or its hits could not be renewed in time. The other sources' hits are served.                                                                    |
+| `unavailable`  |            | The search could not be made, or its hits could not be confirmed. No cause is given.                                                                                          |
+| `rate_limited` |            | The source's [upstream budget](upstream-budgets.md) refused the call, or the upstream answered with a rate limit. No call is retried within the request.                      |
+| `not_found`    |            | No active source has that name in a namespace the request reads.                                                                                                              |
 
 Every name is classified before the first provider call, so a name that reads
-`not_found` or `skipped` keeps that word when the budget or the deadline ends the
-search. A source that fails before the deadline reads `unavailable`, and the next one is
-asked. One source that never answers costs the request its live hits: at the deadline
-the source in flight, every source not yet asked and every source that had answered read
-`cut_off` with `time` and `hits: 0`. When the publication check fails before the
-deadline, the section holds no hit and every `searched` source reads `unavailable`.
+`not_found` or `skipped` keeps that word whatever the searched sources answer. The named
+sources are then searched at once, each as its own leg, and their hits fill the budget in
+the request's order. A source that fails reads `unavailable`, and one that does not answer
+in time reads `cut_off` with `time` and `hits: 0`; the other sources keep their hits. A
+source whose hits fail their renewal before the reply reads `unavailable` alone. When the
+renewed hits cannot be kept to the reply, the section holds no hit and every `searched`
+source reads `unavailable`, or `cut_off` with `time` once the deadline passed.
 
 The section's `reason` is set when a gate refuses the whole request. Every outcome then
 reads `unavailable`, no store is read and the request is not marked:

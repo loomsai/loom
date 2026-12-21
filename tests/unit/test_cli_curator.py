@@ -1490,6 +1490,31 @@ def test_status_prints_reported_lines_and_open_counts() -> None:
     assert lines[1] == "  Reported document (1): kb://a\\nb (report rep-1)"
 
 
+def test_status_counts_open_removal_requests() -> None:
+    """Fails when open removal requests are not counted after missing knowledge, when a
+    namespace whose only open reports are removal requests prints no counts line, or when
+    a namespace with none prints a removal count."""
+    only = {
+        **REPORTS,
+        "missing": 0,
+        "incorrect": 0,
+        "outdated": 0,
+        "remove": 1,
+        "documents": [],
+        "not_listed": 0,
+    }
+    assert _report_lines({"items": [], "unavailable": "", "reports": only}) == [
+        "flagged: 0",
+        "reports: 0 incorrect, 0 outdated, 0 missing knowledge, 1 removal request; oldest 12 days",
+    ]
+    two = {**only, "remove": 2}
+    assert _report_lines({"items": [], "unavailable": "", "reports": two})[1].endswith(
+        "0 missing knowledge, 2 removal requests; oldest 12 days"
+    )
+    none = {**only, "remove": 0}
+    assert _report_lines({"items": [], "unavailable": "", "reports": none}) == ["flagged: 0"]
+
+
 def _corrected(**link: Any) -> dict[str, Any]:
     """REPORTED with the newest correction on its report, as the server sends it."""
     stored = {"state": "closed", "result": "", "plan_state": "", "by_curator": True}

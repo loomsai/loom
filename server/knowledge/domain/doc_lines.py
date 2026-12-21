@@ -7,13 +7,13 @@ from __future__ import annotations
 
 from array import array
 from bisect import bisect_left
+from collections.abc import Sequence
 
 from server.core.errors import ValidationError
 
-LINES_MAX = 2_000  # not a setting: the bound on one range a read returns
-
-LINES_PAST_TIME = (
-    "knowledge.get reads lines of the document as it is now: send lines without "
+# The refusal of a range of the text, `lines` or `chars`, at a past time.
+RANGE_PAST_TIME = (
+    "knowledge.get reads lines and chars of the document as it is now: send them without "
     "revision or known_as_of"
 )
 
@@ -31,6 +31,48 @@ def split_lines(text: str) -> list[str]:
     if "\r" not in text:  # one scan in C; the strip below costs about as much as the split
         return parts
     return [p[:-1] if p.endswith("\r") else p for p in parts]
+
+
+def line_feeds(text: str) -> array[int]:
+    """The offsets of `text`'s line feeds, in order, which `line_of` numbers its lines by:
+    found once for a text whose lines are numbered at many offsets."""
+    feeds = array("I")
+    at = text.find("\n")
+    while at != -1:
+        feeds.append(at)
+        at = text.find("\n", at + 1)
+    return feeds
+
+
+def line_of(feeds: Sequence[int], offset: int) -> int:
+    """The number, from 1, of the line that holds offset `offset` of a text whose line
+    feeds are at `feeds` (`line_feeds`), as `split_lines` counts lines: a line feed
+    belongs to the line it ends."""
+    return bisect_left(feeds, offset) + 1
+
+
+def line_at(text: str, offset: int, start: int = 0, line: int = 1) -> int:
+    """The number, from 1, of the line that holds offset `offset` of `text`, as `line_of`
+    numbers it: line `line`, which holds offset `start`, and one more for each line feed
+    from `start` to `offset`. A text numbered at one or two offsets is counted so, without
+    finding all its line feeds."""
+    return line + text.count("\n", start, offset)
+
+
+def line_count(text: str) -> int:
+    """How many lines `split_lines` splits `text` into, counted without splitting it."""
+    return text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+
+
+def line_span(feeds: Sequence[int], total: int, first: int, last: int) -> tuple[int, int]:
+    """The offsets `[start, end)` of lines `first` to `last` (from 1, both included) of a
+    text of `total` characters whose line feeds are at `feeds`: `end` is after the last
+    line's break. A line past the text's last stops at its end."""
+
+    def start_of(line: int) -> int:
+        return 0 if line == 1 else feeds[line - 2] + 1 if line - 2 < len(feeds) else total
+
+    return start_of(first), max(start_of(first), start_of(last + 1))
 
 
 class LineIndex:
@@ -64,9 +106,8 @@ class LineIndex:
         return (line[:-1] if line.endswith(b"\r") else line).decode("utf-8")
 
     def line_of(self, offset: int) -> int:
-        """The number of the line that holds the byte at `offset` (a line feed belongs to
-        the line it ends)."""
-        return bisect_left(self._feeds, offset) + 1
+        """The number of the line that holds the byte at `offset` (`line_of`)."""
+        return line_of(self._feeds, offset)
 
     def end_of(self, line: int) -> int:
         """The offset of line `line`'s line feed, or the text's length for a last line
@@ -75,30 +116,19 @@ class LineIndex:
 
 
 def check_range(start: int, end: int) -> None:
-    """ValidationError (422, reason `bad_lines`) for a range that ends before it starts or
-    spans more than LINES_MAX lines."""
+    """ValidationError (422, reason `bad_lines`) for a range that ends before it starts."""
     if end < start:
         raise ValidationError("lines.end must be at least lines.start", reason="bad_lines")
-    if end - start + 1 > LINES_MAX:
-        raise ValidationError(
-            f"lines asks for {end - start + 1} lines; one read returns at most {LINES_MAX}: "
-            "read the rest with a next range",
-            reason="bad_lines",
-        )
-
-
-def select_lines(text: str, start: int, end: int) -> tuple[str, int]:
-    """Lines `start`..`end` (from 1, both included) of `text` joined with '\\n', and the
-    text's line count. An `end` past the last line stops there; a `start` past it gives ''."""
-    lines = split_lines(text)
-    return "\n".join(lines[start - 1 : end]), len(lines)
 
 
 __all__ = [
-    "LINES_MAX",
-    "LINES_PAST_TIME",
+    "RANGE_PAST_TIME",
     "LineIndex",
     "check_range",
-    "select_lines",
+    "line_at",
+    "line_count",
+    "line_feeds",
+    "line_of",
+    "line_span",
     "split_lines",
 ]

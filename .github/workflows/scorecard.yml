@@ -8,10 +8,10 @@ on:
     - cron: "41 3 * * 2"
   workflow_dispatch:
 
-# Only the latest score counts, so a newer run cancels an older one.
+# Let the active run publish. A newer push replaces only the waiting run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
           results_format: sarif
           publish_results: true
           fail_on_publish_error: true
-      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         if: ${{ !cancelled() && hashFiles('results.sarif') != '' }}
         with:
           sarif_file: results.sarif

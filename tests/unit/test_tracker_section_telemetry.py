@@ -26,11 +26,12 @@ REPO, PREPO = "ClickHouse/ClickHouse", "ClickHouse/example-private"
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}', restricted=PRIV),
+        tracker_sources_json(
+            f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}', restricted=PRIV, org=ORG
+        ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
     monkeypatch.setattr(settings, "tracker_live_serve", True)
@@ -48,10 +49,14 @@ class _Src:
     def __init__(self, *, restricted: bool) -> None:
         self.cfg = type("C", (), {"restricted": restricted})()
 
+    async def lacking(self, needs, *, any_of=()):
+        return []
+
     async def component_risk_latest(self, org, ns, comps):
         return {
             "MergeTree": {
                 "component": "MergeTree",
+                "snapshot_date": "2026-09-15",
                 "total_bugs": 4,
                 "open_bugs": 1,
                 "gap_ratio": 0.2,
@@ -124,3 +129,74 @@ async def test_a_failing_recorder_never_touches_the_answer(monkeypatch) -> None:
 
 def test_recorder_is_a_no_op_before_the_meter_exists() -> None:
     metrics.record_tracker_section(template="item", status="served", ms=12.0, restricted=False)
+
+
+def test_a_section_without_a_read_is_counted_but_never_timed(monkeypatch) -> None:
+    """`restricted_required`, `not_provided` and `planned` read nothing: each is counted
+    by status, and the read-time histogram holds only sections that read."""
+    counted: list[str] = []
+    timed: list[str] = []
+
+    class _Meter:
+        def __init__(self, into: list[str]) -> None:
+            self.into = into
+
+        def add(self, n, attributes):
+            self.into.append(attributes["loom.tracker.status"])
+
+        def record(self, ms, attributes):
+            self.into.append(attributes["loom.tracker.template"])
+
+    monkeypatch.setattr(metrics, "_tracker_sections", _Meter(counted))
+    monkeypatch.setattr(metrics, "_tracker_section_ms", _Meter(timed))
+    monkeypatch.setattr("server.core.diagnostics.public_diagnostics", lambda: True)
+    for status in ("restricted_required", "not_provided", "planned", "served"):
+        metrics.record_tracker_section(template=status, status=status, ms=0.0, restricted=False)
+    assert counted == ["restricted_required", "not_provided", "planned", "served"]
+    assert timed == ["served"]
+
+
+class _Lacking(_Src):
+    """A source without the incident table, whose board leaves the untested count out."""
+
+    async def lacking(self, needs, *, any_of=()):
+        return [n for n in needs if n.partition(".")[0] == "core_incidents"]
+
+    async def open_issue_counts_by_severity(self, org, ns, **kw):
+        cell = {"component": "MergeTree", "severity": "medium", "open": 3, "untested": None}
+        return {"rows": [cell], "not_provided": {"untested": ["github_issues.has_test"]}}
+
+
+@pytest.mark.asyncio
+async def test_each_section_and_part_not_provided_is_counted_once(monkeypatch) -> None:
+    counted: list[dict[str, Any]] = []
+    monkeypatch.setattr(metrics, "record_tracker_not_provided", lambda **kw: counted.append(kw))
+    monkeypatch.setattr(tsrc, "tracker_source", lambda org, ns: _Lacking(restricted=True))
+    await router.answer(
+        "Core incidents on MergeTree in the last 30 days", org=ORG, tracker_namespace=PRIV
+    )
+    assert counted == [{"template": "area_incidents", "part": ""}]
+    counted.clear()
+    ans = await router.answer("bug board", org=ORG, tracker_namespace=PRIV)
+    assert counted == [{"template": "severity_board", "part": "untested"}]
+    assert ans.sections[0].parts_not_provided == {"untested": ["github_issues.has_test"]}
+
+
+def test_a_not_provided_count_carries_only_the_template_and_the_part(monkeypatch) -> None:
+    added: list[dict[str, str]] = []
+
+    class _Counter:
+        def add(self, n, attributes):
+            added.append(attributes)
+
+    monkeypatch.setattr(metrics, "_tracker_not_provided", _Counter())
+    monkeypatch.setattr("server.core.diagnostics.public_diagnostics", lambda: True)
+    metrics.record_tracker_not_provided(template="incident_context", part="rca")
+    assert added == [{"loom.tracker.template": "incident_context", "loom.tracker.part": "rca"}]
+
+    class _Broken:
+        def add(self, n, attributes):
+            raise RuntimeError("meter gone")
+
+    monkeypatch.setattr(metrics, "_tracker_not_provided", _Broken())
+    metrics.record_tracker_not_provided(template="incident_context", part="")

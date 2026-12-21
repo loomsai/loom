@@ -293,5 +293,5 @@ async def _reject(
             for result in results:
                 if result.decided:
                     record_drop(org, namespace, "capture_review", reason, item=result.memory_key)
-    # The Review queue badge counts proposals: its cached counts are stale now.
+    # The cached review counts hold the proposals: they are stale now.
     forget_review_counts(org, namespace)

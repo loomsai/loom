@@ -1,12 +1,14 @@
 """The JVM compiler tier in the production image, under the container options the
 operations page documents (the shipped seccomp and AppArmor profiles, a network): the
-worker's own steps on each fixture, with no ClickHouse. A full pass through the
-worker's harness call, the worker's checkout-and-clean to the next commit, then a
+worker's own steps on each fixture (Maven reactors, a Gradle build of Java and Kotlin,
+an sbt build of Scala 2 and one of Scala 3), with no ClickHouse. A full pass through
+the worker's harness call, the worker's checkout-and-clean to the next commit, then a
 one-file window, each read back from its delta and checked for the roots it built. The
 full pass must leave the entry's dependency caches filled, and the window, which reuses
-them, must take less time than the full pass. It prints one `jvm-smoke` line per pass
-and the checkout's time apart, and on the first failed check prints
-`FAIL <fixture> <full|window>: <message>` and exits 1.
+them, must take less time than the full pass. The Gradle fixture gets its wrapper from
+the smoke, which downloads the distribution and checks its published SHA-256. It prints
+one `jvm-smoke` line per pass and the checkout's time apart, and on the first failed
+check prints `FAIL <fixture> <full|window>: <message>` and exits 1.
 
     python scripts/gates/docker_jvm_smoke.py --fixtures DIR [--only NAME]
 
@@ -23,12 +25,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -50,8 +55,15 @@ _GIT_ENV = {
     "GIT_COMMITTER_NAME": "jvm-smoke",
     "GIT_COMMITTER_EMAIL": "jvm-smoke@example.invalid",
 }
-# The method the window adds before the edited class's closing brace.
+# Where Gradle publishes its distributions, each with its SHA-256 beside it.
+_GRADLE_DIST = "https://services.gradle.org/distributions/gradle-{version}-bin.zip"
+# How long the distribution's download and `gradle wrapper` may take.
+GRADLE_TIMEOUT_S = 600
+# The method the window adds before the edited class's closing brace, by language; a
+# Scala file with no brace (Scala 3 top-level definitions) takes it at its end.
 _EXTRA = '    public String extra() {\n        return "extra";\n    }\n'
+_SCALA_EXTRA = '  def extra: String = "extra"\n'
+_SCALA_TOP_EXTRA = 'def extra: String = "extra"\n'
 _BUILT = re.compile(r"^>> jvm build: (.+) \([^()]*\)$", re.MULTILINE)
 _CGROUP = Path("/sys/fs/cgroup")
 _MIB = 1 << 20
@@ -59,21 +71,22 @@ _MIB = 1 << 20
 
 @dataclass(frozen=True)
 class Fixture:
-    full: dict[str, str]  # a path the full pass's delta holds: a qualified name there
-    edit: str  # the Java file the window edits
+    full: dict[str, tuple[str, ...]]  # a path the full pass's delta holds: names there
+    edit: str  # the source file the window edits
     extra: str  # the qualified name the edit adds
     roots: tuple[str, str]  # what `roots=` reads after the full pass and after the window
     retired: tuple[str, ...] = ()  # paths in the full pass's deleted_files
+    gradle: str = ""  # the Gradle version of the wrapper the smoke writes into the fixture
 
 
 FIXTURES = {
     "reactor": Fixture(
         full={
             "java-mod/src/main/java/example/Greeter.java": (
-                "java-mod.src.main.java.example.Greeter::Greeter.greet"
+                "java-mod.src.main.java.example.Greeter::Greeter.greet",
             ),
             "scala-mod/src/main/scala/example/User.scala": (
-                "scala-mod.src.main.scala.example.User::User.greet"
+                "scala-mod.src.main.scala.example.User::User.greet",
             ),
         },
         edit="java-mod/src/main/java/example/Greeter.java",
@@ -87,19 +100,57 @@ FIXTURES = {
     "two-roots": Fixture(
         full={
             "svc/src/main/java/com/acme/svc/Api.java": (
-                "svc.src.main.java.com.acme.svc.Api::Api.name"
+                "svc.src.main.java.com.acme.svc.Api::Api.name",
             ),
             "lib/src/main/java/com/acme/lib/Util.java": (
-                "lib.src.main.java.com.acme.lib.Util::Util.join"
+                "lib.src.main.java.com.acme.lib.Util::Util.join",
             ),
             "scl/src/main/scala/com/acme/scl/Tag.scala": (
-                "scl.src.main.scala.com.acme.scl.Tag::Tag.label"
+                "scl.src.main.scala.com.acme.scl.Tag::Tag.label",
             ),
         },
         edit="svc/src/main/java/com/acme/svc/Api.java",
         extra="svc.src.main.java.com.acme.svc.Api::Api.extra",
         roots=("doc,lib,scl,svc", "svc"),
         retired=("doc/examples/Example.java",),
+    ),
+    # A Gradle build of Java and Kotlin through its own wrapper: the Kotlin names fold
+    # with the fast tier's, a companion's members under the class.
+    "gradle": Fixture(
+        full={
+            "app/src/main/kotlin/com/acme/Item.kt": (
+                "app.src.main.kotlin.com.acme.Item::Item::price",
+                "app.src.main.kotlin.com.acme.Item::Item::of",
+                "app.src.main.kotlin.com.acme.Item::Item::Item",
+            ),
+            "app/src/main/kotlin/com/acme/Util.kt": ("app.src.main.kotlin.com.acme.Util::helper",),
+            "app/src/main/java/com/acme/Legacy.java": (
+                "app.src.main.java.com.acme.Legacy::Legacy.cost",
+            ),
+        },
+        edit="app/src/main/java/com/acme/Legacy.java",
+        extra="app.src.main.java.com.acme.Legacy::Legacy.extra",
+        roots=("./", "./"),
+        gradle="8.14.3",
+    ),
+    # sbt 1.10.11 over Scala 2.13: a class and a package object
+    "sbt2": Fixture(
+        full={
+            "src/main/scala/example/User.scala": ("src.main.scala.example.User::User.greet",),
+            "src/main/scala/com/acme/billing/package.scala": (
+                "src.main.scala.com.acme.billing.package::package.toPence",
+            ),
+        },
+        edit="src/main/scala/example/User.scala",
+        extra="src.main.scala.example.User::User.extra",
+        roots=("./", "./"),
+    ),
+    # sbt 1.11.7 over Scala 3.3: a top-level definition, named without its `$package`
+    "sbt3": Fixture(
+        full={"src/main/scala/example/Util.scala": ("src.main.scala.example.Util::helper",)},
+        edit="src/main/scala/example/Util.scala",
+        extra="src.main.scala.example.Util::extra",
+        roots=("./", "./"),
     ),
 }
 
@@ -140,7 +191,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 async def _smoke(run: _Run, fx: Fixture, source: Path) -> None:
-    upstream, src, head1 = await asyncio.to_thread(_repository, source, ROOT / run.fixture)
+    tools, missing = await asyncio.to_thread(w._tools)
+    if tools is None:
+        raise Failed(f"no JVM toolchain: {missing}")
+    upstream, src, head1 = await asyncio.to_thread(
+        _repository, source, ROOT / run.fixture, fx.gradle, tools.java_home
+    )
     cfg = RepoConfig(
         org="smoke",
         namespace=f"jvm-{run.fixture}",
@@ -153,13 +209,11 @@ async def _smoke(run: _Run, fx: Fixture, source: Path) -> None:
         source="registry",
     )
     settings.code_scip_jvm_cache = str(ROOT / "cache")
-    tools, missing = await asyncio.to_thread(w._tools)
-    if tools is None:
-        raise Failed(f"no JVM toolchain: {missing}")
     full = await _pass(run, cfg, src, "--full", head1, tools, fx.roots[0])
-    for path, name in fx.full.items():
-        if name not in full.files.get(path, set()):
-            raise Failed(f"{name} not in the delta at {path}")
+    for path, names in fx.full.items():
+        for name in names:
+            if name not in full.files.get(path, set()):
+                raise Failed(f"{name} not in the delta at {path}")
     for path in fx.retired:
         if path not in full.retired:
             raise Failed(f"{path} not in the delta's deleted_files")
@@ -230,9 +284,10 @@ async def _pass(
     return _Passed(files, retired, wall_s, cache_mb)
 
 
-def _repository(source: Path, base: Path) -> tuple[Path, Path, str]:
+def _repository(source: Path, base: Path, gradle: str, java_home: Path) -> tuple[Path, Path, str]:
     """The fixture committed once in `base/upstream`, each `*.template` under its own
-    name, and cloned into `base/src`, the tier's checkout. Returns the commit."""
+    name and with a wrapper for Gradle `gradle` when it names one, and cloned into
+    `base/src`, the tier's checkout. Returns the commit."""
     if not source.is_dir():
         raise Failed(f"no fixture directory {source}")
     shutil.rmtree(base, ignore_errors=True)
@@ -241,6 +296,8 @@ def _repository(source: Path, base: Path) -> tuple[Path, Path, str]:
     shutil.copytree(source, upstream, copy_function=shutil.copyfile)
     for template in sorted(upstream.rglob("*.template")):
         template.rename(template.with_name(template.name.removesuffix(".template")))
+    if gradle:
+        _gradle_wrapper(upstream, base / "gradle-wrapper", gradle, java_home)
     _git(upstream, "init", "-q", "-b", "main")
     _git(upstream, "add", "-A")
     _git(upstream, "commit", "-q", "-m", "one")
@@ -248,12 +305,62 @@ def _repository(source: Path, base: Path) -> tuple[Path, Path, str]:
     return upstream, src, _git(upstream, "rev-parse", "HEAD")
 
 
+def _gradle_wrapper(upstream: Path, work: Path, version: str, java_home: Path) -> None:
+    """A wrapper for Gradle `version` written into `upstream`: the distribution
+    downloaded into `work` and checked against the SHA-256 published beside it, then its
+    `gradle wrapper` run in an empty project of its own, so nothing of the fixture's
+    build runs outside the sandbox. The wrapper's script is committed without its
+    executable bit, which the harness sets."""
+    url = _GRADLE_DIST.format(version=version)
+    work.mkdir(parents=True)
+    archive = work / "gradle.zip"
+    with urllib.request.urlopen(url, timeout=GRADLE_TIMEOUT_S) as got, archive.open("wb") as f:
+        shutil.copyfileobj(got, f)
+    with urllib.request.urlopen(f"{url}.sha256", timeout=GRADLE_TIMEOUT_S) as got:
+        want = got.read().decode().strip()
+    with archive.open("rb") as f:
+        if (digest := hashlib.file_digest(f, "sha256").hexdigest()) != want:
+            raise Failed(f"{url} has SHA-256 {digest}, not the published {want}")
+    with zipfile.ZipFile(archive) as dist:
+        dist.extractall(work)
+    launcher = work / f"gradle-{version}" / "bin" / "gradle"
+    launcher.chmod(0o755)  # a zip keeps no file mode
+    project = work / "project"
+    project.mkdir()
+    (project / "settings.gradle").write_text("")
+    env = {
+        "PATH": f"{java_home / 'bin'}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+        "JAVA_HOME": str(java_home),
+        "GRADLE_USER_HOME": str(work / "home"),
+    }
+    wrapper = [str(launcher), "--no-daemon", "--quiet", "wrapper", "--gradle-version", version]
+    wrapper += ["--distribution-type", "bin", "--gradle-distribution-sha256-sum", want]
+    done = subprocess.run(
+        wrapper, cwd=project, env=env, capture_output=True, text=True, timeout=GRADLE_TIMEOUT_S
+    )
+    if done.returncode != 0:
+        raise Failed(f"gradle wrapper exited {done.returncode}: {done.stderr.strip()[-2000:]}")
+    for rel in (
+        "gradlew",
+        "gradle/wrapper/gradle-wrapper.jar",
+        "gradle/wrapper/gradle-wrapper.properties",
+    ):
+        (upstream / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(project / rel, upstream / rel)
+
+
 def _edit(upstream: Path, path: str) -> str:
-    """`extra()` added to the class in `path`, committed; returns the commit."""
+    """`extra` added to the class in `path`, or at the end of a Scala file without one,
+    committed; returns the commit."""
     file = upstream / path
     text = file.read_text(encoding="utf-8")
-    end = text.rindex("}")
-    file.write_text(text[:end] + _EXTRA + text[end:], encoding="utf-8")
+    end = text.rfind("}")
+    if end < 0:
+        text += _SCALA_TOP_EXTRA
+    else:
+        method = _SCALA_EXTRA if path.endswith(".scala") else _EXTRA
+        text = text[:end] + method + text[end:]
+    file.write_text(text, encoding="utf-8")
     _git(upstream, "commit", "-q", "-am", "two")
     return _git(upstream, "rev-parse", "HEAD")
 

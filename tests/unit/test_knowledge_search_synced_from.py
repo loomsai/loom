@@ -1,6 +1,7 @@
-"""A `knowledge.search` hit of a document a source's worker uploaded names where the copy
-came from (`synced_from`): filled from the one document read the page of hits makes and
-one state read per namespace, with the stored link checked again on the way out."""
+"""A `knowledge.search` hit of a document a source wrote names where the copy came from
+(`synced_from`): a worker's upload, a sync's copy at its item's own address, a
+repository's file. Filled from the one document read the page of hits makes and one
+state read per namespace, with the stored link checked again on the way out."""
 
 from __future__ import annotations
 
@@ -13,18 +14,20 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from server.core.evidence import SyncedFrom
 from server.knowledge.api.models_knowledge import (
     KnowledgeSearchInput,
     KnowledgeSearchOutput,
     _SearchHit,
-    _SyncedFrom,
 )
 from server.knowledge.app import hit_documents, hit_marks, synced_from
 from server.knowledge.app import knowledge_search as app
 from server.knowledge.app.search import ChunkHit
 from server.knowledge.app.source_access import ReadPlan
+from server.knowledge.domain import kinds
 from server.knowledge.domain.mcp_identity import resource_digest, resource_uri
-from server.knowledge.domain.sources import SYNC_WORKER_ACTOR
+from server.knowledge.domain.sources import KINDS, REPO_DOCUMENTS_ACTOR, SYNC_WORKER_ACTOR
+from server.knowledge.store.documents import PageDocument
 from server.observability import degradations
 
 ORG = "acme"
@@ -39,9 +42,16 @@ def _address(document_id: str) -> str:
     return f"source-doc:{SOURCE_ID}:{document_id}"
 
 
-def _row(namespace: str, uri: str, title: str, metadata: dict[str, Any]) -> dict[str, str]:
-    """A live document as the page's read answers it: the sync's own row, its link and
-    date the text `metadata` holds under their keys ('' for none or another type)."""
+def _row(
+    namespace: str,
+    uri: str,
+    title: str,
+    metadata: dict[str, Any],
+    actor: str = SYNC_WORKER_ACTOR,
+) -> PageDocument:
+    """A live document as the page's read answers it: `actor`'s row (the sync's by
+    default), its link and date the text `metadata` holds under their keys ('' for none
+    or another type)."""
 
     def held(key: str) -> str:
         return metadata[key] if isinstance(metadata.get(key), str) else ""
@@ -52,12 +62,21 @@ def _row(namespace: str, uri: str, title: str, metadata: dict[str, Any]) -> dict
         "title": title,
         "source_link": held("source_link"),
         "source_modified_at": held("source_modified_at"),
-        "actor": SYNC_WORKER_ACTOR,
+        "actor": actor,
         "metadata": json.dumps(metadata),
+        "version": 1,
+        "content_sha256": "c" * 64,
+        "tags": [],
+        "format": "text",
+        "source_class": "imported",
+        "protected_by": "",
+        "revision": 1,
+        "hidden_json": "",
+        "hidden_visible": (),
     }
 
 
-def _copy(namespace: str, document_id: str, **metadata: Any) -> dict[str, str]:
+def _copy(namespace: str, document_id: str, **metadata: Any) -> PageDocument:
     """The row the store reads for a worker's upload of the host's `document_id`."""
     return _row(
         namespace,
@@ -83,19 +102,27 @@ def _state(**detail: Any) -> dict[str, str]:
 
 
 class _Store:
-    """The two reads, recorded: the documents at the asked addresses, and each
-    namespace's sync states."""
+    """The reads, recorded: the documents at the asked addresses, each namespace's sync
+    states, and the live sources' ids by `(namespace, name)`."""
 
     def __init__(
-        self, copies: list[dict[str, str]], states: dict[str, dict[str, dict[str, str]]]
+        self,
+        copies: list[PageDocument],
+        states: dict[str, dict[str, dict[str, str]]],
+        sources: dict[tuple[str, str], str] | None = None,
     ) -> None:
-        self.copies, self.states = copies, states
+        self.copies, self.states, self.sources = copies, states, sources or {}
         self.document_reads: list[tuple[str, list[tuple[str, str]]]] = []
         self.state_reads: list[tuple[str, str, list[str]]] = []
+        self.source_reads: list[list[str]] = []
+
+    async def live_sources(self, org: str, namespaces: list[str]) -> dict[tuple[str, str], str]:
+        self.source_reads.append(sorted(namespaces))
+        return {k: v for k, v in self.sources.items() if k[0] in namespaces}
 
     async def page_documents(
         self, org: str, addresses: list[tuple[str, str]]
-    ) -> list[dict[str, str]]:
+    ) -> list[PageDocument]:
         self.document_reads.append((org, sorted(addresses)))
         return [c for c in self.copies if (c["namespace"], c["source_uri"]) in addresses]
 
@@ -141,6 +168,7 @@ async def _search(
     monkeypatch.setattr(app, "_missed", lambda *_a, **_k: False)
     monkeypatch.setattr(hit_documents.documents, "page_documents", store.page_documents)
     monkeypatch.setattr(synced_from.store, "read_states", store.read_states)
+    monkeypatch.setattr(synced_from.coverage_sources, "live_sources", store.live_sources)
     no_marks = hit_marks.ServedPage({}, {})  # no document is marked
     monkeypatch.setattr(hit_marks, "read", AsyncMock(return_value=no_marks))
     degradations.begin()
@@ -168,10 +196,16 @@ async def test_an_imported_hit_carries_its_source_id_and_sync_time(
     )
     out = await _search(monkeypatch, store, [_chunk("team", _address("page-1"))])
     (hit,) = out.results
-    assert hit.synced_from == _SyncedFrom(
-        name="notes", document_id="page-1", synced_at=VERIFIED, uploaded_by=WORKER
+    assert hit.synced_from == SyncedFrom(
+        name="notes", kind="pages", document_id="page-1", synced_at=VERIFIED, uploaded_by=WORKER
     )
-    assert set(hit.synced_from.model_dump()) == {"name", "document_id", "synced_at", "uploaded_by"}
+    assert set(hit.synced_from.model_dump()) == {
+        "name",
+        "kind",
+        "document_id",
+        "synced_at",
+        "uploaded_by",
+    }
     assert (hit.title, hit.source_link) == ("Page page-1", LINK)
     assert hit.ingested_at == WRITTEN and hit.source == "knowledge"
     assert degradations.current() == []
@@ -180,27 +214,164 @@ async def test_an_imported_hit_carries_its_source_id_and_sync_time(
 async def test_a_hit_of_an_ordinary_document_carries_none(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fails when a document no worker uploaded gets the object: a writer's own, one a
-    writer declared imported, one a source's own sync wrote at the document's link, and
-    a sync's row at a copy's address whose metadata names no host document. Fails too
-    when such a page costs a sync state read: the one document read is all it makes."""
+    """Fails when a document no source wrote gets the object: a writer's own, one a
+    writer declared imported with every key a copy's row holds, and a sync's row at a
+    copy's address whose metadata names no host document. Fails too when such a page
+    costs a sync state or source read: the one document read is all it makes."""
     unnamed = _copy("team", "unnamed")
     unnamed["metadata"] = json.dumps({"source_name": "decks", "source_revision": "r9"})
     elsewhere = [
         _chunk("team", "docs/handbook.md", "asserted"),
         _chunk("team", "docs/declared.md"),
-        _chunk("team", "https://decks.example.com/d/deck-1"),
     ]
-    # Each ordinary document holds the keys a copy's row holds: its address is no copy's.
-    ordinary = [
-        _row("team", c.source_uri, "Handbook", json.loads(_copy("team", "page-1")["metadata"]))
-        for c in elsewhere
-    ]
-    store = _Store([unnamed, *ordinary], {"team": {"decks": _state(verified_at=VERIFIED)}})
+    keys = json.loads(_copy("team", "page-1")["metadata"])
+    ordinary = [_row("team", c.source_uri, "Handbook", keys, "user:alice") for c in elsewhere]
+    store = _Store(
+        [unnamed, *ordinary],
+        {"team": {"decks": _state(verified_at=VERIFIED)}},
+        {("team", "decks"): SOURCE_ID, ("team", "notes"): SOURCE_ID},
+    )
     out = await _search(monkeypatch, store, [*elsewhere, _chunk("team", _address("unnamed"))])
-    assert [hit.synced_from for hit in out.results] == [None, None, None, None]
-    # The copy's row names no host document, so no source's state is read.
+    assert [hit.synced_from for hit in out.results] == [None, None, None]
     assert len(store.document_reads) == 1 and store.state_reads == []
+    assert store.source_reads == []
+
+
+LISTED = "2031-04-05T06:07:08+00:00"
+
+
+@pytest.mark.parametrize("kind", KINDS)
+async def test_a_native_copy_carries_its_kind_and_the_kind_s_own_clock(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Fails when a copy a native source's sync wrote at its item's own address gets no
+    object, a kind other than the one its row records, or a time that is not the kind's
+    own clock (`KindSpec.synced_at`) over the source's state: the state is read under the
+    source's name and the id of the live source of that name in the hit's namespace."""
+    uri = f"https://{kind}.example.com/item-1"
+    spec = kinds.spec(kind)
+    assert spec is not None
+    asked: list[tuple[dict[str, Any], str]] = []
+
+    def clock(detail: Any, source_uri: str) -> datetime:
+        asked.append((dict(detail), source_uri))
+        return datetime.fromisoformat(LISTED)
+
+    faked = dataclasses.replace(spec, synced_at=clock)
+    monkeypatch.setattr(kinds, "spec", lambda k: faked if k == kind else None)
+    row = _row(
+        "team",
+        uri,
+        "Item 1",
+        {"source_kind": kind, "source_name": "work", "source_document_id": "item-1"},
+    )
+    store = _Store(
+        [row],
+        {"team": {"work": _state(last_complete_at=VERIFIED)}},
+        {("team", "work"): SOURCE_ID},
+    )
+    out = await _search(monkeypatch, store, [_chunk("team", uri)])
+    assert out.results[0].synced_from == SyncedFrom(
+        name="work", kind=kind, document_id="item-1", synced_at=LISTED
+    )
+    assert asked == [({"last_complete_at": VERIFIED}, uri)]
+    assert store.state_reads == [(ORG, "team", ["work"])]
+    assert store.source_reads == [["team"]]
+
+
+async def test_a_copy_of_another_kind_reads_its_source_s_last_complete_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a sync's copy of a kind with no clock of its own (a crawled page) reads
+    another time than its source's last turn without an error, or when its document id
+    is not the one its row records, falling back to the item it was read from."""
+    uri = "https://site.example.com/guide"
+    meta = {"source_kind": "sitemap", "source_name": "site", "ingested_from": uri}
+    store = _Store(
+        [_row("team", uri, "Guide", meta)],
+        {"team": {"site": _state(last_complete_at=VERIFIED, last_synced_at=LISTED)}},
+        {("team", "site"): SOURCE_ID},
+    )
+    out = await _search(monkeypatch, store, [_chunk("team", uri)])
+    assert out.results[0].synced_from == SyncedFrom(
+        name="site", kind="sitemap", document_id=uri, synced_at=VERIFIED
+    )
+
+
+async def test_a_mirrored_native_copy_reads_its_source_s_state_in_the_mirror(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a mirrored source's copy reads its state anywhere but the mirror under
+    the source id its stored address ends in, or reads the namespace's live sources."""
+    uri = "https://drive.example.com/f"
+    hit = dataclasses.replace(_chunk("team", uri), stored_at=(MIRROR, f"{uri}#{SOURCE_ID}"))
+    meta = {"source_kind": "gdrive", "source_name": "drive", "source_document_id": "f"}
+    store = _Store(
+        [_row(MIRROR, f"{uri}#{SOURCE_ID}", "A native copy", meta)],
+        {MIRROR: {SOURCE_ID: _state(last_complete_at=VERIFIED)}},
+    )
+    out = await _search(monkeypatch, store, [hit])
+    assert out.results[0].synced_from == SyncedFrom(
+        name="drive", kind="gdrive", document_id="f", synced_at=VERIFIED
+    )
+    assert store.state_reads == [(ORG, MIRROR, [SOURCE_ID])]
+    assert store.source_reads == []
+
+
+async def test_a_repository_file_names_its_repository(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a file the code index wrote gets no object, another name than its
+    repository's or another kind than `repo_file`, or when it costs a state read: no
+    time of its last comparison is kept, so `synced_at` is ''."""
+    from server.code.domain.index.repo_documents import KIND_TAG, address
+
+    uri = address("r-1", "docs/setup.md")
+    chunk = dataclasses.replace(_chunk("team", uri), tags=[KIND_TAG])
+    store = _Store([_row("team", uri, "Setup", {}, REPO_DOCUMENTS_ACTOR)], {})
+    out = await _search(monkeypatch, store, [chunk])
+    assert out.results[0].synced_from == SyncedFrom(name="repo:r-1", kind="repo_file")
+    assert store.state_reads == [] and store.source_reads == []
+
+
+async def test_an_unknown_time_is_an_empty_string_never_null(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a copy whose kind's clock does not know the item, whose source is no
+    longer live, or whose source ids cannot be read serves `synced_at` as anything but
+    '', or when the failed read is served with no note."""
+    uri = "https://chat.example.com/archives/C1/p1"
+    meta = {"source_kind": "slack", "source_name": "chat", "source_document_id": "C1"}
+    store = _Store(
+        [_row("team", uri, "Thread", meta)],
+        {"team": {"chat": _state(last_complete_at=VERIFIED)}},
+        {("team", "chat"): SOURCE_ID},
+    )
+    out = await _search(monkeypatch, store, [_chunk("team", uri)])
+    found = out.results[0].synced_from
+    assert found is not None and (found.kind, found.synced_at) == ("slack", "")
+    assert out.results[0].model_dump()["synced_from"]["synced_at"] == ""
+
+    gone = _Store([_row("team", uri, "Thread", meta)], {"team": {"chat": _state()}})
+    out = await _search(monkeypatch, gone, [_chunk("team", uri)])
+    assert out.results[0].synced_from is not None
+    assert out.results[0].synced_from.synced_at == "" and gone.state_reads == []
+
+    async def unreadable(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("read failed")
+
+    gone.live_sources = unreadable  # type: ignore[method-assign]
+    out = await _search(monkeypatch, gone, [_chunk("team", uri)])
+    assert out.results[0].synced_from is not None
+    assert out.results[0].synced_from.synced_at == ""
+    assert degradations.current() == ["knowledge: synced_at_unread (RuntimeError)"]
+
+
+def test_synced_at_is_a_string_on_the_wire_with_no_null() -> None:
+    """Fails when the schema widens `synced_at` to admit null: a released decoder reads
+    it as a string with a default, and fails on null."""
+    held = SyncedFrom.model_json_schema()["properties"]["synced_at"]
+    assert held["type"] == "string" and "anyOf" not in held
 
 
 async def test_a_page_of_hits_costs_one_document_read_and_one_state_read_per_namespace(
@@ -334,7 +505,7 @@ async def test_a_failed_state_read_does_not_fail_the_search(
 MIRROR = "acl-" + "1" * 24
 
 
-def _worker_copy(resource: str, **metadata: Any) -> dict[str, str]:
+def _worker_copy(resource: str, **metadata: Any) -> PageDocument:
     """The mirror row an MCP worker source's copy turn writes for `resource`."""
     return _row(
         MIRROR,
@@ -389,8 +560,12 @@ async def test_a_hit_of_an_mcp_worker_copy_carries_where_it_came_from(
     )
     out = await _search(monkeypatch, store, [_mirrored("doc:one"), _mirrored("doc:two")])
     one, two = out.results
-    assert one.synced_from == _SyncedFrom(
-        name="handbook", document_id="doc:one", synced_at=VERIFIED, uploaded_by=""
+    assert one.synced_from == SyncedFrom(
+        name="handbook",
+        kind="mcp_mapped",
+        document_id="doc:one",
+        synced_at=VERIFIED,
+        uploaded_by="",
     )
     # The title and link are read at the mirror row, where the copy is stored.
     assert (one.title, one.source_link) == ("Page doc:one", LINK)
@@ -438,26 +613,19 @@ async def test_only_the_sync_s_mirror_row_names_an_mcp_worker_copy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Fails when a hit at an MCP copy's address gets the object without the sync's own
-    mirror row: a member's document written at that address in the namespace, a mirrored
-    hit whose row another actor wrote and a mirrored native copy carry `null`, and none
-    of them costs a state read."""
+    mirror row: a document at that address in the namespace and a mirrored hit whose row
+    another actor wrote carry `null`, and neither costs a state read."""
     member = _chunk("team", resource_uri(SOURCE_ID, "doc:one"))
-    native = dataclasses.replace(
-        _chunk("team", "https://drive.example.com/f"),
-        stored_at=(MIRROR, f"https://drive.example.com/f#{SOURCE_ID}"),
-    )
     keys = json.loads(_worker_copy("doc:one")["metadata"])
-    rows = [
-        _row("team", member.source_uri, "A member's page", keys),
-        _row(MIRROR, f"https://drive.example.com/f#{SOURCE_ID}", "A native copy", keys),
-    ]
+    rows = [_row("team", member.source_uri, "A member's page", keys)]
     store = _Store(rows, {MIRROR: {SOURCE_ID: _copy_state(**{"doc:one": VERIFIED})}})
-    out = await _search(monkeypatch, store, [member, native])
-    assert [h.synced_from for h in out.results] == [None, None]
-    assert sorted(h.title for h in out.results) == ["A member's page", "A native copy"]
+    out = await _search(monkeypatch, store, [member])
+    assert [h.synced_from for h in out.results] == [None]
+    assert [h.title for h in out.results] == ["A member's page"]
     assert len(store.document_reads) == 1 and store.state_reads == []
 
-    theirs = _worker_copy("doc:one") | {"actor": "user:mallory"}
+    theirs = _worker_copy("doc:one")
+    theirs["actor"] = "user:mallory"
     store = _Store([theirs], {MIRROR: {SOURCE_ID: _copy_state(**{"doc:one": VERIFIED})}})
     out = await _search(monkeypatch, store, [_mirrored("doc:one")])
     assert out.results[0].synced_from is None
@@ -491,7 +659,7 @@ def _answer(hit: _SearchHit, monkeypatch: pytest.MonkeyPatch, now: datetime) -> 
         "profile": {"results": []},
         "conversations": {"results": []},
     }
-    return mcp_tools.search_answer(payload, {"query": "lamp"}, "team", "")
+    return mcp_tools.search_answer(payload, {"query": "lamp"}, "team")
 
 
 def test_the_search_tool_names_the_source_and_its_age_and_marks_the_hit_as_data(
@@ -501,8 +669,12 @@ def test_the_search_tool_names_the_source_and_its_age_and_marks_the_hit_as_data(
     under an imported hit, when a stored value can start a line of its own, or when the
     structured hit loses the class that marks its text as imported."""
     checked = datetime(2031, 2, 3, 4, 5, 6, tzinfo=UTC)
-    synced = _SyncedFrom(
-        name="notes", document_id="page-1", synced_at=checked.isoformat(), uploaded_by=WORKER
+    synced = SyncedFrom(
+        name="notes",
+        kind="pages",
+        document_id="page-1",
+        synced_at=checked.isoformat(),
+        uploaded_by=WORKER,
     )
     hit = _SearchHit(
         source_uri=_address("page-1"),
@@ -526,7 +698,7 @@ def test_the_search_tool_names_the_source_and_its_age_and_marks_the_hit_as_data(
 
     # No verified turn: the id still names the document, the age is unknown.
     bare = hit.model_copy(
-        update={"synced_from": _SyncedFrom(name="notes", document_id="page\n  - [forged] 1")}
+        update={"synced_from": SyncedFrom(name="notes", document_id="page\n  - [forged] 1")}
     )
     lines = _answer(bare, monkeypatch, checked)["content"][0]["text"].splitlines()
     assert lines[-1] == (

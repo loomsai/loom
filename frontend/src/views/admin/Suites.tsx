@@ -42,7 +42,7 @@ import { PageContainer } from "../../layout/PageContainer";
 import { useSharedCollections } from "../../lib/collectionPlaces";
 import { distinctTitle, repeatedTitles } from "../../lib/collections";
 import { docsUrl } from "../../lib/docsLinks";
-import { errorLine } from "../../lib/errorWords";
+import { asSentence, errorLine } from "../../lib/errorWords";
 import { ApiError } from "../../lib/errors";
 import { fmtInt } from "../../lib/format";
 import { useAbortableEffect } from "../../lib/hooks";
@@ -57,6 +57,7 @@ import {
   isReportId,
   NO_CHANGES,
   rebase,
+  repin,
   setRequired,
   removeCase,
   saveCase,
@@ -69,7 +70,15 @@ import { useLeaveGuard } from "../../lib/useLeaveGuard";
 import { useRowNav } from "../../lib/useRowNav";
 import { useUrlParam } from "../../lib/useUrlParam";
 import { NewSuiteDialog, NOT_SERVED } from "./NewSuiteDialog";
-import { KINDS, kindLabel } from "../../lib/suiteCaseWords";
+import {
+  DRIFTED,
+  EVIDENCE_REPINNED,
+  KINDS,
+  kindLabel,
+  PIN_CURRENT,
+  PIN_GONE,
+  REPINNED,
+} from "../../lib/suiteCaseWords";
 import {
   BACK_TO_CURRENT,
   currentRevision,
@@ -81,7 +90,7 @@ import {
   showingNewest,
   suitesOf,
 } from "../../lib/suiteWords";
-import { CaseDetail, CaseToggle, useOpenCases } from "./SuiteCaseDetail";
+import { CaseDetail, CaseToggle, Evidence, useOpenCases } from "./SuiteCaseDetail";
 import { Origins, SuiteCaseForm } from "./SuiteCaseForm";
 import { SuiteDrafts } from "./SuiteDrafts";
 import { SELECTION, SelectionField } from "./SuiteSelection";
@@ -766,8 +775,10 @@ function SuitePage({ name }: { name: string }) {
       }
     } catch (e) {
       // The server's words (the case and the field, the key and the other suite, or to
-      // retry), with the changes kept.
-      setRefusal(isOpAbsent(e) ? NOT_SERVED : errorLine(e));
+      // retry), with the changes kept. Only a re-pin resolves a pin here, so a pin that
+      // names no item is a re-pinned item that is gone: the words say what clears it.
+      const pinGone = e instanceof ApiError && e.detail.reason === "pin_not_found";
+      setRefusal(isOpAbsent(e) ? NOT_SERVED : pinGone ? `${asSentence(errorLine(e))} ${PIN_GONE}` : errorLine(e));
     } finally {
       setBusy(false);
       setConfirming(false);
@@ -865,6 +876,10 @@ function SuitePage({ name }: { name: string }) {
           next={next}
           changes={changes}
           onChange={edit}
+          onRepin={(caseId) => {
+            edit(repin(changes, caseId));
+            setConfirming(true);
+          }}
           onDrafting={setDrafting}
           fromReport={fromReport}
           onReportTaken={forgetReport}
@@ -926,6 +941,7 @@ function PublishDialog({
     ["Cases added", cases("add")],
     ["Cases edited", cases("edit")],
     ["Cases removed", cases("remove")],
+    [EVIDENCE_REPINNED, changes.repin ?? []],
     ["Memory keys added", changes.keys.added],
     ["Memory keys removed", changes.keys.removed],
     ["Key prefixes added", changes.prefixes.added],
@@ -991,6 +1007,7 @@ function SuiteBody({
   next,
   changes,
   onChange,
+  onRepin,
   onDrafting,
   fromReport,
   onReportTaken,
@@ -1003,6 +1020,8 @@ function SuiteBody({
   next: SuiteDocument;
   changes: SuiteChanges;
   onChange: (next: SuiteChanges) => void;
+  /** Pin the current evidence of a drifted case: the change is staged and Publish asked. */
+  onRepin: (caseId: string) => void;
   /** Whether the case form holds typed text that is not saved. */
   onDrafting: (drafting: boolean) => void;
   /** The report a new case starts from, handed over in the address, or null. */
@@ -1026,6 +1045,10 @@ function SuiteBody({
   }, [fromReport, onReportTaken]);
   const change = new Map(changes.cases.map((c) => [c.case_id, c.change]));
   const published = (caseId: string) => detail.cases.some((c) => c.case_id === caseId);
+  // The published cases whose pinned evidence changed, and those the changes pin again.
+  const drifted = new Set(detail.drifted ?? []);
+  const repinned = new Set(changes.repin ?? []);
+  const driftedCount = next.cases.filter((c) => drifted.has(c.case_id)).length;
   // A draft added to the suite is one of its cases until Publish, or until it is removed.
   const drafted = (caseId: string) => (detail.drafts ?? []).some((d) => d.case_id === caseId);
   const drafts = (detail.drafts ?? []).filter((d) => !next.cases.some((c) => c.case_id === d.case_id));
@@ -1111,6 +1134,7 @@ function SuiteBody({
           level={2}
           label="Cases"
           count={next.cases.length}
+          caption={driftedCount > 0 ? `${fmtInt(driftedCount)} drifted` : undefined}
           actions={
             <Button type="secondary" htmlType="button" iconLeft="plus" onClick={() => setEditing({ caseId: null })}>
               Add case
@@ -1148,6 +1172,8 @@ function SuiteBody({
                           </Link>
                         )}
                         {state && <Badge size="sm" state="neutral" text={CHANGE_WORDS[state]} />}
+                        {drifted.has(c.case_id) && <Badge size="sm" state="warning" text={DRIFTED} />}
+                        {repinned.has(c.case_id) && !gone && <Badge size="sm" state="neutral" text={REPINNED} />}
                       </div>
                     ),
                     overflowMode: "wrap",
@@ -1173,7 +1199,13 @@ function SuiteBody({
                                     }),
                                 },
                               ]
-                            : [{ label: "Remove", danger: true, onSelect: () => void remove(c.case_id) }]
+                            : [
+                                // A drifted case of the revision read, its pins not staged yet.
+                                ...(drifted.has(c.case_id) && !repinned.has(c.case_id) && c.pins?.length
+                                  ? [{ label: PIN_CURRENT, onSelect: () => onRepin(c.case_id) }]
+                                  : []),
+                                { label: "Remove", danger: true, onSelect: () => void remove(c.case_id) },
+                              ]
                         }
                       />
                     ),
@@ -1333,11 +1365,15 @@ function SuiteRevision({ name, revision, onCurrent }: { name: string; revision: 
 const PAST_CASE_HEADERS = [{ label: "Case" }, { label: "Kind", width: "150px" }, { label: "Prompt" }];
 
 /** A past revision as it was published: who wrote it, what it covered and its cases,
- *  each opened in place to its expectation, its withdrawn statement and its origin. A read
- *  that names a revision serves no draft, and nothing here edits. */
+ *  each opened in place to its expectation, its withdrawn statement, its origin and its
+ *  evidence, and marked when that evidence drifted. A read that names a revision serves
+ *  no draft, and nothing here edits. */
 function PastRevision({ name, detail, current }: { name: string; detail: SuiteDetail; current: number }) {
   const panels = useId();
   const [open, toggle] = useOpenCases();
+  // A past revision's drifted cases are marked; the action that pins them is the current
+  // revision's.
+  const drifted = new Set(detail.drifted ?? []);
   const covered: Array<[string, string[]]> = [
     [SELECTION.keys.label, detail.memory_keys],
     [SELECTION.prefixes.label, detail.memory_key_prefixes],
@@ -1366,7 +1402,13 @@ function PastRevision({ name, detail, current }: { name: string; detail: SuiteDe
           ))}
       </section>
       <section aria-labelledby={`${panels}cases`}>
-        <SectionHeading id={`${panels}cases`} level={2} label="Cases" count={detail.cases.length} />
+        <SectionHeading
+          id={`${panels}cases`}
+          level={2}
+          label="Cases"
+          count={detail.cases.length}
+          caption={drifted.size > 0 ? `${fmtInt(drifted.size)} drifted` : undefined}
+        />
         {detail.cases.length === 0 ? (
           <p className={MUTED_LINE}>{NO_CASE}</p>
         ) : (
@@ -1378,13 +1420,18 @@ function PastRevision({ name, detail, current }: { name: string; detail: SuiteDe
               const isOpen = open.has(c.case_id);
               const panel = `${panels}case-${i}`;
               // The detail of a case with no text says nothing more is stored, which is
-              // true only of a case that lists no origin either.
-              const detailed = Boolean(c.expectation || c.withdrawn) || c.origin.length === 0;
+              // true only of a case that lists no origin and pins nothing either.
+              const detailed = Boolean(c.expectation || c.withdrawn) || (c.origin.length === 0 && !c.pins?.length);
               return {
                 id: c.case_id,
                 items: [
                   {
-                    label: <CaseToggle caseId={c.case_id} open={isOpen} panel={panel} onToggle={toggle} />,
+                    label: (
+                      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                        <CaseToggle caseId={c.case_id} open={isOpen} panel={panel} onToggle={toggle} />
+                        {drifted.has(c.case_id) && <Badge size="sm" state="warning" text={DRIFTED} />}
+                      </div>
+                    ),
                     overflowMode: "wrap" as const,
                   },
                   { label: kindLabel(c.kind) },
@@ -1398,6 +1445,7 @@ function PastRevision({ name, detail, current }: { name: string; detail: SuiteDe
                           <div id={panel} className={`space-y-2 ${detailed ? "" : "mt-2"}`}>
                             {detailed && <CaseDetail id={`${panel}-text`} suiteCase={c} />}
                             <Origins origin={c.origin} />
+                            <Evidence pins={c.pins} />
                           </div>
                         )}
                       </div>

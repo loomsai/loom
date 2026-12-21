@@ -18,6 +18,8 @@ export interface CorrectionRow {
   plan_items?: number;
   applied_items?: number;
   opened_by: string;
+  /** The reports among its inputs: what it was opened on. */
+  report_ids?: string[];
   attempt: number;
   cost_usd?: number;
   /** Open, with no write for longer than its `max_idle_s`. */

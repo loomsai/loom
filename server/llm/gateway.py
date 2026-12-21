@@ -45,6 +45,7 @@ from typing import Any
 import httpx
 
 from server.clients._http import refuse_off_gateway
+from server.core.diagnostics import public_diagnostics
 from server.core.errors import LoomServerError, ModelCallDeferred, ModelCallRefused
 from server.core.ttl_cache import TtlCache
 from server.settings import settings
@@ -69,10 +70,11 @@ _expires_at = 0.0
 _renew_at = 0.0
 _lock = asyncio.Lock()
 
-# The bearer mode's token, as last read from its file (time.monotonic), and whether
-# the gateway answered 401 since.
+# The bearer mode's token, as last read from its file (time.monotonic), the token that
+# read replaced, and whether the gateway answered 401 since.
 _REREAD_S = 60.0  # not a setting: a platform rotates the file well before the token ends
 _file_token = ""
+_file_token_before = ""
 _file_read_at = 0.0
 _file_refused = False
 
@@ -175,12 +177,14 @@ async def _renew() -> None:
         }
         if settings.inference_token_scope:
             form["scope"] = settings.inference_token_scope
-        # Never followed: a redirect would carry the identity token elsewhere.
+        # Never followed: a redirect would carry the identity token elsewhere. It carries
+        # the deployment's identity, never a tenant's content (`endpoint_posture`).
         r = await http().post(
             settings.inference_token_url,
             data=form,
             timeout=settings.inference_token_exchange_timeout_s,
             follow_redirects=False,
+            extensions={"loom_posture": "no_content"},
         )
         if r.status_code != 200:
             raise ValueError(f"{r.status_code} {_error_code(r)}".strip())
@@ -214,7 +218,7 @@ async def _workload_bearer() -> str:
     passed or the gateway answered 401 to it. A failed read serves the token in
     hand, tried again a minute later; with none in hand the call is an outage,
     and the next call reads again."""
-    global _file_token, _file_read_at, _file_refused
+    global _file_token, _file_token_before, _file_read_at, _file_refused
     if _file_token and not _file_refused and time.monotonic() - _file_read_at < _REREAD_S:
         return _file_token
     async with _lock:
@@ -225,7 +229,8 @@ async def _workload_bearer() -> str:
                 )
                 if not text.strip():
                     raise ValueError("the file is empty")
-                _file_token = text.strip()
+                if text.strip() != _file_token:
+                    _file_token_before, _file_token = _file_token, text.strip()
             except (OSError, ValueError) as e:
                 # Its error, never the token.
                 log.warning("inference workload token file could not be read: %s", e)
@@ -233,6 +238,14 @@ async def _workload_bearer() -> str:
     if not _file_token:
         raise GatewayUnavailable("the inference workload token file could not be read")
     return _file_token
+
+
+def presented_workload_token(request: httpx.Request) -> bool:
+    """Whether `request` carried the bearer mode's workload token and not a key of the
+    client's own: the token in hand, or the one the last read of the file replaced, which
+    a call sent before a rotation still carries when its answer arrives after that read."""
+    sent = request.headers.get("authorization", "").removeprefix("Bearer ")
+    return bearing() and bool(sent) and sent in (_file_token, _file_token_before)
 
 
 async def sending(request: httpx.Request) -> None:
@@ -386,7 +399,8 @@ def _route(request: httpx.Request) -> Route:
 
 def _hold(response: httpx.Response, entry: Mapping[str, Any], *, wait: bool) -> ModelCallRefused:
     """The answer's error, and the hold of its identity at its route started;
-    logged once a minute per answer."""
+    logged once a minute per answer, but not under private work or while a mirror-marked
+    request's HTTP owner is bound (`public_diagnostics`)."""
     request, status = response.request, response.status_code
     code = str(entry.get("code") or entry.get("type") or "")
     seconds = _retry_after(response) if wait else settings.inference_refusal_cooldown_seconds
@@ -397,7 +411,10 @@ def _hold(response: httpx.Response, entry: Mapping[str, Any], *, wait: bool) -> 
         routes[_route(request)] = _Hold(started + seconds, status, code, wait)
         _held.put(identity, routes, ttl_s=max(h.until for h in routes.values()) - started)
     now = time.monotonic()
-    if now - _logged_at.get((status, code), -_LOG_EVERY_S) >= _LOG_EVERY_S:
+    # Where diagnostics are not public, `public_log` drops the line: such an answer takes
+    # no slot, or the next public one within the minute goes unlogged.
+    last = _logged_at.get((status, code), -_LOG_EVERY_S)
+    if public_diagnostics() and now - last >= _LOG_EVERY_S:
         _logged_at[(status, code)] = now
         # The status and code, never the identity or the gateway's text: either can
         # name a person.
@@ -514,8 +531,9 @@ def _error_code(r: httpx.Response) -> str:
 
 
 def _reset_for_tests() -> None:
-    global _token, _expires_at, _renew_at, _file_token, _file_read_at, _file_refused
+    global _token, _expires_at, _renew_at
+    global _file_token, _file_token_before, _file_read_at, _file_refused
     _token, _expires_at, _renew_at = "", 0.0, 0.0
-    _file_token, _file_read_at, _file_refused = "", 0.0, False
+    _file_token, _file_token_before, _file_read_at, _file_refused = "", "", 0.0, False
     _held.clear()
     _logged_at.clear()

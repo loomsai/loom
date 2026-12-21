@@ -62,12 +62,8 @@ def test_a_timeout_hands_over_without_being_a_retry_trigger() -> None:
 
 
 def test_the_providers_run_the_shared_policy() -> None:
-    from server.embedding import _provider
     from server.llm import _retry as llm_retry
-    from server.llm import anthropic, openai
+    from server.llm import anthropic, openai, vertex
 
     assert anthropic.retrying is llm_retry.retrying and openai.retrying is llm_retry.retrying
-    assert llm_retry.retrying().retry.predicate is _retry.is_retryable  # type: ignore[attr-defined]
-    assert _provider.retrying().retry.predicate is _retry.is_retryable  # type: ignore[attr-defined]
-    assert llm_retry.retrying().stop.max_attempt_number == 4  # type: ignore[attr-defined]
-    assert _provider.retrying().stop.max_attempt_number == 3  # type: ignore[attr-defined]
+    assert vertex.retrying is llm_retry.retrying

@@ -1,6 +1,6 @@
 ---
 title: Upload a meeting transcript
-description: Upload a speech-to-text transcript as a .vtt or .transcript.json file, so Loom cites who spoke and when and reports the words its vendor heard with low confidence.
+description: Upload a speech-to-text transcript as a .vtt or .transcript.json file, or audio or video for Loom to transcribe, so Loom cites who spoke and when and reports the words heard with low confidence.
 ---
 
 # Upload a meeting transcript
@@ -18,7 +18,7 @@ confidence are listed beside the text and never changed in it.
 
 Any way of ingesting a file works ([ingesting files](../features/knowledge.md#ingesting-files)):
 
-- Dashboard: **Library** > **Add document**, then pick or drop the file. The dialog shows
+- Dashboard: **Documents** > **Add**, then pick or drop the file. The dialog shows
   its format as `transcript`.
 - Python SDK: `await agent.knowledge.ingest_file("standup.transcript.json")`.
 - HTTP: `POST /v1/knowledge.upload?org=&namespace=&filename=standup.vtt` with the file as
@@ -33,6 +33,64 @@ unless you set a title, and give a `.transcript.json` file none, so its own `tit
 used. A file that breaks the format fails the job with `transcript_invalid`, and
 `error_message` names the field first, for example `turns[3].end: the end is before the
 start`.
+
+## Audio and video
+
+A deployment with a transcriber ([the
+transcriber](../architecture/document-extraction.md#the-transcriber)) transcribes an audio or
+video file itself (`.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.opus`, `.mp4`, `.mov`, `.webm`
+and the other names `knowledge.formats` lists), then ingests the transcript as a
+`.transcript.json` upload. Upload the file as above and give the speech-to-text options in
+`transcription`; the Python SDK's `ingest_file` also takes `language`, `diarize`,
+`vocabulary` and `participants` as keywords:
+
+```python
+status = await agent.knowledge.ingest_file(
+    "standup.m4a",
+    language="en",
+    vocabulary=["Acme", "Loom"],
+    participants=[{"name": "Ana Silva", "email": "ana@example.com"}],
+    transcription={"started_at": "2026-03-02T09:30:00+00:00"},
+)
+print(status["media"])  # {'seconds': 1830.4, 'transcribed_by': {...}}
+```
+
+`ingest_file` sends these options only when the upload's format is `audio` or `video`;
+on any other file `transcription` has no effect, and `knowledge.ingest` names it in
+`ignored_args`. Unless `timeout_s` is given, it waits for an audio or video job twice the
+deployment's `max_media_seconds` plus 600 seconds (7,200 seconds stand in when
+`knowledge.formats` names no bound), polling less often while the job is in its
+`transcribe` stage. A job that waits for quota or spend may outlast any wait: the
+`TimeoutError` names the job's state and stage, and the job goes on on the server.
+
+`language` is a tag such as `en` or `pt-BR`, or `auto` (the default) to detect it; a
+transcriber that does not know it detects it. `diarize` labels speakers, on by default
+where the transcriber declares `speakers`. `vocabulary` holds at most 100 names or terms
+to prefer. `participants` fill the transcript's participants; Loom never guesses which
+speaker label is which person, so the turns read `Speaker 1`, `Speaker 2`.
+`recording_link` and `started_at` are kept as a `.transcript.json` file's are. Options the
+transcriber does not take are left out of its call.
+
+`knowledge.formats` answers whether this deployment transcribes each format (`available`)
+and the longest media it takes (`max_media_seconds`). The upload itself is bound first by
+`LOOM_KNOWLEDGE_UPLOAD_MAX_BYTES` (64 MiB by default, held in memory while it is written),
+so about an hour of compressed audio fits but most video does not: export the audio track
+alone (`ffmpeg -i call.mp4 -vn -c:a copy call.m4a`). A replica holds up to about five times
+the cap in memory at once, so raising it for long recordings costs that much memory.
+
+While the job waits, `knowledge.ingest_status` answers `pending` with the reason in
+`error_code` and the next try in `next_attempt_at`: `over_quota` (the namespace's daily
+audio seconds are spent), `over_budget` (its share of the spend cap), `extractor_busy`
+(every transcriber slot is taken) or `extractor_unavailable`. A wait spends no attempt. It
+ends `failed` with `too_long` past the length bound, `too_large`, `no_speech`,
+`no_extractor` when this deployment has no transcriber for the format, or `stt_unpriced`
+when its transcriber is a remote endpoint with no price set. `error_message` says which
+bound held. A transcript that lacks something (`media.transcribed_by.lost`: every video's
+picture, or the speaker labels, word times or word scores a transcriber does not give)
+ends `partial` rather than `ready`, whatever `allow_partial` says, and is searchable all
+the same. The media itself is not kept: the document's original is its transcript, and a
+job's end releases the upload, so `knowledge.ingest` refuses that upload (409) and
+ingesting the file again takes a new upload.
 
 ## The `.transcript.json` format
 
@@ -111,7 +169,7 @@ What reads them:
 - Agent text (`context.pack`, `loom_search`): a line after the passage,
   `Low-confidence words, check the recording: Friday. at 12:35 into the recording`.
 - `loom docs cat --turns`: a `low confidence: Friday. (0.31)` line under the turn.
-- The Library: the words are underlined in the turn list and in passage rows, with a line
+- The Documents page: the words are underlined in the turn list and in passage rows, with a line
   under the text that lists them.
 - Each turn's `asr_confidence`: the mean of its scored words.
 

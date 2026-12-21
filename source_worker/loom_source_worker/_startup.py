@@ -8,7 +8,6 @@ import re
 import ssl
 import stat
 from pathlib import Path
-from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -23,16 +22,6 @@ class StartupError(Exception):
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True, strict=True)
-
-
-def unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    """A JSON object's pairs as a dict; a name written twice is refused."""
-    result: dict[str, Any] = {}
-    for name, value in pairs:
-        if name in result:
-            raise ValueError("duplicate configuration field")
-        result[name] = value
-    return result
 
 
 def _open_nonblocking(path: str, flags: int) -> int:

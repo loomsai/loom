@@ -65,15 +65,15 @@ refusal counts: `//a/b@c d@e/f` shows as `//***@e/f`, though the refusal counts 
 The check uses the values in force in the process that runs it: a `loom settings set` from
 a CLI whose environment differs from the servers' is judged against the CLI's values, and
 each server judges the stored overrides again when it adopts them. The override is one row
-of `loom.runtime_overrides`. The process that stores it applies it at once; every other
-process, the workers included, applies it within `LOOM_RUNTIME_OVERRIDES_REFRESH_SECONDS`
-(default 10). It outlives a restart and wins over the environment and the settings file
-until it is reset; resetting puts back each process's own value or the default. `reset`
-refuses a setting with no stored override, and one whose started-with value does not hold
-with the settings in force (resetting `assistant_model` while `assistant_provider=local`
-is overridden: reset the provider first). It removes the override of a setting a later
-build no longer has. Each change writes a `setting.changed` audit row with the value
-before and after.
+of `loom.runtime_overrides`, a Postgres table under the Postgres authority. The process that
+stores it applies it at once; every other process, the workers included, applies it within
+`LOOM_RUNTIME_OVERRIDES_REFRESH_SECONDS` (default 10). It outlives a restart and wins over
+the environment and the settings file until it is reset; resetting puts back each process's
+own value or the default. `reset` refuses a setting with no stored override, and one whose
+started-with value does not hold with the settings in force (resetting `assistant_model`
+while `assistant_provider=local` is overridden: reset the provider first). It removes the
+override of a setting a later build no longer has. Each change writes a `setting.changed`
+audit row with the value before and after.
 
 `--expect <value>` (`expected` over HTTP) changes nothing unless that is the value in
 force after a fresh read of the stored overrides, and answers `409 PRECONDITION_FAILED`

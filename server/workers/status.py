@@ -115,16 +115,29 @@ def get_registry() -> WorkerStatusRegistry:
 
 
 def shown_worker_row(row: dict[str, Any]) -> dict[str, Any]:
-    """A registry row as a caller other than the platform admin reads it: without
-    `last_error`, its outcome cut to numbers and flags. The registry is process-wide,
-    so a pass's text and an outcome's strings can name another org."""
-    out = {k: v for k, v in row.items() if k != "last_error"}
+    """A worker's row without the text its pass wrote: no `last_error`, no `namespace`,
+    and its `last_outcome` and `detail` cut to their numbers and flags. A pass runs for
+    every org, so its text and an outcome's strings can name any of them. `/v1/health`
+    and `ops.health` serve a registry row this way to every caller, and
+    `/v1/admin/workers.status` a merged row to a caller some org refuses."""
+    out = {k: v for k, v in row.items() if k not in ("last_error", "namespace")}
     if "last_outcome" in row:
-        outcome = row["last_outcome"] or {}
-        out["last_outcome"] = {
-            k: v for k, v in outcome.items() if isinstance(v, bool | int | float)
-        }
+        out["last_outcome"] = _numbers_and_flags(row["last_outcome"])
+    if "detail" in row:
+        try:
+            stored = json.loads(row["detail"] or "{}")
+        except ValueError:  # a detail cut at its bound is no JSON object
+            stored = None
+        kept = _numbers_and_flags(stored)
+        out["detail"] = json.dumps(kept, sort_keys=True) if kept else ""
     return out
+
+
+def _numbers_and_flags(outcome: Any) -> dict[str, Any]:
+    """The members of `outcome` that are a number or a flag; none of what is no object."""
+    if not isinstance(outcome, dict):
+        return {}
+    return {k: v for k, v in outcome.items() if isinstance(v, bool | int | float)}
 
 
 # The counts of a pass that its `loom.worker_status` row keeps, by worker: the keys a
@@ -135,8 +148,24 @@ PUBLIC_COUNTS: dict[str, frozenset[str]] = {
     "decision_cascade": frozenset(
         {"retired", "deleted", "kept", "backfilled", "namespaces", "review_records_backfilled"}
     ),
+    "doc_decision_links": frozenset(
+        {
+            "links_checked",
+            "marks_opened",
+            "marks_updated",
+            "parts_closed",
+            "namespaces",
+            "namespaces_skipped_quiet",
+            "namespaces_behind",
+            "oldest_unchecked_s",
+            "targets_failing",
+            "low_water_age_s",
+        }
+    ),
     "knowledge_document_purge": frozenset({"purged", "deferred", "left", "records_cleared"}),
+    "link_suggestions": frozenset({"done", "skipped", "failed", "suggested", "capped_namespaces"}),
     "discussion_turn_backfill": frozenset({"turn", "marker", "section", "pending"}),
+    "knowledge_store_check": frozenset({"checked", "missing", "failed"}),
     "knowledge_source_governance": frozenset(
         {
             "released",
@@ -145,9 +174,16 @@ PUBLIC_COUNTS: dict[str, frozenset[str]] = {
             "erasures_finished",
             "removed",
             "deferred",
+            "shortened",
             "candidates_cancelled",
             "sources",
             "blocked",
+            "tags_rewritten",
+            "tags_pending",
+            "cards_refreshed",
+            "cards_probed",
+            "optout_namespaces",
+            "optout_rewritten",
         }
     ),
     "audit_verifier": frozenset({"lag_seconds", "pending_windows", "windows_closed"}),
@@ -162,6 +198,24 @@ PUBLIC_COUNTS: dict[str, frozenset[str]] = {
             "trailers_ambiguous",
             "pr_reads_queued",
             "prs_unchanged",
+        }
+    ),
+    "code_pr_decisions": frozenset(
+        {
+            "prs_read",
+            "prs_skipped_too_short",
+            "prs_skipped_daily_cap",
+            "prs_skipped_cost_cap",
+            "prs_skipped_no_model",
+            "prs_skipped_switch_off",
+            "prs_skipped_replaced",
+            "prs_retries_over",
+            "decisions_written",
+            "decisions_already_in_block",
+            "decisions_already_recorded",
+            "decisions_revised",
+            "decisions_retired",
+            "cost_micro_usd",
         }
     ),
 }

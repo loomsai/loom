@@ -237,6 +237,30 @@ DEFAULT_CHANGES: tuple[DefaultChange, ...] = (
     ),
     DefaultChange(
         version="1.5.0",
+        name="observe_skip_tools",
+        old=(
+            "mcp__loom__*,mcp__plugin_clickhouse-loom*,mcp__plugin_loom*,loom_memory_*,"
+            "loom_knowledge_*,loom_search,loom_observe*,loom_procedure_*,loom_context_*,"
+            "loom_ask,ToolSearch,ListAgents,ListMcpResourcesTool,ReadMcpResourceTool,"
+            "ReadMcpResourceDirTool,AskUserQuestion,TodoWrite,Skill,EnterPlanMode,"
+            "ExitPlanMode,EnterWorktree,ExitWorktree"
+        ),
+        new=(
+            "mcp__loom__*,mcp__plugin_clickhouse-loom*,mcp__plugin_loom*,loom_memory_*,"
+            "loom_knowledge_*,loom_search,loom_fetch,loom_observe*,loom_procedure_*,"
+            "loom_context_*,loom_ask,ToolSearch,ListAgents,ListMcpResourcesTool,"
+            "ReadMcpResourceTool,ReadMcpResourceDirTool,AskUserQuestion,TodoWrite,Skill,"
+            "EnterPlanMode,ExitPlanMode,EnterWorktree,ExitWorktree"
+        ),
+        why=(
+            "`knowledge.get` is the MCP tool `loom_fetch`, which `loom_knowledge_*` does "
+            "not match, so a client that names Loom's tools without a server prefix still "
+            "has its document reads stored content-less. A deployment that sets "
+            "LOOM_OBSERVE_SKIP_TOOLS keeps its own list and should add `loom_fetch`."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
         name="conversation_search_excerpt_chars",
         old=240,
         new=200,
@@ -266,6 +290,64 @@ DEFAULT_CHANGES: tuple[DefaultChange, ...] = (
             "caches across passes, so it is on wherever the other compiler tiers are; Loom "
             "Lite keeps it off. Stop host runs of the JVM upload harness before the upgrade: "
             "an upload now yields to the worker where it runs."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="knowledge_source_max_documents",
+        old=50_000,
+        new=500_000,
+        why=(
+            "A full listing reads each stored copy a bounded number of times, in address "
+            "ranges, and an incremental turn reads the copies at the addresses it lists, so "
+            "a source may hold ten times as many documents. A repository's checked-in "
+            "documents and a source assigned to a worker are held to the same bound, and "
+            "never more than 200,000."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="knowledge_live_search_max_sources",
+        old=3,
+        new=16,
+        why=(
+            "Live legs now run in parallel, each under the broker's per-leg deadline, so "
+            "searching more connected sources no longer adds their times together, up to "
+            "the org's in-flight share of live legs in each process (at least 4 at once)."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="knowledge_live_search_max_hits",
+        old=10,
+        new=100,
+        why=(
+            "Parallel legs under the broker's per-leg deadline return more hits in the same "
+            "time; a request still asks fewer with top_k."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="knowledge_live_search_response_max_bytes",
+        old=262144,
+        new=1048576,
+        why=(
+            "Parallel legs under the broker's per-leg deadline read up to 1 MiB from each "
+            "provider response, room for the larger hit count."
+        ),
+    ),
+    DefaultChange(
+        version="1.5.0",
+        name="knowledge_source_permission_lag_max_seconds",
+        old=604800,
+        new=21600,
+        why=(
+            "A mirrored source assigned to a worker trusts a copy's access list for at most "
+            "6 hours unless the cap is raised, so a permission removed upstream stops "
+            "admitting a reader within hours. A source stored with a longer bound is read at "
+            "the cap and keeps its own value, which applies again once the cap is raised "
+            "above it. A sync interval above 3 hours needs the cap raised to at least twice "
+            "the interval, or every bound is refused."
         ),
     ),
 )

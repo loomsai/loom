@@ -16,7 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from server.core import jobs, pg
+from server.core import jobs, mode_steps, pg, pg_code_repos
 from server.erasure.store import org_scope, steps_pg
 from server.memory.store import pg_memory, rows
 from server.settings import settings
@@ -32,6 +32,9 @@ async def dsn(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[str]:
     async with own_database() as target:
         monkeypatch.setattr(settings, "pg_dsn", target)
         monkeypatch.setattr(settings, "storage_authority", "postgres")
+        # The repository registry's head was copied, as a boot leaves it: the in-use
+        # check reads it.
+        monkeypatch.setattr(mode_steps, "_passed", {pg_code_repos.STEP})
         try:
             yield target
         finally:
@@ -144,6 +147,48 @@ async def test_dedup_folds_only_into_a_job_no_run_has_started(dsn: str) -> None:
     assert second != first
     await jobs.fail(run, "transient", retry_after_s=60)
     assert await jobs.enqueue("o", KIND, {"v": 4}, dedup_key="k") == second
+
+
+async def test_a_batch_enqueues_in_one_statement_and_folds_by_dedup_key(dsn: str) -> None:
+    """One statement for the batch: a spec whose dedup key a job no run has started holds
+    folds into it, as does a later spec of a key the batch already holds, and only the jobs
+    it inserted are indexed."""
+    held = await jobs.enqueue("o", KIND, {"v": 0}, dedup_key="held")
+    mid = uuid4()
+    specs = [
+        jobs.Spec("o", KIND, {"users": {"u": {}}, "memories": {"n": {"u": {str(mid): {}}}}}),
+        jobs.Spec("o", KIND, {"v": 1}, dedup_key="held"),
+        jobs.Spec("p", KIND, {"v": 2}, namespace="m", dedup_key="new", delay_s=60),
+        jobs.Spec("p", KIND, {"v": 3}, dedup_key="new"),
+    ]
+    sent: list[str] = []
+
+    class _Recorded:
+        def __init__(self, conn: Any) -> None:
+            self.conn = conn
+
+        async def execute(self, sql: str, *args: Any) -> Any:
+            sent.append(sql)
+            return await self.conn.execute(sql, *args)
+
+    async with pg.transaction() as conn:
+        await jobs.enqueue_all(specs, conn=_Recorded(conn))
+    assert sent == [jobs._INSERT_ALL]
+    rows = await pg.fetch("SELECT org, id, namespace, payload, dedup_key FROM loom.jobs ORDER BY 1")
+    assert sorted((r["org"], r["dedup_key"] or "", r["payload"].get("v")) for r in rows) == [
+        ("o", "", None),
+        ("o", "held", 0),
+        ("p", "new", 2),
+    ]
+    indexed = next(r["id"] for r in rows if r["dedup_key"] is None)
+    assert await _users("o", indexed) == ["u"]
+    assert await _memories("o", indexed) == [("n", mid, "u")]
+    assert await _users("o", held) == [] and await _memories("o", held) == []
+    delayed = next(r for r in rows if r["org"] == "p")
+    assert delayed["namespace"] == "m"
+    assert (await _row("p", delayed["id"]))["lease_until"] > datetime.now(UTC) + timedelta(
+        seconds=30
+    )
 
 
 async def test_a_fold_holds_the_job_until_the_enqueuing_commit(dsn: str) -> None:
@@ -453,6 +498,8 @@ async def test_memory_redact_scrubs_the_memory_from_a_job_in_its_transaction(dsn
         when=now,
         reason_blob="",
         head=(mid, int(row["version"])),
+        delivered=[],
+        profiles=[],
     )
     assert any(left > 50 for left in leases)
     assert (await _row("o", job_id))["payload"] == {"memories": {"ns": {"u1": {}}}}
@@ -498,10 +545,20 @@ async def test_the_sweep_deletes_a_kinds_jobs_finished_before_their_retention(ds
     assert await jobs.sweep(KIND, 86400, limit=10, after=finished) == (1, finished)
     assert await _row("o", old) is None and await _row("o", waiting) is not None
     assert await _row("o", cancelled) is not None
+    # The cancelled job's run may send until its lease ends; then it is deletable, and the
+    # sweep from the cursor past it, a key larger than its own, finds nothing.
+    assert await jobs.finished_age(KIND, 86400) == 0
     await pg.execute(
         "UPDATE loom.jobs SET lease_until = now() - interval '1 day' WHERE id = $1", cancelled
     )
-    assert (await jobs.sweep(KIND, 86400, limit=10))[0] == 1
+    assert await jobs.finished_age(KIND, 86400) > 0
+    finished_cancelled = (await _row("o", cancelled))["finished_at"]
+    past = finished_cancelled + timedelta(microseconds=1)
+    assert await jobs.sweep(KIND, 86400, limit=10, after=past) == (0, None)
+    assert await jobs.sweep(KIND, 86400, limit=10, after=finished_cancelled) == (
+        1,
+        finished_cancelled,
+    )
 
 
 async def test_the_enqueue_sweep_deletes_a_kinds_old_jobs_once_no_run_can_send(dsn: str) -> None:
@@ -657,7 +714,7 @@ async def test_a_batch_ends_every_job_it_holds_and_leaves_a_fenced_one(dsn: str)
     _, batch = await jobs.claim_spread(KIND, limit=3, lease_s=60)
     fenced = batch[0]
     assert await jobs.cancel("o", fenced.id)  # a namespace fence raised its token
-    assert await jobs.complete_many(batch) == 2
+    assert await jobs.complete_many(batch) == batch[1:]
     assert (await _row("o", fenced.id))["state"] == "cancelled"
     assert {(await _row("o", j.id))["state"] for j in batch[1:]} == {"done"}
 
@@ -673,4 +730,92 @@ async def test_a_batch_ends_every_job_it_holds_and_leaves_a_fenced_one(dsn: str)
         batch[0].id,
     )
     assert (await _row("o", batch[1].id))["state"] == "cancelled"
-    assert await jobs.complete_many([]) == 0 and await jobs.fail_many([], "x", []) == 0
+    assert await jobs.complete_many([]) == [] and await jobs.fail_many([], "x", []) == 0
+
+
+async def test_the_backlog_counts_due_jobs_up_to_its_cap(dsn: str) -> None:
+    assert await jobs.backlog(KIND, 10) == (0, None)
+    for _ in range(4):
+        await jobs.enqueue("o", KIND, {})
+    await jobs.enqueue("o", "other_kind", {})  # another kind's job counts nowhere here
+    _, (done,) = await jobs.claim_spread(KIND, limit=1, lease_s=60)
+    await jobs.complete(done)
+    await pg.execute(
+        "UPDATE loom.jobs SET created_at = now() - interval '1 hour' WHERE kind = $1", KIND
+    )
+    pending, oldest = await jobs.backlog(KIND, 10)
+    assert pending == 3 and oldest is not None and oldest >= 3600
+    assert (await jobs.backlog(KIND, 2))[0] == 3  # past the cap: the count stopped
+
+
+async def test_the_backlog_age_reaches_a_late_orgs_job_past_the_cap(dsn: str) -> None:
+    """The count stops at the cap within the first org; the age still reads the queue of
+    every org, so a stuck job behind them shows."""
+    for _ in range(5):
+        await jobs.enqueue("a", KIND, {})
+    stuck = await jobs.enqueue("z", KIND, {})
+    await pg.execute(
+        "UPDATE loom.jobs SET created_at = now() - interval '2 hours' WHERE id = $1", stuck
+    )
+    pending, oldest = await jobs.backlog(KIND, 2)
+    assert pending == 3 and oldest is not None and oldest >= 7200
+
+
+async def test_a_later_fenced_until_is_the_lease_left_in_every_state(dsn: str) -> None:
+    """An upload kind keeps a part's lease in `fenced_until`, in any state: a running or a
+    finished job whose `fenced_until` is past its `lease_until` reports `fenced_until`. The
+    kinds that never set it past `lease_until` report as before."""
+    running = await jobs.enqueue("o", KIND, {}, namespace="ns")
+    done = await jobs.enqueue("o", KIND, {}, namespace="ns")
+    _, runs = await jobs.claim(KIND, limit=2, lease_s=30)
+    await jobs.complete(next(j for j in runs if j.id == done))
+    await pg.execute(
+        "UPDATE loom.jobs SET fenced_until = now() + interval '90 seconds' WHERE id = ANY($1)",
+        [running, done],
+    )
+    async with pg.transaction() as conn:
+        fenced = await jobs.fence_namespaces(conn, "o", ["ns"])
+    assert sorted(fenced.dropped) == sorted([running, done])
+    assert len(fenced.leases) == 2 and all(80 < s <= 90 for s in fenced.leases)
+
+
+async def test_a_claim_can_take_one_orgs_jobs_alone(dsn: str) -> None:
+    await jobs.enqueue("a", KIND, {})
+    in_b = await jobs.enqueue("b", KIND, {})
+    org, (job,) = await jobs.claim(KIND, limit=1, lease_s=60, org_only="b")
+    assert (org, job.id) == ("b", in_b)
+    assert await jobs.claim(KIND, limit=1, lease_s=60, org_only="b") == (None, [])
+    assert await jobs.claim(KIND, limit=1, lease_s=60, org_only="a", refused=["a"]) == (None, [])
+
+
+async def test_the_keyset_sweep_walks_from_its_cursor_and_skips_a_job_made_busy(
+    dsn: str,
+) -> None:
+    """`enqueued_candidates` reads from the cursor inclusive, so a job of the cursor's own
+    time is deleted by the next batch; `delete_quiet` skips one an upload or a run made
+    busy since the read."""
+    ids = [await jobs.enqueue("o", KIND, {"received": n}) for n in range(4)]
+    await pg.execute(
+        "UPDATE loom.jobs SET created_at = now() - interval '2 days' WHERE id = ANY($1)", ids[:3]
+    )
+    # The second and the third share a time, the cursor the first batch leaves.
+    await pg.execute(
+        "UPDATE loom.jobs SET created_at = now() - interval '3 days' WHERE id = $1", ids[0]
+    )
+    first = await jobs.enqueued_candidates(KIND, 86400, after=None, limit=2)
+    assert [c.id for c in first] == [ids[0], *sorted(ids[1:3])[:1]]
+    assert [c.received for c in first] == [0, ids.index(first[1].id)]
+    deleted = await jobs.delete_quiet(KIND, 86400, first)
+    assert sorted(d.id for d in deleted) == sorted(c.id for c in first)
+    second = await jobs.enqueued_candidates(
+        KIND, 86400, after=max(d.created_at for d in deleted), limit=2
+    )
+    assert [c.id for c in second] == sorted(ids[1:3])[1:]
+    await pg.execute(
+        "UPDATE loom.jobs SET fenced_until = now() + interval '60 seconds' WHERE id = $1",
+        second[0].id,
+    )
+    assert await jobs.delete_quiet(KIND, 86400, second) == []
+    assert await _row("o", second[0].id) is not None
+    assert await _row("o", ids[3]) is not None  # not past the retention
+    assert await jobs.enqueued_due_age(KIND, 86400, None) > 86000

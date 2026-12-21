@@ -1,8 +1,9 @@
 """The RRF route runs no lexical union pool.
 
-On a facts-only namespace the pool's statement -- a plain FINAL scan of the
-namespace with the bf16 vector, `ORDER BY lex_score DESC, distance ASC` -- is
-the whole `vector_legs` stage, costlier than the codes-first fact leg. RRF
+On a facts-only namespace the pool's statements -- FINAL reads of the
+namespace's rows that hold a query word, ranked first by how many words each
+holds (`lexical_pool.ranked`) -- are the whole `vector_legs` stage, costlier
+than the codes-first fact leg. RRF
 fuses the fact leg's own lexical rank with its semantic rank instead; a blind
 judged pair chose that. Every other route that carries the lexical plane keeps the pool.
 """
@@ -76,7 +77,10 @@ async def test_non_rrf_routes_keep_the_pool() -> None:
         ch = StubCH()
         await vector_search(_q(search_mode=mode), ch=ch)
         assert len(_pool_statements(ch)) == 1, mode
-        assert "ORDER BY lex_score DESC, distance ASC, e.memory_key ASC" in _pool_statements(ch)[0]
+        assert (
+            "ORDER BY lex_score DESC, e.memory_key ASC, e.agent, e.user_id, e.session_id"
+            in _pool_statements(ch)[0]
+        )
 
 
 @pytest.mark.asyncio

@@ -102,6 +102,23 @@ async def heads(
     return [dict(r) for r in await _fetch(conn, sql, *args)]
 
 
+async def pinned_cases(
+    org: str, namespace: str, revisions: dict[str, int], *, conn: Any | None = None
+) -> dict[str, list[str]]:
+    """`suites.pinned_cases` from `loom.suite_revisions`: each named revision's cases that
+    hold a pin, as the JSON of their `case_id` and `pins` alone, by suite."""
+    sql = (
+        "SELECT r.suite, coalesce((SELECT array_agg(jsonb_build_object("
+        "'case_id', c->'case_id', 'pins', c->'pins')::text) "
+        "FROM jsonb_array_elements(r.cases::jsonb) c WHERE c ? 'pins'), '{}') AS pinned "
+        "FROM loom.suite_revisions r WHERE r.org = $1 AND r.namespace = $2 "
+        "AND (r.suite, r.revision) IN (SELECT * FROM unnest($3::text[], $4::int[]))"
+    )
+    names = list(revisions)
+    rows = await _fetch(conn, sql, org, namespace, names, [revisions[n] for n in names])
+    return {str(r["suite"]): list(r["pinned"]) for r in rows if r["pinned"]}
+
+
 # --- result sets ----------------------------------------------------------------------
 
 # The deciding set's order among one group's, as `suite_results._DECIDES`.
@@ -115,23 +132,26 @@ async def newest_counts(
     target_kind: str,
     lim: int,
     *,
+    cases: bool = False,
     conn: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Per group of the sets of kind `target_kind` that name one of `keys` (memory key or
     address, suite, content hash, revision): how many sets it holds and its deciding
-    set's outcomes, at most `lim` groups."""
+    set's outcomes, at most `lim` groups; with `cases`, that set's `case_ids` and
+    `candidate` too."""
+    picked = "case_ids, candidate" if cases else "candidate"
     sql = (
-        "SELECT memory_key, suite, content_sha256, suite_revision, sets, candidate "
+        f"SELECT memory_key, suite, content_sha256, suite_revision, sets, {picked} "
         "FROM (SELECT DISTINCT ON (memory_key, suite, content_sha256, suite_revision) "
         "memory_key, suite, content_sha256, suite_revision, count(*) OVER w AS sets, "
-        "candidate, recorded_at FROM loom.suite_result_sets r "
+        f"{picked}, recorded_at FROM loom.suite_result_sets r "
         "WHERE r.org = $1 AND r.namespace = $2 "
         "AND r.memory_key = ANY($3::text[]) AND r.target_kind = $4 "
         "WINDOW w AS (PARTITION BY memory_key, suite, content_sha256, suite_revision) "
         f"ORDER BY memory_key, suite, content_sha256, suite_revision, {_DECIDES}) g LIMIT $5"
     )
     rows = await _fetch(conn, sql, org, namespace, keys, target_kind, lim)
-    return [_with_counts(dict(r)) for r in rows]
+    return [_with_counts(dict(r), "candidate" if cases else "") for r in rows]
 
 
 async def sets_for(

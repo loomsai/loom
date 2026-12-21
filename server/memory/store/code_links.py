@@ -7,17 +7,20 @@ import asyncio
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, cast, get_origin, get_type_hints
 
 from server.code.domain.anchor_rows import FollowRow
-from server.core import pg
+from server.core import governance_journal, pg, pg_registry
 from server.core.ch_params import chunks, fitting
 from server.core.datetimes import naive_utc_now
 from server.core.final_reads import keyed_by_index
 from server.core.key_range import after_key_params, after_key_sql
 from server.core.repo_base import _CHClient, _default_client, query_all_sliced
+from server.core.schema import link_queue_view
 from server.core.tombstone_purge import purge_tombstones
+from server.identity.domain.read_scope import ReadFilters, scope_and
 from server.memory.domain.code_link_keys import IDENTITY, LINK_KEY, REF_KEY, QueuePosition
 from server.memory.domain.temporal_sql import served_status_sql
 from server.memory.store import pg_memory
@@ -107,9 +110,10 @@ async def drop_rows_of_erased(ch: _CHClient, table: str, rows: Sequence[Mapping[
     for r in rows:
         by_org[r["org"]].add(r["memory_id"])
     erasing = await erasing_orgs(ch, sorted(by_org))
-    await _drop_unlinkable(
-        ch, {org: ids for org, ids in by_org.items() if org in erasing}, table=table
-    )
+    with governance_journal.not_journalled("erasure.fence"):
+        await _drop_unlinkable(
+            ch, {org: ids for org, ids in by_org.items() if org in erasing}, table=table
+        )
 
 
 async def erasing_orgs(ch: _CHClient, orgs: list[str]) -> set[str]:
@@ -168,9 +172,10 @@ async def sweep_page(
     by_org: dict[str, set[str]] = defaultdict(set)
     for r in rows:
         by_org[str(r["org"])].add(str(r["memory_id"]))
-    dropped = await _drop_unlinkable(ch, by_org, table=table)
-    keys = [tuple(r[c] for c in key) for r in rows]
-    await purge_tombstones(ch, table, tuple(zip(key, _key_types(key), strict=True)), keys)
+    with governance_journal.not_journalled("store.derived"):
+        dropped = await _drop_unlinkable(ch, by_org, table=table)
+        keys = [tuple(r[c] for c in key) for r in rows]
+        await purge_tombstones(ch, table, tuple(zip(key, _key_types(key), strict=True)), keys)
     full = len(rows) == rows_per_page
     last = tuple(str(rows[-1][c]) for c in key) if full else None
     return last, dropped
@@ -612,18 +617,38 @@ def _pg_head(row: Mapping[str, Any]) -> dict[str, Any]:
     return head
 
 
+# What a hit's code state reads of its memory's head: the identity, the id, and what its
+# links and a person's hold are judged by. No `value`.
+_SERVED_HEADS = """
+SELECT namespace, agent, user_id, session_id, memory_key, toString(memory_id) AS mid,
+       tags, files, toString(content_sha256) AS sha,
+       pinned, lock_mode, lock_until, verified_by, verified_sha256
+FROM loom.memory FINAL
+"""
+
+
 async def served_heads(
-    org: str, keys: Sequence[tuple[str, str]], *, ch: _CHClient | None = None
+    org: str,
+    idents: Sequence[tuple[str, str, str, str, str]],
+    *,
+    scope: ReadFilters,
+    ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """The served memories stored under these (namespace, memory_key) pairs, every
-    identity holding one."""
-    if not keys:
+    """The served memories at these (namespace, agent, user_id, session_id, memory_key)
+    that lie inside the read scope `scope`, in `_SERVED_HEADS`' columns: read by the
+    identity, the table's sort key, a slice of the list at a time."""
+    if not idents:
         return []
-    return await (ch or _default_client()).query_all(
-        _HEADS + "WHERE org = {org:String} AND (namespace, memory_key) "
-        "IN {keys:Array(Tuple(String, String))} "
-        "AND tombstoned_at IS NULL AND status IN ('active', 'conflicted')",
-        params={"org": org, "keys": sorted(set(keys))},
+    params: dict[str, Any] = {"org": org, "idents": sorted(set(idents))}
+    return await query_all_sliced(
+        ch or _default_client(),
+        _SERVED_HEADS + "WHERE org = {org:String} "
+        "AND (namespace, agent, user_id, session_id, memory_key) "
+        "IN {idents:Array(Tuple(String, String, String, String, String))} "
+        "AND tombstoned_at IS NULL AND status IN ('active', 'conflicted')"
+        + scope_and(scope, params),
+        params,
+        "idents",
     )
 
 
@@ -737,6 +762,82 @@ async def backfill_page(
     return idents, await _heads(ch, idents)
 
 
+async def rescan_page(
+    ranges: Sequence[tuple[str, str]],
+    after: tuple[str, ...] | None,
+    limit: int,
+    code_namespaces: Sequence[str],
+    *,
+    ch: _CHClient | None = None,
+) -> tuple[list[tuple[str, ...]], list[dict[str, Any]]]:
+    """`backfill_page` within `ranges` of loom.memory's sort key, each (org, namespace), or
+    (org, '') for a whole org, after `after`; Postgres mode's rescan of repositioned ranges,
+    one statement for any number of them. Beside `backfill_page`'s legs it reads the
+    identities that hold live PR and issue refs, which lose them once they name no
+    repository. Run under `ch.sequential_reads()`: it must see every row published before
+    the caller's watermark read."""
+    ch = ch or _default_client()
+    start = after or (*min(ranges), "", "", "", "")
+    params: dict[str, Any] = {
+        "orgs": sorted({o for o, ns in ranges if not ns}),
+        "pairs": sorted((o, ns) for o, ns in ranges if ns),
+        "cns": list(code_namespaces),
+        "lim": int(limit),
+    }
+    params |= after_key_params(start)
+    within = (
+        "(org IN {orgs:Array(String)} OR (org, namespace) IN {pairs:Array(Tuple(String, String))})"
+        f" AND {after_key_sql(IDENTITY, ('String',) * 6)}"
+    )
+    order = "ORDER BY org, namespace, agent, user_id, session_id, memory_key"
+    keys = await ch.query_all(
+        f"""
+        SELECT org, namespace, agent, user_id, session_id, memory_key
+        FROM (
+            SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key
+            FROM loom.memory
+            WHERE {within} AND tombstoned_at IS NULL
+              AND (arrayExists(t -> startsWith(t, 'repo:'), tags)
+                   OR namespace IN {{cns:Array(String)}})
+            {order} LIMIT {{lim:UInt32}}
+            UNION DISTINCT
+            SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key
+            {_LIVE} AND {within}
+            {order} LIMIT {{lim:UInt32}}
+            UNION DISTINCT
+            SELECT DISTINCT org, namespace, agent, user_id, session_id, memory_key
+            FROM {REFS_TABLE} WHERE {within} AND tombstoned_at IS NULL
+            {order} LIMIT {{lim:UInt32}}
+        )
+        {order} LIMIT {{lim:UInt32}}
+        """,
+        params=params,
+    )
+    idents = [tuple(str(k[c]) for c in IDENTITY) for k in keys]
+    return idents, await _heads(ch, idents)
+
+
+async def queue_namespaces(since_us: int, *, ch: _CHClient | None = None) -> list[tuple[str, str]]:
+    """The (org, namespace) of every write queued at or after `since_us` (µs), by the
+    queue's sort key: the namespaces Postgres mode's first pass rescans for the writes the
+    queue's reader had not linked. Run under `ch.sequential_reads()`."""
+    rows = await (ch or _default_client()).query_all(
+        "SELECT DISTINCT org, namespace FROM loom.memory_code_link_queue "
+        "WHERE queued_at >= fromUnixTimestamp64Micro(toInt64({since:Int64}))",
+        params={"since": int(since_us)},
+    )
+    return sorted((str(r["org"]), str(r["namespace"])) for r in rows)
+
+
+async def queue_view_listed(*, ch: _CHClient | None = None) -> bool:
+    """Whether `system.tables` lists the view that queues every loom.memory insert; under
+    Postgres it is dropped once the link worker's first pass has run (`link_queue_view`)."""
+    row = await (ch or _default_client()).query_one(
+        link_queue_view.LISTED_SQL, params={"view": link_queue_view.VIEW}
+    )
+    return bool(row and int(row["n"]))
+
+
 _IDENTS = "Array(Tuple(String, String, String, String, String, String))"
 
 
@@ -798,14 +899,19 @@ async def memory_heads(
 ) -> list[dict[str, Any]]:
     """The head rows of these memories, in the shape `queued_memories` returns: every
     head that holds one, a deleted one included. Under Postgres, its heads, read durably:
-    the link worker writes ClickHouse links from them."""
+    the link worker writes ClickHouse links from them. Under ClickHouse the ids go through
+    the `memory_id` skip index without FINAL and FINAL reads only the keys they sit at: with
+    a plain `memory_id IN` it reads most of the table (`final_reads.keyed_by_index`)."""
     if not memory_ids:
         return []
     if pg.enabled():
         return [_pg_head(h) for h in await pg_memory.heads_holding_ids(org, memory_ids)]
+    held = keyed_by_index(
+        "loom.memory", ", ".join(IDENTITY), "org = {org:String} AND memory_id IN {ids:Array(UUID)}"
+    )
     return await query_all_sliced(
         ch or _default_client(),
-        _HEADS + "WHERE org = {org:String} AND memory_id IN {ids:Array(UUID)}",
+        _HEADS + "WHERE 1" + held,
         {"org": org, "ids": sorted(set(memory_ids))},
         "ids",
     )
@@ -816,6 +922,13 @@ async def memory_heads_in(ids: Sequence[tuple[str, str, str]]) -> list[dict[str,
     of orgs, in one durable read: every head of each triple's namespace that holds its
     id."""
     return [_pg_head(h) for h in await pg_memory.heads_holding_ids_in(ids)]
+
+
+async def revision_page(shares: Sequence[pg_memory.LinkShare]) -> pg_memory.LinkPage:
+    """Under Postgres, a page of committed revisions and their heads
+    (`pg_memory.link_page`), the heads in `_HEADS`' columns."""
+    page = await pg_memory.link_page(shares)
+    return replace(page, heads=[_pg_head(h) for h in page.heads])
 
 
 # A memory as a link names it: its identity without the org, then its memory_id.
@@ -835,19 +948,26 @@ def linked_memory(a: LinkRow) -> LinkedMemory:
 
 
 async def heads_by_identity(
-    org: str, memories: Sequence[LinkedMemory], *, ch: _CHClient | None = None
+    org: str,
+    memories: Sequence[LinkedMemory],
+    *,
+    scope: ReadFilters,
+    ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """The head rows of these memories, each named by its identity without the org and
-    then its memory_id, as `memory_heads` returns them: read by the identity, the
-    table's sort key, and kept only while it still holds that memory_id."""
+    """The head rows of these memories that lie inside the read scope `scope`, each named
+    by its identity without the org and then its memory_id, as `memory_heads` returns
+    them: read by the identity, the table's sort key, and kept only while it still holds
+    that memory_id."""
     if not memories:
         return []
+    params: dict[str, Any] = {"org": org, "memories": sorted(set(memories))}
     return await query_all_sliced(
         ch or _default_client(),
         _HEADS + "WHERE org = {org:String} "
         "AND (namespace, agent, user_id, session_id, memory_key, memory_id) "
-        "IN {memories:Array(Tuple(String, String, String, String, String, UUID))}",
-        {"org": org, "memories": sorted(set(memories))},
+        "IN {memories:Array(Tuple(String, String, String, String, String, UUID))}"
+        + scope_and(scope, params),
+        params,
         "memories",
     )
 
@@ -858,13 +978,21 @@ async def code_change_policies(
     """namespace -> its `code_change_policy` as stored ('' = the default)."""
     if not namespaces:
         return {}
-    rows = await (ch or _default_client()).query_all(
-        """
-        SELECT namespace, code_change_policy FROM loom.namespaces FINAL
-        WHERE org = {org:String} AND namespace IN {nss:Array(String)}
-        """,
-        params={"org": org, "nss": sorted(set(namespaces))},
-    )
+    if pg.enabled():
+        rows = await pg_registry.select(
+            ("namespace", "code_change_policy"),
+            "org = $1 AND namespace = ANY($2::text[])",
+            org,
+            sorted(set(namespaces)),
+        )
+    else:
+        rows = await (ch or _default_client()).query_all(
+            """
+            SELECT namespace, code_change_policy FROM loom.namespaces FINAL
+            WHERE org = {org:String} AND namespace IN {nss:Array(String)}
+            """,
+            params={"org": org, "nss": sorted(set(namespaces))},
+        )
     return {str(r["namespace"]): str(r["code_change_policy"] or "") for r in rows}
 
 
@@ -988,14 +1116,20 @@ async def live_links(
     org: str, idents: Sequence[tuple[str, str, str, str, str]], *, ch: _CHClient | None = None
 ) -> list[LinkRow]:
     """Live links of the memories at these (namespace, agent, user_id, session_id,
-    memory_key), read through the memory_key index."""
+    memory_key), read through the memory_key index, a slice of the list at a time."""
     if not idents:
         return []
-    rows = await (ch or _default_client()).query_all(
+    ch = ch or _default_client()
+    sql = (
         f"SELECT * {_LIVE}"
         + _by_index("org = {org:String} AND memory_key IN {mks:Array(String)}")
         + " AND (namespace, agent, user_id, session_id, memory_key) "
-        "IN {ids:Array(Tuple(String, String, String, String, String))}",
-        params={"org": org, "ids": sorted(set(idents)), "mks": sorted({i[4] for i in idents})},
+        "IN {ids:Array(Tuple(String, String, String, String, String))}"
     )
+    rows: list[dict[str, Any]] = []
+    # Not `query_all_sliced`, which slices one parameter: this statement binds two from
+    # one list. A slice's keys are inside its identities, so `mks` fits where `ids` does.
+    for part in chunks(sorted(set(idents))):
+        mks = sorted({i[4] for i in part})
+        rows += await ch.query_all(sql, params={"org": org, "ids": part, "mks": mks})
     return _links(rows)

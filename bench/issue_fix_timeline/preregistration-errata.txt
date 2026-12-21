@@ -1,0 +1,124 @@
+Errata to preregistration.txt, written before any session ran
+
+preregistration.txt is kept byte for byte as it was sealed. The independent check of the pinned stage and the
+reviews of the text found the sentences below wrong, incomplete, or applied by the stage otherwise than they read.
+Items 1, 2, 3 and 9 correct or complete a description. Items 4 to 7 state how the stage applies a rule where that is
+weaker than the sealed sentence, narrower than it, or an addition to it. Item 8 settles which of two readings of a
+sentence the result's reader takes. All of it was fixed before any session ran. No item changes a task, an arm, a
+setting of the server, a measure, the bootstrap or the bar of a verdict. The line numbers are those of
+preregistration.txt.
+
+The pin, made after the text was sealed and before this file: product commit
+f355a1a8fb031e91d99e9ae4b946ccf862038536, plugin 1.2.518, agent CLI 2.1.332. The reader that prints the result:
+SHA-256 f0e9d30195711c07150f80904390ff1fff98f88d350c3bbe099dbdeb58d9c67e.
+
+1. Lines 66 to 70 and 209 to 210, what a hook can hand to a later session. The list is incomplete. A session's
+   end-of-session hand-over is also stored as passages of its turns, about 800 characters each, whether or not a
+   model reads the session. The turns are the session's prompts and the agent's replies in text; a tool call and its
+   output are not turns. The recall of a prompt searches these passages with the rest of the namespace's memory and
+   can print them in the block the prompt gets. In the stand-in dry run on the pin, the two sessions that came
+   second in their repository were each handed such passages before their first model request (4 and 2 citations of
+   a passage in the text of their hooks); no session that came first was. So a later session of arm L can be handed
+   passages of the prompts and replies of earlier sessions of its repository, and these gather with every session,
+   not only with the sessions whose tests passed.
+   "Of the rows a hook hands on, what gathers along a timeline here is the fix records" is wrong: the fix records
+   and these passages gather.
+   The turns can also be handed on in part. The prompt hook asks the server for turns of earlier sessions when the
+   prompt holds a cue about the past, such as "last time" or "have we tried". The plugin's pattern at the pin finds
+   a cue in one of the 153 prompts, that of psf__black-3855, the fourth task of its repository. Its arm L session
+   can be handed excerpts of turns of the three sessions before it: three lines at most, each an excerpt of about
+   200 characters around a word of the prompt. The count of sessions handed a row (lines 169 to 170) is applied more
+   narrowly than it reads: it does not look for such a line; the result states, from the text of that session's
+   hooks in each repetition, whether it was handed one.
+   Two more passes of the hand-over run without a model. One looks for a request to forget in the user's own
+   sentences and retires the stored rows it names. The user's text here is the prompt the benchmark gives a session,
+   and the product's check at the pin finds no such request in any of the 153 prompts. The other writes a row when a
+   sentence of a reply states a premise about the user, as "Since you use ..." does; what the agents will write is
+   not known before the run. Such a row is of none of the kinds lines 167 to 169 name. The result's reader counts it
+   among the rows of another kind a namespace held, and prints that count beside the others.
+   The server's advisories are also text a hook can hand on, and are none of these kinds. The block a session gets
+   at its start can hold three of them. Up to three hints of the server's mentor follow from the calls made under
+   the agent's name in the namespace the hint is asked for, over seven days, and for one hint from whether any agent
+   called a conflicts operation there in those days; from the calls made to the code index over the tool protocol
+   under the credentials the agent used, in the code namespaces they can read, over the same days; from the rows the
+   namespace holds, with no bound in time; and from which repositories of the code index those credentials can read,
+   which the run does not change. A block on the health of the namespace follows from an audit of those seven days.
+   A line counts the rows of the namespace that the server marked as in conflict, which it does without a model. So
+   each of the three advisories can change along a timeline. At a stop, a hook can print one line when the audit of
+   the namespace's last day has a critical finding, which costs the session one more model request. And a hint of
+   the mentor can follow a Loom tool call of the agent. In the dry run every arm L session got one after its code
+   search. It names the tool that lists the pull requests of a failing release, and it was counted from calls the
+   stage's own checks had made under the sessions' agent name in the task's code namespace, 21 in most, the same for
+   a session that came first and one that came second. A session that then calls that tool is set aside, as line 122
+   sets aside every read of the code host's history. The result states, from the text of the hooks, how many arm L
+   sessions were handed each of these five, for each third and in all, and it lists any other kind of text a hook
+   handed a session with the same count.
+   For a session whose hand-over wrote a row, the hand-over also stores a digest of the session. Its text is those
+   rows' own, the fix record's and a premise row's, joined, and adds none. Line 208 stands: no model draws a summary
+   from a session.
+   In the result, a session that was handed a passage is counted among the sessions handed a row (lines 169 to 170).
+   The result's reader prints that count by kind as well, which those lines do not say; a passage falls under the
+   sessions' own records. The count of rows a namespace held at a session's start (lines 167 to 169) counts the
+   turns and not the passages cut from them.
+   Line 50 stands: of the two things the long-task benchmark switched off, only the note stores anything. The
+   hand-over above is a third thing, and it was not switched off there either.
+
+2. Lines 69 to 70, each session's own records. "one row for each tool call" is one row for each tool call the plugin
+   records: a read repeated inside a minute is not sent, identical calls share a row, and no row is sent for Loom's
+   own tools or for the client's housekeeping tools the plugin lists, such as skills, tool search and plan mode. The
+   records also hold the session's run: its prompt as the goal, its checks, its commits, the files it changed and
+   its last reply. No hook hands a run to a later session by default, with one exception: before a first edit, and
+   again after an edit, a hook can name another run that is still open and was active in the last hour, which a
+   session the hour stopped can leave. The line names the run and the file or symbol both touch; it holds no text of
+   a prompt, and it can quote an intent that run's agent declared. "the turns the session sent" are those of the
+   hand-over of item 1, not the chat turns of line 49.
+
+3. Lines 87 to 89, a model dollar of the server that no session takes. It is added in the figure and in every draw
+   of the figure's interval.
+
+4. Lines 95 to 96, "the server has stored what those sessions handed over". The stage applies a weaker rule: the
+   next step starts when the rows of the step's namespaces count the same in two readings at least 25 seconds apart.
+   A hand-over waits up to 15 seconds for its first try, and in the dry run every hand-over was stored at its first
+   try, the slowest inside 15 seconds. The rule does not hold the step for a hand-over stored later than the second
+   reading: one whose first try starts or ends late, one whose storing failed and waits to be tried again (after 15
+   seconds, then 1, 5 and 30 minutes), one that was being stored when the server stopped (item 7), and one that
+   never reached the server. Each of these leaves a later session of arm L with less memory than lines 95 to 96 say,
+   and never with a row of a later commit. The result names the arm L sessions whose hand-over was stored after the
+   next session of their repository had started, and those whose hand-over was never stored.
+
+5. Line 115, "is started again". The sealed sentence gives no bound; the stage adds one. A session whose agent never
+   started is started again twice at most, three starts in all. After the third it is not valid and its
+   task-repetition is left out, as line 118 says. The harness can fail before the agent in either arm, and in arm L
+   the failure can be in Loom's own setup; the result's first lines name these sessions by arm, as they name every
+   session that was not valid.
+
+6. Lines 114 and 189 to 192, the spend. The stage adds two things. A session that the spend cuts leaves no record of
+   its cost. Its dollars so far are in the count that cut it at 84; afterwards it stands at a flat 0.75 dollars,
+   near the dearest session these tasks cost without Loom in the earlier stages (0.83). The spend of each arm that
+   line 192 prints for a stopped run holds that flat amount for each cut session. No session starts after a cut, so
+   a flat amount never counts toward the 80 or the 84, and a cut session is in no figure. And a step is not started
+   when less than 1.50 dollars, 0.75 for each of one task's two sessions, is left under 80 after a reserve for what
+   the server may spend meanwhile; inside a step no session starts once the count, with the dollars so far of the
+   sessions that run, reaches 80. The reserve, for each arm L session of the step that has not started, is 0.05
+   dollars, or one and a half times the server's model dollars a finished session of arm L so far when that is more.
+   So a start can be refused, and the run stopped as line 191 says, from 78.50 dollars less that reserve.
+
+7. Lines 64 to 65 and 80 to 82, the server's starts. The stage adds two things. When the harness was interrupted and
+   the run is taken up again inside a repetition, the server is started again. That is not a run stopped for the
+   spend, which lines 191 to 193 end. The two caches of lines 80 to 81 are then empty from that point, as are the
+   server's caches of the advisories of item 1, and a session whose agent had started is not run again (line 116).
+   After each start of the server the stage stores one row in a namespace of its own, which no session reads or
+   writes, and sends at most 20 recall requests there, until three in a row are answered inside 1.5 seconds, half of
+   the 3 seconds the stage takes as the prompt hook's bound, so that the first session after a start does not meet a
+   cold server. "there is no warm-up" (lines 64 to 65) stands for the namespaces of the repositories: no row of
+   these requests reaches one. A model dollar spent there would be one that no session takes (item 3).
+
+8. Line 160, "from the same draws". The sentence has two readings: the draws of each third's own reading, since line
+   138 starts the generator anew for each reading and a third is one, or the draws of the reading of all tasks. The
+   pinned reader takes the second: in each draw of all tasks the drawn tasks are split into thirds by their
+   positions, and the difference is read in that draw. The two readings give different intervals.
+
+9. A limit that is missing. A fix record states the change its own session made, and a passage holds a prompt or
+   what its session's agent wrote, also about a change whose tests failed. Neither is the fix that was merged: the
+   checkout of the next task holds the merged fix, and a record or a passage is handed on with the text it was
+   written with, whole or cut.

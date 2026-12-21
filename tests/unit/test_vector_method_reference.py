@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import pytest
 
+from server.core.vectors.index import arena
 from server.knowledge.domain import vector_method_reference as reference
 from server.knowledge.domain import vector_search_option as rules
 
@@ -22,17 +23,15 @@ def _row(chunks: int, dims: int) -> reference.ReferenceRow:
 def _facts(**over: object) -> rules.Facts:
     eligible = {
         "namespace_is_reserved": False,
-        "max_namespaces": 4,
+        "switched_off": False,
         "min_chunks": 200_000,
         "fleet_ready": True,
         "clickhouse_version": "26.11.2.1",
-        "clickhouse_release": (26, 11),
+        "clickhouse_refusal": "",
         "chunks_live": 300_000,
         "retention": False,
-        "indexed_elsewhere": 0,
         "memory_bytes": 1,
-        "other_graph_bytes": 0,
-        "cache_bytes": 5 << 30,
+        "budget_refusal": "",
     }
     return rules.Facts(**{**eligible, **over})  # type: ignore[arg-type]
 
@@ -71,21 +70,24 @@ def test_the_reference_is_the_row_nearest_the_namespace_in_size_at_its_width(
 
 
 def test_the_estimate_counts_the_second_copy_of_the_vectors_and_the_graph() -> None:
-    """A million chunks of 3,072 dimensions: 6,144 bytes of column a chunk, and a graph
-    of one bit a dimension and its links, which is what ClickHouse loads."""
-    cost = reference.estimate(chunks=1_000_000, dims=3072, quantization="b1")
+    """A million chunks of 3,072 dimensions: 6,144 bytes of column a chunk and the
+    graph's vector of one bit a dimension on disk, and the loaded bytes of the
+    allocator's block model in memory."""
+    cost = reference.estimate(chunks=1_000_000, dims=3072, quantization="b1", connections=32)
 
-    assert cost.memory_bytes == 1_000_000 * (384 + reference.GRAPH_LINK_BYTES_LOADED)
+    assert cost.memory_bytes == arena.model_bytes(1_000_000, 3072, "b1", 32)
     assert cost.storage_bytes == 1_000_000 * (6144 + 384 + reference.GRAPH_LINK_BYTES_ON_DISK)
     assert cost.build_seconds == round(1_000_000 / 6000 + 1_000_000 / 770)
     # One byte a dimension at the other quantization.
-    wide = reference.estimate(chunks=1_000_000, dims=1024, quantization="i8")
-    assert wide.memory_bytes == 1_000_000 * (1024 + reference.GRAPH_LINK_BYTES_LOADED)
-    assert reference.estimate(chunks=0, dims=3072, quantization="b1") == (0, 0, 0)
+    wide = reference.estimate(chunks=1_000_000, dims=1024, quantization="i8", connections=32)
+    assert wide.memory_bytes == arena.model_bytes(1_000_000, 1024, "i8", 32)
+    assert wide.storage_bytes == 1_000_000 * (2048 + 1024 + reference.GRAPH_LINK_BYTES_ON_DISK)
+    assert reference.estimate(chunks=0, dims=3072, quantization="b1", connections=32) == (0, 0, 0)
 
 
-def test_every_quantization_the_index_is_declared_with_has_its_bytes() -> None:
+def test_every_quantization_and_connectivity_the_index_is_declared_with_has_its_bytes() -> None:
     from server.core.schema import vector_index_ddl
 
     declared = {q for _, q in vector_index_ddl.QUANTIZATION_BY_WIDTH}
-    assert declared == set(reference.GRAPH_BYTES_PER_DIMENSION)
+    assert declared == set(arena.QUANTIZED_BYTES)
+    assert vector_index_ddl.MAX_CONNECTIONS in arena.NODE_BYTES

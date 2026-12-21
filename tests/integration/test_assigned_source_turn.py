@@ -4,24 +4,39 @@ two functions and reaches Loom through the server's generic op tool at `/mcp`.
 
 The upstream is the hand-built server of the mapped reader's proof
 (`source_worker/tests/fixtures/mapped/example`): its tool definitions and the answer of
-each call the fixtures hold. A call they do not hold fails that one document. The test
-imports the worker package, which is installed beside the server:
+each call the fixtures hold. A call they do not hold fails that one document. The cases
+about access lists bind a scripted reader instead, which fetches one document with the
+upstream's list and one without. The test imports the worker package, which is
+installed beside the server:
 `uv pip install --python .venv/bin/python --no-deps -e ./source_worker`."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
 from loom_source_worker.host import LOOM_REF, HostLimits, RunSummary, run_once
 from loom_source_worker.host_backend import READER
 from loom_source_worker.mapping import digest, load
-from loom_source_worker.sync_types import ReaderError, ToolDefinition, ToolResult
+from loom_source_worker.sync import ACCESS_LISTS
+from loom_source_worker.sync_binding import SyncBinding
+from loom_source_worker.sync_types import (
+    Listed,
+    Page,
+    ReaderError,
+    SourceReader,
+    SyncAccess,
+    SyncDocument,
+    ToolDefinition,
+    ToolResult,
+)
 
 from tests.integration._eventually import within_cache_life
 from tests.integration._resources import unique_org
@@ -35,7 +50,19 @@ NAME = "handbook"
 REF = "docs"
 QUERY = "roll the canary and watch its error rate"
 _NO_COUNTS = dict.fromkeys(
-    ("listed", "uploaded", "unchanged", "too_large", "failed", "over_cap", "over_budget", "absent"),
+    (
+        "listed",
+        "uploaded",
+        "unchanged",
+        "too_large",
+        "failed",
+        "over_cap",
+        "over_cap_moved",
+        "over_budget",
+        "absent",
+        "access_missing",
+        "withheld_n1",
+    ),
     0,
 )
 # The fixtures list four documents: one reads whole, one is cut short and two have no
@@ -141,10 +168,14 @@ def _assigned(
     worker_source_org: Any,
     tmp_path: Path,
     label: str,
+    *,
+    access: str = "namespace",
+    host: type[_Host] = _Host,
 ) -> tuple[str, str, str, _Host]:
     """A fresh org whose agent has its home, and one source an administrator assigned to
-    it on the mapping the host holds: the org, the administrator's token, the source's
-    id and the agent's host."""
+    it with `access` on the mapping the host holds: the org, the administrator's token,
+    the source's id and the agent's `host`. A mirrored source lists every document each
+    turn, so it is assigned without `changed_since`."""
     org = worker_source_org(unique_org(label))
     ch_client.insert(
         "loom.namespaces",
@@ -174,13 +205,14 @@ def _assigned(
             "generation": 1,
             "profile_digest": digest(load(_MAPPING)),
             "selection": "listed",
-            "changed_since": True,
+            "changed_since": access == "namespace",
             "items": [{"id": "scope-0001"}],
+            **({"access": access} if access != "namespace" else {}),
         },
     )
     assert made.status_code == 200, made.text[:300]
     agent = mint_test_token(org=org, namespaces=[HOME], roles=["writer"], subject=WORKER)
-    return org, administrator, made.json()["source_id"], _Host(base, org, agent, mappings)
+    return org, administrator, made.json()["source_id"], host(base, org, agent, mappings)
 
 
 def _copy(source_id: str, document_id: str) -> str:
@@ -239,6 +271,7 @@ async def test_a_host_worker_imports_an_assigned_source_until_its_registrant_rem
     )
     assert hit["synced_from"] == {
         "name": NAME,
+        "kind": READER,
         "document_id": "doc-0001",
         "synced_at": sync["verified_at"],
         "uploaded_by": WORKER,
@@ -278,6 +311,8 @@ async def test_a_host_worker_imports_an_assigned_source_until_its_registrant_rem
         "documents_pending": 0,
         "documents_on_hold": 0,
         "copies": "retiring",
+        "documents_withheld": False,
+        "change_id": "",
     }
     assert uri not in _hits(base, member, org)
     got = _post(base, member, "knowledge.get", {"org": org, "namespace": HOME, "source_uri": uri})
@@ -394,3 +429,184 @@ async def test_a_parked_host_workers_copies_are_retired_past_the_age_bound_and_i
         await ch.disconnect()
         if pg.enabled():
             await pg.close_pool()
+
+
+# Who the scripted reader's list admits.
+LISTED_READER = "ana@example.com"
+
+
+class _Permissioned:
+    """A reader that lists two documents and fetches `restricted` with the upstream's
+    access list, read at the fetch, and `open` without one. `lists` holds each list it
+    fetched, by document."""
+
+    budgeted = True
+
+    def __init__(self) -> None:
+        self.lists: dict[str, SyncAccess] = {}
+
+    async def list_since(
+        self, checkpoint: str | None, *, full: bool, deadline: float
+    ) -> AsyncIterator[Page]:
+        items = [Listed(key, "r1", "", key.title(), "") for key in ("open", "restricted")]
+        yield Page(items, [], "end", True)
+
+    async def fetch(self, document_id: str, *, deadline: float) -> SyncDocument:
+        access = None
+        if document_id == "restricted":
+            access = SyncAccess(emails=(LISTED_READER,), checked_at=datetime.now(UTC).isoformat())
+            self.lists[document_id] = access
+        return SyncDocument(
+            id=document_id,
+            title=f"{document_id.title()} runbook",
+            text=f"# {document_id.title()} runbook\n\nBefore a release, {QUERY}.",
+            link="",
+            revision="r1",
+            modified_at="",
+            access=access,
+        )
+
+    async def removed(
+        self, document_id: str, *, deadline: float
+    ) -> Literal["gone", "present", "unknown"]:
+        return "unknown"
+
+
+class _PermissionedBackend:
+    """The backend `run_once` builds, binding each source of the host's home namespace
+    to `reader`."""
+
+    def __init__(self, reader: _Permissioned, *_: Any, home_namespace: str, **__: Any) -> None:
+        self._reader, self._home = reader, home_namespace
+
+    async def bind(self, binding: SyncBinding) -> SourceReader:
+        assert binding.namespace == self._home
+        return self._reader
+
+    async def still_bound(self, binding: SyncBinding) -> bool:
+        return True
+
+
+def _permissioned(monkeypatch: pytest.MonkeyPatch) -> _Permissioned:
+    """The reader every host backend `run_once` builds binds each source to."""
+    reader = _Permissioned()
+    monkeypatch.setattr(
+        "loom_source_worker.host.HostBackend", partial(_PermissionedBackend, reader)
+    )
+    return reader
+
+
+class _ListlessServer(_Host):
+    """The host of a server that stores no access list: each claim answer's
+    `server_features` lacks `access_lists`."""
+
+    async def _loom(self, tool: str, arguments: dict[str, Any]) -> ToolResult:
+        result = await super()._loom(tool, arguments)
+        answer = result.structured
+        if arguments["op"] == "knowledge.source.worker.claim" and isinstance(answer, dict):
+            features = [one for one in answer.get("server_features", []) if one != ACCESS_LISTS]
+            result = ToolResult({**answer, "server_features": features}, [], result.is_error)
+        return result
+
+
+def _live_copies(ch_client: Any, org: str) -> list[tuple[str, str, str]]:
+    """Every live document of `org`, in any namespace: its namespace, address and stored
+    access list."""
+    rows = ch_client.query(
+        "SELECT namespace, source_uri, access_json FROM loom.documents FINAL "
+        "WHERE org = {org:String} AND superseded_at IS NULL ORDER BY namespace, source_uri",
+        parameters={"org": org},
+    ).result_rows
+    return [(row[0], row[1], row[2]) for row in rows]
+
+
+def _committed_counts(ch_client: Any, org: str) -> dict[str, int]:
+    """The counts the source's last commit carried, as its state row holds them."""
+    (row,) = ch_client.query(
+        "SELECT detail FROM loom.code_index_state FINAL "
+        "WHERE org = {org:String} AND namespace = {ns:String} AND state_key = {key:String}",
+        parameters={"org": org, "ns": HOME, "key": f"knowledge_source:{NAME}"},
+    ).result_rows
+    return dict(json.loads(row[0])["counts"])
+
+
+@pytest.mark.asyncio
+async def test_a_server_without_lists_gets_no_permissioned_copy(
+    control_plane_url: str,
+    mint_test_token: Any,
+    ch_client: Any,
+    worker_source_org: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a host worker whose claims name no `access_lists` uploads a document
+    that carries an access list, when a copy of it lands in the namespace or in any
+    mirror, when the document without a list is not uploaded, or when the turn's last
+    commit does not count the one it withheld."""
+    _permissioned(monkeypatch)
+    org, _, source_id, host = _assigned(
+        control_plane_url,
+        mint_test_token,
+        ch_client,
+        worker_source_org,
+        tmp_path,
+        "host-withheld",
+        host=_ListlessServer,
+    )
+
+    (turn,) = (await host.run()).turns
+
+    assert (turn.outcome, turn.listing, turn.error) == ("done", "complete", "")
+    counts = {**_NO_COUNTS, "listed": 2, "uploaded": 1, "withheld_n1": 1}
+    assert turn.counts == counts and host.puts() == 1
+    assert [copy[:2] for copy in _live_copies(ch_client, org)] == [(HOME, _copy(source_id, "open"))]
+    # The server holds every count it declares; a reader without a field profile did
+    # none of its work.
+    profiled = ("fields_dropped", "redactions_domain", "redactions_mask", "redactions_drop")
+    zero = dict.fromkeys((*profiled, "profile_refused"), 0)
+    assert _committed_counts(ch_client, org) == {**counts, **zero}
+
+
+@pytest.mark.asyncio
+async def test_a_mirrored_host_turn_stores_the_list_in_the_mirror(
+    control_plane_url: str,
+    mint_test_token: Any,
+    ch_client: Any,
+    worker_source_org: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when a host worker's turn of a mirrored source does not send a document's
+    access list, when the copy lands anywhere but the namespace's mirror or holds
+    another list or another time it was read, or when the document without a list is
+    stored or counted other than `access_missing`."""
+    reader = _permissioned(monkeypatch)
+    org, _, source_id, host = _assigned(
+        control_plane_url,
+        mint_test_token,
+        ch_client,
+        worker_source_org,
+        tmp_path,
+        "host-mirrored",
+        access="mirrored",
+    )
+
+    (turn,) = (await host.run()).turns
+
+    assert (turn.outcome, turn.listing, turn.error) == ("done", "complete", "")
+    counts = {**_NO_COUNTS, "listed": 2, "uploaded": 1, "access_missing": 1}
+    assert turn.counts == counts and host.puts() == 2
+    ((namespace, uri, access_json),) = _live_copies(ch_client, org)
+    assert namespace.startswith("acl-")
+    assert uri == f"{_copy(source_id, 'restricted')}#{source_id}"
+    stored = json.loads(access_json)
+    checked_at = datetime.fromisoformat(stored.pop("checked_at"))
+    assert checked_at == datetime.fromisoformat(reader.lists["restricted"].checked_at)
+    assert stored == {
+        "anyone": False,
+        "domains": [],
+        "emails": [LISTED_READER],
+        "groups": [],
+        "owner": "",
+        "unread": False,
+    }

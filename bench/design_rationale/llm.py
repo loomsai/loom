@@ -26,7 +26,7 @@ from typing import Any
 
 import httpx
 
-from server.observability.cost_accumulator import PRICE_PER_1K_TOKENS
+from server.observability.cost_accumulator import PRICE_PER_1K_TOKENS, llm_cost_usd
 
 # The input estimate of the cap check: one token per three characters, a padded count.
 CHARS_PER_TOKEN_WORST = 3
@@ -38,17 +38,18 @@ class CapReached(RuntimeError):
     pass
 
 
-def price(model: str) -> tuple[float, float] | None:
-    """USD per 1K (input, output) tokens; None for a model the price table does not
-    list."""
-    return PRICE_PER_1K_TOKENS.get(model)
+def listed(model: str) -> bool:
+    """Whether the price table lists `model` by this exact name: the spend cap refuses
+    any other, an alias the server would resolve included."""
+    return model in PRICE_PER_1K_TOKENS
 
 
 def cost_usd(model: str, tokens_in: int, tokens_out: int) -> float:
-    p = price(model)
-    if p is None:
+    """USD for one call at the server's rates, a long-context tier's included. The tier
+    applies per request, so calls are priced one by one, never as their summed tokens."""
+    if not listed(model):
         raise CapReached(f"model {model!r} has no price: the spend cap cannot be enforced")
-    return tokens_in / 1000 * p[0] + tokens_out / 1000 * p[1]
+    return llm_cost_usd(model, tokens_in, tokens_out)
 
 
 def write_atomic(path: Path, text: str) -> None:
@@ -126,16 +127,9 @@ class Ledger:
 
     def check(self, model: str, tokens_in: int, tokens_out: int) -> None:
         """Refuse a call whose worst-case price would cross the cap."""
-        worst = cost_usd(model, tokens_in, tokens_out)
-        if self.spent() + worst > self.max_usd:
-            raise CapReached(
-                f"spent {self.spent():.4f} USD; a call of up to {worst:.4f} USD would cross "
-                f"--max-usd {self.max_usd}"
-            )
+        self._refuse_past_cap(cost_usd(model, tokens_in, tokens_out))
 
-    def record(
-        self, stage: str, model: str, tokens_in: int, tokens_out: int, *, estimated: bool = False
-    ) -> None:
+    def record(self, stage: str, model: str, tokens_in: int, tokens_out: int) -> None:
         self._append(
             {
                 "stage": stage,
@@ -143,7 +137,24 @@ class Ledger:
                 "in": tokens_in,
                 "out": tokens_out,
                 "usd": cost_usd(model, tokens_in, tokens_out),
-                "estimated": estimated,
+                "estimated": False,
+            }
+        )
+
+    def charge_estimate(self, stage: str, model: str, calls: list[tuple[int, int]]) -> None:
+        """Refuse calls the ledger does not see one by one if their price would cross the
+        cap, then record them as one estimated row. Each (input, output) pair is priced on
+        its own, so a long-context tier applies per call."""
+        usd = sum(cost_usd(model, tokens_in, tokens_out) for tokens_in, tokens_out in calls)
+        self._refuse_past_cap(usd)
+        self._append(
+            {
+                "stage": stage,
+                "model": model,
+                "in": sum(tokens_in for tokens_in, _ in calls),
+                "out": sum(tokens_out for _, tokens_out in calls),
+                "usd": usd,
+                "estimated": True,
             }
         )
 
@@ -151,6 +162,13 @@ class Ledger:
         """Spend the ledger did not price itself: the server's, read from
         cost.summary."""
         self._append({"stage": stage, "usd": usd, "estimated": False})
+
+    def _refuse_past_cap(self, worst: float) -> None:
+        if self.spent() + worst > self.max_usd:
+            raise CapReached(
+                f"spent {self.spent():.4f} USD; up to {worst:.4f} USD more would cross "
+                f"--max-usd {self.max_usd}"
+            )
 
     def _append(self, row: dict[str, Any]) -> None:
         with self.path.open("a") as f:

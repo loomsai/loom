@@ -198,6 +198,7 @@ async def test_a_cursor_from_other_filters_is_refused(monkeypatch: pytest.Monkey
         {"query": "lighthouse keeper"},
         {"tags": ["a"]},
         {"tags_every": True},
+        {"exclude_tags": ["c"]},
         {"since_seconds": 601},
         {"since": "2024-03-01T00:00:00+00:00"},
         {"until": "2024-03-30T00:00:00+00:00"},
@@ -732,6 +733,7 @@ async def test_the_mirrored_pass_continues_after_the_position(
         failed=False,
         unread=False,
         check=check,
+        discoverable=lambda _item: True,
     )
     # The page before ended at version 2 of `docs`/`pier`, dated the 9th.
     after = (datetime(2024, 3, 9, 9), "docs", "pier", 2)
@@ -793,14 +795,17 @@ def _mirrored(
         org="o",
         marked=True,
         discovery_sources={(MIRROR, SID): "n"},
+        stale_sources={},
+        searched_sources={(MIRROR, SID): "n"},
         discovery_reader=None,
         failed=False,
         unread=False,
         check=check,
         current=lambda _item: True,
+        discoverable=lambda _item: True,
     )
 
-    async def prepare(org: str, namespaces: list[str]) -> Any:
+    async def prepare(org: str, namespaces: list[str], *, keeps_stale: bool = False) -> Any:
         return plan
 
     monkeypatch.setattr(source_access, "prepare", prepare)

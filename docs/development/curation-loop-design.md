@@ -164,7 +164,7 @@ gaps](../architecture/knowledge-gaps.md). What the later parts add to them follo
 
 These paths are implemented in [definition drafts](../architecture/definition-drafts.md),
 which owns their access rules, durable claims, cost bounds, promotion, erasure and upgrade
-requirements. The Library has a **Draft definition** action for each gap and a **Query
+requirements. The Documents page has a **Draft definition** action for each gap and a **Query
 history** source list for namespace admins.
 
 ## Erasure and audit

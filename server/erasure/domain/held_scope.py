@@ -2,7 +2,8 @@
 the filter a document table's statements carry so they skip them.
 
 A mutation binds no subquery, so the held documents reach a statement as bound lists of
-hashes: a document by `cityHash64(namespace, source_uri)`, a chunk version by its
+hashes: a document by `cityHash64(namespace, source_uri)`, a row an item asserts (a link
+or an alias) by its owner's `cityHash64(namespace, owner_uri)`, a chunk version by its
 `version_id`, an original by `(namespace, sha)`. A filter is one of three modes:
 `exclude` skips the held documents (a saga step whose held lists fit `HELD_PARAMS`
 parameters), `outside` skips every held namespace (the first run of a step whose held
@@ -21,10 +22,12 @@ from typing import Any, Literal
 HELD_PARAMS = 4  # not a setting: a mutation binds at most four 64 KiB lists of a kind
 ERASABLE_PAGE = 10_000  # not a setting: addresses of one held-namespace page
 
-Kind = Literal["doc", "version", "blob", "pending"]
+Kind = Literal["doc", "owner_doc", "version", "blob", "pending"]
 Mode = Literal["exclude", "include", "outside"]
 
 _DOC = "cityHash64(namespace, source_uri)"
+# A link or alias row belongs to the item that asserts it.
+_OWNER_DOC = "cityHash64(namespace, owner_uri)"
 # Cuts a list into lists that each fit one bound parameter (`ch_params.chunks`).
 Chunker = Callable[[Sequence[Any]], Iterable[Sequence[Any]]]
 
@@ -80,10 +83,11 @@ class DocFilter:
             return " AND namespace NOT IN {f_ns:Array(String)}", params
         lists, column, typ = {
             "doc": (self.doc_keys, _DOC, "Array(UInt64)"),
+            "owner_doc": (self.doc_keys, _OWNER_DOC, "Array(UInt64)"),
             "version": (self.version_ids, "version_id", "Array(UInt64)"),
             "blob": (self.blobs, f"(namespace, {sha})", "Array(Tuple(String, String))"),
         }[kind]
-        prefix = {"doc": "f_d", "version": "f_v", "blob": "f_b"}[kind]
+        prefix = {"doc": "f_d", "owner_doc": "f_o", "version": "f_v", "blob": "f_b"}[kind]
         names = [f"{prefix}{i}" for i in range(len(lists))]
         params.update({n: list(part) for n, part in zip(names, lists, strict=True)})
         if self.mode == "include":
@@ -114,6 +118,8 @@ class HeldScope:
     """The held documents of an erasure's scope, read once per step."""
 
     namespaces: tuple[str, ...]  # namespaces of the scope with an active hold
+    # (mirror, namespace) of each mirror of `namespaces`, which its namespace's holds keep
+    mirrors: tuple[tuple[str, str], ...] = ()
     docs: tuple[tuple[str, str, str], ...] = ()  # (namespace, source_uri, source_name)
     doc_keys: tuple[int, ...] = ()  # cityHash64(namespace, source_uri) of `docs`, read with them
     version_ids: tuple[int, ...] = ()  # chunk versions of the held documents

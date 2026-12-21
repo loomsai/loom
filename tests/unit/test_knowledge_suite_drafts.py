@@ -256,9 +256,11 @@ def test_a_draft_is_checked_as_a_case(tables: _Tables, case: dict[str, Any], nam
 
 def test_a_draft_holds_the_fields_of_a_case_without_its_id() -> None:
     """A bound changed on one model alone stores drafts a publish refuses, or drafts
-    `get` cannot serve as cases."""
+    `get` cannot serve as cases. A draft pins no evidence: a maintainer pins a case
+    when publishing it."""
     case, draft = SuiteCase.model_json_schema(), SuiteCaseDraft.model_json_schema()
-    del case["properties"]["case_id"]
+    del case["properties"]["case_id"], case["properties"]["pins"]
+    del case["$defs"]["SuitePin"]
     case["required"].remove("case_id")
     for part in ("properties", "required", "$defs"):
         assert draft[part] == case[part], part

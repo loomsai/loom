@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from server.core import pg
 from server.core.hashing import served_content_sha256
-from server.core.past_time import Coverage
+from server.core.read_envelope import Coverage
 from server.identity.app.request_scope import request_narrowed
 from server.memory.api.models_crud import MemoryGetOutput, MemorySetInput
 from server.memory.api.models_kinds import kind_state

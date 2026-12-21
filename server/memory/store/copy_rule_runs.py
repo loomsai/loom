@@ -1,4 +1,4 @@
-"""The newest unattended run of each copy rule (`loom.memory_copy_rule_runs`): one row
+"""The newest run of each copy rule (`loom.memory_copy_rule_runs`): one row
 a rule id, inserted when a run ends and replaced by the rule's next run.
 
 A row holds what the run did in the destination: the revision that ran, what triggered

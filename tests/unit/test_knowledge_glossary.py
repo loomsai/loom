@@ -109,9 +109,9 @@ def searched(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     async def compared(input: KnowledgeSearchInput) -> list[str]:
         return input.glossary_namespaces or [input.namespace]
 
-    async def added(input: Any, output: Any, names: list[str], room: int) -> list[Any]:
+    async def added(input: Any, output: Any, names: list[str], room: int) -> tuple[list[Any], None]:
         passes.append(names)
-        return []
+        return [], None
 
     monkeypatch.setattr(glossary_search, "compared_namespaces", compared)
     monkeypatch.setattr(glossary_search, "_added", added)
@@ -200,7 +200,9 @@ async def test_a_failed_pass_over_the_other_names_leaves_the_ordinary_answer(
     async def named(org: str, namespace: str, query: str) -> NamedDefinitions:
         return _named_arr(["annual recurring revenue", "ARR"])
 
-    async def broken(input: Any, output: Any, names: list[str], room: int) -> list[Any]:
+    async def broken(
+        input: Any, output: Any, names: list[str], room: int
+    ) -> tuple[list[Any], None]:
         raise RuntimeError("lexical read failed")
 
     monkeypatch.setattr(glossary_search, "named_definitions", named)
@@ -294,9 +296,9 @@ def _passes_add(monkeypatch: pytest.MonkeyPatch, *uris: str) -> list[int]:
     asked for are listed."""
     rooms: list[int] = []
 
-    async def added(input: Any, output: Any, names: list[str], room: int) -> list[Any]:
+    async def added(input: Any, output: Any, names: list[str], room: int) -> tuple[list[Any], None]:
         rooms.append(room)
-        return [_hit(u, name="annual recurring revenue") for u in uris][:room]
+        return [_hit(u, name="annual recurring revenue") for u in uris][:room], None
 
     monkeypatch.setattr(glossary_search, "_added", added)
     return rooms
@@ -481,10 +483,10 @@ async def test_the_code_note_speaks_of_the_hits_served(
     it away."""
     _arr_defined(monkeypatch)
 
-    async def coded(input: Any, output: Any, names: list[str], room: int) -> list[Any]:
+    async def coded(input: Any, output: Any, names: list[str], room: int) -> tuple[list[Any], None]:
         hit = _hit("spelled-1", name="annual recurring revenue")
         hit.code_state = "changed"
-        return [hit]
+        return [hit], None
 
     monkeypatch.setattr(glossary_search, "_added", coded)
     plain = _page(_hit("direct-1", lexical=1.0))

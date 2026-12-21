@@ -1,0 +1,131 @@
+"""A small inventory model for a warehouse: items, bins and the moves between them."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+
+@dataclass(frozen=True)
+class Item:
+    sku: str
+    name: str
+    weight_grams: int
+
+
+@dataclass
+class Bin:
+    label: str
+    capacity_grams: int
+    items: dict[str, int] = field(default_factory=dict)
+
+    def weight(self, catalogue: dict[str, Item]) -> int:
+        return sum(catalogue[sku].weight_grams * n for sku, n in self.items.items())
+
+    def can_take(self, item: Item, count: int, catalogue: dict[str, Item]) -> bool:
+        return self.weight(catalogue) + item.weight_grams * count <= self.capacity_grams
+
+    def put(self, item: Item, count: int) -> None:
+        self.items[item.sku] = self.items.get(item.sku, 0) + count
+
+    def take(self, sku: str, count: int) -> None:
+        have = self.items.get(sku, 0)
+        if have < count:
+            raise ValueError(f"bin {self.label} holds {have} of {sku}, not {count}")
+        if have == count:
+            del self.items[sku]
+        else:
+            self.items[sku] = have - count
+
+
+@dataclass
+class Move:
+    sku: str
+    count: int
+    source: str
+    target: str
+
+
+class Warehouse:
+    def __init__(self, catalogue: dict[str, Item]) -> None:
+        self.catalogue = catalogue
+        self.bins: dict[str, Bin] = {}
+        self.log: list[Move] = []
+
+    def add_bin(self, label: str, capacity_grams: int) -> Bin:
+        if label in self.bins:
+            raise ValueError(f"bin {label} exists")
+        self.bins[label] = Bin(label, capacity_grams)
+        return self.bins[label]
+
+    def receive(self, sku: str, count: int) -> list[Move]:
+        """Put `count` of `sku` into the bins with room, fullest first."""
+        item = self.catalogue[sku]
+        moves: list[Move] = []
+        left = count
+        for b in sorted(self.bins.values(), key=lambda b: -b.weight(self.catalogue)):
+            while left and b.can_take(item, 1, self.catalogue):
+                n = 1
+                while n < left and b.can_take(item, n + 1, self.catalogue):
+                    n += 1
+                b.put(item, n)
+                moves.append(Move(sku, n, "dock", b.label))
+                left -= n
+        if left:
+            raise ValueError(f"no room for {left} of {sku}")
+        self.log.extend(moves)
+        return moves
+
+    def move(self, sku: str, count: int, source: str, target: str) -> Move:
+        item = self.catalogue[sku]
+        src, dst = self.bins[source], self.bins[target]
+        if not dst.can_take(item, count, self.catalogue):
+            raise ValueError(f"bin {target} cannot take {count} of {sku}")
+        src.take(sku, count)
+        dst.put(item, count)
+        move = Move(sku, count, source, target)
+        self.log.append(move)
+        return move
+
+    def pick(self, order: dict[str, int]) -> list[Move]:
+        """Take an order's items from the emptiest bins first, so full bins stay full."""
+        moves: list[Move] = []
+        for sku, wanted in order.items():
+            left = wanted
+            holding = [b for b in self.bins.values() if b.items.get(sku)]
+            for b in sorted(holding, key=lambda b: b.items[sku]):
+                n = min(left, b.items[sku])
+                b.take(sku, n)
+                moves.append(Move(sku, n, b.label, "packing"))
+                left -= n
+                if not left:
+                    break
+            if left:
+                raise ValueError(f"short {left} of {sku}")
+        self.log.extend(moves)
+        return moves
+
+    def stock(self) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for b in self.bins.values():
+            for sku, n in b.items.items():
+                out[sku] = out.get(sku, 0) + n
+        return out
+
+
+def demo() -> None:
+    catalogue = {
+        "bolt-m6": Item("bolt-m6", "M6 bolt", 12),
+        "nut-m6": Item("nut-m6", "M6 nut", 4),
+        "washer-m6": Item("washer-m6", "M6 washer", 2),
+    }
+    w = Warehouse(catalogue)
+    for label in ("A1", "A2", "B1"):
+        w.add_bin(label, 5_000)
+    w.receive("bolt-m6", 300)
+    w.receive("nut-m6", 600)
+    w.pick({"bolt-m6": 40, "nut-m6": 80})
+    print(w.stock())
+
+
+if __name__ == "__main__":
+    demo()

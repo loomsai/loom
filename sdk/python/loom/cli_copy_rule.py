@@ -1,6 +1,7 @@
 """`loom copy-rule save | pause | resume | delete | run | schedule | list | runs`: save,
 pause, resume and delete a namespace's copy rules, preview or run one, consent to its
-schedule, and list the rules and their past previews and runs.
+schedule, and list the rules and their past previews and runs. A rule proposes each new
+memory it selects to the namespace for review; `loom memory copy` writes one live copy now.
 
   loom copy-rule save --namespace team --from rule.json
   loom copy-rule save --namespace team --from rule.json --apply
@@ -40,8 +41,9 @@ proposed stay. The rule's owner or an administrator of the namespace deletes it.
 
 Without `--apply`, `run` previews the rule with `memory.copy_rule.run`: it prints the
 rule's revision, how many source memories the rule selects and what a run would do
-with them, then one line per memory with its status, the reason and its key. Nothing is
-written, and no memory's text is printed. `--limit` lists up to 1000 memories; the
+with them, then one line per memory: its key, then what a run does with it and why, in
+words (`skipped, its copy was deleted here`); `--json` keeps the status and reason codes.
+Nothing is written, and no memory's text is printed. `--limit` lists up to 1000 memories; the
 counts cover every memory either way.
 
 With `--apply` it runs the rule: each new match is written as a proposal under the
@@ -66,7 +68,7 @@ revision the rule is not at is refused, a change of the rule's conditions ends t
 schedule, and a pause keeps it. Storing a schedule runs nothing.
 
 `list` prints two lines a rule, by id: its revision, source, whether it is enabled, its
-owner, its schedule, its last unattended run and when it is next due; then what it
+owner, its schedule, its last run of any kind and when it is next due; then what it
 selects, as JSON. The reason of a last run is printed for the rule's owner and for a
 caller who reads the rule's source. While the deployment makes no unattended run
 (`LOOM_COPY_RULE_RUNS_ENABLED` is off), `list`, `schedule` and `resume` print one line
@@ -106,8 +108,10 @@ from typing import Any, TypeVar
 
 from loom.cli_apply import APPLY_HINT, add_apply_flags
 from loom.cli_declaration import agent_options
+from loom.cli_default_namespace import command_name, take_identity
 from loom.cli_fields import FieldError, with_flags
 from loom.cli_output import notes, option, printed_command, session_words
+from loom.credentials import SERVER_HELP
 from loom.errors import AuthInsufficient, NotFound
 from loom.ops import MemoryCopyRuleSetBody
 
@@ -115,6 +119,35 @@ from loom.ops import MemoryCopyRuleSetBody
 _COUNTS = ("would_apply", "applied", "failed", "noop", "refused", "already_copied")
 # The counts that add up to the memories an answer's rows are drawn from.
 _LISTED = ("would_apply", "applied", "failed", "noop", "refused")
+# A row's status and reason codes in words, as the dashboard words them. `--json` keeps the
+# codes; a code a newer server sends is printed as sent.
+_STATUS_WORDS = {
+    "would_apply": "would be proposed",
+    "applied": "proposed",
+    "noop": "left as is",
+    "refused": "skipped",
+    "failed": "failed, the next run tries again",
+}
+_REASON_WORDS = {
+    "pending": "already proposed and undecided",
+    "deferred": "waits for room among the 25 undecided proposals",
+    "diverged": "the copy here and the source differ, the copy is kept",
+    "stopped_matching": "no longer selected, its copy stays",
+    "collision": "the key is used here by another memory",
+    "removed": "its copy was deleted here",
+    "rejected": "its copy was rejected here",
+    "pending_review": "awaiting review in the source",
+    "not_served": (
+        "not current in the source: superseded, conflicted, a duplicate, expired or ended there"
+    ),
+    "sensitive": "marked highly sensitive",
+    "redacted": "redacted",
+    "type_not_copied": "profiles and definitions are not copied",
+    "is_a_copy": "already a copy from another namespace",
+    "changed": "changed while the rule ran, the next run looks again",
+    "blacklisted": "blocked by a guardrail of this namespace",
+    "held": "the key here is locked",
+}
 # `--every`: a whole number of hours or days.
 _EVERY = re.compile(r"([1-9][0-9]*)([hd])")
 # What `list`, `schedule` and `resume` print while the deployment makes no unattended run.
@@ -150,7 +183,7 @@ def _add_target(p: Any, *, namespace: str) -> None:
     p.add_argument("--org", help="its org (default: the token's)")
     p.add_argument(
         "--server",
-        help="server URL (default: LOOM_BASE_URL, else the one `loom login` signed in to)",
+        help=SERVER_HELP,
     )
     p.add_argument("--profile", help="credentials profile (default: LOOM_PROFILE or 'default')")
 
@@ -243,7 +276,7 @@ def add_parser(sub: Any) -> None:
     p = sub.add_parser(
         "copy-rule",
         help="save, pause, resume, delete, preview, run and schedule a namespace's copy "
-        "rules, and list them and their past runs",
+        "rules, which propose memories for review, and list them and their past runs",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -302,10 +335,9 @@ async def _calls(
         **agent_options(),
     )
     try:
-        if not args.org:
-            # The org, from the token unless given, as `loom call` reads it.
-            claims = agent.transport.token_claims()
-            agent.org = (claims.org if claims else None) or "dev"
+        await take_identity(
+            agent, command_name(args), org=args.org or "", namespace="", defaults=False
+        )
         return await steps(agent.call)
     finally:
         await agent.close()
@@ -322,6 +354,23 @@ def _line(text: object) -> str:
     """`text` on one terminal line: a key is its writer's text, so a line break or a
     control character in it is shown escaped."""
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(text))
+
+
+def _words(table: Mapping[str, str], code: object) -> str:
+    """A code in words, or as sent when this build does not know it."""
+    return table.get(code, _line(code)) if isinstance(code, str) else _line(code)
+
+
+def _source(name: object) -> str:
+    """A rule's source on one line: the server names it only to a reader of the source,
+    and answers it blank to anyone else."""
+    return _line(name) if name else "withheld"
+
+
+def _unnamed(rule_id: object) -> str:
+    """Why a rule whose source the server answered blank is not saved: a save names
+    the source, and the server names it only to a reader of it."""
+    return f"the source of copy rule {_line(rule_id)} is not named to you, so you cannot change it"
 
 
 def _print_notes(*answers: object) -> None:
@@ -374,7 +423,7 @@ def _rule_head(rule: Mapping[str, Any]) -> str:
         )
     return (
         f"{_line(rule.get('rule_id'))} revision {_line(rule.get('revision'))}, "
-        f"from {_line(rule.get('from_namespace'))}, "
+        f"from {_source(rule.get('from_namespace'))}, "
         f"{_state(rule.get('enabled'))}, "
         f"owner {_line(rule.get('owner'))}; schedule: {words}"
     )
@@ -409,7 +458,7 @@ def render(answer: Mapping[str, Any]) -> str:
     wrote = answer.get("dry_run") is False
     head = (
         f"copy rule {_line(answer.get('rule_id'))} revision {_line(answer.get('revision'))}, "
-        f"from {_line(answer.get('from_namespace'))}: {'run' if wrote else 'preview'}, "
+        f"from {_source(answer.get('from_namespace'))}: {'run' if wrote else 'preview'}, "
     )
     pending = f"; {answer.get('pending', 0)} undecided before this call"
     withheld = answer.get("source_counts") == "withheld"
@@ -434,12 +483,17 @@ def render(answer: Mapping[str, Any]) -> str:
         out.append(f"outcome: {_line(outcome)}{why}")
     reasons = answer.get("reasons")
     if isinstance(reasons, Mapping) and reasons:
-        out.append("reasons: " + ", ".join(f"{_line(k)} {_line(v)}" for k, v in reasons.items()))
+        out.append(
+            "reasons: "
+            + "; ".join(f"{_line(v)} {_words(_REASON_WORDS, k)}" for k, v in reasons.items())
+        )
     rows = answer.get("rows") or []
     for row in rows:
         if isinstance(row, Mapping):
-            why = f" ({_line(row['reason'])})" if row.get("reason") else ""
-            out.append(f"  {_line(row.get('status'))}{why}: {_line(row.get('memory_key'))}")
+            why = f", {_words(_REASON_WORDS, row['reason'])}" if row.get("reason") else ""
+            out.append(
+                f"  {_line(row.get('memory_key'))}: {_words(_STATUS_WORDS, row.get('status'))}{why}"
+            )
     counted = sum(answer[name] for name in _LISTED if _whole(answer.get(name)))
     if not withheld and len(rows) < counted:
         out.append(f"  listed {len(rows)} of {counted}; --limit lists up to 1000")
@@ -519,6 +573,8 @@ def _resend(
     async def steps(call: _Call) -> tuple[dict[str, Any], dict[str, Any]]:
         listed = await call("memory.copy_rule.list", {"rule_id": args.rule_id})
         rule = _stored_rule(listed, args)
+        if not rule["from_namespace"]:
+            raise ValueError(_unnamed(args.rule_id))
         stored = {name: rule[name] for name in ("from_namespace", "conditions", "enabled")}
         saved = await call("memory.copy_rule.set", {"rule_id": args.rule_id, **stored, **change})
         return listed, saved
@@ -615,7 +671,7 @@ def _rule_file(args: argparse.Namespace) -> dict[str, Any]:
             # A key passed through would read as a field the op applies: a listed
             # rule's `revision` is no guard of the save.
             call = ["loom", "call", "memory.copy_rule.set", "--data", "@FILE"]
-            # The run's namespace: a call that names none writes to the token's first.
+            # The run's namespace: a call that names none writes to the token's default.
             call += option("--namespace", args.namespace)
             raise _Usage(
                 f"{shown} holds '{_line(key)}', which a save does not take; a field this SDK "
@@ -672,7 +728,9 @@ def _would_save(
         f"would save copy rule {_line(body['rule_id'])} in {_line(args.namespace)}: {was}",
         f"  from: {_line(body['from_namespace'])}",
     ]
-    if stored is not None and stored.get("from_namespace") != body["from_namespace"]:
+    if stored is not None and not stored.get("from_namespace"):
+        out.append(f"    stored: withheld; {_unnamed(body['rule_id'])}")
+    elif stored is not None and stored.get("from_namespace") != body["from_namespace"]:
         out.append(
             f"    stored: {_line(stored.get('from_namespace'))}; the server refuses a save "
             "that changes a rule's source: delete the rule and save another"
@@ -736,14 +794,17 @@ def _delete(args: argparse.Namespace, base_url: str | None) -> int:
 
 
 def _last_run(rule: Mapping[str, Any], *, due: bool = True) -> str:
-    """What a rule's line says of its last unattended run and, with `due`, of when it
+    """What a rule's line says of its last run and, with `due`, of when it
     is next due. The reason follows the outcome when the server served one."""
     last = rule.get("last_run")
     words = "; never run"
     if isinstance(last, Mapping):
         why = f" ({_line(last['reason'])})" if last.get("reason") else ""
+        # The owner's own run says so: the next scheduled run can still stop at a
+        # restricted source.
+        by = " by hand" if last.get("trigger") == "manual" else ""
         words = (
-            f"; last run {_line(last.get('started_at'))} {_line(last.get('outcome'))}{why}: "
+            f"; last run{by} {_line(last.get('started_at'))} {_line(last.get('outcome'))}{why}: "
             f"proposed {_line(last.get('applied', 0))}, failed {_line(last.get('failed', 0))}, "
             f"{_line(last.get('pending', 0))} undecided"
         )

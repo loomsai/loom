@@ -55,8 +55,8 @@ def chain_edge_row(
     """One `loom.operator_edges` row: `from_session` precedes `to_session`.
 
     Every column the table declares is set (the table is
-    ReplacingMergeTree(created_at) on (org, namespace, from, to, relation);
-    an omitted column would land the DEFAULT). `author`/`run_id` mark the
+    ReplacingMergeTree(created_at) on (org, namespace, from, to, relation,
+    author); an omitted column would land the DEFAULT). `author`/`run_id` mark the
     row as loom's own so an operator can tell it from an agent's
     `memory.link` and a backfill can find what it already wrote."""
     ts = now or naive_utc_now()

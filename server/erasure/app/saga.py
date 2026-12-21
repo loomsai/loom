@@ -12,6 +12,7 @@ Plane restart mid-Saga doesn't leave a half-erased user.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import time
@@ -22,7 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from server.core import lease_writes, pg, write_deadline
+from server.core import governance_journal, lease_writes, pg, write_deadline
 from server.core.background import create_deferred_task
 from server.core.error_summary import error_summary
 from server.core.errors import (
@@ -39,9 +40,13 @@ from server.erasure.api.erasure import (
     _ErasureStepResult,
 )
 from server.erasure.app import backends as erasure_backends
+from server.erasure.app import speaker_saga
 from server.erasure.app.backends import ErasureBackendError, ExternalEraseBackend, StubBackend
 from server.erasure.app.saga_steps import (
     DOCUMENT_STEPS,
+    JOB_DELETE_STEPS,
+    KEY_DELETING_STEPS,
+    MEDIA_JOBS_CUT,
     NAMESPACE_STEPS,
     PG_ONLY_STEPS,
     SESSION_STEPS,
@@ -54,12 +59,14 @@ from server.erasure.app.saga_steps import (
     erased_scope,
     record_held_waits,
 )
+from server.erasure.domain.failure_reason import SPEAKER_HANDED_OFF
 from server.erasure.domain.receipts import audit_subject, receipt_version
 from server.erasure.domain.scopes import (
     census_scope_type,
     parse_external_flag,
     parse_namespace_list,
     parse_session_scope,
+    parse_speaker_scope,
     shown_scope,
 )
 from server.erasure.domain.step_claims import StepClaimBusy
@@ -72,6 +79,7 @@ from server.erasure.store.rows import CheckpointRow, RequestRow, VerifyColumns, 
 from server.knowledge.app.mcp_worker_credentials import CleanupProgressed
 from server.knowledge.domain.legal_holds import HoldsUnreadable, unreadable_message
 from server.memory.app import webhooks
+from server.memory.app.kind_status import WaitsForErasure
 from server.memory.app.provenance import writer_actor
 from server.observability import audit
 
@@ -104,9 +112,13 @@ def _gives_back_attempt(e: BaseException) -> bool:
     (`FenceUnavailableError(kind='left_to_expire')`): the fence frees by its TTL, and
     while the erasure's ledger row is open every intake send of its scope refuses at its
     policy read, so no new one appears. Nor does a step that could not read the legal
-    holds of its scope (`HoldsUnreadableError`): an outage never abandons a deletion."""
+    holds of its scope (`HoldsUnreadableError`): an outage never abandons a deletion. Nor
+    does a user saga's hypothesis status step that waits for another unfinished erasure
+    (`kind_status.WaitsForErasure`): no erasure's steps wait for it, so that one ends."""
     cause = getattr(e, "cause", None)
     if isinstance(cause, StepClaimBusy) and cause.by_erasure:
+        return True
+    if isinstance(cause, WaitsForErasure):
         return True
     if isinstance(e, HoldsUnreadableError) or isinstance(cause, HoldsUnreadableError):
         return True
@@ -194,6 +206,7 @@ def input_from_ledger_row(row: Mapping[str, Any]) -> ErasureRequestInput:
         scope_value=row["scope_value"],
         requester=row["requester"],
         urgency=row["urgency"] or "normal",
+        reference=str(row.get("reference") or ""),
     )
 
 
@@ -215,10 +228,14 @@ def request_row_template(
     requested_at: datetime,
     attempts: int,
     mirror_marked: bool = False,
+    reference: str,
+    detail: str,
 ) -> RequestRow:
     """Common columns for every erasure_requests row we write. `actor` is the
     request's audit actor (`writer_actor` at request time, '' on a row an older
-    build wrote); `requester` is what the body declares."""
+    build wrote); `requester` is what the body declares. `reference` and `detail` have
+    no default: a resume that left them out would blank a speaker saga's counts and the
+    request's ticket id on its next checkpoint."""
     return {
         "id": erasure_id,
         "org": input.org,
@@ -233,6 +250,8 @@ def request_row_template(
         "attempts": attempts,
         "mirror_marked": mirror_marked,
         "requested_at": requested_at,
+        "reference": reference,
+        "detail": detail,
     }
 
 
@@ -276,19 +295,44 @@ async def _checkpoint_running(row: RequestRow, completed: set[str]) -> None:
         await erasure_pg_ledger.reopen(row["org"], str(row["id"]))
 
 
+def _erasure_change(
+    input: ErasureRequestInput, erasure_id: str, actor: str
+) -> governance_journal.Change:
+    """The erasure's restrictive record, the same for every run of its saga. A long scope
+    (a long namespace list) is named by its SHA-256; the erasure ledger keeps the whole
+    value under the same erasure id."""
+    body = {
+        "erasure_id": erasure_id,
+        "scope_type": input.scope_type,
+        **governance_journal.text_field("scope_value", input.scope_value),
+    }
+    namespace = audit_namespace(input.scope_type, input.scope_value)
+    return governance_journal.removal_change(
+        "erasure.request",
+        org=input.org,
+        namespace="" if namespace == "-" else namespace,
+        body=body,
+        actor=actor,
+        filed_on="org" if namespace == "-" else "namespace",
+        record_id=governance_journal.stable_record_id("erasure", erasure_id),
+    )
+
+
 async def begin_erasure(
-    input: ErasureRequestInput,
+    input: ErasureRequestInput, *, erasure_id: str | None = None
 ) -> tuple[ErasureRequestInput, RequestRow, str, datetime]:
     """Register a saga: normalise a `namespace_list` scope, write the
     `in_progress` checkpoint and the `erasure.started` audit row. Returns what
     `run_saga` needs. Authorization is the caller's — `erasure.request`
     checks admin on the target first; `code.repo.remove` has
     already passed the transport's ADMIN gate on the namespace it retires, and
-    `code.repo.remove_all` checks ADMIN on each branch's namespace."""
+    `code.repo.remove_all` checks ADMIN on each branch's namespace. `erasure_id`:
+    an id the caller generated to name the saga before it exists (a removal request
+    taken for it), else a new one."""
     # A CLI process configured for another deployment's Postgres is refused here,
     # before the ledger row a recovery worker would later run.
     await pg.verify_deployment()
-    erasure_id = str(uuid.uuid4())
+    erasure_id = erasure_id or str(uuid.uuid4())
     now = datetime.now(UTC).replace(tzinfo=None)
     if input.scope_type == "namespace_list":
         # An `external` already inside the scope_value object wins over the field
@@ -310,8 +354,12 @@ async def begin_erasure(
         actor=writer_actor(input.requester) or "-",
         requested_at=now,
         attempts=1,
+        reference=input.reference,
+        detail="",
     )
 
+    # Before the saga's first write, so a restore past this point erases the scope again.
+    await governance_journal.record(_erasure_change(input, erasure_id, row["actor"]))
     if pg.enabled():
         # First, so a ClickHouse restore cannot lose an erasure ClickHouse never recorded.
         await erasure_pg_ledger.record(row)
@@ -361,7 +409,7 @@ def _detached_done(task: asyncio.Task[Any]) -> None:
         log.warning("erasure: detached saga ended with %s: %s", type(exc).__name__, exc)
 
 
-async def run_erasure_detached(input: ErasureRequestInput) -> str:
+async def run_erasure_detached(input: ErasureRequestInput, *, erasure_id: str | None = None) -> str:
     """Register the saga and run it in the background; the
     caller gets the erasure id at once. Every step checkpoints, so a process
     that dies mid-saga leaves an `in_progress` row the erasure_recovery worker
@@ -374,9 +422,9 @@ async def run_erasure_detached(input: ErasureRequestInput) -> str:
     erasure_recovery, which resumes it once the row is stale. Nor is the
     registration refused past the call's write deadline (`write_deadline`): a
     retry would find no repository to purge. The saga is held to it
-    (`run_saga`)."""
+    (`run_saga`). `erasure_id` as `begin_erasure` takes it."""
     with pg.background_waits(), write_deadline.lifted():
-        input, row, erasure_id, now = await begin_erasure(input)
+        input, row, erasure_id, now = await begin_erasure(input, erasure_id=erasure_id)
 
     run = run_on_saga_session(
         lambda: run_saga(
@@ -406,7 +454,8 @@ async def _reopen_checkpointed_steps(
     resume that skipped it would complete without one. A step that owns a table the last
     census found rows in runs again, and under Postgres its mark in the ledger row is
     dropped (`pg_ledger.unmark_steps`); `memory.refusals.delivered` runs again whenever
-    `pg_memory.delete` does."""
+    `pg_memory.delete` does, and `content_keys.rewrite` whenever a step that deletes keys
+    does, its mark dropped too."""
     completed = set(previously_completed) - {"verify.residue"}
     reopened = erasure_census.steps_to_reopen(residue, census_scope) & completed
     if reopened:
@@ -417,12 +466,18 @@ async def _reopen_checkpointed_steps(
             sorted(reopened),
         )
         completed -= reopened
-        if pg.enabled() and reopened & PG_ONLY_STEPS:
-            await erasure_pg_ledger.unmark_steps(org, erasure_id, sorted(reopened & PG_ONLY_STEPS))
+        marked = reopened & (PG_ONLY_STEPS | speaker_saga.SPEAKER_PG_STEPS)
+        if pg.enabled() and marked:
+            await erasure_pg_ledger.unmark_steps(org, erasure_id, sorted(marked))
     if "pg_memory.delete" not in completed:
         # Its rerun waits out the deliveries it removes again, and only the capture after it
         # finds what lands during that wait.
         completed.discard("memory.refusals.delivered")
+    if KEY_DELETING_STEPS - completed and "content_keys.rewrite" in completed:
+        # A rerun may delete keys, and only a rewrite that starts after it leaves them out.
+        completed.discard("content_keys.rewrite")
+        if pg.enabled():
+            await erasure_pg_ledger.unmark_steps(org, erasure_id, ["content_keys.rewrite"])
     return completed
 
 
@@ -463,6 +518,9 @@ class _Run:
     steps: list[_ErasureStepResult] = field(default_factory=list)
     # Filled by the verify step, or by the census tail after a step failed.
     verify: dict[str, Any] = field(default_factory=dict)
+    # A speaker run that completed a step or recorded an item: its hand-off gives the
+    # attempt back.
+    progressed: bool = False
 
 
 async def run_saga(
@@ -492,7 +550,9 @@ async def run_saga(
     less left. The saga then answers `in_progress` with the steps done so far, and
     erasure_recovery resumes its row from the last checkpoint once the row is stale. A
     saga whose steps ended writes its terminal rows in the time left. A worker pass and a
-    CLI command have no such deadline.
+    CLI command have no such deadline, except a speaker saga's, held to
+    `speaker_saga.SPEAKER_RUN_S`; a speaker run that stops hands its row off at once
+    (`_handed_off`), and the next recovery pass resumes it.
     """
     run = _Run(
         input=input,
@@ -505,8 +565,10 @@ async def run_saga(
     )
     left = write_deadline.left_s()
     handoff = write_deadline.HANDOFF_BEFORE_DEADLINE_S
+    if left is None and input.scope_type == "speaker":
+        left = speaker_saga.SPEAKER_RUN_S + handoff
     if left is not None and left <= handoff:
-        return _handed_off(run)  # not started
+        return await _handed_off(run)  # not started
     stop = asyncio.timeout(None if left is None else left - handoff)
     try:
         async with stop:
@@ -514,7 +576,7 @@ async def run_saga(
     except TimeoutError:
         if not stop.expired():
             raise  # the saga's own, not the hand-off
-        return _handed_off(run)
+        return await _handed_off(run)
     if error is None:
         return await _record_completed(run)
     if _held_by_another_run(error):
@@ -535,10 +597,23 @@ def _in_progress(run: _Run) -> ErasureRequestOutput:
     )
 
 
-def _handed_off(run: _Run) -> ErasureRequestOutput:
+async def _handed_off(run: _Run) -> ErasureRequestOutput:
+    """A run stopped before its deadline. A speaker run writes one checkpoint that the
+    recovery worker resumes at its next pass, whatever the row's age, and gives its attempt
+    back when it progressed; another scope's row waits until it is stale."""
     log.warning(
         "erasure %s: stopped before its call's write deadline; left to recovery", run.erasure_id
     )
+    if run.input.scope_type == "speaker":
+        if run.progressed:
+            run.row["attempts"] = max(0, int(run.row["attempts"]) - 1)
+        await checkpoint(
+            row=run.row,
+            status="in_progress",
+            steps_completed=sorted(run.completed),
+            current_step=len(run.completed),
+            failure_reason=SPEAKER_HANDED_OFF,
+        )
     return _in_progress(run)
 
 
@@ -564,6 +639,7 @@ async def _run_steps(run: _Run, residue: Mapping[str, Any] | str | None) -> Exce
     with (
         erasure_mutations.saga_scope(erasure_id),
         erasure_mutations.recorded_scope(run.requested_at),
+        governance_journal.journalled_by("erasure.request"),
     ):
         try:
             if input.scope_type == "user_id":
@@ -602,6 +678,16 @@ async def _run_steps(run: _Run, residue: Mapping[str, Any] | str | None) -> Exce
                     completed=run.completed,
                     row=row,
                     verify=run.verify,
+                )
+            elif input.scope_type == "speaker":
+                run.steps = await _saga_speaker(
+                    input.org,
+                    input.scope_value,
+                    completed=run.completed,
+                    row=row,
+                    verify=run.verify,
+                    erasure_id=erasure_id,
+                    on_progress=lambda: setattr(run, "progressed", True),
                 )
             else:  # pragma: no cover — Pydantic enforces ScopeType
                 raise ValueError(f"unsupported scope_type: {input.scope_type}")
@@ -690,7 +776,8 @@ async def _record_failed(run: _Run, error: Exception) -> ErasureRequestOutput:
 
 async def _record_completed(run: _Run) -> ErasureRequestOutput:
     """The terminal rows of a run whose steps all ran: the webhook event, the completed
-    row, the Postgres ledger row and the audit receipt."""
+    row, the Postgres ledger row and the audit receipt; then a speaker saga's removal
+    requests."""
     input, row, erasure_id = run.input, run.row, run.erasure_id
     # After the census and before the checkpoint: a crash in between reopens the saga,
     # which announces again under the same event id. The event names the erasure only,
@@ -712,6 +799,9 @@ async def _record_completed(run: _Run) -> ErasureRequestOutput:
         await _complete_ledger_row(input.org, erasure_id, completed_at)
 
     await _audit_completed(input, row, erasure_id, run.steps, census)
+    # After the receipt: the requests the saga answers wait on it, never the other way.
+    if input.scope_type == "speaker":
+        await speaker_saga.after_saga(input.org, erasure_id)
 
     return ErasureRequestOutput(
         erasure_id=erasure_id,
@@ -804,13 +894,12 @@ async def _census_tail(
     if verify:
         return
     try:
-        spellings = await census_spellings(org, scope_type, scope_value)
-        async with erased_scope(org, scope_type, scope_value) as scope:
-            if scope_type == "namespace":
-                await _mark_mirrored(row, scope, completed)
-            per_table, unread = await erasure_census.evidence_census(
-                org, scope_type, scope, spellings=spellings
-            )
+        if scope_type == "speaker":
+            run = await speaker_saga.start_run(org, str(row["id"]), str(scope_value), row)
+            per_table: dict[str, int] = await speaker_saga.speaker_residue(run)
+            unread: dict[str, Exception] = {}
+        else:
+            per_table, unread = await _evidence_tail(org, scope_type, scope_value, row, completed)
     except Exception as e:  # noqa: BLE001 — the step's error is the reason; this is a footnote
         log.warning("erasure: census tail failed after a step failure: %s", error_summary(e))
         return
@@ -820,6 +909,21 @@ async def _census_tail(
     verify["count"] = sum(per_table.values())
     if not unread:
         verify["verified_at"] = datetime.now(UTC).replace(tzinfo=None)
+
+
+async def _evidence_tail(
+    org: str,
+    scope_type: str,
+    scope_value: str | Sequence[str],
+    row: RequestRow,
+    completed: set[str],
+) -> tuple[dict[str, int], dict[str, Exception]]:
+    """The census of a scope the evidence census counts: (counts, the stores unread)."""
+    spellings = await census_spellings(org, scope_type, scope_value)
+    async with erased_scope(org, scope_type, scope_value) as scope:
+        if scope_type == "namespace":
+            await _mark_mirrored(row, scope, completed)
+        return await erasure_census.evidence_census(org, scope_type, scope, spellings=spellings)
 
 
 def verify_columns_from_output(out: ErasureRequestOutput | None) -> VerifyColumns:
@@ -854,11 +958,17 @@ def _verify_columns(verify: dict[str, Any]) -> VerifyColumns:
 
 def _erased_namespaces(scope_type: str, scope_value: str | Sequence[str]) -> list[str] | None:
     """The namespaces an erasure webhook names; None for a user's erasure (every one), none
-    for a session's, which erased no memory row."""
+    for a session's, which erased no memory row; a speaker erasure's scope namespaces, or
+    None (every one) when its stored scope cannot be read."""
     if scope_type == "user_id":
         return None
     if scope_type == "session":
         return []
+    if scope_type == "speaker":
+        try:
+            return list(parse_speaker_scope(str(scope_value)).namespaces)
+        except ValueError:
+            return None
     return [scope_value] if isinstance(scope_value, str) else list(scope_value)
 
 
@@ -1022,6 +1132,8 @@ async def _saga_namespace(
         return run
 
     for name, fn in authority_steps(NAMESPACE_STEPS):
+        if name == MEDIA_JOBS_CUT and name not in completed and completed & JOB_DELETE_STEPS:
+            continue  # resumed past the jobs' delete: no count rather than a false 0
         if name in DOCUMENT_STEPS and name != "chunk_vectors.drop":
             await _step(name, _marked, _held(fn))
         else:
@@ -1065,6 +1177,50 @@ async def _saga_namespace(
     return results
 
 
+async def _saga_speaker(
+    org: str,
+    scope_value: str,
+    *,
+    completed: set[str],
+    row: RequestRow,
+    verify: dict[str, Any],
+    erasure_id: str,
+    on_progress: Callable[[], None],
+) -> list[_ErasureStepResult]:
+    """A speaker saga's steps under its claim, one run at a time, with a heartbeat that
+    keeps the row fresh while a step outlives the stale threshold. Every checkpoint
+    carries the run's `detail`."""
+    results: list[_ErasureStepResult] = []
+    async with speaker_saga.saga_claim(org, erasure_id):
+        run = await speaker_saga.start_run(
+            org, erasure_id, scope_value, row, on_progress=on_progress
+        )
+
+        async def save() -> None:
+            row["detail"] = json.dumps(run.detail, sort_keys=True, separators=(",", ":"))
+            await checkpoint(
+                row=row,
+                status="in_progress",
+                steps_completed=sorted(completed),
+                current_step=len(completed),
+            )
+
+        run.save = save
+        steps: list[tuple[str, Callable[[], Awaitable[int]]]] = [
+            (name, functools.partial(fn, run)) for name, fn in speaker_saga.SPEAKER_STEPS
+        ]
+        steps.append(("verify.residue", lambda: speaker_saga.step_verify(run, verify)))
+        async with speaker_saga.beating(save):
+            for name, fn in steps:
+                done = name in completed
+                results.append(
+                    await _do_step(step_name=name, step_fn=fn, completed=completed, row=row)
+                )
+                if not done:
+                    on_progress()
+    return results
+
+
 async def _saga_session(
     org: str,
     scope_value: str,
@@ -1073,9 +1229,9 @@ async def _saga_session(
     row: RequestRow,
     verify: dict[str, Any],
 ) -> list[_ErasureStepResult]:
-    """One session's raw turns and thread: its steps, the Postgres authority's own only
-    under that authority, then the census. No external backend holds a session's turns
-    (`SESSION_STEPS`)."""
+    """One session's raw turns, thread and extraction jobs: its steps, the Postgres
+    authority's own only under that authority, then the census. No external backend holds
+    a session's turns (`SESSION_STEPS`)."""
     session = parse_session_scope(scope_value)
     results: list[_ErasureStepResult] = []
 

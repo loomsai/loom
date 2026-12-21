@@ -28,6 +28,7 @@ from server.knowledge.domain.mcp_worker_setup import (
     listing_query,
 )
 from server.knowledge.domain.mcp_worker_source import NO_DECLARATION, WorkerMode
+from server.operations.reply_shape import ReplyChars
 from server.tracker.domain.sources import SOURCE_NAME_RE
 
 _ScopeName = Annotated[str, StringConstraints(min_length=1, max_length=255)]
@@ -78,6 +79,16 @@ class WorkerProfilesInput(BaseModel):
     )
 
 
+class WorkerProfileFields(BaseModel):
+    """What the operator states a profile's field profile lets leave the worker."""
+
+    keep: list[str] = Field(description="Paths of a record the worker keeps; no other leaves.")
+    redact: list[str] = Field(
+        description="Kept paths redacted before a record leaves, each `<path>: <form>`: domain "
+        "(an email address's domain), mask (`masked`) or drop (deleted)."
+    )
+
+
 class WorkerProfileChoice(BaseModel):
     worker_id: UUID = Field(description="Opaque worker identifier.")
     profile_digest: _ProfileDigest = Field(description="Opaque profile digest.")
@@ -93,6 +104,12 @@ class WorkerProfileChoice(BaseModel):
     )
     approval_generation: _Generation = Field(
         description="Exact decimal approval generation to send when changing it; 0 is none."
+    )
+    fields: WorkerProfileFields | None = Field(
+        default=None,
+        description="The operator's statement of the profile's field profile, as the worker "
+        "computes it from its configuration: shown, never enforced, since the worker applies "
+        "its own. Null when the operator states none, and for a profile it no longer provisions.",
     )
 
 
@@ -112,7 +129,7 @@ class WorkerProfilesOutput(BaseModel):
     )
 
 
-class WorkerAccountsInput(BaseModel):
+class WorkerAccountsInput(ReplyChars):
     """List the worker profiles the collection approves, with the caller's own account."""
 
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -415,7 +432,7 @@ class WorkerResourcesOutput(BaseModel):
     )
 
 
-class WorkerCapabilitiesInput(BaseModel):
+class WorkerCapabilitiesInput(ReplyChars):
     """Read what the server behind the caller's own worker account supports; nothing is stored."""
 
     model_config = ConfigDict(hide_input_in_errors=True)
@@ -433,6 +450,8 @@ class WorkerCapabilitiesInput(BaseModel):
 _Support = Literal["supported", "unsupported", "unknown"]
 
 
+# The eight `_Support` fields are `source_contract.WORKER_WORDS`, in that order; a unit
+# test holds the two together.
 class WorkerCapabilitiesOutput(BaseModel):
     status: Literal[
         "ok", "denied", "reconnect", "unsupported", "overloaded", "timeout", "unavailable"

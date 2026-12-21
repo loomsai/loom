@@ -11,13 +11,13 @@ import pytest
 from clickhouse_connect.driver.exceptions import DatabaseError, OperationalError
 
 from server.auth.session_protection import request_declaration
-from server.core.ch import acquire_slot
 from server.core.errors import (
     BackendUnavailableError,
     OverloadedError,
     SessionProtectionRequiredError,
     classified,
 )
+from server.core.slots import acquire_slot
 from server.knowledge.store import mirror_latch
 from server.operations.registry import OPERATIONS_BY_NAME
 from server.transport import gates

@@ -35,6 +35,7 @@ from server.identity.app.namespace_classification import is_restricted_cached
 from server.observability import degradations
 from server.operations.base import Role
 from server.tasks.domain.intents import OVERLAPS, OverlapPair, their_paths
+from server.tasks.domain.repo_ref import run_repo_name
 from server.tasks.domain.run_states import known_presence
 from server.tasks.domain.run_visibility import (
     HIDDEN_RUN,
@@ -259,16 +260,16 @@ def visible_for(
     """Who sees the caller's own run of `namespace` (`visible_to`), from its live state
     `state` ({} for none): while the run chose presence, `scope` is not `off` and the
     namespace is not restricted, its repository's maintainers or readers, the repository
-    named as the run reported it (by its id when the run gave no name). The namespace's
-    classification is the one the request's gate read (`is_restricted_cached`, no I/O),
-    which the run's person may read. The code registry is not asked, so the answer tells
-    no one whether the code index holds the repository; for a repository it does not
-    hold, no one outside the namespace sees the run, and the answer names more people
-    than see it, never fewer."""
+    named by the run's stored name as `run_repo_name` answers it (by its id when that is
+    empty). The namespace's classification is the one the request's gate read
+    (`is_restricted_cached`, no I/O), which the run's person may read. The code registry
+    is not asked, so the answer tells no one whether the code index holds the repository;
+    for a repository it does not hold, no one outside the namespace sees the run, and the
+    answer names more people than see it, never fewer."""
     return visible_to(
         namespace,
         known_presence(state.get("presence")),
         scope,
-        str(state.get("repo_name") or state.get("repo_id") or ""),
+        run_repo_name(state.get("repo_name")) or str(state.get("repo_id") or ""),
         restricted=is_restricted_cached(org, namespace),
     )

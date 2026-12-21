@@ -3,12 +3,19 @@
 `ladder_versions` reads, for a list of keys, every identity's newest versions with the
 columns the rule reads and no value: the identities holding each key from
 `loom.memory_versions`' `by_key` projection, then their versions by full sort-key prefix,
-as `past_time.ladder` does. The value of a version is read only where two hashes differ
-(`past_time.version_rows`). Under the Postgres authority `pg_head_versions` reads the
-heads the history must hold for the read to be caught up. The worklist narrows the
+as `past_time.ladder` does. Only for a key where it read a requirement, hypothesis or
+experiment version, or a decision version carrying `memory.set_aside`'s trace mark, a
+second statement reads the state and cause of each kind version (`version_states`), so a
+namespace without kinds reads no `tags`; a caller that reads no state, or the states it
+needs beside the ladder, turns it off. The value of a version is read only where two
+hashes differ (`past_time.version_rows`). Under the Postgres authority `pg_head_versions`
+reads the heads the history must hold for the read to be caught up. The worklist narrows the
 upstream keys it evaluates to those whose rows changed after the first edge into them
-(`changed_upstreams`). `keys_of_ids` finds the key a row named by id is stored at: where
-a moved row went.
+(`changed_upstreams`), and in a namespace that holds kind rows (`holds_state_rows`) also to
+those whose refuted or set-aside state began after it or before an edge into them was
+declared, or ended after it, but for a decision restored since it was set aside: it holds
+no `set-aside:` tag to find it by. `keys_of_ids` finds the key a row named by id is stored
+at: where a moved row went.
 
 `decision_changes_since` and `decision_lapses_since` read a namespace's decision keys
 whose rows or records took a version, or whose live rows lapsed, since a cursor: a check
@@ -18,8 +25,9 @@ costs the namespace's change rate, whatever number of its keys a caller watches.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import datetime
-from typing import Any
+from dataclasses import replace
+from datetime import datetime, timedelta
+from typing import Any, cast
 from uuid import UUID
 
 from server.core import pg
@@ -30,15 +38,25 @@ from server.core.repo_base import _CHClient, _default_client, query_all_sliced
 from server.identity.domain.read_scope import ReadFilters, scope_and
 from server.memory.domain import code_change
 from server.memory.domain.decision_schema import SCHEMA_NAME
-from server.memory.domain.delete_marks import AMEND_TRACE, MOVE_MARK, moved_from
+from server.memory.domain.delete_marks import AMEND_TRACE, MOVE_MARK, SET_ASIDE_TRACE, moved_from
+from server.memory.domain.memory_types import KIND_TYPES
+from server.memory.domain.record_kinds import (
+    NON_DECISION_KINDS,
+    SET_ASIDE_TAGS,
+    Pursuit,
+    cause_sql,
+    state_sql,
+)
 from server.memory.domain.temporal_sql import served_status_sql
 from server.memory.domain.upstream import (
+    EPOCH,
     NO_UNTIL,
     ChangeCursor,
     DecisionChanges,
     DecisionLapses,
     LapseCursor,
     Version,
+    VersionState,
     merge_change_reads,
 )
 from server.memory.store import pg_memory
@@ -46,6 +64,7 @@ from server.memory.store.past_time import LADDER_VERSIONS, KeyId
 from server.memory.store.rows import version_time
 
 _SCOPE = "/*scope*/"
+_MICROSECOND = timedelta(microseconds=1)
 
 # The identities that hold each of `keys`, from the `by_key` projection: what both reads
 # below take their versions by.
@@ -67,12 +86,33 @@ _LADDER_VERSIONS_SQL = (
                duplicate_of, verified_by, verified_at, verified_sha256, redacted_at,
                redaction_reason, pinned, lock_mode, lock_until,
                startsWith(source_trace, {amend:String}) AS correction,
+               startsWith(source_trace, {aside:String}) AS aside,
                if(position(source_trace, {marker:String}) > 0,
                   substring(source_trace,
                             position(source_trace, {marker:String}) + length({marker:String})),
                   '') AS moved
         FROM loom.memory_versions FINAL
         PREWHERE org = {org:String} AND namespace = {ns:String}
+          AND """
+    + _HOLDERS
+    + """
+        ORDER BY memory_key, version DESC
+        LIMIT {per:UInt32} BY agent, user_id, session_id, memory_key
+        """
+)
+
+
+# The state and cause of each requirement, hypothesis, experiment and decision version of
+# the identities holding a key, newest first as the ladder reads them: kind versions only,
+# so an identity's `per` newest hold every kind version among the `per` the ladder lists.
+# What `Version.state` and `Version.state_cause` hold.
+_VERSION_STATES_SQL = (
+    f"""
+        SELECT toString(memory_id) AS memory_id, version,
+               {state_sql()} AS kind_state, {cause_sql()} AS state_cause
+        FROM loom.memory_versions FINAL
+        PREWHERE org = {{org:String}} AND namespace = {{ns:String}}
+          AND memory_type IN {{kinds:Array(String)}}
           AND """
     + _HOLDERS
     + """
@@ -111,6 +151,7 @@ def _version(r: dict[str, Any]) -> Version:
         moved_from=moved_from(MOVE_MARK + r["moved"]) if r["moved"] else None,
         correction=bool(r["correction"]),
         held=code_change.held(r | {"sha": sha}),
+        pinned=bool(r["pinned"]),
     )
 
 
@@ -120,15 +161,18 @@ async def ladder_versions(
     keys: Sequence[str],
     *,
     scope: ReadFilters,
+    states: bool = True,
     ch: _CHClient | None = None,
 ) -> tuple[dict[str, list[Version]], set[KeyId]]:
     """The versions of each of `keys` inside `scope`, every identity's newest
-    `LADDER_VERSIONS`, with no value; and the identities whose list of a key was cut,
-    so a version older than its oldest listed one may be held. A key the history holds
-    no version of maps to an empty list."""
+    `LADDER_VERSIONS`, with no value, each kind version with its state unless `states` is
+    False; and the identities whose list of a key was cut, so a version older than its
+    oldest listed one may be held. A key the history holds no version of maps to an empty
+    list."""
     out: dict[str, list[Version]] = {k: [] for k in keys}
     if not keys:
         return out, set()
+    ch = ch or _default_client()
     params: dict[str, Any] = {
         "org": org,
         "ns": namespace,
@@ -136,18 +180,66 @@ async def ladder_versions(
         "per": LADDER_VERSIONS + 1,
         "amend": AMEND_TRACE,
         "marker": MOVE_MARK,
+        "aside": SET_ASIDE_TRACE,
     }
     sql = _LADDER_VERSIONS_SQL.replace(_SCOPE, scope_and(scope, params))
     listed: dict[KeyId, int] = {}
     cut: set[KeyId] = set()
-    for r in await query_all_sliced(ch or _default_client(), sql, params, "keys"):
+    # A decision is set aside anew only on a version carrying `memory.set_aside`'s trace
+    # mark (`delete_marks` names the writes that stamp it, a restore and a copy included):
+    # a key with none read needs no state.
+    stated: set[str] = set()
+    for r in await query_all_sliced(ch, sql, params, "keys"):
         key_id: KeyId = (str(r["agent"]), str(r["user_id"]), str(r["session_id"]), r["memory_key"])
         if listed.get(key_id, 0) >= LADDER_VERSIONS:
             cut.add(key_id)
             continue
         listed[key_id] = listed.get(key_id, 0) + 1
         out.setdefault(key_id[3], []).append(_version(r))
+        kind = r["memory_type"]
+        if kind in NON_DECISION_KINDS or (kind == "decision" and r["aside"]):
+            stated.add(key_id[3])
+    if states and stated:
+        found = await version_states(org, namespace, sorted(stated), scope=scope, ch=ch)
+        for key in stated:
+            out[key] = [
+                replace(v, state=kind_state.state, state_cause=kind_state.cause)
+                if (kind_state := found.get((v.memory_id, v.version)))
+                else v
+                for v in out[key]
+            ]
     return out, cut
+
+
+async def version_states(
+    org: str,
+    namespace: str,
+    keys: Sequence[str],
+    *,
+    scope: ReadFilters,
+    ch: _CHClient | None = None,
+) -> dict[tuple[str, int], VersionState]:
+    """The kind state (`record_kinds.state_value`) and cause (`cause_value`) of each
+    version of `keys` inside `scope` that holds a state, by (memory_id, version), every
+    identity's newest `LADDER_VERSIONS` kind versions read."""
+    if not keys:
+        return {}
+    params: dict[str, Any] = {
+        "org": org,
+        "ns": namespace,
+        "keys": sorted(set(keys)),
+        "kinds": sorted(KIND_TYPES),
+        "per": LADDER_VERSIONS,
+    }
+    sql = _VERSION_STATES_SQL.replace(_SCOPE, scope_and(scope, params))
+    rows = await query_all_sliced(ch or _default_client(), sql, params, "keys")
+    return {
+        (str(r["memory_id"]), int(r["version"])): VersionState(
+            cast(Pursuit, r["kind_state"]), str(r["state_cause"])
+        )
+        for r in rows
+        if r["kind_state"]
+    }
 
 
 async def pg_head_versions(
@@ -167,15 +259,46 @@ async def pg_head_versions(
     }
 
 
+# Whether the namespace holds a requirement, hypothesis or experiment row, or a decision row
+# the server set aside, inside the scope: each leg is pruned by its own skip index
+# (`type_skip`, then `tags_skip` on the set-aside tags), so a namespace without kind rows
+# reads no granule. Any version counts, which can only add a state leg that finds nothing.
+_HOLDS_STATE_ROWS_SQL = """
+        SELECT 1 AS held FROM loom.memory
+        WHERE org = {org:String} AND namespace = {ns:String}
+          AND memory_type IN {ndk:Array(String)}/*scope*/
+        LIMIT 1
+        UNION ALL
+        SELECT 1 AS held FROM loom.memory
+        WHERE org = {org:String} AND namespace = {ns:String}
+          AND memory_type = 'decision' AND hasAny(tags, {aside:Array(String)})/*scope*/
+        LIMIT 1
+        """
+
+# The identities holding each of `keys` with a requirement, hypothesis or experiment row, or
+# a decision row the server set aside, read from `loom.memory` in the same two legs. Tags
+# carry the state on every version, so a decision written again since it was set aside is
+# still found, and one restored since is not.
+_STATE_HOLDERS = """(agent, user_id, session_id, memory_key) IN (
+                  SELECT agent, user_id, session_id, memory_key FROM loom.memory
+                  WHERE org = {org:String} AND namespace = {ns:String}
+                    AND memory_key IN {keys:Array(String)}
+                    AND memory_type IN {ndk:Array(String)}/*scope*/
+                  UNION ALL
+                  SELECT agent, user_id, session_id, memory_key FROM loom.memory
+                  WHERE org = {org:String} AND namespace = {ns:String}
+                    AND memory_key IN {keys:Array(String)}
+                    AND memory_type = 'decision' AND hasAny(tags, {aside:Array(String)})/*scope*/
+              )/*scope*/"""
+
 # The keys whose rows changed state (hash, status, deleted, or when the row stops being
 # served) after the key's `since`, or whose expiry or stated end passed since then; each
-# with its newest such time, newest first. A version whose state equals the one before it
-# (a touch, a tag edit, a verification) changes no claim, so it neither lists a key nor
-# moves it up. A new expiry or stated end is a new state: a row re-set after its expiry
-# passed is served again under the same id and hash. A tuple holding a NULL compares as
-# NULL, so the two times are read as 0 when unset. `{keys}` and `{sinces}` are parallel
-# arrays.
-_CHANGED_SQL = (
+# with its newest such time. A version whose state equals the one before it (a touch, a
+# tag edit, a verification) changes no claim, so it neither lists a key nor moves it up. A
+# new expiry or stated end is a new state: a row re-set after its expiry passed is served
+# again under the same id and hash. A tuple holding a NULL compares as NULL, so the two
+# times are read as 0 when unset. `{keys}` and `{sinces}` are parallel arrays.
+_CLAIM_CHANGES_SQL = (
     """
         SELECT memory_key, max(ev) AS newest
         FROM (
@@ -206,11 +329,93 @@ _CHANGED_SQL = (
         WHERE (ev > since AND (n = 1 OR state != before))
            OR (on_expire != 'demote' AND expires_at > since AND expires_at <= now())
            OR (valid_to > since AND valid_to <= now())
-        GROUP BY memory_key
+        GROUP BY memory_key"""
+)
+
+# The keys whose kind row is refuted or set aside in a run of versions that started after
+# the key's `since`, or before the key's `declared`, the latest declaration of an edge into
+# it no later write re-affirmed: such an edge raises a note for a state that began before
+# it (`upstream.state_reference`), whatever its write time; and the keys whose kind row's
+# last such run ended after `since`, which a dependent set aside for that premise hears
+# (`upstream.reinstated_changes`), but for a decision restored since it was set aside: it
+# holds no `set-aside:` tag for `_STATE_HOLDERS` to find, so the `reinstated` notes of
+# rows resting on it show on reads only. `{declared}` (epoch microseconds, 0 for none) is
+# parallel to `{keys}`.
+_STATE_CHANGES_SQL = (
+    """
+        SELECT memory_key, if(head_state != '', run_start, ended) AS newest
+        FROM (
+            SELECT memory_key, argMax(kind_state, version) AS head_state,
+                   maxIf(ev, n = 1 OR kind_state != before) AS run_start,
+                   maxIf(ev, n > 1 AND kind_state = '' AND before != '') AS ended,
+                   any(since) AS since, any(declared) AS declared
+            FROM (
+                SELECT memory_key, memory_id, version, ev, since, declared, kind_state,
+                       lagInFrame(kind_state) OVER w AS before, row_number() OVER w AS n
+                FROM (
+                    SELECT memory_key, memory_id, version,
+                           fromUnixTimestamp64Nano(toInt64(version)) AS ev,
+                           transform(memory_key, {keys:Array(String)},
+                                     {sinces:Array(DateTime)}, toDateTime(0)) AS since,
+                           fromUnixTimestamp64Micro(transform(
+                               memory_key, {keys:Array(String)},
+                               {declared:Array(Int64)}, toInt64(0))) AS declared,
+                           """
+    + state_sql()
+    + """ AS kind_state
+                    FROM loom.memory_versions FINAL
+                    PREWHERE org = {org:String} AND namespace = {ns:String}
+                      AND memory_type IN {kinds:Array(String)}
+                      AND """
+    + _STATE_HOLDERS
+    + """
+                    ORDER BY memory_key, version DESC
+                    LIMIT {per:UInt32} BY agent, user_id, session_id, memory_key
+                )
+                WINDOW w AS (PARTITION BY memory_key, memory_id ORDER BY version
+                             ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+            )
+            GROUP BY memory_key, memory_id
+        )
+        WHERE (head_state != '' AND (run_start > since OR run_start < declared))
+           OR (head_state = '' AND ended > since)
+        """
+)
+
+_NEWEST_FIRST = """
         ORDER BY newest DESC, memory_key
         LIMIT {limit:UInt32}
         """
-)
+
+
+def _changed_sql(states: bool) -> str:
+    """The claim changes alone, or with the state changes beside them, newest first."""
+    if not states:
+        return _CLAIM_CHANGES_SQL + _NEWEST_FIRST
+    return (
+        "SELECT memory_key, max(newest) AS newest FROM ("
+        + _CLAIM_CHANGES_SQL
+        + " UNION ALL "
+        + _STATE_CHANGES_SQL
+        + ") GROUP BY memory_key"
+        + _NEWEST_FIRST
+    )
+
+
+async def holds_state_rows(
+    org: str, namespace: str, *, scope: ReadFilters, ch: _CHClient | None = None
+) -> bool:
+    """Whether the namespace may hold a refuted or set-aside row inside `scope`: a
+    requirement, hypothesis or experiment row, or a decision row set aside. Without one,
+    `changed_upstreams` needs no state leg."""
+    params: dict[str, Any] = {
+        "org": org,
+        "ns": namespace,
+        "ndk": sorted(NON_DECISION_KINDS),
+        "aside": list(SET_ASIDE_TAGS),
+    }
+    sql = _HOLDS_STATE_ROWS_SQL.replace(_SCOPE, scope_and(scope, params))
+    return bool(await (ch or _default_client()).query_all(sql, params))
 
 
 async def changed_upstreams(
@@ -220,26 +425,46 @@ async def changed_upstreams(
     *,
     scope: ReadFilters,
     limit: int,
+    states: bool = False,
+    declared: Mapping[str, datetime] | None = None,
     ch: _CHClient | None = None,
 ) -> list[tuple[str, datetime]]:
     """The keys of `since` whose rows inside `scope` changed state after the key's time,
     or whose expiry or stated end passed since then, each with its newest such time:
-    newest first, then by key, at most `limit`. Every key whose claim can differ from
-    its claim at that time is listed, unless `limit` cuts it."""
-    pairs = sorted(since.items())
-    if not pairs:
-        return []
+    newest first, then by key, at most `limit`. With `states` (`holds_state_rows`), also
+    those whose refuted or set-aside state began after it or before the key's time in
+    `declared`, or ended after it. Every key whose claim or state can differ from what a
+    dependent stood behind is listed, unless `limit` cuts it, or it is a decision restored
+    since it was set aside: it holds no `set-aside:` tag for `_STATE_HOLDERS` to find, so
+    the `reinstated` notes of rows resting on it show on reads only."""
     params: dict[str, Any] = {
         "org": org,
         "ns": namespace,
         "per": LADDER_VERSIONS + 1,
         "limit": int(limit),
     }
-    sql = _CHANGED_SQL.replace(_SCOPE, scope_and(scope, params))
+    columns: tuple[str, ...] = ("keys", "sinces")
+    rows_in: list[tuple[Any, ...]] = sorted(since.items())
+    if states:
+        params |= {
+            "kinds": sorted(KIND_TYPES),
+            "ndk": sorted(NON_DECISION_KINDS),
+            "aside": list(SET_ASIDE_TAGS),
+        }
+        columns += ("declared",)
+        declared = declared or {}
+        rows_in = [
+            (key, at, (declared[key] - EPOCH) // _MICROSECOND if key in declared else 0)
+            for key, at in rows_in
+        ]
+    if not rows_in:
+        return []
+    sql = _changed_sql(states).replace(_SCOPE, scope_and(scope, params))
     found: list[tuple[str, datetime]] = []
-    for part in chunks_multi(pairs, widths=lambda p: (rendered_width(p[0]), rendered_width(p[1]))):
+    for part in chunks_multi(rows_in, widths=lambda r: tuple(map(rendered_width, r))):
+        arrays = (list(col) for col in zip(*part, strict=True))
         rows = await (ch or _default_client()).query_all(
-            sql, params | {"keys": [k for k, _ in part], "sinces": [t for _, t in part]}
+            sql, params | dict(zip(columns, arrays, strict=True))
         )
         found += [(str(r["memory_key"]), as_aware_utc(r["newest"])) for r in rows]
     found.sort(key=lambda kt: (-kt[1].timestamp(), kt[0]))

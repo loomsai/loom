@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 
 from server.core.provider_keys import environment_provider_key
+from server.core.token_counter import TokenCounter
 from server.embedding.bedrock import BedrockEmbedder
 from server.embedding.compatible import CompatibleEmbedder
 from server.embedding.fake import FakeNGramEmbedder
@@ -26,12 +27,28 @@ def _hold_cause(error: BaseException) -> BaseException:
 
 
 class RebuildEmbedder:
-    """Raw provider requests, at most eight concurrently, without cache writes."""
+    """Raw provider requests, at most eight concurrently, without cache writes. Its token
+    count and input limit are those of `counter`, the target embedder `fetch` belongs to.
+    `root` is the API root a compatible target posts to, '' for another provider."""
 
     def __init__(
-        self, model: str, dim: int, fetch: Callable[[str], Awaitable[list[float]]]
+        self,
+        model: str,
+        dim: int,
+        fetch: Callable[[str], Awaitable[list[float]]],
+        counter: TokenCounter,
+        *,
+        root: str = "",
     ) -> None:
-        self.model_name, self.dim, self.fetch = model, dim, fetch
+        self.model_name, self.dim, self.fetch, self.root = model, dim, fetch, root
+        self._counter = counter
+
+    @property
+    def max_input_tokens(self) -> int | None:
+        return self._counter.max_input_tokens
+
+    def count_tokens(self, text: str) -> int:
+        return self._counter.count_tokens(text)
 
     async def embed(self, text: str) -> list[float]:
         return await self.fetch(text)
@@ -62,20 +79,30 @@ def rebuild_target(
         if setup is not None and provider in setup.keys
         else environment_provider_key(provider)
     )
+    target: TokenCounter
+    root = ""
     if provider == "bedrock":
-        fetch = BedrockEmbedder(model=model, dim=dim)._embed_document_raw
+        target = bedrock = BedrockEmbedder(model=model, dim=dim)
+        fetch = bedrock._embed_document_raw
     elif provider == "openai":
-        fetch = OpenAIEmbedder(model=model, dim=dim, api_key=key)._embed_one_raw
+        target = openai = OpenAIEmbedder(model=model, dim=dim, api_key=key)
+        fetch = openai._embed_one_raw
     elif provider == "gemini":
-        fetch = GeminiEmbedder(model=model, dim=dim, api_key=key)._embed_one_raw
+        target = gemini = GeminiEmbedder(model=model, dim=dim, api_key=key)
+        fetch = gemini._embed_one_raw
     elif provider == "compatible":
-        fetch = CompatibleEmbedder(
+        # No stated limit: the deployment's names the endpoint it serves from, which a
+        # rebuild may be moving away from.
+        target = compatible = CompatibleEmbedder(
             model=model, dim=dim, base_url=url, send_dimensions=send_dimensions, api_key=key
-        )._embed_one_raw
+        )
+        fetch, root = compatible._embed_one_raw, url
     elif provider == "fake":
-        fetch = FakeNGramEmbedder(dim=dim).embed
+        target = fake = FakeNGramEmbedder(dim=dim)
+        fetch = fake.embed
     elif provider == "local":
-        fetch = LocalEmbedder(spec=model).embed
+        target = local = LocalEmbedder(spec=model)
+        fetch = local.embed
     else:
         raise ValueError("Unsupported rebuild provider")
-    return RebuildEmbedder(model, dim, fetch)
+    return RebuildEmbedder(model, dim, fetch, target, root=root)

@@ -82,7 +82,7 @@ test("an open name family is axe-clean, each member led by its description", asy
   expect(await violations(page)).toEqual([]);
 });
 
-test("a collection is not in the open picker, which links to the Library instead", async ({ page }) => {
+test("a collection is not in the open picker, which links to Documents instead", async ({ page }) => {
   const collections = [
     { ...row("col-research", "collection", "admin"), title: "Research" },
     row("col-handbook", "collection", "viewer"),
@@ -94,8 +94,8 @@ test("a collection is not in the open picker, which links to the Library instead
   const dialog = page.getByRole("dialog", { name: "Namespaces" });
   await expect(dialog.getByRole("button", { name: new RegExp(`\\b${NAMESPACE}\\b`) })).toBeVisible();
   await expect(dialog.getByText(/col-research|col-handbook|Research/)).toHaveCount(0);
-  await dialog.getByRole("button", { name: "Open collections in the Library" }).click();
-  await expect(page).toHaveURL(/\/library/);
+  await dialog.getByRole("button", { name: "Open collections in Documents" }).click();
+  await expect(page).toHaveURL(/\/documents/);
 });
 
 test("a search opens the group it matches", async ({ page }) => {

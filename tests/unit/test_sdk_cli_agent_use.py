@@ -234,6 +234,33 @@ def test_the_sign_in_named_without_a_session_carries_the_server_of_the_run(
     assert parsed(login).cmd == "login"
 
 
+@pytest.mark.parametrize("given", ["env", "--server"])
+def test_the_sign_in_named_without_a_session_ends_no_session_held_elsewhere(
+    wired, capsys, monkeypatch, given: str
+) -> None:
+    """Fails when a run at a server the default profile holds no session for, while it
+    holds one for another, names the `loom login` of that profile: copied, it signs the
+    profile in here and ends that session."""
+    from loom import credentials
+
+    server = wired(REPORT)
+    monkeypatch.delenv("LOOM_API_KEY")
+    credentials._save("default", "https://loom.example", {"access_token": "a"}, session="s")
+    argv: tuple[str, ...] = ()
+    if given == "env":
+        monkeypatch.setenv("LOOM_BASE_URL", "https://other.example")
+    else:
+        argv = ("--server", "https://other.example")
+    code, out, err = _run(capsys, *argv)
+    assert (code, out, server.sent) == (2, "", [])
+    assert err == (
+        "loom agent-use: not signed in; profile 'default' is signed in to https://loom.example, "
+        "not https://other.example; ask it with `loom whoami --profile default`, or sign in "
+        "here with `loom login --server https://other.example --profile '<name>'` and give "
+        "the commands that call it `--profile '<name>'` (or set LOOM_PROFILE), or pass --org\n"
+    )
+
+
 def test_the_renderer_handles_a_bare_answer() -> None:
     assert cli_agent_use.render({}) == ""
     bare = {"summary": "S.", "rows": [{"repo": "r", "tokens_saved_net": None}, "junk"]}

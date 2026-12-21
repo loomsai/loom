@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from server.core import governance_journal
 from server.core.ch import own_write_reads, query_tag
 from server.core.repo_base import _CHClient, _default_client
 from server.core.versions import next_version
@@ -62,7 +63,7 @@ async def groups(
             }
             for group in sorted(names)
         ]
-        await client.insert(GROUPS, rows)
+        await governance_journal.governed_write(GROUPS, rows, lambda: client.insert(GROUPS, rows))
         if len(stale) > maximum:
             # The rest are tombstoned by the next turns; until then no listing completes.
             raise ValueError("crawl membership has stale groups left")

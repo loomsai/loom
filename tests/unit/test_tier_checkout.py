@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from server.code.app.index import compiler_tier, tier_caches, tier_checkout
+from server.code.app.index import repo_registry as reg
 from server.code.app.index.tier_checkout import CHECKOUT_MARKER
 from server.code.app.index.tier_health import ToolOutputError
 from server.settings import settings
@@ -154,7 +155,7 @@ def test_own_checkout_takes_a_derived_path(loom_dirs: Path) -> None:
     for path in (
         loom_dirs / "checkout",
         loom_dirs / "checkout-ns",
-        loom_dirs / "repos" / "checkout-ns",
+        Path(reg.checkout_dir_for(cfg.org, cfg.namespace)),
         loom_dirs / "checkout.jvm",
     ):
         before = _state(_clone(path))
@@ -192,6 +193,7 @@ def test_own_checkout_refuses_a_clone_beside_the_derived_paths(loom_dirs: Path) 
     for path in (
         loom_dirs / "myrepo",
         loom_dirs / "repos" / "myrepo",
+        loom_dirs / "repos" / "checkout-ns",
         loom_dirs / "checkout-other",
     ):
         before = _state(_clone(path))
@@ -199,6 +201,25 @@ def test_own_checkout_refuses_a_clone_beside_the_derived_paths(loom_dirs: Path) 
             tier_checkout.own_checkout(_cfg(scip_checkout_dir=str(path)), path, "jvm", fresh=False)
         assert error.value.kind == "permission" and str(error.value) == _refusal(path)
         assert _state(path) == before, path
+
+
+def test_own_checkout_takes_the_checkout_of_the_entry_s_own_org() -> None:
+    """A registry entry's checkout is named for its org and namespace: an entry of the
+    same namespace in another org derives another path, and a tier refuses a tree there
+    that it neither made nor marked."""
+    mine, theirs = (
+        reg.row_to_config({"org": org, "namespace": "code-api", "repo": "acme/api"})
+        for org in ("org-a", "org-b")
+    )
+    checkout = Path(mine.scip_checkout_dir)
+    assert tier_checkout.derived_checkout(mine, checkout, "jvm")
+    assert not tier_checkout.derived_checkout(theirs, checkout, "jvm")
+    before = _state(_clone(checkout))
+    tier_checkout.own_checkout(mine, checkout, "jvm", fresh=False)
+    with pytest.raises(ToolOutputError) as error:
+        tier_checkout.own_checkout(theirs, checkout, "jvm", fresh=False)
+    assert error.value.kind == "permission" and str(error.value) == _refusal(checkout)
+    assert _state(checkout) == before
 
 
 def test_own_checkout_refuses_another_tiers_checkout(tmp_path: Path) -> None:
@@ -239,7 +260,7 @@ def test_derived_checkout_resolves_links(
     tmp_path: Path, loom_dirs: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _cfg()
-    derived = loom_dirs / "repos" / "checkout-ns"
+    derived = Path(reg.checkout_dir_for(cfg.org, cfg.namespace))
     (tmp_path / "elsewhere").symlink_to(derived)
     for path in (
         f"{loom_dirs}/checkout-ns/",

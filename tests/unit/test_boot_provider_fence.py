@@ -215,6 +215,7 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
     """A Postgres that is not the deployment ClickHouse records is refused before its
     files apply and before the provider configuration lock, a row in it, is taken."""
     from server.core import pg, pg_profile
+    from server.memory.store import pg_journal, restore_backlog
 
     calls: list[object] = []
     ch = object()
@@ -226,12 +227,33 @@ async def test_under_postgres_the_boot_checks_the_deployment_before_its_files(
         calls.append("started")
         return []
 
+    async def prepare() -> None:
+        calls.append("prepared")
+
+    async def require() -> bool:
+        calls.append("required")
+        return True
+
+    async def drop_leftover(client: object) -> None:
+        calls.append(("leftover dropped", client))
+
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(pg_profile, "check_recorded_deployment", check)
     monkeypatch.setattr(pg_profile, "start", start)
+    monkeypatch.setattr(pg_journal, "prepare", prepare)
+    monkeypatch.setattr(pg_journal, "require_commit_times", require)
+    monkeypatch.setattr(restore_backlog, "drop_leftover", drop_leftover)
     monkeypatch.setattr(boot, "SKIPPED_PG_MIGRATIONS", ())
     await boot.start_postgres(ch)
-    assert calls == [("checked", ch), "started"]
+    # The partitions ahead exist before the first commit, a delivery's commit time is
+    # required once the migrations pointed every one, and a reconcile's leftover scratch
+    # table is dropped before a worker can erase.
+    left = ("leftover dropped", ch)
+    assert calls == [("checked", ch), "started", "prepared", "required", left]
+    calls.clear()
+    monkeypatch.setattr(boot.settings, "boot_migrate", False)
+    await boot.start_postgres(ch)  # a process that does not migrate leaves the column
+    assert calls == [("checked", ch), "started", "prepared", left]
 
     async def refuse(client: object) -> None:
         raise pg.AuthorityMismatch("another deployment")

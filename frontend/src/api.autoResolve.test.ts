@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   UNSUPERSEDED_MAX_PAGES,
   autoResolveReasonText,
-  hasAutoResolved,
   listAutoResolved,
   listUnsuperseded,
   restoreMemory,
@@ -112,23 +111,6 @@ describe("listAutoResolved", () => {
     const out = await listAutoResolved({ org: "o", namespace: "n" }, { cursor: "c2" });
     expect(bodies[0]?.cursor).toBe("c2");
     expect(out).toEqual({ rows: [], next_cursor: null });
-  });
-});
-
-describe("hasAutoResolved", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it("reads the newest five and answers whether any row came back", async () => {
-    const bodies = stubAudit([{ rows: [retirement("a")] }, { rows: [], next_cursor: "c2" }]);
-    expect(await hasAutoResolved({ org: "o", namespace: "n" })).toBe(true);
-    expect(await hasAutoResolved({ org: "o", namespace: "n" })).toBe(false);
-    expect(bodies).toHaveLength(2);
-    expect(bodies[0]).toMatchObject({ org: "o", namespace: "n", limit: 50 });
-    const since = Date.parse(String(bodies[0]?.["since"]));
-    expect(Date.now() - since).toBeGreaterThan(29 * 24 * 3600 * 1000);
-    expect(Date.now() - since).toBeLessThan(31 * 24 * 3600 * 1000);
   });
 });
 

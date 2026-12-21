@@ -302,6 +302,19 @@ def test_shape_lines_are_sorted_and_masked() -> None:
     assert [line.endswith(" x2") for line in lines].count(True) == 1
 
 
+def test_a_setting_that_follows_the_clickhouse_release_has_no_line() -> None:
+    # Fails when a snapshot line would change with the replicas' ClickHouse version.
+    rows = [
+        _statement(
+            "a",
+            use_query_condition_cache="0",
+            http_wait_end_of_query="1",
+            wait_for_async_insert="1",
+        )
+    ]
+    assert "settings=[wait_for_async_insert=1]" in shape_lines(shape_counts(rows))[0]
+
+
 def test_only_a_named_statement_is_left_out_of_the_lines() -> None:
     # Fails when a statement is left out by its table: a new read of a registry table
     # must show as a line beside the refresh read that is left out.

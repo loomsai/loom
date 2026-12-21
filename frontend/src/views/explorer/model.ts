@@ -1,4 +1,4 @@
-import type { PathResponse, RelatedEntity, TaxonomyEntry, TraverseResponse, TraversalNode } from "../../api";
+import type { PathEdge, PathResponse, RelatedEntity, TaxonomyEntry, TraverseResponse, TraversalNode } from "../../api";
 
 /**
  * The Explorer's walk model: one normalised tree, seed first, that a `facts.traverse`
@@ -41,6 +41,8 @@ export interface XNode {
   origin: "walk" | "expand";
   /** Reported but not expanded by the hub policy. */
   hub?: boolean;
+  /** A closure only: the stored facts from the seed to this node, in order. */
+  chain?: PathEdge[];
 }
 
 export interface WalkModel {
@@ -50,6 +52,8 @@ export interface WalkModel {
   nodes: Map<string, XNode>;
   /** The server trimmed the walk or an expand hit the cap. */
   truncated: boolean;
+  /** A closure: the relation followed, as the namespace names it, and the direction. */
+  closure?: { relation: string; direction: "out" | "in" };
 }
 
 export type Selection = { kind: "node"; entity: string } | { kind: "edge"; parent: string; child: string } | null;
@@ -102,9 +106,29 @@ export function fromTraverse(res: TraverseResponse): WalkModel {
       parent: parentFromPath(n, res.seed),
       origin: "walk",
       hub: Boolean(n.hub),
+      ...(n.chain?.length ? { chain: n.chain } : {}),
     });
   }
   return { seed: res.seed, seedCommunityId: res.seed_community_id ?? null, nodes, truncated: Boolean(res.truncated) };
+}
+
+/** A closure answer as a model: a walk tree by hop, each node with its chain. */
+export function fromClosure(res: TraverseResponse, relation: string, direction: "out" | "in"): WalkModel {
+  return { ...fromTraverse(res), closure: { relation, direction } };
+}
+
+/** The chain to a closure node in the facts' own direction: "a -r-> b -r-> c", read from
+ *  the seed for "out" and towards it for "in". */
+export function viaText(n: Pick<XNode, "path">, closure: NonNullable<WalkModel["closure"]>): string {
+  const names = closure.direction === "in" ? [...n.path].reverse() : n.path;
+  return names.join(` -${closure.relation}-> `);
+}
+
+/** Each stored fact of a closure node's chain as it is stated: subject -r-> object. */
+export function chainFacts(chain: readonly PathEdge[], relation: string): string[] {
+  return chain.map((e) =>
+    e.direction === "in" ? `${e.entity_b} -${relation}-> ${e.entity_a}` : `${e.entity_a} -${relation}-> ${e.entity_b}`,
+  );
 }
 
 /** A found `facts.path` as a model: one chain, `entity_a` the root, each

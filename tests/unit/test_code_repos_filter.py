@@ -1,7 +1,8 @@
 """`code.repos` with `repo=owner/name` answers with that
 repository's entries only, filtered before the status prefetch, and the key
-is the same owner/name reduction the plugin's shunt applies to the origin
-remote. Each of its rows says who can turn the trunk's documents on."""
+(`repo_slug`) is the last two parts of the registry's reduction of a name or a
+URL: one owner/name for each spelling of a repository. Each of its rows says
+who can turn the trunk's documents on."""
 
 from __future__ import annotations
 
@@ -105,7 +106,7 @@ def plane(monkeypatch):
     set_current_auth(None)
 
 
-def test_repo_slug_matches_the_shunts_reduction() -> None:
+def test_repo_slug_reduces_a_name_and_a_url_to_one_owner_name() -> None:
     for raw in (
         "ClickHouse/example-private",
         "git@github.com:ClickHouse/example-private.git",
@@ -156,6 +157,90 @@ async def test_no_repo_keeps_the_full_listing(plane) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_url_with_a_host_alone_keeps_the_full_listing(plane) -> None:
+    """A URL with a host alone names no candidate, as a bare name names none: the answer
+    is the listing of every repository the caller may see."""
+    from server.code.api.models_repos import CodeReposInput
+
+    out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo="https://git.example"))
+    assert len(out.repos) == 4
+
+
+def _add_entry(monkeypatch, namespace: str, repo: str, git_remote: str) -> None:
+    """The registry of `plane` holds one more entry, of the repository `repo` fetched
+    from `git_remote`."""
+    import server.code.domain.index.repos as repos
+
+    more = repo_config(
+        org=ORG,
+        namespace=namespace,
+        repo=repo,
+        git_remote=git_remote,
+        git_branch="main",
+        classification="standard",
+        org_readable=True,
+    )
+    entries = [*repos.configured_repos(), more]
+    monkeypatch.setattr(repos, "configured_repos", lambda: entries)
+
+
+@pytest.mark.parametrize(
+    "configured",
+    [
+        "https://git.example:8443/api.git",
+        "ssh://git@git.example:2222/api.git",
+        "git@git.example:api.git",
+    ],
+)
+@pytest.mark.asyncio
+async def test_an_entry_configured_by_a_url_with_a_path_of_one_part_is_answered_by_its_names(
+    plane, monkeypatch, configured: str
+) -> None:
+    """Fails when the handler does not answer the row of an entry whose `repo` is a URL
+    with a port or a login and a path of one part for a request that names it by its
+    host and name, in any letter case, or by that URL, or answers the row for a port
+    and the name."""
+    from server.code.api.models_repos import CodeReposInput
+
+    _add_entry(monkeypatch, "code-api", configured, configured)
+    for name in ("git.example/api", "Git.Example/Api.git", configured):
+        index_status.reset_repo_status_cache()
+        out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo=name))
+        assert [r.namespace for r in out.repos] == ["code-api"], name
+        out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repos=[name]))
+        assert [(r.namespace, r.checkout_slug) for r in out.repos] == [
+            ("code-api", "git.example/api")
+        ], name
+    for name in ("8443/api", "2222/api"):
+        out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo=name))
+        assert out.repos == [], name
+
+
+@pytest.mark.asyncio
+async def test_an_entry_whose_owner_holds_an_at_sign_is_answered_by_its_key(
+    plane, monkeypatch
+) -> None:
+    """Fails when the handler does not answer the row of an entry whose owner part
+    holds an `@` for a request that names it by its key, the owner/name it is listed
+    under, as `repo` or as a candidate of `repos`, or answers the row for the
+    owner/name that follows the `@`."""
+    from server.code.api.models_repos import CodeReposInput
+
+    remote = "https://git.example/acme@corp/api.git"
+    _add_entry(monkeypatch, "code-api", "git.example/acme@corp/api", remote)
+    key = repo_slug(remote)
+    assert key == "acme@corp/api"
+    for name in (key, "git.example/acme@corp/api", remote):
+        index_status.reset_repo_status_cache()
+        out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo=name))
+        assert [r.namespace for r in out.repos] == ["code-api"], name
+        out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repos=[name]))
+        assert [(r.namespace, r.checkout_slug) for r in out.repos] == [("code-api", key)], name
+    out = await repos_mod.handle_code_repos(CodeReposInput(org=ORG, repo="corp/api"))
+    assert out.repos == []
+
+
+@pytest.mark.asyncio
 async def test_the_listing_says_whether_the_page_manages_repositories(plane, monkeypatch) -> None:
     """The dashboard offers a configured entry's retirement only where `code.repo.remove`
     takes it: with self-service off it refuses one with REPO_FROM_CONFIG."""
@@ -201,6 +286,13 @@ async def test_a_field_list_without_the_newer_row_fields_still_gets_them(plane) 
         "can_enable": True,
         "notice": mark_notes.documents_off_notice("code-clickhouse", can_enable=True),
         "enable_effects": mark_notes.documents_enable_effects("code-clickhouse"),
+        "collection": "",
+        "link_strip_prefix": "",
+        "link_extension": "keep",
+        "link_index_names": [],
+        "path_tag_segments": 0,
+        "unavailable": "",
+        "leaving": False,
     }
 
 

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { installApi } from "./fixtures";
+import { installApi, settled } from "./fixtures";
 
 // Keys that close and keys that pass: Escape closes the profile editor and hands the focus
 // back to its opener, a confirm opened from a row's menu hands it back to the menu's
@@ -87,6 +87,7 @@ test("a confirm opened from a row's menu hands the focus back to the menu's butt
   await expect(page.getByRole("menuitem", { name: "Delete" })).toBeFocused();
   await page.keyboard.press("Enter");
   await expect(confirm.getByRole("button", { name: "Cancel" })).toBeFocused();
+  await settled(confirm);
   await page.keyboard.press("Escape");
   await expect(confirm).toHaveCount(0);
   await expect(button).toBeFocused();

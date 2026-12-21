@@ -1,4 +1,4 @@
-"""`loom export-okf` reads the rows the bundle needs: superseded rows stay in
+"""`loom export` reads the rows the bundle needs: superseded rows stay in
 the export so the supersedes chain has both
 ends; the typed edges are paged through memory.export_evidence kind=edges."""
 
@@ -431,7 +431,7 @@ def test_export_keeps_the_evidence_of_a_held_row_home(tmp_path, monkeypatch, cap
     cli_okf.register_okf_cli(parser.add_subparsers())
     out = tmp_path / "b"
     args = parser.parse_args(
-        ["export-okf", "--token", "t", "--org", "o", "--namespace", "ns", "--out", str(out)]
+        ["export", "--token", "t", "--org", "o", "--namespace", "ns", "--out", str(out)]
     )
     assert int(args.func(args)) == 0
     evidence = "\n".join(p.read_text() for p in (out / "evidence").rglob("*.md"))
@@ -593,7 +593,7 @@ async def test_a_high_row_past_its_retention_leaves_an_include_high_export_compl
 
 
 def _export_command(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """`export-okf` of namespace `ns` into a folder of the test's, as the parser reads it."""
+    """`loom export` of namespace `ns` into a folder of the test's, as the parser reads it."""
     import argparse
 
     monkeypatch.setattr(cli_okf, "_server_build", lambda _url: "")
@@ -601,7 +601,7 @@ def _export_command(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     cli_okf.register_okf_cli(parser.add_subparsers())
     flags = ["--token", "t", "--org", "o", "--namespace", "ns", "--no-evidence"]
     return parser.parse_args(
-        ["export-okf", "--server-url", "http://loom", *flags, "--out", str(tmp_path / "b")]
+        ["export", "--server-url", "http://loom", *flags, "--out", str(tmp_path / "b")]
     )
 
 
@@ -628,11 +628,12 @@ def test_an_export_whose_read_fails_prints_the_notes_of_the_reads_before_it(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Fails when an export stopped by a refused read drops the note of the read answered
-    before it, counts the refusal, or no longer raises the refusal."""
+    before it, counts the refusal, or ends in a traceback rather than one line and exit 1."""
     args = _export_command(tmp_path, monkeypatch)
     answered = okf_client_over(monkeypatch, _FakeClient(), NOTED, refuse_from=2)
-    with pytest.raises(RuntimeError, match="HTTP 500 INTERNAL"):
-        args.func(args)
+    assert args.func(args) == 1
     printed = capsys.readouterr()
     assert len(answered) == 1 and printed.out == ""
-    assert printed.err == run_notes_of(answered)
+    refusal, _, notes = printed.err.partition("\n")
+    assert refusal.startswith("could not export ns: ") and "HTTP 500 INTERNAL" in refusal
+    assert notes == run_notes_of(answered)

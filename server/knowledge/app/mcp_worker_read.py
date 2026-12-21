@@ -28,6 +28,7 @@ from pydantic import (
     model_validator,
 )
 
+from server.clients._http import new_client
 from server.core.diagnostics import private_work
 from server.knowledge.domain.mcp_identity import ResourceIdentity
 from server.knowledge.domain.mcp_worker_setup import SELECTION_PARALLELISM, listing_cursor
@@ -531,7 +532,7 @@ class WorkerReadChannel:
         }
         self._busy: dict[_Share, int] = dict.fromkeys(self._slots, 0)
         self._proving = False
-        self._client = httpx.AsyncClient(
+        self._client = new_client(
             trust_env=False,
             follow_redirects=False,
             transport=_transport,

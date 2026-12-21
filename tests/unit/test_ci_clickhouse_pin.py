@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from server.core.schema import preflight
 from server.core.schema.preflight import MIN_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -79,6 +80,26 @@ def test_the_release_bundle_and_its_smoke_take_the_checked_release() -> None:
     for name in ("build", "docker-smoke"):
         assert "clickhouse" in _needs(jobs[name]), name
         assert RESOLVED in _env(jobs[name]).values(), name
+
+
+def test_the_dev_chart_and_the_release_example_pin_an_admitted_clickhouse() -> None:
+    """Fails when a release the chart starts, or the one the release input offers as its
+    example, is one Loom refuses to start on."""
+    chart = yaml.safe_load((ROOT / "deploy" / "helm" / "loom" / "values.yaml").read_text())
+    example = yaml.safe_load((WORKFLOWS / "release.yml").read_text())
+    # PyYAML reads the workflow's `on:` key as True.
+    description = example[True]["workflow_dispatch"]["inputs"]["clickhouse_image"]["description"]
+    (offered,) = re.findall(r"clickhouse/clickhouse-server:([\d.]+\d)", description)
+    for image in (chart["devClickhouse"]["image"], f"clickhouse/clickhouse-server:{offered}"):
+        assert preflight.admitted(image.rsplit(":", 1)[1]), image
+
+
+def test_every_line_named_in_the_patch_map_is_at_or_above_the_floor_line() -> None:
+    """Fails when the map names a line below `MIN_VERSION`, which the line check refuses
+    before the map is read, or a patch of another line than its key."""
+    assert MIN_VERSION in preflight.MIN_PATCH_BY_LINE
+    for line, patch in preflight.MIN_PATCH_BY_LINE.items():
+        assert line >= MIN_VERSION and patch[:2] == line and len(patch) == 4, line
 
 
 def test_a_failed_lookup_fails_its_step() -> None:

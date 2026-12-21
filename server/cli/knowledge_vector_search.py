@@ -28,8 +28,9 @@ def register_knowledge_vector_search_cli(ksub: Any) -> None:
     vsub = p.add_subparsers(dest="vector_search_command", required=True)
     p_status = vsub.add_parser(
         "status",
-        help="Print the namespace's method, the state of its index and the measured "
-        "trade between the two methods (knowledge.vector_search_status).",
+        help="Print the namespace's method, the state of its index, the measured "
+        "trade between the two methods and each vector class's default method "
+        "(knowledge.vector_search_status).",
     )
     _common(p_status, "The namespace whose documents are searched")
     p_status.add_argument("--json", action="store_true", help="Print the op's answer as JSON")
@@ -74,16 +75,36 @@ def _trade(out: dict[str, Any]) -> list[str]:
         reference_line(out),
         f"An HNSW index of this namespace's {out['chunks_live']:,} chunks: about "
         f"{size(cost['storage_bytes'])} more storage, {size(cost['memory_bytes'])} of "
-        f"ClickHouse index cache, about {minutes:,} min to build.",
+        f"ClickHouse vector index memory, about {minutes:,} min to build.",
         "hnsw may be set." if out["eligible"] else f"hnsw may not be set: {out['refusal']}",
     ]
+
+
+def _class_defaults(out: dict[str, Any]) -> list[str]:
+    """The default method of each vector class, with the tables a `codes_first` default
+    reads exactly; no line from a server that does not report them."""
+    parts = [
+        f"{d['vector_class']} {d['method']}"
+        + (f" (exact: {', '.join(d['exact_tables'])})" if d["exact_tables"] else "")
+        for d in out.get("class_defaults") or []
+    ]
+    return ["Class defaults: " + "; ".join(parts)] if parts else []
+
+
+# How the server counted the loaded bytes; a server one release behind says nothing.
+_COUNTED_BY = {"observed": " (observed)", "block_capacity": " (block model)"}
 
 
 def _show_status(out: dict[str, Any]) -> None:
     lines = [f"Method: {out['method']} ({_LABELS.get(out['method'], out['method'])})"]
     state = f"State: {out['state']}"
+    limit = out.get("budget_limit") or ""
     if out["serving"]:
         state += ", serving searches that set only their query"
+    elif out["reason"] == "held" and limit:
+        state += f", held by {limit}: {out['detail']}"
+    elif out["reason"] == "queued" and limit:
+        state += f", queued ({limit}): {out['detail']}"
     elif out["reason"]:
         state += f" ({out['reason']}): {out['detail']}"
     lines.append(state)
@@ -92,14 +113,15 @@ def _show_status(out: dict[str, Any]) -> None:
             f"Index: {out['embedding_model']}, {out['embedding_dim']:,} dimensions; "
             f"{out['chunks_indexed']:,} of {out['chunks_live']:,} chunks indexed in "
             f"{out['parts']:,} parts, {out['dead_share']:.1%} dead rows; "
-            f"{size(out['index_bytes'])} on disk, {size(out['memory_bytes'])} loaded."
+            f"{size(out['index_bytes'])} on disk, {size(out['memory_bytes'])} loaded"
+            f"{_COUNTED_BY.get(out.get('memory_counted_by') or '', '')}."
         )
         if out["checked_recall"] is not None:
             lines.append(
                 f"Checked recall@10 on this namespace's own chunks: {out['checked_recall']:.3f} "
                 f"(built {out['built_at'] or 'never'}, verified {out['verified_at'] or 'never'})."
             )
-    print("\n".join(lines + _trade(out)))
+    print("\n".join(lines + _trade(out) + _class_defaults(out)))
 
 
 def _show_set(out: dict[str, Any]) -> None:

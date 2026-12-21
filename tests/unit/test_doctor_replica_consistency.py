@@ -122,3 +122,60 @@ def test_the_audit_log_is_checked_and_the_verifier_named(monkeypatch: pytest.Mon
     _, grade, detail = doctor._doctor_replica_consistency_check(SimpleNamespace())
     assert "audit_log" in asked[0]["tables"]
     assert grade == doctor.WARN and "an audit verifier pass" in detail
+
+
+def test_under_postgres_the_tables_postgres_holds_are_not_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The sign-in limits, the keyring, the tasks and the vector index state live in
+    Postgres there: a replicated ClickHouse table cannot loosen them, and the warning does
+    not name them. The task events still go to ClickHouse."""
+    from server.core import pg
+
+    asked: list[dict[str, list[str]]] = []
+
+    def query(_s: object, _sql: str, params: dict[str, list[str]]) -> list[dict[str, object]]:
+        asked.append(params)
+        return [{"table": "task_events", "total_replicas": 2}]
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(doctor, "_doctor_ch_query", query)
+    _, grade, detail = doctor._doctor_replica_consistency_check(SimpleNamespace())
+    held = {"auth_attempts", "signing_keys", "tasks", "chunk_vector_state"}
+    assert not held & set(asked[0]["tables"]) and "task_events" in asked[0]["tables"]
+    assert grade == doctor.WARN and "sign-in limit" not in detail
+    assert "signing-key retire" not in detail and "task.create retry" not in detail
+    assert "vector index reset" not in detail and "archive gate or an audit" in detail
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    _, _, detail = doctor._doctor_replica_consistency_check(SimpleNamespace())
+    assert held <= set(asked[1]["tables"])
+    assert "a sign-in limit, a signing-key retire, a task.create retry, a coverage" in detail
+    assert "archive gate, a vector index reset, the state read" in detail
+
+
+@pytest.mark.parametrize("postgres", [True, False])
+def test_the_code_link_worker_s_tables_are_checked_under_postgres_only(
+    monkeypatch: pytest.MonkeyPatch, postgres: bool
+) -> None:
+    """Under Postgres the code-link worker's rescans, its first pass's read of the queue's
+    tail and its cursor reads rest on a sequential read seeing every acknowledged insert.
+    ClickHouse-only reads the queue a settle lag behind instead, and its line is
+    unchanged."""
+    from server.core import pg
+
+    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    asked: list[dict[str, list[str]]] = []
+
+    def query(_s: object, _sql: str, params: dict[str, list[str]]) -> list[dict[str, object]]:
+        asked.append(params)
+        return [{"table": "code_index_state", "total_replicas": 2}]
+
+    monkeypatch.setattr(doctor, "_doctor_ch_query", query)
+    _, grade, detail = doctor._doctor_replica_consistency_check(SimpleNamespace())
+    worker = {"memory", "memory_code_link_queue", "code_index_state"}
+    assert (worker <= set(asked[0]["tables"])) is postgres
+    assert ("the code-link worker's rescans" in detail) is postgres
+    # The conversation state projection is read sequentially only under Postgres too.
+    assert ("conversation_states" in asked[0]["tables"]) is postgres
+    assert ("a conversation read after a save" in detail) is postgres
+    assert grade == doctor.WARN

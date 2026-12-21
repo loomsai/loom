@@ -28,7 +28,11 @@ Contract — response body:
 
 Fail-open: any error returns empty string; caller's original
 memory_type wins. A `customer.HOLDS` exception (the gateway refused or held the
-call's identity) passes through instead: the write fails, not "kept the type".
+call's identity) passes through instead: the write fails, not "kept the type". A call
+held for a plain-HTTP or keyless endpoint (`ModelEndpointInsecure`,
+`server.llm.endpoint_posture`) keeps the type: nothing was sent. That holds on both
+paths: the model client checks a call through the gateway, and `_post_vetted` checks its
+own, which never carries a key.
 """
 
 from __future__ import annotations
@@ -42,8 +46,9 @@ from typing import Any
 import httpx
 
 from server.clients import _http
-from server.core import request_work, webhooks
-from server.llm import customer
+from server.core import pg, pg_registry, request_work, webhooks
+from server.core.errors import ModelEndpointInsecure
+from server.llm import customer, endpoint_posture
 from server.memory.app.log_once import LogOnce
 from server.memory.domain.classify_endpoints import classify_refusal, classify_route
 from server.observability import degradations as _degradations
@@ -108,6 +113,9 @@ async def classify(
                 payload = await _post_vetted(endpoint, body, scope=(org, namespace))
     except _NotCalled:
         return ""  # noted and logged where it was refused
+    except ModelEndpointInsecure as e:
+        _degradations.partial("classify", "caller_type_kept", e)  # held unsent, logged where held
+        return ""
     except customer.HOLDS:
         raise  # the gateway refused or held the call's identity: never "kept the caller's type"
     except Exception as e:  # noqa: BLE001 — a failed classifier keeps the caller's type
@@ -151,7 +159,9 @@ async def _post_vetted(endpoint: str, body: Mapping[str, object], *, scope: tupl
     and the answer, at most `_MAX_ANSWER_BYTES`, are under one deadline. _NotCalled,
     noted, when the host is refused (logged once per `scope`, the (org, namespace)).
     The name is looked up on the event loop, so a name that never answers holds
-    nothing past the deadline: no thread is left for a tenant's names to fill."""
+    nothing past the deadline: no thread is left for a tenant's names to fill. A call it
+    sends carries no key, so a restricted scope's text goes only to a loopback or allowed
+    host (`endpoint_posture.check`, which raises ModelEndpointInsecure)."""
     async with asyncio.timeout(settings.memory_classify_timeout_s):
         refusal, url, host, server_name = await webhooks.pinned_target(
             # http only for a listed host: classify_refusal refused it for any other
@@ -168,8 +178,9 @@ async def _post_vetted(endpoint: str, body: Mapping[str, object], *, scope: tupl
                 )
             _degradations.note("classify", "caller_type_kept", "endpoint host refused")
             raise _NotCalled
+        await endpoint_posture.check(endpoint, keyed=False, org=scope[0], namespace=scope[1])
         async with (
-            httpx.AsyncClient(follow_redirects=False, verify=webhooks.tls()) as client,
+            _http.new_client(follow_redirects=False, verify=webhooks.tls()) as client,
             client.stream(
                 "POST",
                 url,
@@ -198,20 +209,25 @@ async def get_namespace_classify_config(
 ) -> tuple[str, str]:
     """Look up (classify_endpoint, classify_prompt_template). Empty
     when not configured."""
-    from server.core.ch import get_client
-
     try:
-        row = await get_client().query_one(
-            """
-            SELECT
-                ifNull(classify_endpoint, '') AS classify_endpoint,
-                ifNull(classify_prompt_template, '') AS classify_prompt_template
-            FROM loom.namespaces FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-            LIMIT 1
-            """,
-            params={"org": org, "ns": namespace},
-        )
+        if pg.enabled():
+            row = await pg_registry.row(
+                org, namespace, ("classify_endpoint", "classify_prompt_template")
+            )
+        else:
+            from server.core.ch import get_client
+
+            row = await get_client().query_one(
+                """
+                SELECT
+                    ifNull(classify_endpoint, '') AS classify_endpoint,
+                    ifNull(classify_prompt_template, '') AS classify_prompt_template
+                FROM loom.namespaces FINAL
+                WHERE org = {org:String} AND namespace = {ns:String}
+                LIMIT 1
+                """,
+                params={"org": org, "ns": namespace},
+            )
     except Exception as e:  # noqa: BLE001 — a failed config read means no classifier
         _degradations.partial("classify", "caller_type_kept", e)
         log.warning("classify config lookup failed: %s", e)

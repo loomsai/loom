@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/drive/v3/files/1AcmeDocExpenses0002/export",
+    "query": {
+      "mimeType": "text/markdown"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/markdown"
+    },
+    "body": "# Expense policy\n\nHow to claim an expense, with receipts within 30 days.\n"
+  }
+}

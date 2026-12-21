@@ -12,9 +12,12 @@ the window's TypeScript files; the first run with no watermark is a full
 index) and applies the JSON delta in-process through the same validated
 apply path the upload ops use.
 
-scip-typescript has no per-file mode, so every pass re-indexes the
-workspace (~4–5 min for a 5k-file workspace); one pass covers every merge
-since the watermark, so burst-hours coalesce into one run. The worker prepares
+scip-typescript has no per-file mode, so a pass re-indexes every member the
+window selects: a shared config (a root or nested umbrella tsconfig), a
+lockfile or the first run re-indexes the whole workspace (~4–5 min for a
+5k-file workspace), and such a full pass retires documents the new index no
+longer emits; one pass covers every merge since the watermark, so
+burst-hours coalesce into one run. The worker prepares
 checkout dependencies before indexing and refreshes them when their inputs change.
 Package lifecycle scripts are disabled; the image ships the package managers.
 
@@ -168,12 +171,15 @@ async def _run_repo(repo: CodeRepo, cfg: RepoConfig, result: CodeScipTsDeltaResu
             logger.info("code_scip_ts_delta: %s no TypeScript changes in window", cfg.namespace)
             await repo.set_state(cfg.org, cfg.namespace, WATERMARK, target)
             return
-        from server.code.app.index.scip_delta import apply_delta
+        from server.code.app.index.scip_delta import FEATURE_FULL, apply_delta
 
-        if not scip_commit:
-            # A full run sees the whole tree, so a document with
-            # live compiler rows that the new index does not emit is gone
-            # (moved or deleted since the last full run); retire it
+        if not scip_commit or FEATURE_FULL in delta.features:
+            # A full run — the backfill, or a config rebuild that reindexed
+            # every member (the converter marked that delta full) — sees the
+            # whole tree, so a document with live compiler rows that the new
+            # index does not emit is gone (moved or deleted since the last
+            # full run); retire it. A failed member's files are in
+            # skipped_files, so a failing member never wipes its own rows.
             delta.deleted_files = gone_documents(
                 await repo.live_scip_paths(cfg.org, cfg.namespace),
                 delta,

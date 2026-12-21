@@ -223,7 +223,6 @@ def test_a_group_a_secret_opens_keeps_its_heading_and_note() -> None:
 # row and ClickHouse fields (a request's `top_k`, a row's `on_expire`).
 _WIRE_NAMES = {
     "candidate_min_confidence",
-    "chunk_size",
     "co_occur",
     "consolidation_enabled",
     "deadline_ms",

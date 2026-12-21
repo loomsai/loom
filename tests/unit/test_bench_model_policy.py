@@ -100,6 +100,17 @@ def test_exempt_prefixes_override() -> None:
     ]
 
 
+def test_an_empty_answer_judge_model_is_off_and_never_pinned() -> None:
+    """No online answer judge is a judge switched off, never one that runs on llm_model."""
+    assert "answer_judge_model" in models_used.OFF_WHEN_EMPTY
+    assert "answer_judge_model" in llm_roles()
+    assert "answer_judge_model" not in pinned_settings(M)
+    assert policy_violations(_snap(answer_judge_model="(off)"), M) == []
+    assert policy_violations(_snap(answer_judge_model="gpt-6.1-sol"), M) == [
+        ("answer_judge_model", "gpt-6.1-sol", M)
+    ]
+
+
 def test_llm_model_inherit_is_allowed() -> None:
     assert policy_violations(_snap(memory_ask_synth_model=f"(llm_model: {M})"), M) == []
     assert policy_violations(_snap(memory_ask_synth_model="(llm_model: gpt-6-luna)"), M) == [

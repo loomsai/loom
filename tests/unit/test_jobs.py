@@ -16,6 +16,7 @@ from uuid import UUID
 import pytest
 
 from server.core import jobs, pg
+from server.core.errors import ValidationError
 from server.erasure.app import saga_steps
 from server.erasure.store import steps_pg
 
@@ -28,7 +29,7 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
         "memories": {"ns": {"u3": {str(MEMORY_ID).upper(): "text"}}},
         "step": 1,
     }
-    index = jobs._indexed(payload)
+    index = jobs._indexed(payload, "-")
     # The id spelled as a redaction matches it.
     assert index.payload == {**payload, "memories": {"ns": {"u3": {str(MEMORY_ID): "text"}}}}
     assert index.users == ["u1", "u2"]
@@ -37,7 +38,19 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
         ["u3"],
         [MEMORY_ID],
     )
-    assert jobs._indexed({"step": 1}) == jobs._Indexed({"step": 1}, [], [], [], [])
+    assert jobs._indexed({"step": 1}, "-") == jobs._Indexed({"step": 1}, [], [], [], [])
+
+
+def test_a_jobs_own_user_is_named_in_its_users() -> None:
+    """A job written under a user names that user in `users`, an empty map when it carries
+    none of the user's content, so the user's erasure finds it through `job_users`."""
+    assert jobs._indexed({"step": 1}, "u1") == jobs._Indexed(
+        {"step": 1, "users": {"u1": {}}}, ["u1"], [], [], []
+    )
+    index = jobs._indexed({"users": {"u2": {"m": 1}}}, "u1")
+    assert index.payload == {"users": {"u2": {"m": 1}, "u1": {}}}
+    assert index.users == ["u1", "u2"]
+    assert jobs._indexed({"users": {"u1": {"m": 1}}}, "u1").payload == {"users": {"u1": {"m": 1}}}
 
 
 @pytest.mark.parametrize(
@@ -57,7 +70,84 @@ def test_a_payload_is_indexed_by_its_users_and_its_memories() -> None:
 )
 def test_a_payload_of_another_shape_is_refused(payload: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
-        jobs._indexed(payload)
+        jobs._indexed(payload, "-")
+
+
+def test_encoded_replaces_what_jsonb_refuses_in_content_and_never_in_identity() -> None:
+    lone = "\ud800"
+    payload = {
+        "note": f"a{lone}b\x00",
+        "nested": [{f"k\x00{lone}": ["x\x00"]}],
+        "users": {"u1": {"messages": [f"hi\x00{lone}"], f"key{lone}": "v"}},
+        "memories": {"ns": {"u1": {str(MEMORY_ID): "text\x00"}}},
+    }
+    assert jobs.encoded(payload) == {
+        "note": "a?b?",
+        "nested": [{"k??": ["x?"]}],
+        "users": {"u1": {"messages": ["hi??"], "key?": "v"}},
+        "memories": {"ns": {"u1": {str(MEMORY_ID): "text?"}}},
+    }
+    assert jobs.encoded({"delivery": {"last_error": "bad\x00"}}) == {
+        "delivery": {"last_error": "bad?"}
+    }
+    # A user or namespace key is identity: left as it is, for the enqueue to refuse.
+    named = {"users": {"u\x00": {}}, "memories": {f"n{lone}": {"u\x00": {}}}}
+    assert jobs.encoded(named) == named
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"user_id": "u\x00"},
+        {"session_id": "s\x00"},
+        {"agent": "a\ud800"},
+        {"namespace": "n\x00"},
+        {"payload": {"users": {"u\x00": {"messages": []}}}},
+        {"payload": {"memories": {"n\x00": {"u": {str(MEMORY_ID): "v"}}}}},
+        {"payload": {"memories": {"n": {"u\ud800": {str(MEMORY_ID): "v"}}}}},
+    ],
+)
+def test_a_job_whose_identity_postgres_cannot_store_is_refused(
+    identity: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rewritten to `?`, its content would run and stay outside that user's erasure. Refused
+    before any statement by each way a request writes a job, and skipped and counted by a
+    moved queue's copy, so the step's page still passes."""
+
+    def no_postgres() -> None:
+        raise AssertionError("no statement is sent")
+
+    monkeypatch.setattr(pg, "transaction", no_postgres)
+    payload = identity.pop("payload", {"users": {"u": {}}})
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.enqueue("o", "k", payload, **identity))
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.enqueue("o", "k", payload, job_id=MEMORY_ID, **identity))
+    new = jobs.NewJob("o", MEMORY_ID, "k", payload, **identity)
+    with pytest.raises(ValidationError):
+        asyncio.run(jobs.enqueue_many([new]))
+    assert asyncio.run(jobs.copy(object(), [jobs.Carried(new, "ready")])) == (0, 1)
+
+
+def test_a_copied_row_is_never_running() -> None:
+    """No run survives the move, and two running rows of one serial key would fail every
+    boot on `jobs_serial`."""
+    new = jobs.NewJob("o", MEMORY_ID, "k", {}, serial_key="s")
+    for state in ("running", "cancelled"):
+        with pytest.raises(ValueError):
+            asyncio.run(jobs.copy(object(), [jobs.Carried(new, state)]))
+
+
+def test_claim_keys_refuses_a_kind_its_index_does_not_hold() -> None:
+    """`jobs_due_by_key` holds the webhook and extraction kinds alone: another kind's keys
+    would never be found, so its claims would starve."""
+    with pytest.raises(ValueError):
+        asyncio.run(jobs.claim_keys("instance_transfer", [("o", "k")], limit=1, lease_s=60))
+
+
+def test_a_job_of_a_given_id_takes_no_dedup_key() -> None:
+    with pytest.raises(ValueError):
+        asyncio.run(jobs.enqueue("o", "k", {}, job_id=MEMORY_ID, dedup_key="d"))
 
 
 def test_the_finished_sweep_refuses_an_unfinished_state() -> None:
@@ -82,7 +172,8 @@ def test_the_jobs_step_runs_under_postgres_only_before_the_clickhouse_steps(
 
 
 def _record(monkeypatch: pytest.MonkeyPatch, fenced: jobs.Fenced) -> list[Any]:
-    """Each transaction, fence, wait, erase and step mark of a `pg_cell_jobs.delete` run."""
+    """Each parts check, transaction, fence, wait, erase, watch delete and step mark of a
+    `pg_cell_jobs.delete` run."""
     done: list[Any] = []
 
     class _Conn:
@@ -107,27 +198,45 @@ def _record(monkeypatch: pytest.MonkeyPatch, fenced: jobs.Fenced) -> list[Any]:
         done.append(("erase", scope))
         return 3
 
+    async def _watches(conn: Any, org: str, namespaces: list[str]) -> int:
+        done.append(("watches", namespaces))
+        return 1
+
     async def _mark(conn: Any, org: str) -> None:
         done.append("mark")
 
+    async def _finished(org: str, **scope: Any) -> int:
+        done.append(("finished", scope))
+        return 2
+
+    async def _refuse(org: str, namespaces: list[str]) -> None:
+        done.append(("refuse", namespaces))
+
     monkeypatch.setattr(pg, "dedicated", _dedicated)
+    monkeypatch.setattr(jobs, "erase_finished", _finished)
     monkeypatch.setattr(pg, "wait_out", _wait)
     monkeypatch.setattr(jobs, "fence_user", _fence)
     monkeypatch.setattr(jobs, "fence_namespaces", _fence)
     monkeypatch.setattr(jobs, "erase_fenced", _erase)
+    monkeypatch.setattr(steps_pg, "_delete_coverage_watches", _watches)
     monkeypatch.setattr(steps_pg, "_mark_step", _mark)
+    monkeypatch.setattr(steps_pg, "_refuse_parts_elsewhere", _refuse)
     return done
 
 
 def test_the_step_fences_waits_out_the_runs_then_erases_and_marks_itself(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fence commits before the wait, and the step is marked only in the transaction
-    that erases: a run of the step after a crash between the two fences and waits again."""
+    """The scope's quiet finished jobs go first, in batches of their own, so the fence locks
+    only what is left. The fence commits before the wait, and the step is marked only in
+    the transaction that erases: a run of the step after a crash between the two fences
+    and waits again. A namespace's coverage watches go in that transaction too, so a
+    replay after a Postgres restore deletes them with the step."""
     fenced = jobs.Fenced(dropped=[UUID(int=1)], kept=[UUID(int=2)], leases=[12.5])
     done = _record(monkeypatch, fenced)
-    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_user("o", "u1")) == 3
+    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_user("o", "u1")) == 5
     assert done == [
+        ("finished", {"namespaces": None, "user_id": "u1"}),
         "begin",
         ("fence", "u1"),
         "commit",
@@ -138,9 +247,19 @@ def test_the_step_fences_waits_out_the_runs_then_erases_and_marks_itself(
         "commit",
     ]
     done.clear()
-    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_namespace("o", ["b", "a", "b"])) == 3
-    assert done[1] == ("fence", ["a", "b"])
-    assert done[5] == ("erase", {"namespaces": ["a", "b"], "user_id": None})
+    assert asyncio.run(steps_pg.delete_pg_cell_jobs_by_namespace("o", ["b", "a", "b"])) == 6
+    assert done[:2] == [
+        ("refuse", ["a", "b"]),  # before the jobs that record where parts are go
+        ("finished", {"namespaces": ["a", "b"], "user_id": None}),
+    ]
+    assert done[3] == ("fence", ["a", "b"])
+    assert done[6:] == [
+        "begin",
+        ("erase", {"namespaces": ["a", "b"], "user_id": None}),
+        ("watches", ["a", "b"]),
+        "mark",
+        "commit",
+    ]
 
 
 def _job(deadline: float) -> jobs.Job:

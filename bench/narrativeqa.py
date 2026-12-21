@@ -76,7 +76,10 @@ except ModuleNotFoundError:  # `python bench/x.py` puts bench/ itself on sys.pat
 ROWS_URL = "https://datasets-server.huggingface.co/rows"
 DATASET = "deepmind/narrativeqa"
 _DEFAULT_READER_MODEL = os.environ.get("BENCH_READER_MODEL", "gpt-4.1-mini")
-_DEFAULT_JUDGE_MODEL = os.environ.get("BENCH_JUDGE_MODEL", "gpt-4.1")
+# The judge's fingerprint (bench/judge_configs.py) pins this literal, never the
+# environment's override.
+_PINNED_JUDGE_MODEL = "gpt-4.1"
+_DEFAULT_JUDGE_MODEL = os.environ.get("BENCH_JUDGE_MODEL") or _PINNED_JUDGE_MODEL
 
 _READER_PROMPT = (
     "You are answering a question about a story from retrieved passages of it.\n"
@@ -368,6 +371,22 @@ async def memorize_document(
     }
 
 
+async def judge_prediction(
+    client: Any, question: str, answers: list[str], prediction: str, model: str, api_key: str
+) -> bool | None:
+    """The judge's grade of one prediction against the first two reference answers:
+    None when the reply starts with neither word."""
+    a2 = answers[1] if len(answers) > 1 else answers[0]
+    grade, _, _ = await _read(
+        client,
+        _JUDGE_PROMPT.format(q=question, a1=answers[0], a2=a2, pred=prediction),
+        model,
+        api_key,
+        3,
+    )
+    return parse_grade(grade)
+
+
 async def answer_question(
     client: Any,
     doc: dict[str, Any],
@@ -421,17 +440,9 @@ async def answer_question(
         out["f1"] = best_f1(pred, item["answers"])
         out["rouge_l"] = best_rouge_l(pred, item["answers"])
         if judge_model:
-            a = item["answers"]
-            grade, _, _ = await _read(
-                client,
-                _JUDGE_PROMPT.format(
-                    q=item["q"], a1=a[0], a2=a[1] if len(a) > 1 else a[0], pred=pred
-                ),
-                judge_model,
-                api_key,
-                3,
+            out["judged"] = await judge_prediction(
+                client, item["q"], item["answers"], pred, judge_model, api_key
             )
-            out["judged"] = parse_grade(grade)
     except Exception as e:  # noqa: BLE001 — one question's failure is one row
         out["error"] = f"{type(e).__name__}: {str(e)[:200]}"
         out.setdefault("f1", 0.0)

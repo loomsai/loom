@@ -3,24 +3,26 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from server.core.past_time import Coverage
+from server.core.content_tag import CONTENT
+from server.core.read_envelope import Coverage
 from server.memory.api.models_common import IdentityName, MemoryType, _Identity
 from server.memory.api.models_decision import RestingDocumentOut
 from server.memory.api.models_identity import IdentityEntry, OmitsEmptyIdentity
 from server.memory.api.models_trust import DecisionTrustOptional
 from server.memory.domain.past_time import ChangeKind, StartBasis
 from server.operations.base import MCP_HIDDEN
+from server.operations.reply_shape import ReplyChars
 
 # ============================================================
 # memory.history — list version history for a memory_key
 # ============================================================
 
 
-class MemoryDigestsInput(_Identity):
+class MemoryDigestsInput(_Identity, ReplyChars):
     """List the session digests of a namespace. `session_id`
     "*" (the default of a namespace audit) or "-" lists every session; a concrete
     session id lists that one."""
@@ -34,9 +36,9 @@ class MemoryDigestsInput(_Identity):
 class _DigestRow(BaseModel):
     session_id: str
     # Empty when the digest reads as high.
-    summary_text: str
+    summary_text: Annotated[str, CONTENT]
     # Key facts that read as high are left out.
-    key_facts: list[str] = Field(default_factory=list)
+    key_facts: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # memory keys the digest compressed (its lineage)
     derived_from: list[str] = Field(default_factory=list)
     valid_at: datetime | None = None
@@ -51,7 +53,7 @@ class MemoryDigestsOutput(BaseModel):
     truncated: bool = False
 
 
-class MemoryOutlineInput(_Identity):
+class MemoryOutlineInput(_Identity, ReplyChars):
     """A namespace's table of contents, read from structure alone: row counts by type,
     the dated sessions with their digest's first line, the hub entities by degree, the
     communities when a pass has computed them, and whether a consolidated profile exists
@@ -69,19 +71,19 @@ class _OutlineSession(BaseModel):
     session_id: str
     date: str = ""
     # Empty when the digest reads as high.
-    headline: str = ""
+    headline: Annotated[str, CONTENT] = ""
     key_facts: int = 0
     rows: int = 0
 
 
 class _OutlineHub(BaseModel):
-    entity: str
+    entity: Annotated[str, CONTENT]
     degree: int = 0
 
 
 class _OutlineCommunity(BaseModel):
     community_id: int
-    label: str = ""
+    label: Annotated[str, CONTENT] = ""
     size: int = 0
     computed_at: str = ""
 
@@ -103,7 +105,7 @@ class MemoryOutlineOutput(BaseModel):
     profile_chars: int = 0
 
 
-class MemoryBacklinksInput(_Identity):
+class MemoryBacklinksInput(_Identity, ReplyChars):
     """What points at one memory: its version chain, the
     digests whose lineage names it, the typed links in and out of it, how
     many evidence turns support it, and the memories that share its
@@ -134,7 +136,7 @@ class _BacklinkEdge(BaseModel):
 
 class _BacklinkRelated(BaseModel):
     memory_key: str
-    shared_entities: list[str] = Field(default_factory=list)
+    shared_entities: Annotated[list[str], CONTENT] = Field(default_factory=list)
 
 
 class MemoryBacklinksOutput(BaseModel):
@@ -167,7 +169,7 @@ class MemoryBacklinksOutput(BaseModel):
     resting_documents_total: int = 0
 
 
-class MemoryHistoryInput(_Identity):
+class MemoryHistoryInput(_Identity, ReplyChars):
     """Enumerate the version history of one memory_key. Returns rows
     ordered newest-version-first, including tombstoned and redacted
     rows so callers can audit the full timeline."""
@@ -209,7 +211,7 @@ class _MemoryHistoryRow(BaseModel):
     expires_at: datetime | None = None
     tombstoned_at: datetime | None = None
     redacted_at: datetime | None = None
-    redaction_reason: str = ""
+    redaction_reason: Annotated[str, CONTENT] = ""
     content_sha256: str = ""
     actor: str = ""
     source_class: str = ""
@@ -226,16 +228,16 @@ class _MemoryHistoryRow(BaseModel):
     # The stored reason of a rejected version: `memory.reject`'s, or a proposal's
     # (`proposal rejected` when its reviewer gave none). Null for a version that is not
     # rejected or stores none, and for one whose text is not returned (redacted, `withheld`).
-    rejection_reason: str | None = None
+    rejection_reason: Annotated[str | None, CONTENT] = None
     conflict_with: list[str] = Field(default_factory=list)
-    tags: list[str] = Field(default_factory=list)
+    tags: Annotated[list[str], CONTENT] = Field(default_factory=list)
     verified_at: datetime | None = None
     verified_by: str = ""
     # The content hash the attestation covers: a re-attestation within the same
     # second by the same verifier differs from the one before only here.
     verified_sha256: str = ""
     lock_mode: str = ""
-    lock_reason: str = ""
+    lock_reason: Annotated[str, CONTENT] = ""
     lock_until: datetime | None = None
     # `refused` when the revision's text matches a deletion and is not returned.
     withheld: Literal["refused"] | None = None
@@ -279,7 +281,7 @@ class MemoryHistoryOutput(BaseModel):
 # ============================================================
 
 
-class MemoryChangesInput(BaseModel):
+class MemoryChangesInput(ReplyChars):
     """List the keys of a namespace that changed between two record times, how each
     changed and who wrote the change. No entry carries a value: read the two texts
     with memory.get and `version`."""
@@ -371,7 +373,7 @@ class MemoryChangesOutput(BaseModel):
 # ============================================================
 
 
-class MemoryTimelineInput(_Identity):
+class MemoryTimelineInput(_Identity, ReplyChars):
     """Return memories about an entity (or matching a tag filter) in strict
     temporal order — newest first, with optional since/until windows. Serves
     the temporal-reasoning case vector search can't.
@@ -403,7 +405,7 @@ class MemoryTimelineInput(_Identity):
 class _MemoryTimelineEntry(DecisionTrustOptional):
     memory_key: str
     memory_type: MemoryType
-    content_excerpt: str
+    content_excerpt: Annotated[str, CONTENT]
     valid_at: datetime | None = None
     created_at: datetime
     namespace: str = ""
@@ -506,7 +508,7 @@ class MemoryOutcomeRunOutput(BaseModel):
 # ============================================================
 
 
-class MemoryRecallInput(_Identity):
+class MemoryRecallInput(_Identity, ReplyChars):
     """Search the raw conversation turns behind this namespace's memories —
     the messages `memory.set_from_messages` extracted from — by text and by
     time. This is the read for what the extractor did not keep as a fact:

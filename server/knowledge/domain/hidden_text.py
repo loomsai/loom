@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 from bisect import bisect_right
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from server.knowledge.domain import section_split
@@ -26,7 +26,9 @@ if TYPE_CHECKING:
     from server.knowledge.domain.extract.artifact import Locator
 
 LABELLED_ONLY: frozenset[str] = frozenset({"hidden_slide", "hidden_sheet"})  # served, labelled
-DETECTED: frozenset[str] = frozenset(
+# The reasons an extractor marks a block with (`docs/reference/extractor-contract.md`), and
+# the only ones an extractor's response may carry (`validate.parse_artifact`'s default).
+EXTRACTED: frozenset[str] = frozenset(
     {
         "vanish",
         "spec_vanish",
@@ -42,6 +44,15 @@ DETECTED: frozenset[str] = frozenset(
         "render_mode_invisible",
     }
 )
+# The write-path screen's reasons (`server/knowledge/domain/screen.py`): each write
+# computes them again and drops them from its base (`screening.combined`).
+SCREEN_REASONS: frozenset[str] = frozenset({"markup_comment", "invisible_markup", "secret_held"})
+# The reasons default reads leave out of what they serve, and the blocks of an artifact
+# the server stored may carry.
+DETECTED: frozenset[str] = EXTRACTED | SCREEN_REASONS
+# A held secret's placeholder: never served to agents, and no person shows it to them (it
+# holds no text of the value, which is sealed apart).
+HELD = "secret_held"
 REASONS: frozenset[str] = DETECTED | LABELLED_ONLY
 CHECKED_FORMATS: tuple[str, ...] = ("docx", "html", "pdf")
 PLACE_CHARS_MAX = 200  # not a setting: the contract's bound on `place`
@@ -63,6 +74,9 @@ _LABELS: Mapping[str, str] = {
     "opacity_zero": "transparent text",
     "color_matches_background": "white text",
     "render_mode_invisible": "invisible text",
+    "markup_comment": "comment",
+    "invisible_markup": "invisible markup",
+    "secret_held": "held secret",
     "hidden_slide": "hidden slide",
     "hidden_sheet": "hidden sheet",
 }
@@ -102,6 +116,8 @@ class Rendered:
     content: str
     spans: tuple[HiddenSpan, ...]
     marks: Mapping[str, tuple[str, str]]  # block id -> (reason, passage_sha256)
+    # block id -> where its text starts in `content`, for each block joined
+    starts: Mapping[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -161,10 +177,12 @@ def label(reason: str) -> str:
     return f"[hidden in the original: {_LABELS.get(reason, 'hidden text')}]"
 
 
-def check_block_attrs(attrs: Mapping[str, Any], kind: str) -> tuple[str, str] | None:
+def check_block_attrs(
+    attrs: Mapping[str, Any], kind: str, reasons: Collection[str]
+) -> tuple[str, str] | None:
     """The (attrs key, rule) a block's hidden-text attrs break, None when they hold: a
-    `hidden_text` that is not an object of exactly `reason` and `place`, an unknown
-    reason, a place that is not a string of at most PLACE_CHARS_MAX characters, or a
+    `hidden_text` that is not an object of exactly `reason` and `place`, a reason not in
+    `reasons`, a place that is not a string of at most PLACE_CHARS_MAX characters, or a
     hidden heading (its text would title the sections under it)."""
     if "hidden_text" not in attrs:
         return None
@@ -172,8 +190,8 @@ def check_block_attrs(attrs: Mapping[str, Any], kind: str) -> tuple[str, str] | 
     if not isinstance(mark, dict) or set(mark) != {"reason", "place"}:
         return "hidden_text", "is not an object of reason and place"
     reason, place = mark["reason"], mark["place"]
-    if not isinstance(reason, str) or reason not in DETECTED:
-        return "hidden_text.reason", f"{str(reason)[:40]!r} is not a hidden-text reason"
+    if not isinstance(reason, str) or reason not in reasons:
+        return "hidden_text.reason", f"{str(reason)[:40]!r} is not a reason this artifact may carry"
     if not isinstance(place, str) or len(place) > PLACE_CHARS_MAX:
         return "hidden_text.place", f"is not a string of at most {PLACE_CHARS_MAX} characters"
     if kind == "heading":
@@ -196,10 +214,12 @@ def block_mark(fmt: str, attrs: Mapping[str, Any], locator: Locator) -> tuple[st
 
 def join_parts(parts: Sequence[Part]) -> Rendered:
     """The parts with text joined by SEPARATOR, a span over exactly each marked part's
-    text, and each marked part's (reason, passage hash) by its key."""
+    text, each marked part's (reason, passage hash) by its key, and where each keyed
+    part's text starts."""
     pieces: list[str] = []
     spans: list[HiddenSpan] = []
     marks: dict[str, tuple[str, str]] = {}
+    starts: dict[str, int] = {}
     at = 0
     for p in parts:
         if not p.text.strip():
@@ -207,6 +227,8 @@ def join_parts(parts: Sequence[Part]) -> Rendered:
         if pieces:
             pieces.append(SEPARATOR)
             at += len(SEPARATOR)
+        if p.key:
+            starts[p.key] = at
         if p.reason:
             sha = passage_sha256(p.text)
             spans.append(HiddenSpan(sha, p.reason, p.place, at, at + len(p.text)))
@@ -214,7 +236,7 @@ def join_parts(parts: Sequence[Part]) -> Rendered:
                 marks[p.key] = (p.reason, sha)
         pieces.append(p.text)
         at += len(p.text)
-    return Rendered("".join(pieces), tuple(spans), marks)
+    return Rendered("".join(pieces), tuple(spans), marks, starts)
 
 
 def spans_json(spans: Sequence[HiddenSpan], *, checked: bool) -> str:
@@ -267,9 +289,31 @@ def verified(content: str, spans: Sequence[HiddenSpan]) -> bool:
     return True
 
 
+def merged(content: str, spans: Sequence[HiddenSpan]) -> tuple[HiddenSpan, ...]:
+    """`spans` over `content` sorted, each run of overlapping ones one span over their
+    union, named by a held placeholder among them, else by the first: in order and apart,
+    as `verified` takes them. Each span's passage hash is computed over `content`, once
+    per span returned, so the hashing stays linear in the text however the spans nest."""
+    runs: list[tuple[int, int, HiddenSpan]] = []  # start, end, the span that names it
+    for s in sorted(spans, key=lambda s: (s.start, s.end)):
+        if runs and s.start < runs[-1][1]:
+            start, end, name = runs[-1]
+            named = s if s.reason == HELD and name.reason != HELD else name
+            runs[-1] = (start, max(end, s.end), named)
+        else:
+            runs.append((s.start, s.end, s))
+    return tuple(
+        HiddenSpan(passage_sha256(content[start:end]), name.reason, name.place, start, end)
+        for start, end, name in runs
+    )
+
+
 def excluded(span: HiddenSpan, visible: Collection[str] = ()) -> bool:
     """Whether default reads leave the passage out: a detected reason, not a hidden slide
-    or sheet, whose passage no person shows to agents (`visible`)."""
+    or sheet, whose passage no person shows to agents (`visible`); a held secret's
+    placeholder always."""
+    if span.reason == HELD:
+        return True
     return span.reason not in LABELLED_ONLY and span.passage_sha256 not in visible
 
 
@@ -403,11 +447,12 @@ def shape_changed(
 
 
 def new_since_review(spans: Sequence[HiddenSpan], reviewed: Collection[str]) -> list[str]:
-    """The detected passages of `spans` no person has reviewed, in order, unique."""
+    """The detected passages of `spans` no person has reviewed, in order, unique; a held
+    secret's placeholder is not one (no person shows it)."""
     seen = set(reviewed)
     out: list[str] = []
     for s in spans:
-        if s.reason in DETECTED and s.passage_sha256 not in seen:
+        if s.reason in DETECTED and s.reason != HELD and s.passage_sha256 not in seen:
             seen.add(s.passage_sha256)
             out.append(s.passage_sha256)
     return out
@@ -434,10 +479,11 @@ def row_shape(row: Any) -> str:
 
 def mark_for(reason: str, passage: str, visible: Collection[str] = ()) -> ChunkMark:
     """The mark of a chunk cut from one block: hidden when the reason is detected and no
-    person shows its passage."""
+    person shows its passage; a held secret's always."""
     if not reason:
         return VISIBLE
-    return ChunkMark(reason, passage, int(reason in DETECTED and passage not in visible))
+    shown = passage in visible and reason != HELD
+    return ChunkMark(reason, passage, int(reason in DETECTED and not shown))
 
 
 def chunk_marks(
@@ -446,14 +492,17 @@ def chunk_marks(
     visible: Collection[str] = (),
 ) -> list[ChunkMark]:
     """Per chunk (its (start, end) in the text, or None when not located): the first span
-    it overlaps names its reason and passage; it is hidden when it overlaps any excluded
-    span (a chunk mixing visible and hidden text is left out). A chunk not located may
-    hold any passage: the first excluded span names it, else the first detected one, and
-    it is hidden when any span is excluded. So a chunk marked without a reason holds no
-    detected passage (`reflagged` relies on it)."""
+    it overlaps names its reason and passage, a held secret's placeholder before any
+    other, so a chunk that holds one is never embedded; it is hidden when it overlaps any
+    excluded span (a chunk mixing visible and hidden text is left out). A chunk not
+    located may hold any passage: a held placeholder names it, else the first excluded
+    span, else the first detected one, and it is hidden when any span is excluded. So a
+    chunk marked without a reason holds no detected passage (`reflagged` relies on it)."""
     ends = [s.end for s in spans]
-    named = next((s for s in spans if excluded(s, visible)), None) or next(
-        (s for s in spans if s.reason in DETECTED), None
+    named = (
+        next((s for s in spans if s.reason == HELD), None)
+        or next((s for s in spans if excluded(s, visible)), None)
+        or next((s for s in spans if s.reason in DETECTED), None)
     )
     unlocated = (
         VISIBLE
@@ -475,7 +524,8 @@ def chunk_marks(
             out.append(VISIBLE)
             continue
         hidden = int(any(excluded(s, visible) for s in over))
-        out.append(ChunkMark(over[0].reason, over[0].passage_sha256, hidden))
+        first = next((s for s in over if s.reason == HELD), over[0])
+        out.append(ChunkMark(first.reason, first.passage_sha256, hidden))
     return out
 
 

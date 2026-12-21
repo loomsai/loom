@@ -84,13 +84,13 @@ class _World:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
         self.events: dict[str, RemovalEvent] = {}
-        self.event_reads: list[tuple[str, list[str], datetime]] = []
+        self.event_reads: list[tuple[str, dict[str, datetime]]] = []
         self.retention_days = 0
         self.postgres = False
 
-        async def removal_events(org: str, ns: str, uris: Any, since: datetime) -> Any:
-            self.event_reads.append((ns, sorted(uris), since))
-            return {u: self.events[u] for u in uris if u in self.events}
+        async def removal_events(org: str, ns: str, deleted_at: Any) -> Any:
+            self.event_reads.append((ns, dict(deleted_at)))
+            return {u: self.events[u] for u in deleted_at if u in self.events}
 
         async def retention(org: str, ns: str) -> int:
             return self.retention_days
@@ -127,7 +127,14 @@ def _event(event_type: str, actor: str = "human:ana", at: datetime = T0) -> Remo
 CASES: list[tuple[str, Any, list[Removal], RemovalEvent | None, str, int, str, bool]] = [
     *[
         (f"privacy {c}", _head(), [_record("privacy", c)], None, "", 0, c, True)
-        for c in ("retention", "store_deleted", "rule", "channel_change", "optout")
+        for c in (
+            "retention",
+            "store_deleted",
+            "rule",
+            "channel_change",
+            "optout",
+            "credential_revoked",
+        )
     ],
     (
         "purged, no row left",
@@ -160,6 +167,35 @@ CASES: list[tuple[str, Any, list[Removal], RemovalEvent | None, str, int, str, b
         "store_retired",
         False,
     ),
+    *[
+        # A sync retirement's own record names its cause over the sync's delete row.
+        (
+            f"the sync's delete, recorded {c}",
+            _head(),
+            [_record("restorable", c)],
+            _event("knowledge.delete", SYNC_WORKER_ACTOR),
+            "",
+            0,
+            c,
+            False,
+        )
+        for c in ("source_retired", "copy_expired")
+    ],
+    *[
+        # A restore keeps the doc_id and leaves the record of the retirement it undid; the
+        # audit row of the tombstone that came after it gives the cause.
+        (
+            f"a person's {event_type} after a restore of a sync retirement",
+            _head(),
+            [_record("restorable", "store_retired", at=T0 - timedelta(days=1))],
+            _event(event_type),
+            "",
+            0,
+            want,
+            False,
+        )
+        for event_type, want in (("knowledge.delete", "deleted"), ("knowledge.move", "moved"))
+    ],
     (
         "the sync's delete",
         _head(),
@@ -212,11 +248,11 @@ async def test_each_rule_gives_its_cause(
     assert (at == T0) is timed
 
 
-def test_the_only_causes_no_rule_gives_are_the_two_only_a_listing_reads() -> None:
+def test_the_only_cause_no_rule_gives_is_the_one_only_a_listing_reads() -> None:
     """Fails when a cause is added to REMOVAL_CAUSES that no rule here gives and that is
     not named as left to the deleted list."""
     produced = {c[6] for c in CASES}
-    assert set(REMOVAL_CAUSES) - produced == {"copy_expired", "excluded"}
+    assert set(REMOVAL_CAUSES) - produced == {"excluded"}
 
 
 @pytest.mark.asyncio
@@ -244,17 +280,6 @@ async def test_a_record_of_an_earlier_document_at_the_address_does_not_count(
         "deleted",
         None,
     )
-
-
-@pytest.mark.asyncio
-async def test_an_audit_row_older_than_the_tombstone_is_of_an_earlier_deletion(
-    world: _World,
-) -> None:
-    """Fails when a move a restore undid names the cause of a later delete."""
-    world.events[URI] = _event("knowledge.move", at=T0 - timedelta(days=2))
-    assert await world.cause(_head()) == ("deleted", None)
-    world.events[URI] = _event("knowledge.move", at=T0 + timedelta(seconds=30))
-    assert await world.cause(_head()) == ("moved", None)
 
 
 @pytest.mark.asyncio

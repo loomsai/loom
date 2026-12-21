@@ -97,8 +97,8 @@ export function PendingApprovalsList({
           <div className="py-6 text-sm text-text-muted text-center">
             No one's waiting for your approval.
             <div className="text-xs text-text-muted mt-1.5">
-              Join requests on namespaces you admin show up here, and for an org admin those on namespaces nobody
-              administers. To invite someone proactively, head to Namespaces in your org → Namespaces you manage.
+              Join requests on namespaces you admin show up here, and those on namespaces nobody administers that you
+              may decide. To invite someone proactively, head to Namespaces in your org → Namespaces you manage.
             </div>
             <Button
               type="secondary"
@@ -172,7 +172,7 @@ export function PendingApprovalsList({
               )}
               <div className="text-xs text-text-muted mt-0.5">
                 {it.has_admin === false && (
-                  <>{it.kind === "code" ? "no maintainer" : "no admin"}: org admins decide · </>
+                  <>{it.kind === "code" ? "no maintainer" : "no admin"} yet: you may decide it · </>
                 )}
                 {it.current_role !== it.requested_role && <>currently {it.current_role} · </>}
                 {it.pending_since && <>requested {relativeTime(it.pending_since)}</>}

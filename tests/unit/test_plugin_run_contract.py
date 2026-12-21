@@ -36,7 +36,7 @@ from server.tasks.api.models_task import (
     TaskListOutput,
 )
 from server.tasks.store.repo import TASK_READ_FIELDS
-from tests.unit.test_run_intent_transports import _health
+from tests.unit._health_client import health_client
 
 _ROOT = Path(__file__).resolve().parents[2]
 _PLUGIN = _ROOT / "integrations/claude-code-plugin"
@@ -166,7 +166,7 @@ def test_the_health_keys_the_plugin_keeps_are_in_the_servers_answer(
 ) -> None:
     """The keys the plugin keeps from `GET /v1/health` (lib/run-flags.mjs) are in the
     answer the route serves, with the type the plugin reads."""
-    answer = _health(monkeypatch).get("/v1/health").json()
+    answer = health_client(monkeypatch).get("/v1/health").json()
     for key, value in _wire()["responses"]["health"].items():
         assert key in answer, key
         assert type(answer[key]) is type(value), key

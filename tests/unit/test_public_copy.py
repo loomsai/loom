@@ -231,10 +231,13 @@ SELF = "tests/unit/test_public_copy.py"
 # A translation of the same path is covered too.
 COMPARISON_COPY = (
     "docs/guides/compare-coding-agent-memory.md",
+    "docs/guides/best-memory-mcp-server-for-coding-agents.md",
+    "docs/guides/local-memory-server-without-docker.md",
     "docs/guides/loom-vs-mem0.md",
     "docs/guides/loom-vs-claude-mem.md",
     "docs/guides/loom-vs-supermemory.md",
     "docs/guides/mem0-alternatives.md",
+    "docs/guides/claude-mem-alternatives.md",
     "docs/guides/best-memory-for-claude-code.md",
     "docs/guides/best-memory-for-codex.md",
     "docs/guides/best-memory-for-cursor.md",

@@ -4,6 +4,8 @@ check."""
 
 from __future__ import annotations
 
+from typing import Literal
+
 from server.memory.store.graph_support import (
     PAIRS,
     WALKED_RELATIONS,
@@ -19,6 +21,12 @@ from server.memory.store.graph_support import (
 STRONGEST_PROVENANCE_SQL = (
     "argMin(provenance, multiIf(provenance = 'extracted', 0, provenance = 'facet', 2, 1))"
 )
+# The validity interval of one aggregated edge: the span of its observations' intervals. A
+# bound one observation leaves open (NULL) is open for the edge, which `min` and `max`
+# alone would not say: they skip NULL.
+_VALIDITY_SQL = """,
+               if(countIf(valid_from IS NULL) > 0, NULL, min(valid_from)) AS valid_from,
+               if(countIf(valid_to IS NULL) > 0, NULL, max(valid_to)) AS valid_to"""
 
 # One primary-key range over the SummingMergeTree the entity_degree MV feeds:
 # the sum is the entity's total co-occurrence degree in the namespace (the
@@ -44,11 +52,18 @@ def _traverse_hop_sql(
     supported: bool = False,
     past: bool = False,
     windowed: bool = False,
+    closure: Literal["out", "in"] | None = None,
 ) -> str:
     """One hop of facts.traverse: the aggregated bidirectional edge set out
     of `frontier`, minus `visited`, top-K pairs per parent. The forward
     half is a primary-key range on (org, namespace, entity_a); the reverse
     half scans the namespace's edges once.
+
+    `closure`, for a typed hop ranked by `co_occur` and not `windowed`: one half only,
+    `out` (the frontier is the subject) or `in` (the frontier is the object), and no
+    per-parent top-K. Each node not visited is returned once, through its strongest
+    edge (`LIMIT 1 BY dst`), and at most `cap` of them, so the cap counts nodes, not
+    rows: several relations or parents reaching one node take one place.
 
     `supported`: a pair, or with `typed` a relation, is kept only while a row stands
     behind it (`graph_support.followed_sql`; `past` for a walk with `as_of`), tested on
@@ -68,6 +83,8 @@ def _traverse_hop_sql(
     then name as the tie-break, and return the joined `degree` so the
     hub policy needs no second read. A neighbour the degree table does
     not know ranks as fully specific (degree taken as the pair itself)."""
+    if closure is not None and (not typed or windowed or rank_by != "co_occur"):
+        raise ValueError("a closure hop is typed, ranked by co_occur and not windowed")
     counts = _INTERVAL_COUNTS if supported and past else ""
     open_ended = _OPEN_ENDED if counts else ""
     fact = WALKED_RELATIONS if typed else PAIRS
@@ -75,30 +92,40 @@ def _traverse_hop_sql(
     if stated:
         counts = _FACET_ONLY + counts
     if typed:
-        edge_union = f"""
+        out_half = f"""
                 SELECT subject AS src, object AS dst, co_occur,
-                       relation, 'out' AS direction, provenance{stated}{open_ended}
+                       relation, 'out' AS direction, provenance,
+                       valid_from, valid_to{stated}{open_ended}
                 FROM loom.entity_triples
                 WHERE org = {{org:String}}
                   AND namespace = {{ns:String}}
                   AND subject IN {{frontier:Array(String)}}
                   {relation_predicate}
-                  {validity_predicate}
-                UNION ALL
+                  {validity_predicate}"""
+        in_half = f"""
                 SELECT object AS src, subject AS dst, co_occur,
-                       relation, 'in' AS direction, provenance{stated}{open_ended}
+                       relation, 'in' AS direction, provenance,
+                       valid_from, valid_to{stated}{open_ended}
                 FROM loom.entity_triples
                 WHERE org = {{org:String}}
                   AND namespace = {{ns:String}}
                   AND object IN {{frontier:Array(String)}}
                   {relation_predicate}
-                  {validity_predicate}
+                  {validity_predicate}"""
+        halves = {"out": out_half, "in": in_half}
+        if closure is None:
+            edge_union = f"""{out_half}
+                UNION ALL{in_half}
+        """
+        else:
+            edge_union = f"""{halves[closure]}
         """
     else:
         # A retired edge (invalid_at set) is not walked.
         edge_union = f"""
                 SELECT entity_a AS src, entity_b AS dst, co_occur,
-                       '' AS relation, '' AS direction, '' AS provenance{open_ended}
+                       '' AS relation, '' AS direction, '' AS provenance,
+                       valid_from, valid_to{open_ended}
                 FROM loom.entity_edges
                 WHERE org = {{org:String}}
                   AND namespace = {{ns:String}}
@@ -107,7 +134,8 @@ def _traverse_hop_sql(
                   {validity_predicate}
                 UNION ALL
                 SELECT entity_b AS src, entity_a AS dst, co_occur,
-                       '' AS relation, '' AS direction, '' AS provenance{open_ended}
+                       '' AS relation, '' AS direction, '' AS provenance,
+                       valid_from, valid_to{open_ended}
                 FROM loom.entity_edges
                 WHERE org = {{org:String}}
                   AND namespace = {{ns:String}}
@@ -121,7 +149,7 @@ def _traverse_hop_sql(
         -- aggregate-in-aggregate and reject the query with ILLEGAL_AGGREGATION.
         SELECT src, dst, relation, direction,
                toUInt32(sum(co_occur)) AS pair_co_occur,
-               {STRONGEST_PROVENANCE_SQL} AS provenance{counts}
+               {STRONGEST_PROVENANCE_SQL} AS provenance{_VALIDITY_SQL}{counts}
         FROM (
 {edge_union}
         )
@@ -135,6 +163,7 @@ def _traverse_hop_sql(
     ]
     if supported and windowed:
         return _windowed_hop_sql(pairs, tested, rank_by=rank_by, past=past, fact=fact)
+    returned = ", ".join(_HOP_COLUMNS)
     reached = ""
     if supported:
         # The facts the hop reached and may still visit: the support test keys the links
@@ -150,25 +179,33 @@ def _traverse_hop_sql(
             past=past,
         )
         pairs = f"""
-        SELECT {", ".join(_HOP_COLUMNS)}
+        SELECT {returned}
         FROM reached
         WHERE {followed_sql(past=past, fact=fact)}
     """
     if rank_by == "co_occur":
+        # A closure keeps no per-parent top-K: each new node once, through its strongest
+        # edge, so `cap` counts nodes.
+        limit = (
+            """ORDER BY src, pair_co_occur DESC, dst
+    LIMIT {top_k_per_hop:UInt32} BY src"""
+            if closure is None
+            else """ORDER BY pair_co_occur DESC, src, dst
+    LIMIT 1 BY dst
+    LIMIT {cap:UInt32}"""
+        )
         return f"""{reached}
-    SELECT src, dst, relation, direction, pair_co_occur, provenance
+    SELECT {returned}
     FROM (
 {pairs}
     )
     WHERE NOT has({{visited:Array(String)}}, dst)
-    ORDER BY src, pair_co_occur DESC, dst
-    LIMIT {{top_k_per_hop:UInt32}} BY src
+    {limit}
     """
     return f"""{reached}
-    SELECT src, dst, relation, direction, pair_co_occur, provenance, degree
+    SELECT {returned}, degree
     FROM (
-        SELECT p.src AS src, p.dst AS dst, p.relation AS relation, p.direction AS direction,
-               p.pair_co_occur AS pair_co_occur, p.provenance AS provenance,
+        SELECT {", ".join(f"p.{column} AS {column}" for column in _HOP_COLUMNS)},
                {_DEGREE_AND_SCORE[rank_by]} AS rank_score
         FROM (
 {pairs}
@@ -284,7 +321,16 @@ def _edge_set_sql(
 
 
 # What a hop returns of each pair, and a path frontier, before the rank.
-_HOP_COLUMNS = ("src", "dst", "relation", "direction", "pair_co_occur", "provenance")
+_HOP_COLUMNS = (
+    "src",
+    "dst",
+    "relation",
+    "direction",
+    "pair_co_occur",
+    "provenance",
+    "valid_from",
+    "valid_to",
+)
 _PATH_COLUMNS = ("src", "dst", "relation", "direction", "pair_co_occur", "valid_from", "valid_to")
 _COUNT_COLUMNS = ("open_rows", "ended_rows")
 # Whether an observation has no recorded end, read beside the columns of an edge.
@@ -325,9 +371,7 @@ def _path_frontier_sql(
     counts = _INTERVAL_COUNTS if supported and past else ""
     pairs = f"""
             SELECT src, dst, relation, direction,
-                   toUInt32(sum(co_occur)) AS pair_co_occur,
-                   min(valid_from) AS valid_from,
-                   if(countIf(valid_to IS NULL) > 0, NULL, max(valid_to)) AS valid_to{counts}
+                   toUInt32(sum(co_occur)) AS pair_co_occur{_VALIDITY_SQL}{counts}
             FROM (
 {edge_union}
             )

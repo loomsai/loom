@@ -117,7 +117,10 @@ test("the dialog accepts the recommendation, the row stays as Answered, and the 
   await expect(dismiss).toHaveCount(0);
   expect(calls["task.cancel"]?.[0]).toMatchObject({ task_id: "q-newer", reason: "Not ours to decide" });
   expect(calls["question.answer"]).toHaveLength(1);
-  const dismissed = page.getByRole("rowgroup", { name: /^Closed/ }).getByRole("row", { name: "Question q-newer" });
+  // The list shows the oldest 20 rows first. The newer question is below them.
+  const closed = page.getByRole("rowgroup", { name: /^Closed/ });
+  await closed.getByRole("button", { name: /^Show all \d+$/ }).click();
+  const dismissed = closed.getByRole("row", { name: "Question q-newer" });
   await expect(dismissed.getByText(/Dismissed/)).toBeVisible();
 });
 

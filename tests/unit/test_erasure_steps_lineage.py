@@ -1,7 +1,8 @@
 """The erasure steps over lineage edges (`server.erasure.store.steps_lineage`): stamps
 that land above every version read, keys chosen from every version so a resumed step
-finishes, a bound on rounds, slices that fit one form field, and the repair of an erasure
-a build with no step for the table completed, bounded to the versions before its census."""
+finishes, a bound on rounds, slices that fit one form field, the repair of an erasure a
+build with no step for the table completed, bounded to the versions before its census,
+and the delete of the proposals quoting a user's documents."""
 
 from __future__ import annotations
 
@@ -221,6 +222,73 @@ async def test_each_slice_is_stamped_above_its_own_top(scope: str) -> None:
         assert insert.params["keys"] == delete.params["keys"]
         top = max(tops[key[4]] for key in insert.params["keys"])
         assert insert.params["v"] >= top + steps_lineage.SCRUB_MARGIN
+
+
+async def _propose(
+    ch: KeptCH, proposal_id: str, quoted_in: str, uri: str, doc_user_id: str, version: int
+) -> None:
+    """A version of a proposal of a `trunk` decision that quotes `uri` of `quoted_in`."""
+    row = {
+        "org": "o",
+        "namespace": "trunk",
+        "memory_key": "decision:k",
+        "proposal_id": proposal_id,
+        "said_at": "2026-01-01 00:00:00",
+        "doc_namespace": quoted_in,
+        "source_uri": uri,
+        "doc_user_id": doc_user_id,
+        "quotes": '[{"text": "ship it now"}]',
+        "state": "pending",
+        "version": version,
+    }
+    await ch.insert(steps_lineage.PROPOSALS, [row])
+
+
+@local
+async def test_a_user_erasure_deletes_the_proposals_quoting_the_users_documents(
+    tmp_path: Path,
+) -> None:
+    """On the production tables, the delete binds the user's documents by hash: every
+    version of a proposal quoting one goes, and so does one naming the user as its
+    document's writer, also for a user with no document left. A proposal quoting another
+    writer's document, or the user's address in another namespace, stays."""
+    ch = KeptCH(tmp_path, ddl("decision_proposals"), ddl("documents"))
+    await ch.execute(
+        "INSERT INTO loom.documents (org, namespace, source_uri, user_id) VALUES"
+        " ('o', 'docs', 'doc.md', 'u'), ('o', 'docs', 'other.md', 'w')"
+    )
+    for proposal in (
+        ("p1", "docs", "doc.md", "", 1),
+        ("p1", "docs", "doc.md", "", 2),
+        ("p2", "gone", "gone.md", "u", 1),
+        ("p3", "docs", "other.md", "", 1),
+        ("p4", "elsewhere", "doc.md", "", 1),
+        ("p5", "gone", "gone.md", "v", 1),
+    ):
+        await _propose(ch, *proposal)
+
+    assert await steps_lineage.delete_proposals_by_user("o", "u", ch=ch) == 3
+    assert await steps_lineage.delete_proposals_by_user("o", "u", ch=ch) == 0
+    assert await steps_lineage.delete_proposals_by_user("o", "v", ch=ch) == 1
+    left = await ch.query_all(
+        f"SELECT DISTINCT proposal_id FROM {steps_lineage.PROPOSALS} ORDER BY proposal_id"
+    )
+    assert [r["proposal_id"] for r in left] == ["p3", "p4"]
+
+
+async def test_the_users_documents_are_bound_a_form_field_at_a_time() -> None:
+    """A user with more documents than one form field carries: one count a slice, each
+    with the user's id, and every slice fits the field."""
+    docs = [{"h": 2**63 + i} for i in range(10_000)]
+    ch = RecordingCH().on("AS h FROM (SELECT namespace, source_uri FROM loom.documents", docs)
+    ch.on("count() AS n FROM loom.decision_proposals", [{"n": 0}])
+    assert await steps_lineage.delete_proposals_by_user("o", "u", ch=ch) == 0
+    counts = ch.statements("count() AS n FROM loom.decision_proposals")
+    assert len(counts) > 2
+    assert sorted(h for s in counts for h in s.params["docs"]) == [d["h"] for d in docs]
+    for s in counts:
+        assert s.params["uid"] == "u"
+        assert len(ch_params.format_bind_value(s.params["docs"]).encode()) <= ch_params.FIELD_BYTES
 
 
 # A census time and the versions on either side of it.

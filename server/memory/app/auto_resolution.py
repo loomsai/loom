@@ -199,25 +199,31 @@ def kept_entry(
 
 async def refuse_outranked(
     *, org: str, namespace: str, kept: Sequence[Mapping[str, str]], path: str
-) -> None:
+) -> set[str]:
     """What a refused retirement leaves (`kept`: `kept_entries`): each row and the row
     that would have retired it are flagged `conflicted` for review, then recorded
-    (`record_refusals`). Nothing kept writes nothing. Never raises: both rows stay live
-    either way."""
+    (`record_refusals`). Nothing kept writes nothing. Returns the successors the flag
+    landed on: not one whose flag raised, or that was replaced or retired first. Never
+    raises: both rows stay live either way."""
     from server.memory.app.conflicts import mark_peers_conflicted
 
     by_successor: dict[str, list[str]] = {}
     for entry in kept:
         if entry.get("successor"):
             by_successor.setdefault(entry["successor"], []).append(entry["memory_id"])
+    flagged: set[str] = set()
     for successor, peer_ids in by_successor.items():
         try:
-            await mark_peers_conflicted(
+            landed = await mark_peers_conflicted(
                 org=org, new_memory_id=successor, peer_ids=peer_ids, namespace=namespace
             )
         except Exception as e:  # noqa: BLE001 — the rows stay live; the record still names them
             log.warning("auto_resolution: flagging a refused retirement failed: %s", e)
+            continue
+        if landed == "conflict":
+            flagged.add(successor)
     await record_refusals(org=org, namespace=namespace, kept=kept, path=path)
+    return flagged
 
 
 async def record_refusals(

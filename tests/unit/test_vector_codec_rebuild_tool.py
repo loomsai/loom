@@ -66,6 +66,7 @@ class _CH:
         self.no_probes = False  # the probe read finds no full-length vector
         self.twin_hits = 20  # of the exact read's 20 rows, the ones the twin's codes keep
         self.db_engine = "Atomic"  # the engine of the database the run's tables are in
+        self.versions = ["26.9.18.11"]  # one replica's version each
 
     def query(self, sql: str, parameters: Any = None, settings: Any = None) -> _R:
         self.queries.append(sql)
@@ -94,13 +95,13 @@ class _CH:
             row = self.t.get(str(p.get("t")))
             return _R([("ReplacingMergeTree", row["uuid"], "2000-01-01")] if row else [])
         if "system.one" in sql:
-            return _R([("h", "26.8.8.8")])
+            return _R([(f"h{i}", v) for i, v in enumerate(self.versions)])
         if "FROM system.replication_queue" in sql:  # the grant probe
             return _R([(0,)])
         if "system.replicas" in sql or "compression_codec FROM" in sql:
             return _R([])
         if "version(), hostName()" in sql:
-            return _R([("26.8.8.8", "h")])
+            return _R([("26.9.18.11", "h")])
         if "FROM system.columns" in sql:
             return _R(
                 [(c, "T", "", "", "") for c in ("org", "namespace", "embedding", "created_at")]
@@ -1220,6 +1221,29 @@ def test_the_recall_reads_rank_real_vectors_only() -> None:
     assert vcr.vector_filter("embedding", dim=DIM) in probe
     # an older version of a row whose newest one is a placeholder is never a probe
     assert "FROM loom.memory_chunks FINAL WHERE" in probe
+
+
+@pytest.mark.parametrize(
+    ("versions", "refusal"),
+    [
+        (
+            ["26.9.18.11", "26.11.2.1"],
+            "every replica must run one ClickHouse release; found ['26.11.2.1', '26.9.18.11']",
+        ),
+        (
+            ["26.8.12.3"],
+            "ClickHouse 26.8.12.3 is older than 26.8.66.20, the oldest release Loom runs on: "
+            "upgrade ClickHouse",
+        ),
+    ],
+)
+def test_replicas_on_two_releases_or_below_the_floor_refuse_the_rebuild(
+    capsys: Any, versions: list[str], refusal: str
+) -> None:
+    ch = _CH(memory_chunks=_live())
+    ch.versions = versions
+    assert _run(ch, "--yes") == tr.REFUSED and _writes(ch) == []
+    assert refusal in capsys.readouterr().out
 
 
 def test_unfinished_mutations_refuse_the_rebuild(capsys: Any) -> None:

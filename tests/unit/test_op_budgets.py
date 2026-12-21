@@ -31,6 +31,55 @@ def test_an_op_reads_its_budget_from_the_table() -> None:
     assert by_name["memory.search"].shape_budgets_p99_ms == {}
 
 
+def test_an_evidence_write_is_priced_by_its_shape() -> None:
+    by_name = {op.name: op for op in ALL_OPERATIONS}
+    assert by_name["experiment.record"].budget_p99_ms == OP_BUDGETS_P99_MS["experiment.record"]
+    assert set(by_name["memory.link"].shape_budgets_p99_ms) == {"evidence"}
+    delete = by_name["memory.delete"].shape_budgets_p99_ms
+    assert set(delete) == {"webhook", "kinds", "webhook_kinds"}
+    # A delete that announces and recomputes is noted last as both, priced above either.
+    assert delete["webhook_kinds"] >= max(delete["webhook"], delete["kinds"])
+    # Writes that can reach the recompute `lifecycle.hear_kind_changes` prices, each above
+    # its base by at least memory.delete's recompute.
+    recompute = delete["kinds"] - by_name["memory.delete"].budget_p99_ms
+    for name in (
+        "memory.set",
+        "memory.bulk_set",
+        "memory.restore",
+        "memory.move",
+        "memory.clear",
+        "memory.delete_version",
+        "namespace.rollback",
+        "conflicts.resolve",
+        "conflicts.bulk_accept",
+        "memory.reject",
+        "memory.apply",
+        "memory.set_from_messages",
+        "memory.outcome",
+        "memory.dedup_resolve",
+        "memory.proposal_decide",
+        "memory.copy_to",
+        "memory.cross_promote",
+        "memory.sweep_expired",
+        "blacklist.add",
+        "blacklist.sweep",
+        "namespace.restore",
+    ):
+        op = by_name[name]
+        assert op.shape_budgets_p99_ms["kinds"] >= op.budget_p99_ms + recompute, name
+    # Those whose experiment delete can be announced to a webhook after the hook price
+    # that shape, at least the announcement memory.delete adds over its recompute.
+    announced = delete["webhook_kinds"] - delete["kinds"]
+    for name in (
+        "memory.delete_version",
+        "memory.move",
+        "memory.apply",
+        "memory.set_from_messages",
+    ):
+        shapes = by_name[name].shape_budgets_p99_ms
+        assert shapes["webhook_kinds"] >= shapes["kinds"] + announced, name
+
+
 def test_a_long_poll_budget_is_its_wait_plus_three_seconds() -> None:
     for name in ("task.pull", "task.updates"):
         assert OP_BUDGETS_P99_MS[name] == (MAX_WAIT_SECONDS + 3) * 1000

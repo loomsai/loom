@@ -22,7 +22,9 @@ class StepClaimBusy(BackendUnavailableError):
     `holder`, who held it at the step's last read. `by_erasure`: another erasure's step
     holds it, for as long as its own statements run. `same_saga`: that step is another
     run of this step's own saga, still working, so the run that raised leaves the saga's
-    row to it."""
+    row to it. With no holder, no one claim is named: a user's documents step raises it
+    when document writes stored the user's name again after its last rewrite, and the
+    saga counts the attempt."""
 
     def __init__(self, message: str, *, holder: str | None, saga: str) -> None:
         super().__init__(message)

@@ -45,6 +45,7 @@ from tests.integration._resources import unique_org
 from tests.integration._spawn import ROOT, loom_server
 from tests.integration.test_cell_attach import (
     _args,
+    _insert_mirror_rows,
     _mode,
     _placed,
     _row,
@@ -305,10 +306,10 @@ async def _live(ch: Any, identities: list[dict[str, Any]], mode: str) -> None:
             ):
                 break
             await asyncio.sleep(0.2)
-    processes = await ch.query_all(
-        f"SELECT instance_id, pid FROM {instances.TABLE} "
-        "WHERE instance_id IN {ids:Array(String)}",
-        {"ids": sorted(expected)},
+    # Under the Postgres authority the instance rows are the cell's Postgres's too.
+    processes = await pg.fetch(
+        "SELECT instance_id, pid FROM loom.instances WHERE instance_id = ANY($1::text[])",
+        sorted(expected),
     )
     pids = {r["instance_id"]: int(r["pid"]) for r in processes}
     boot = await asyncio.to_thread(Path("/proc/sys/kernel/random/boot_id").read_text)
@@ -451,8 +452,8 @@ async def test_attach_with_two_live_api_replicas(
                     )
                     await _live(stores["ch"], identities, "recording")
                     await pg.execute("INSERT INTO loom.tenancy (org) VALUES ($1)", org)
-                    await stores["ch"].insert(
-                        "loom.namespaces", [{"org": org, "namespace": "n", "owner_email": ""}]
+                    await _insert_mirror_rows(
+                        stores["ch"], [{"org": org, "namespace": "n", "owner_email": ""}]
                     )
                     capsys.readouterr()
                     assert (

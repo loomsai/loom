@@ -79,7 +79,7 @@ async function library(page: Page) {
       json: { outcome: "updated", confirm_results: [{ index: 0, section: "", mark_id: "m-src", result: "cleared" }] },
     });
   });
-  await page.goto("/library");
+  await page.goto("/documents");
   await expect(page.getByRole("button", { name: "Preview Billing summary", exact: true })).toBeVisible();
   return confirms;
 }

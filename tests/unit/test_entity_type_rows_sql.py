@@ -12,6 +12,7 @@ import pytest
 
 from server.identity.app import namespace_ontology
 from server.identity.app.namespace_ontology import OntologyEntry
+from server.identity.store import ontology as ontology_store
 from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry, _BulkSetResult
 from server.memory.app.identity import EntityIdentity
 from server.memory.app.projections import value_sha256, write_entity_types
@@ -369,7 +370,7 @@ async def test_the_ontology_read_cuts_a_types_description_on_a_character(
             {**entry, "kind": "entity_type", "name": "gone", "status": "tombstoned"},
         ],
     )
-    monkeypatch.setattr(namespace_ontology, "get_client", lambda: ch)
+    monkeypatch.setattr(ontology_store, "_default_client", lambda: ch)
     namespace_ontology._ontology_cache.clear()
     # 160 characters of two bytes each, none split; a verb's description is unused; by
     # kind, then name; a tombstoned entry is not read.

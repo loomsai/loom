@@ -34,12 +34,13 @@ async def _walk(call: Any, key: str, rows_field: str = "rows") -> tuple[list[lis
         cursor = out.next_cursor
 
 
-# ann, bob, cat and eve own a namespace with a contact email or a password; svc owns one
-# with neither, and dan holds only a grant: both are service accounts.
+# ann, bob, cat and eve own a namespace with a contact email or a password; the service
+# accounts `sa:svc` and `sa:dan` own one with neither and hold only a grant.
 _PEOPLE = (
     ddl("namespaces"),
     ddl("namespace_grants"),
     ddl("sso_links"),
+    ddl("person_aliases"),
     ddl("audit_log"),
     "INSERT INTO loom.namespaces (org, namespace, owner_email, contact_email, password_hash,"
     " active, created_at, updated_at) VALUES"
@@ -47,19 +48,22 @@ _PEOPLE = (
     " ('o', 'bob', 'bob', '', 'x', 1, now(), now()),"
     " ('o', 'cat', 'cat', 'cat@example.com', '', 1, now(), now()),"
     " ('o', 'eve', 'eve', 'eve@example.com', '', 1, now(), now()),"
-    " ('o', 'svc-home', 'svc', '', '', 1, now(), now()),"
+    " ('o', 'svc-home', 'sa:svc', '', '', 1, now(), now()),"
     " ('other', 'zed', 'zed', 'zed@example.com', '', 1, now(), now())",
     "INSERT INTO loom.namespace_grants (org, namespace, subject, role, status, granted_by,"
-    " version) VALUES ('o', 'ann', 'dan', 'writer', 'active', 'ann', 1),"
+    " version) VALUES ('o', 'ann', 'sa:dan', 'writer', 'active', 'ann', 1),"
     " ('o', 'ann', 'cat', 'viewer', 'active', 'ann', 1)",
 )
 
 
 async def _users(monkeypatch: pytest.MonkeyPatch, **kw: Any) -> Any:
+    from server.core import org_admins
     from server.identity.api.models_admin_users import AdminUsersInput
     from server.identity.app import admin_users
 
-    monkeypatch.setattr(admin_users, "get_client", lambda: LocalCH(*_PEOPLE))
+    client = LocalCH(*_PEOPLE, ddl("org_admins"))  # admin.users reads the org admin rows too
+    monkeypatch.setattr(admin_users, "get_client", lambda: client)
+    monkeypatch.setattr(org_admins, "get_client", lambda: client)
     return await admin_users.handle_admin_users(AdminUsersInput(org="o", limit=2, **kw))
 
 
@@ -87,7 +91,7 @@ async def test_admin_users_pages_service_accounts_and_binds_the_cursor(
         return await _users(monkeypatch, cursor=cursor, include_service_accounts=True)
 
     pages, last = await _walk(page, "subject", "users")
-    assert pages == [["ann", "bob"], ["cat", "dan"], ["eve", "svc"]]
+    assert pages == [["ann", "bob"], ["cat", "eve"], ["sa:dan", "sa:svc"]]
     assert last.total == 6
     humans = await _users(monkeypatch)
     with pytest.raises(ValidationError):

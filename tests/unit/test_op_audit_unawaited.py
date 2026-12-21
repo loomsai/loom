@@ -40,6 +40,7 @@ def _op() -> SimpleNamespace:
         budget_p99_ms=1000,
         audit=True,
         idempotent=False,
+        row_scoped=False,
         audit_namespace=None,
         audit_subject=lambda body, response: {"grantee": "bob", "id": response["id"]},
     )

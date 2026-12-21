@@ -27,6 +27,7 @@ from typing import Any
 
 from server.core.ch_params import chunks
 from server.core.repo_base import _CHClient, _default_client
+from server.core.tag_sql import TagFilter, tag_where
 from server.core.vectors.patch_parts import fact_codes_first
 from server.core.vectors.search_settings import vector_search_settings
 from server.identity.domain.read_scope import ReadFilters
@@ -73,8 +74,8 @@ class SearchSet:
     # The one type asked for, or the types an unfiltered search leaves out.
     memory_type: str | None = None
     excluded_types: tuple[str, ...] = ()
-    # Any of these tags, exactly.
-    tags: tuple[str, ...] = ()
+    # The request's hard tag filter (`hard_tag_filter`); None = none.
+    tag_filter: TagFilter | None = None
     run_id: str | None = None
     session_ids: tuple[str, ...] = ()
     exclude_keys: tuple[str, ...] = ()
@@ -147,10 +148,9 @@ def as_of_set(
     else:
         passes.append("toString(memory_type) NOT IN {excluded_types:Array(String)}")
         params["excluded_types"] = list(search.excluded_types)
-    if search.tags:
+    if search.tag_filter is not None:
         tested.append("tags")
-        passes.append("hasAny(tags, {tags:Array(String)})")
-        params["tags"] = list(search.tags)
+        passes.append(tag_where(search.tag_filter, params))
     if search.run_id is not None:
         tested.append("run_id")
         passes.append("run_id = {run:String}")

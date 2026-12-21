@@ -43,7 +43,7 @@ DECLARED: dict[str, Any] = {"headers": [(b"x-loom-session-protection", b"v1")]}
 def postgres(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pg, "enabled", lambda: True)
     monkeypatch.setattr(settings, "knowledge_mirrored_sources_enabled", False)
-    monkeypatch.setattr(pg, "_latch_proof_places_by_loop", weakref.WeakKeyDictionary())
+    monkeypatch.setattr(pg._LATCH_PROOF, "_places_by_loop", weakref.WeakKeyDictionary())
     monkeypatch.setattr(pg, "_pool_places_by_loop", weakref.WeakKeyDictionary())
 
 

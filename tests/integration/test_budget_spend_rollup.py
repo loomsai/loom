@@ -1,8 +1,8 @@
 """The hourly spend rollup on a real ClickHouse: `loom.agent_spend_hourly` plus the
-ledger rows past its mark answer the cost caps' spend as the raw ledger does, its view
-starts 25 hours back, a part the mark passed is measured as missed spend, and a user
-erasure removes the user's rollup rows once the running refresh has finished. Skips
-without LOOM_CH_HOST."""
+ledger rows past its mark answer the cost caps' spend as the raw ledger does, in both
+modes' statements, its view starts 25 hours back, a part the mark passed is measured as
+missed spend, and a user erasure removes the user's rollup rows once the running refresh
+has finished. Skips without LOOM_CH_HOST."""
 
 from __future__ import annotations
 
@@ -65,12 +65,18 @@ def _server_now(ch_client: Any) -> datetime:
     return ch_client.query("SELECT now64(3)").result_rows[0][0].replace(tzinfo=UTC)
 
 
-def _spend(ch_client: Any, db: str, ns: str, *, op: str = "", uid: str = "") -> tuple:
-    """(spent, `op`'s spend, `uid`'s spend) of `ns`, read by the cost caps' statement."""
-    from server.observability.budget import spend_sql
+def _spend(
+    ch_client: Any, db: str, ns: str, *, op: str = "", uid: str = "", postgres: bool = False
+) -> tuple:
+    """(spent, `op`'s spend, `uid`'s spend) of `ns`, read by the cost caps' statement: with
+    `postgres`, the Postgres authority's, whose caps are the registry head's."""
+    from server.observability.budget import _SPEND_SQL, spend_sql
 
-    sql = _private(spend_sql(with_users=True), db)
-    params = {"pairs": [("o", ns)], "users": True}
+    if postgres:
+        sql, params = _SPEND_SQL, {"pairs": [("o", ns)], "read": [("o", ns)]}
+    else:
+        sql, params = spend_sql(with_users=True), {"pairs": [("o", ns)], "users": True}
+    sql = _private(sql, db)
     spent = own = user = 0.0
     for r in ch_client.query(sql, parameters=params).named_results():
         if r["scope"] in ("n", "t"):
@@ -134,17 +140,22 @@ def test_the_rollup_plus_the_tail_reads_as_the_raw_ledger(ch_client: Any) -> Non
             ("u", "bob", ""),
         ]
         for op, uid in (("memory.ask", "alice"), ("code.ask", "bob"), ("", "")):
-            assert _spend(ch_client, db, "n", op=op, uid=uid) == _raw(
-                ch_client, db, "n", op=op, uid=uid
-            )
+            raw = _raw(ch_client, db, "n", op=op, uid=uid)
+            assert _spend(ch_client, db, "n", op=op, uid=uid) == raw
+            assert _spend(ch_client, db, "n", op=op, uid=uid, postgres=True) == raw
         assert _spend(ch_client, db, "n", op="memory.ask", uid="alice") == (1.9375, 1.625, 1.5)
         # Rows past the mark are read from the ledger, and only those.
         _insert(ch_client, f"{db}.agent_events", [
             (now, now, "o", "n", "alice", "memory.ask", 4),
             (now, now, "o", "n", "-", "code.ask", 8),
         ])  # fmt: skip
-        assert _spend(ch_client, db, "n", op="memory.ask", uid="alice") == (13.9375, 5.625, 5.5)
-        assert _spend(ch_client, db, "m", uid="alice") == (2.0, 0.0, 2.0)
+        for postgres in (False, True):
+            assert _spend(ch_client, db, "n", op="memory.ask", uid="alice", postgres=postgres) == (
+                13.9375,
+                5.625,
+                5.5,
+            )
+            assert _spend(ch_client, db, "m", uid="alice", postgres=postgres) == (2.0, 0.0, 2.0)
     finally:
         ch_client.command(f"DROP DATABASE IF EXISTS {db} SYNC")
 

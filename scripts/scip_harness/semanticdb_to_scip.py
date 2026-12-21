@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Convert SemanticDB payloads (semanticdb-scalac) into a SCIP index.
+"""Convert SemanticDB payloads (semanticdb-scalac, or the Scala 3 compiler) into a SCIP index.
 
 The Scala lane of the JVM compiler tier: a Maven build with the
-semanticdb-scalac compiler plugin emits `.semanticdb` files under
-`target/*/META-INF/semanticdb`; this tool walks them into one
-`Index` whose symbols carry the maven coordinate, ready for
-`scip_to_delta.py` (or any SCIP consumer). `--merge-from` folds the
+semanticdb-scalac compiler plugin, or an sbt build with SemanticDB on, emits
+`.semanticdb` files under its `target/` directories; this tool walks them into
+one `Index` whose symbols carry the SCIP package `--package-name` gives, ready
+for `scip_to_delta.py` (or any SCIP consumer). `--merge-from` folds the
 documents of other indexes in, a path a later one holds winning: the harness
 writes each module's documents to a part of the pass index of their own and
 merges the parts once, at the end of the pass. `--out` is written whole, and
@@ -13,7 +13,7 @@ merges the parts once, at the end of the pass. `--out` is written whole, and
 changed source the pass index holds no document for.
 
     semanticdb_to_scip.py --sourceroot <dir> [--semanticdb-dir <dir> \
-        --package-name <groupId:artifactId> --package-version <version>] \
+        --package-name <package> --package-version <version>] \
         [--merge-from <index.scip>]... [--prefix <module dir>] [--out <index.scip>] \
         [--paths-out <paths>]
 """
@@ -353,7 +353,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--semanticdb-dir",
         default="",
-        help="the .semanticdb tree (target/*/META-INF/semanticdb) to convert",
+        help="a META-INF/semanticdb directory a build wrote under a target/ (main or test "
+        "output) to convert",
     )
     p.add_argument(
         "--merge-from",
@@ -367,7 +368,12 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="the module directory prefixed onto every document path",
     )
-    p.add_argument("--package-name", default="", help="the maven coordinate groupId:artifactId")
+    p.add_argument(
+        "--package-name",
+        default="",
+        help="the SCIP package: a Maven module's groupId:artifactId, or sbt/<project> "
+        "for an sbt project",
+    )
     p.add_argument("--package-version", default="0.0.0")
     p.add_argument("--out", default="index.scip", help="the index written, replacing any file")
     p.add_argument("--paths-out", default="", help="a file listing --out's document paths")

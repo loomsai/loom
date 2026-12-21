@@ -33,6 +33,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from server.core import runtime_overrides as ro
 from server.core.errors import LoomServerError, ValidationError
+from server.core.governance_fields import UNREAD
 from server.core.repo_base import _CHClient
 from server.settings import Settings, settings
 from server.settings._env import is_secret_field
@@ -143,7 +144,10 @@ def _whole(values: Mapping[str, Any]) -> dict[str, Any]:
     source again (`Settings.validated`): the values the validators settle on for the
     names in `values` and for every other LIVE field they move off its value in force.
     Raises pydantic's ValidationError."""
-    whole = Settings.validated({**settings.model_dump(), **values})
+    whole = Settings.validated(
+        {**settings.model_dump(), **values},
+        dashboard_local_llm_root=settings._dashboard_local_llm_root,
+    )
     return {n: getattr(whole, n) for n in values} | {
         n: getattr(whole, n)
         for n in _LIVE - values.keys()
@@ -233,14 +237,16 @@ async def change(
             )
     _judged(name, value, clear, snapshot)
     rows = dict(snapshot.get(KIND, {}))
+    # What the governance journal compares an override with: the started-with value.
+    default = to_json(Settings, name, started_with(name)) if known else UNREAD
     if clear:
-        await ro.clear(KIND, (name,), ch=ch)
+        await ro.clear(KIND, (name,), default=default, ch=ch)
         del rows[(name,)]
     else:
         # Stored as written: what a validator derives from it (a Vertex model's route) holds
         # only beside the others, so each process derives it at its own adopt.
         rows[(name,)] = to_json(Settings, name, check_field(name, value))
-        await ro.put(KIND, (name,), rows[(name,)], ch=ch)
+        await ro.put(KIND, (name,), rows[(name,)], default=default, ch=ch)
     # Applied here as every process adopts it, with the fields a validator settles from it.
     adopt({KIND: rows})
     return before, row(name) if known else None
@@ -367,6 +373,11 @@ def _ignored(name: str, raw: Any, e: ValidationError) -> None:
     if (name, repr(raw)) not in _warned:
         _warned.add((name, repr(raw)))
         log.warning("setting override %s ignored: %s", name, e.message)
+
+
+def started_with(name: str) -> Any:
+    """`name`'s value with no override in force: what this process started with."""
+    return _started_with[name] if name in _applied else getattr(settings, name)
 
 
 def _apply(name: str, value: Any) -> None:

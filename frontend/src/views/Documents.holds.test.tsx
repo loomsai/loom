@@ -84,7 +84,7 @@ describe("Legal holds in the Library", () => {
       view: "knowledge",
       pendingDocSourceUri: null,
     });
-    history.replaceState(null, "", "/library");
+    history.replaceState(null, "", "/documents");
   });
   afterEach(() => {
     cleanup();

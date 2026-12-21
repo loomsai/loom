@@ -25,7 +25,8 @@ SUITES_UNREAD = "the regression suites of the namespace could not be read; nothi
 @dataclass(frozen=True)
 class Check:
     """What a required suite says about one content of a key it covers: its current
-    revision, the state of the content under it and the deciding set's cases by outcome."""
+    revision, the state of the content under it and the deciding set's cases by outcome,
+    with those whose pinned evidence drifted."""
 
     suite: str
     revision: int
@@ -33,6 +34,7 @@ class Check:
     passed: int = 0
     failed: int = 0
     unavailable: int = 0
+    drifted: int = 0
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class Held:
     content_sha256: str
     high: bool
     identity: tuple[str, ...]
+    drifted: int = 0
 
     def wire(self, *, narrowed: bool, value_carried: bool) -> dict[str, Any]:
         """The served entry. A narrowed request reads no state and no counts; the hash
@@ -82,7 +85,12 @@ class Held:
             "state": "" if narrowed else self.state,
         }
         if not narrowed:
-            out.update(passed=self.passed, failed=self.failed, unavailable=self.unavailable)
+            out.update(
+                passed=self.passed,
+                failed=self.failed,
+                unavailable=self.unavailable,
+                drifted=self.drifted,
+            )
         out["content_sha256"] = "" if self.high and not value_carried else self.content_sha256
         return out
 
@@ -158,6 +166,7 @@ def hold(pair: Pair, check: Check, *, high: bool, identity: tuple[str, ...]) -> 
         content_sha256=pair[3],
         high=high,
         identity=identity,
+        drifted=check.drifted,
     )
 
 

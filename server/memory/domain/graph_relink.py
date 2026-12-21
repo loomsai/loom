@@ -25,7 +25,7 @@ LEGS = (TRIPLE_LINK_KEYS, PAIR_LINK_KEYS, TRIPLE_KEYS, PAIR_KEYS, CARRIED, KEPT,
 NO_VALUE = ""
 
 # The longest cursor the status row keeps (`pass_context.MAX_CURSOR`).
-MAX_CURSOR = 512  # not a setting: the width the status row stores
+MAX_CURSOR = 4096  # not a setting: the width the status row stores
 
 _COMPACT = (",", ":")
 

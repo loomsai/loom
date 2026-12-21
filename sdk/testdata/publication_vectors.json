@@ -1,0 +1,132 @@
+{
+  "description": "Publication vectors: the Idempotency-Key of each write of a publication is 'pub:<id>:' and the first 32 hex characters of SHA-256 over the JSON array [\"v1\", kind, namespace, part] with no spaces, non-ASCII characters written as they are, as UTF-8; the marker's part is ''. A document part's digest is SHA-256 of its content as UTF-8. Any other part's digest is SHA-256 of the JSON of its body with its keys sorted by code point, no spaces and non-ASCII characters written as they are, as UTF-8, without the identity fields org, namespace, agent, user_id, session_id and run_id. The bodies hold no non-integer number, which JSON writers spell differently.",
+  "keys": [
+    {
+      "name": "a-part",
+      "kind": "part",
+      "publication_id": "handbook-v3",
+      "namespace": "docs",
+      "part": "handbook/intro",
+      "key": "pub:handbook-v3:e8fb7c5268d4bfe363248ca077a3c9ca"
+    },
+    {
+      "name": "the-marker",
+      "kind": "marker",
+      "publication_id": "handbook-v3",
+      "namespace": "docs",
+      "part": "",
+      "key": "pub:handbook-v3:76e601050c4133192f4eb859294418af"
+    },
+    {
+      "name": "another-namespace",
+      "kind": "part",
+      "publication_id": "handbook-v3",
+      "namespace": "docs-eu",
+      "part": "handbook/intro",
+      "key": "pub:handbook-v3:48441ed3560be32a521561c6a7b2c172"
+    },
+    {
+      "name": "the-default-namespace",
+      "kind": "part",
+      "publication_id": "handbook-v3",
+      "namespace": "",
+      "part": "handbook/intro",
+      "key": "pub:handbook-v3:39012c9717e0f3d9a075e07b58102556"
+    },
+    {
+      "name": "non-ascii-part",
+      "kind": "part",
+      "publication_id": "r.2_b",
+      "namespace": "docs",
+      "part": "Prüfbericht — 日本 𝄞",
+      "key": "pub:r.2_b:609d28ee9b1abdef004827c3320f3a6c"
+    },
+    {
+      "name": "quotes-and-backslashes",
+      "kind": "part",
+      "publication_id": "0",
+      "namespace": "docs",
+      "part": "say \"hi\"\\n\ttab",
+      "key": "pub:0:8e3ef9a3b127215d0c1c6da5fda3f29a"
+    }
+  ],
+  "contents": [
+    {
+      "name": "ascii",
+      "content": "# Intro\n\nInstall the agent.\n",
+      "sha256": "1681a30fccb406b61a8480c20758ed46216f734ee8571025fd93db65fcce8ccf"
+    },
+    {
+      "name": "empty",
+      "content": "",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "non-ascii",
+      "content": "Grüße — 日本語 𝄞",
+      "sha256": "dc6184630bd5717e3b45acde4e281bc191ed9333fddc2901133e00e417f65dc3"
+    }
+  ],
+  "bodies": [
+    {
+      "name": "flat",
+      "body": {
+        "memory_key": "release/notes",
+        "value": "shipped",
+        "memory_type": "semantic"
+      },
+      "sha256": "529144f3ed8b2ca6728653ee464a09873b5f3d6edca2d486ced5f56b15cacf91"
+    },
+    {
+      "name": "identity-left-out",
+      "body": {
+        "org": "acme",
+        "namespace": "docs",
+        "agent": "w",
+        "user_id": "-",
+        "session_id": "-",
+        "run_id": "-",
+        "memory_key": "release/notes",
+        "value": "shipped",
+        "memory_type": "semantic"
+      },
+      "sha256": "529144f3ed8b2ca6728653ee464a09873b5f3d6edca2d486ced5f56b15cacf91"
+    },
+    {
+      "name": "nested-and-unordered",
+      "body": {
+        "z": [
+          3,
+          1,
+          {
+            "b": true,
+            "a": null
+          }
+        ],
+        "a": {
+          "y": "é",
+          "x": -7
+        },
+        "m": false
+      },
+      "sha256": "c70365213ba7c86ef67ec6a4cb59cdd832af45fdbcb2f8b816b1ef571b02f0ad"
+    },
+    {
+      "name": "non-ascii-keys",
+      "body": {
+        "été": "summer",
+        "eta": "日",
+        "𝄞": 1,
+        "Ａ": 2
+      },
+      "sha256": "2db9e811a2303f10f71ce5ac79e3506873478efd6b02e0df741786237392264e"
+    },
+    {
+      "name": "escapes",
+      "body": {
+        "text": "line\nnext \"quoted\" \\ back\ttab\u0001"
+      },
+      "sha256": "d0787fb4fe65e54c4eddeed92f893df92dc5caac2e73de9da723cab09915d095"
+    }
+  ]
+}

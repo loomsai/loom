@@ -18,6 +18,7 @@ from server.code.app import repo_scope
 from server.core.errors import NotFoundError, OverloadedError, ValidationError
 from server.knowledge.app import code_drafts
 from server.knowledge.app.code_drafts import CodeDraftState
+from server.observability.event_args import bounded_error
 from server.operations.base import Role
 
 RID = "a1b2c3d4e5"
@@ -159,6 +160,15 @@ async def test_reader_gets_unknown_states(world: World) -> None:
     assert world.states_read == []  # a reader's answer never says whether a draft waits
 
 
+async def test_a_narrowed_maintainer_may_not_draft(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(handler, "request_narrowed", lambda: True)
+    answer = await _call()
+    assert answer.may_draft is False
+    assert [t.state for t in answer.targets] == ["none", "none"]
+
+
 async def test_drafts_read_failure_degrades(world: World) -> None:
     world.drafts_fail = True
     answer = await _call()
@@ -199,6 +209,57 @@ async def test_unreadable_repository_is_404(world: World) -> None:
     with pytest.raises(NotFoundError) as missing:
         await _call(repo="acme/secret")
     assert missing.value.message == "No repository acme/secret here, or you can't read it."
+
+
+async def test_a_missing_repository_whose_reduction_holds_an_at_sign_is_not_named(
+    world: World,
+) -> None:
+    """Fails when the refusal names a reference by a reduction that holds an `@`: the
+    text before it can be a part of a user info."""
+    with pytest.raises(NotFoundError) as missing:
+        await _call(repo="ci:made/up@git.example/acme/nothing")
+    assert missing.value.message == "No repository of that name here, or you can't read it."
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/srv/git/acme/nothing.git",
+        "file:///srv/git/acme/nothing.git",
+        "C:/Users/ci/acme/nothing",
+    ],
+)
+async def test_a_missing_repository_named_by_a_path_on_the_machine_is_not_named(
+    world: World, path: str
+) -> None:
+    """Fails when the refusal names a reference that is a path on the machine, plain, as
+    a `file` URL or with a drive letter: it then holds a folder of the path."""
+    with pytest.raises(NotFoundError) as missing:
+        await _call(repo=path)
+    assert missing.value.message == "No repository of that name here, or you can't read it."
+
+
+# References that hold a percent-encoded `@`, `?` or `#`, with a scheme and without one.
+ESCAPED_REFS = (
+    "ssh://ci:made-up%40git.example/acme/nothing.git",
+    "ci%40git.example:acme/nothing.git",
+    "git.example/acme/nothing%3Fmade-up",
+    "https://git.example/acme/nothing%23made-up",
+)
+
+
+@pytest.mark.parametrize("sent", ESCAPED_REFS)
+async def test_a_missing_repository_named_with_a_percent_encoded_character_is_not_named(
+    world: World, sent: str
+) -> None:
+    """Fails when the refusal, or the first line the ledger keeps of it, names a
+    reference that holds a percent-encoded `@`, `?` or `#`: either then holds a part of
+    the value sent."""
+    with pytest.raises(NotFoundError) as missing:
+        await _call(repo=sent)
+    refusal = "No repository of that name here, or you can't read it."
+    assert missing.value.message == refusal
+    assert bounded_error(missing.value) == ("NotFoundError", refusal)
 
 
 @pytest.mark.parametrize("path", [".", "/", "src/../a.py"])

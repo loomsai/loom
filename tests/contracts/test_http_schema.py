@@ -76,6 +76,9 @@ def transport(monkeypatch: pytest.MonkeyPatch):
     ]
     assert request["type"] == "object"
     request["additionalProperties"] = False
+    # A budget below the synthetic reply refuses it: tests/unit/test_reply_budget_receipts.py
+    # holds that answer.
+    del request["properties"]["reply_chars"]
     for field in request["properties"].values():
         if field.get("type") == "string":
             field["maxLength"] = min(field.get("maxLength", 32), 32)

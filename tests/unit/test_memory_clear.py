@@ -224,6 +224,40 @@ async def test_clear_star_user_tombstones_without_a_user_filter(
     assert "uid" not in memory_read.params
 
 
+@pytest.mark.asyncio
+async def test_clear_records_its_open_axes_as_star(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fails when a clear's governance record names an open axis "-", the value of a row
+    with no agent or session: a clear takes every session's rows, here every agent's."""
+    import json
+
+    from server.core.store import governance_outbox
+    from server.memory import store as memory_repo
+    from server.memory.api.models_crud import MemoryClearInput
+    from server.memory.app.handlers import handle_memory_clear
+    from server.settings import settings
+
+    recorded: list[dict] = []
+
+    async def insert_ch(rows: list[dict], **_: object) -> None:
+        recorded.extend(rows)
+
+    async def fake_bulk(**_: object) -> dict[str, int]:
+        return {"loom.memory": 1}
+
+    monkeypatch.setattr(settings, "governance_journal_store", "bucket")
+    monkeypatch.setattr(governance_outbox, "insert_ch", insert_ch)
+    monkeypatch.setattr(memory_repo, "bulk_tombstone_scope", fake_bulk)
+    await handle_memory_clear(
+        MemoryClearInput(
+            org="acme", namespace="chat", user_id="u1", agent="*", confirm_subject="u1"
+        )
+    )
+    (row,) = recorded
+    body = json.loads(row["body"])
+    assert (row["agent"], row["user_id"], row["session_id"]) == ("*", "u1", "*")
+    assert (body["agent"], body["user_id"], body["session_id"]) == ("*", "u1", "*")
+
+
 def _setup(rows: list[tuple[str, str, str, str, str]]) -> list[str]:
     """The memory and embedding rows of `rows` ((agent, user, session, key, lock_mode))."""
     cols = "org, namespace, agent, user_id, session_id, memory_key, version"

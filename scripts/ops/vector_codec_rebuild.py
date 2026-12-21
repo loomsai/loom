@@ -48,7 +48,7 @@ past lightweight UPDATEs (`OPTIMIZE FINAL` / `APPLY PATCHES` do not). The flag
 logs the live table's active patch parts, refuses to EXCHANGE unless the twin
 has none, and logs the count after.
 
-Preconditions: one ClickHouse version (26.7+) on every replica of the
+Preconditions: one ClickHouse version, at or above Loom's floor, on every replica of the
 cluster `--cluster` names (`default`; `''` checks this server only), `enable_quantized_codec`
 settable or held at 1 for this user (`allow_suspicious_codecs` too with `--chain`; a setting held
 at 1 is never sent), every replica writable, the `SYSTEM FLUSH ASYNC INSERT QUEUE` and
@@ -112,6 +112,7 @@ if (_ROOT := str(Path(__file__).resolve().parents[2])) not in sys.path:  # run a
 
 from scripts.ops.vector_codes_recall import coded_settings, distance_recall, meets_bar
 from server.core.ch_names import database, unqualify
+from server.core.schema import preflight
 from server.core.schema import table_rebuild as tr
 from server.core.schema.table_rebuild import (
     ABORTED,
@@ -798,8 +799,10 @@ class VectorRebuild:
             )
         }
         log("replica versions", vers)
-        if len(vers) != 1 or tuple(int(x) for x in next(iter(vers)).split(".")[:2]) < (26, 7):
-            return f"every replica must run one ClickHouse 26.7+; found {sorted(vers)}"
+        if len(vers) != 1:
+            return f"every replica must run one ClickHouse release; found {sorted(vers)}"
+        if refusal := preflight.floor_refusal(next(iter(vers))):
+            return refusal
         if why := self.codec_refusal():
             return why
         ro = self.q(

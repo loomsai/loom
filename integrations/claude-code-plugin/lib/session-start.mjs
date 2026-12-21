@@ -14,9 +14,10 @@
 // LOOM_CONTEXT_RUNS=false leaves it out; LOOM_CONTEXT_RUNS_LIMIT bounds the rows.
 
 import { createHash } from "node:crypto";
-import { WEEK_MS, durableStateDir, markWeekly, tokensOf, weeklyShownAt } from "./attention.mjs";
+import { WEEK_MS, durableStateDir, markWeekly, noticeLineOf, tokensOf, weeklyShownAt } from "./attention.mjs";
 import { CHANGED_PATHS_CAP, LOCAL_DIFF_CAP } from "./code-contract.mjs";
 import { hookClient } from "./hook-client.mjs";
+import { hostText } from "./host-text.mjs";
 import { envNumber, envSwitch, planeEnabled, pluginDefaults, promptRecallMode } from "./loom-client.mjs";
 import { recalledDataBlock } from "./prompt-recall.mjs";
 import { indexStanding } from "./repo-scope.mjs";
@@ -110,9 +111,14 @@ export function startPackBody(
     org: scope.org,
     namespace: scope.namespace,
     agent: scope.agent,
+    // A search also reads the namespaces the user took up; every startup pack,
+    // searched or not, carries their guides and pinned rows (`other_namespaces`).
     ...(recallAhead
       ? {}
-      : { query: `Resume work on ${scope.project}. Recent decisions, conventions, open issues, recurring errors.` }),
+      : {
+          query: `Resume work on ${scope.project}. Recent decisions, conventions, open issues, recurring errors.`,
+          namespace_scope: "taken_up",
+        }),
     // The session's run: a pack that names the run also
     // carries the run's scratchpad, ahead of the session note.
     run_id: runId || "-",
@@ -136,6 +142,46 @@ export function startPackBody(
     body.section_token_budgets = { runs: 300 };
   }
   return body;
+}
+
+// How the pack renders its taken-up rows: a section inside its tags, after a blank line.
+const TAKEN_UP_OPEN = "\n<taken_up_memories>\n";
+const TAKEN_UP_CLOSE = "\n</taken_up_memories>";
+
+/** The pack's text as the primer prints it: its `taken_up_memories` section without
+ *  the rows its `other_namespaces` section printed. Both read the namespaces the user
+ *  took up, the second their pins and the first the rows the search finds, so a pin
+ *  the search finds is in both. A row is an item (a line that opens with "- " and the
+ *  indented lines under it) cited by the section's citation at its place; a hit adds
+ *  `#<resource>` for a row read from a source resource, which a pin does not. Any other
+ *  line stays: an opening sentence explains labels for the sections after it too. A
+ *  key can hold a `#`, so a hit at key `a#b` goes too when `a` is pinned: only the
+ *  server knows its rows exactly. A section with no line left goes with its tags. The
+ *  section is found from the end: every section after it escapes stored text, which
+ *  cannot write its tag. */
+export function primerPackText(result) {
+  const rendered = typeof result?.rendered === "string" ? result.rendered : "";
+  const pins = result?.section_meta?.other_namespaces?.citations || [];
+  const cites = result?.section_meta?.taken_up_memories?.citations || [];
+  const pinned = (cite) => pins.some((pin) => cite === pin || String(cite).startsWith(`${pin}#`));
+  const start = rendered.lastIndexOf(TAKEN_UP_OPEN);
+  if (start < 0 || !cites.some(pinned)) return rendered;
+  const body = start + TAKEN_UP_OPEN.length;
+  const close = rendered.indexOf(TAKEN_UP_CLOSE, body);
+  const end = close < 0 ? rendered.length : close; // the pack's cut can fall inside
+  const lines = rendered.slice(body, end).split("\n");
+  // Lines that do not line up with the citations name no row.
+  if (lines.filter((line) => line.startsWith("- ")).length > cites.length) return rendered;
+  let item = -1;
+  let dropped = false;
+  const kept = lines.filter((line) => {
+    if (line.startsWith("- ")) dropped = pinned(cites[++item]);
+    else if (!line.startsWith(" ")) dropped = false;
+    return !dropped;
+  });
+  if (kept.length) return `${rendered.slice(0, body)}${kept.join("\n")}${rendered.slice(end)}`;
+  const after = close < 0 ? rendered.length : close + TAKEN_UP_CLOSE.length;
+  return rendered.slice(0, rendered[start - 1] === "\n" ? start - 1 : start) + rendered.slice(after);
 }
 
 /** The line that names the repository's memory tag, or "" without a repository:
@@ -175,18 +221,28 @@ export function repoTagLine(repo, { ownEntry = false } = {}) {
  * already over the budget without the section (the pack serves some sections
  * on top of its `token_budget`, and the hook adds its own lines) loses only
  * the section's size: the section never costs the session more of its pack
- * than it adds. A bundle that takes the text past PRIMER_TEXT_MAX characters
- * gives way to BUNDLE_PAST_TEXT_LINE, so the rest of the primer is shown
- * whole; a sentence no longer than that line, which stands in for a bundle,
- * stays.
+ * than it adds. A bundle that takes the text past PRIMER_TEXT_MAX UTF-8 bytes
+ * gives way to BUNDLE_PAST_TEXT_LINE; a sentence no longer than that line, which
+ * stands in for a bundle, stays. A primer still past PRIMER_TEXT_MAX loses whole
+ * trailing lines of the pack text, the same way, and PRIMER_CUT_LINE follows the
+ * block: the hook's own lines are kept whole. When those lines and PRIMER_CUT_LINE
+ * already pass it, no cut brings the text under, and it is printed uncut.
+ *
+ * The answer is the text as the host gets it, what is not drawn written as its
+ * escape (lib/host-text.mjs), and PRIMER_TEXT_MAX counts that text: the host
+ * counts what it is handed. So the bundle gives way, and the pack text loses its
+ * lines, for escapes anywhere in the primer.
  */
 export function renderPrimer(parts) {
-  const text = primerText(parts);
-  return text.length > PRIMER_TEXT_MAX && parts.bundle?.length > BUNDLE_PAST_TEXT_LINE.length
-    ? primerText({ ...parts, bundle: BUNDLE_PAST_TEXT_LINE })
-    : text;
+  const text = hostText(primerText(parts));
+  if (Buffer.byteLength(text) <= PRIMER_TEXT_MAX) return text;
+  const swapped = parts.bundle?.length > BUNDLE_PAST_TEXT_LINE.length;
+  return hostText(
+    primerText({ ...parts, ...(swapped && { bundle: BUNDLE_PAST_TEXT_LINE }), textMax: PRIMER_TEXT_MAX }),
+  );
 }
 
+/** The primer as it is built, before its escapes. `textMax` counts it as printed. */
 function primerText({
   notices = [],
   project,
@@ -199,6 +255,7 @@ function primerText({
   ownEntry = false,
   attention = "",
   tokenBudget = Infinity,
+  textMax = Infinity,
 }) {
   const code = codeBlock.trim();
   const tag = repoTagLine(repo, { ownEntry });
@@ -210,9 +267,9 @@ function primerText({
     code.startsWith("# Loom code index") && !code.includes("\n")
       ? [code, tag].filter(Boolean).join(" ")
       : [code, tag && `# Loom memory primer: ${tag}`].filter(Boolean).join("\n\n");
-  const render = (primer, section = attention) => {
+  const render = (primer, section = attention, cut = "") => {
     const memory = primer ? `# Loom memory primer — project: ${project}\n\n${recalledDataBlock(primer)}` : "";
-    const parts = [...notices, checkout, bundle, memory, ...lines, recordingLine, section].filter(Boolean);
+    const parts = [...notices, checkout, bundle, memory, cut, ...lines, recordingLine, section].filter(Boolean);
     return parts.length ? `${parts.join("\n\n")}\n` : "";
   };
   const packLines = rendered.trim() ? rendered.trim().split("\n") : [];
@@ -222,25 +279,50 @@ function primerText({
     dropLastLine(packLines);
     text = render(packLines.join("\n"));
   }
+  const printed = (built) => Buffer.byteLength(hostText(built));
+  // Lines that pass the limit with no memory primer: no cut of it brings the text under.
+  if (printed(render("", attention, PRIMER_CUT_LINE)) > textMax) return text;
+  for (let over = printed(text) - textMax; over > 0 && packLines.length; over = printed(text) - textMax) {
+    // The lines whose printed text covers the excess go before the next render:
+    // a render for each line would take a pack of short lines seconds.
+    for (let cut = 0; cut < over && packLines.length; ) cut += printed(dropLastLine(packLines).join("\n")) + 1;
+    text = render(packLines.join("\n"), attention, PRIMER_CUT_LINE);
+  }
   return text;
 }
 
 /** Remove the last line of `lines`, then any blank line or heading left at
  *  the end with nothing under it: a markdown heading, or a pack section's
- *  opening tag (`<procedures>`). */
+ *  opening tag (`<procedures>`). Returns the lines removed, in their order. */
 function dropLastLine(lines) {
-  lines.pop();
-  while (lines.length && (lines.at(-1).trim() === "" || /^(#{1,6}\s|<[a-z_]+>$)/.test(lines.at(-1)))) lines.pop();
+  const gone = [lines.pop()];
+  while (lines.length && (lines.at(-1).trim() === "" || /^(#{1,6}\s|<[a-z_]+>$)/.test(lines.at(-1)))) {
+    gone.unshift(lines.pop());
+  }
+  return gone;
 }
 
 /** What the SessionStart hook prints: the primer as plain text, or, with a
  *  notice for the person, Claude Code's JSON with the notice as its
- *  systemMessage and the primer as the context it adds. */
+ *  systemMessage and the primer as the context it adds. Either form holds
+ *  both texts with what is not drawn written as its escape
+ *  (lib/host-text.mjs). */
 export function sessionStartOutput(primer, notice = "") {
-  if (!notice) return primer;
-  const output = { systemMessage: notice };
-  if (primer) output.hookSpecificOutput = { hookEventName: "SessionStart", additionalContext: primer };
+  const context = hostText(primer);
+  if (!notice) return context;
+  const output = { systemMessage: hostText(notice) };
+  if (context) output.hookSpecificOutput = { hookEventName: "SessionStart", additionalContext: context };
   return `${JSON.stringify(output)}\n`;
+}
+
+/** What the SessionStart hook prints for a session whose token no header
+ *  carries: the refusal line for the person, as Claude Code's systemMessage
+ *  where the host shows one (`systemMessage`) and else as the line that makes
+ *  the agent say it, then the install-token notice (`notice`) when there is
+ *  one. The session's context holds both. */
+export function refusedStartOutput(refusal, { notice = "", systemMessage = false } = {}) {
+  const said = systemMessage ? refusal : noticeLineOf({ text: refusal });
+  return sessionStartOutput(`${[said, notice].filter(Boolean).join("\n\n")}\n`, systemMessage ? refusal : "");
 }
 
 // Code-plane orientation. The checkout's repository is resolved by the
@@ -495,9 +577,15 @@ export function groupsLine(status) {
 
 // Not a setting: Claude Code shows a hook's text whole up to 10,000 characters
 // and a longer one only as a saved file and its first 2,000 (bench/agent_arms.py
-// HOOK_PREVIEW_CHARS); Codex spills hook text over 2,500 tokens, about as long,
-// to a file. The primer holds its bundle only within it (renderPrimer).
+// HOOK_PREVIEW_CHARS); Codex spills hook text over 2,500 tokens, about 4 bytes
+// each, to a file. renderPrimer cuts the memory primer, when a cut can, to keep the
+// text within it in UTF-8 bytes of the text as printed (lib/host-text.mjs), which are
+// never fewer than its characters.
 export const PRIMER_TEXT_MAX = 10_000;
+
+/** The line after a memory primer cut to PRIMER_TEXT_MAX, under a prefix the server
+ *  knows as Loom's own words. */
+export const PRIMER_CUT_LINE = "# Loom memory primer: cut to fit session start; loom_search reaches the rest.";
 
 // Where the agent reads the files a primer bundle does not hold.
 const READ_THEM = 'loom_code_read with prefix="" reads them.';

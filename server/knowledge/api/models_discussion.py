@@ -6,9 +6,11 @@ bytes."""
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
+
+from server.core.content_tag import CONTENT
 
 
 class Turn(BaseModel):
@@ -19,6 +21,11 @@ class Turn(BaseModel):
         default="",
         description="The speaker's label as the transcript or chat shows it; '' when the store "
         "gives none.",
+    )
+    author_kind: Literal["", "person", "bot", "agent"] = Field(
+        default="",
+        description="Who wrote the turn: person, bot (an integration, app or webhook account) or "
+        "agent; '' when unknown, as for a meeting.",
     )
     offset_start_ms: int | None = Field(
         default=None,
@@ -73,7 +80,7 @@ class LowConfidenceSpan(BaseModel):
 class DiscussionParticipant(BaseModel):
     """A person who took part in a meeting or chat."""
 
-    name: str = Field(description="The participant's display name.")
+    name: Annotated[str, CONTENT] = Field(description="The participant's display name.")
     email: str | None = Field(
         default=None,
         description="The participant's email; served to namespace admins only, null for anyone "
@@ -81,12 +88,27 @@ class DiscussionParticipant(BaseModel):
     )
 
 
+class TranscribedByOut(BaseModel):
+    """The transcriber that wrote a machine transcript, and what the transcript lacks."""
+
+    backend: str = Field(
+        description="The transcriber's backend: local, or openai_compatible for a remote endpoint."
+    )
+    model: str = Field(description="The speech model's name as the transcriber declares it.")
+    lost: list[str] = Field(
+        default_factory=list,
+        description="What this machine transcript lacks: any of speakers, word_times, "
+        "word_confidence and visual.",
+    )
+
+
 class _DiscussionFields(BaseModel):
     kind: Literal["meeting", "chat"] = Field(
-        description="meeting for a transcript, chat for a Slack thread or channel-day."
+        description="meeting for a transcript; chat for a Slack thread or channel-day, an "
+        "issue with its comments, or an email thread."
     )
     title: str = Field(default="", description="The document's title.")
-    topic: str = Field(
+    topic: Annotated[str, CONTENT] = Field(
         default="", description="The meeting's topic as the store names it; '' when unknown."
     )
     item_time: datetime | None = Field(
@@ -116,6 +138,11 @@ class _DiscussionFields(BaseModel):
         default_factory=list,
         description="Words below the deployment's confidence threshold, counted as turn char "
         "ranges are; empty when the format has no confidence.",
+    )
+    transcribed_by: TranscribedByOut | None = Field(
+        default=None,
+        description="The transcriber that wrote a machine transcript (backend, model, and what "
+        "it lacks); null for a store's or an uploaded transcript.",
     )
 
 
@@ -170,5 +197,6 @@ __all__ = [
     "DiscussionHit",
     "DiscussionParticipant",
     "LowConfidenceSpan",
+    "TranscribedByOut",
     "Turn",
 ]

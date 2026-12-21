@@ -2,6 +2,7 @@
 into named templates; the router runs them against one tracker namespace and
 reports per section what it searched, `restricted_required` for incident /
 escalation / customer / instance templates on a standard namespace,
+`not_provided` for a template whose table or deciding column the source lacks,
 `tracker_unavailable` when the source fails, `empty` for no rows; the readers
 enforce the restricted class themselves and every statement is keyed or
 index-served; memory.ask hands the shapes it does not know to the same
@@ -9,6 +10,7 @@ catalogue."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any
 
@@ -17,7 +19,6 @@ import pytest
 import server.identity.app.namespace_classification as ncls
 import server.tracker.app.ask_route as ask
 import server.tracker.app.router as router
-import server.tracker.domain.namespaces as qn
 import server.tracker.store.source as src
 import server.tracker.store.source.qa_intel as qi
 from server.operations.base import Role
@@ -27,12 +28,18 @@ from server.tracker.api.models import TrackerAnswerInput
 from server.tracker.app import handlers as h
 from server.tracker.app import source as tsrc
 from server.tracker.domain import catalogue as cat
+from server.tracker.domain.columns import INSTANCES
 from server.tracker.domain.errors import TrackerUnavailable
+from server.tracker.domain.item_ids import legacy_id
+from server.tracker.store.source import contract_reports as reports
 from tests.unit._tracker_config import tracker_credentials_json, tracker_sources_json
+
+pytestmark = pytest.mark.usefixtures("seed_relations")
 
 ORG, PUB, PRIV = "clickhouse", "tracker-clickhouse", "tracker-example-private"
 REPO, PREPO = "ClickHouse/ClickHouse", "ClickHouse/example-private"
 KC = ("MergeTree", "Keeper", "S3Queue")
+AUDIENCE = {"containers": [PREPO, "acme/core-incidents"], "values": ["acme"]}
 
 
 # ---- the catalogue -------------------------------------------------------------
@@ -146,11 +153,15 @@ def test_a_number_takes_the_kind_of_the_nearest_whole_word() -> None:
 def _cfg(monkeypatch):
     qi.reset_for_tests()
     src.reset_cache_for_tests()
-    monkeypatch.setattr(settings, "tracker_org", ORG, raising=False)
     monkeypatch.setattr(
         settings,
         "tracker_sources_json",
-        tracker_sources_json(f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}', restricted=PRIV),
+        tracker_sources_json(
+            f'{{"{REPO}": "{PUB}", "{PREPO}": "{PRIV}"}}',
+            restricted=PRIV,
+            audience=AUDIENCE,
+            org=ORG,
+        ),
         raising=False,
     )
     monkeypatch.setattr(
@@ -196,17 +207,21 @@ async def test_restricted_readers_refuse_a_standard_namespace_before_reading(mon
     # public readers on the standard namespace carry the privacy predicate and the repo list
     await s.prs_touching_prefix(ORG, PUB, path_prefix="src/Storages/MergeTree/", days=14)
     sql, params, cred = up.calls[-1]
-    assert cred == "qa" and "is_private = 0 AND is_merged = 1" in sql
+    scope = "is_private = 0 AND splitByChar('#', source_id)[1] IN {scope_repos:Array(String)}"
+    assert cred == "qa" and f"{scope} AND is_merged = 1" in sql
     assert (
         params["prefix"] == "src/Storages/MergeTree/"
         and params["days"] == 14
-        and params["repos"] == [REPO]
+        and params["scope_repos"] == [REPO]
     )
     out = await s.similar_bugs(
         ORG, PUB, text="S3Queue memory leak", component="S3Queue", version="26.4"
     )
     sql, params, _ = up.calls[-2]  # the strict read: every token, title hits first
-    assert params["sources"] == ["github_issue"] and params["t0"] == [
+    # a standard namespace reads the public issues of its repositories only
+    assert "source = 'github_issue' AND" in sql and "core_incident" not in sql
+    assert params["scope_repos"] == [REPO] and "scope_containers" not in params
+    assert params["t0"] == [
         "S3QUEUE",
         "S3Queue",
         "S3queue",
@@ -234,6 +249,9 @@ async def test_restricted_readers_refuse_a_standard_namespace_before_reading(mon
 
 @pytest.mark.asyncio
 async def test_restricted_namespace_reads_the_closed_sources(monkeypatch) -> None:
+    monkeypatch.setattr(
+        settings, "tracker_restricted_repos_json", '{"incident": "acme/core-incidents"}'
+    )
     up = _Upstream([])
     monkeypatch.setattr(qi, "query_rows", up)
     s = src.TrackerSource(ORG, PRIV)
@@ -269,14 +287,13 @@ async def test_restricted_namespace_reads_the_closed_sources(monkeypatch) -> Non
     # escalations carry coarse components upstream: the name is searched as text too
     assert "hasAnyTokens(title, {t0:Array(String)})" in sql and params["t0"][1] == "S3Queue"
     await s.similar_bugs(ORG, PRIV, text="keeper timeout")
-    assert up.calls[-1][1]["sources"] == [
-        "github_issue",
-        "github_issue_private",
-        "core_incident",
-        "support_case",
-    ]
-    await s.customer_state(ORG, PRIV, org_name="Acme Corp", days=365)
-    sqls = [c[0] for c in up.calls[-3:]]
+    sql, params = up.calls[-1][0], up.calls[-1][1]
+    assert "source = 'github_issue_private'" in sql and "'core_incident', 'support_case'" in sql
+    assert params["scope_containers"] == AUDIENCE["containers"]
+    # the instances table has no audience column here: its part is left out, named
+    state = await s.customer_state(ORG, PRIV, org_name="Acme Corp", days=365)
+    assert state["not_provided"] == {"instances": [f"audience:{INSTANCES}"]}
+    sqls = [c[0] for c in up.calls[-2:]]
     assert any(
         "(hasAnyTokens(org_name, {t0:Array(String)}) AND hasAnyTokens(org_name, {t1:Array(String)}))"
         in q
@@ -284,8 +301,9 @@ async def test_restricted_namespace_reads_the_closed_sources(monkeypatch) -> Non
         for q in sqls
     )
     assert any("arrayExists(o -> (hasAnyTokens(o, {t0:Array(String)})" in q for q in sqls)
-    assert up.calls[-3][1]["t0"] == ["ACME", "Acme", "acme"]
-    assert any("cloud_instances" in q for q in sqls) and any("slack_incidents" in q for q in sqls)
+    assert up.calls[-2][1]["t0"] == ["ACME", "Acme", "acme"]
+    assert not any(INSTANCES in q for q in sqls)
+    assert any("slack_incidents" in q for q in sqls)
     assert all(c[2] == "qa" for c in up.calls)
 
 
@@ -299,8 +317,9 @@ async def test_release_blockers_changelog_and_person_shapes(monkeypatch) -> None
     assert "status = 'Blockers' AND issue_state = 'OPEN'" in sql and params["v"] == "26.3"
     assert len(up.calls) == 1  # no blockers: nothing else is read
 
-    # blockers → derived ids → issue rows and fixes edges side by side → fixing PRs by id
-    issue_id = qn.doc_id("github_issue", f"{REPO}#5")
+    # blockers → issue rows with the earlier ids of moved items, which give every id an
+    # edge may name each by → fixes edges joined to the fixing PRs by id
+    issue_id = str(legacy_id("github_issue", f"{REPO}#5"))
     calls: list[str] = []
 
     async def _q(sql, params=None, *, credential="qa", **kw):
@@ -310,7 +329,9 @@ async def test_release_blockers_changelog_and_person_shapes(monkeypatch) -> None
         if "FROM qa_intelligence.github_issues" in sql:
             return [
                 {
+                    "id": issue_id,
                     "source_id": f"{REPO}#5",
+                    "upstream_id": "",
                     "url": "u",
                     "title": "t",
                     "severity_level": "critical",
@@ -319,13 +340,17 @@ async def test_release_blockers_changelog_and_person_shapes(monkeypatch) -> None
                 }
             ]
         if "FROM qa_intelligence.edges" in sql:
-            assert params["ids"] == [issue_id]
-            return [{"to_id": issue_id, "from_id": "pr-6"}, {"to_id": issue_id, "from_id": "pr-7"}]
-        if "FROM qa_intelligence.github_prs" in sql:
-            assert sorted(params["ids"]) == ["pr-6", "pr-7"]
+            # every form of the blocker's row: its id, the stable id and the older private form
+            assert issue_id in params["ids"] and len(params["ids"]) == 3
+            assert "FROM qa_intelligence.github_prs" in sql
             return [
-                {"id": "pr-6", "source_id": f"{REPO}#6", "is_merged": 1, "minor_version": "26.3"},
-                {"id": "pr-7", "source_id": f"{REPO}#7", "is_merged": 0, "minor_version": ""},
+                {
+                    "to_id": issue_id,
+                    "source_id": f"{REPO}#6",
+                    "is_merged": 1,
+                    "minor_version": "26.3",
+                },
+                {"to_id": issue_id, "source_id": f"{REPO}#7", "is_merged": 0, "minor_version": ""},
             ]
         return []
 
@@ -345,7 +370,9 @@ async def test_release_blockers_changelog_and_person_shapes(monkeypatch) -> None
             "fix_releases": ["26.3"],
         }
     ]
-    assert len(calls) == 4 and "rel_type = 'fixes' AND to_id IN {ids:Array(UUID)}" in calls[2]
+    assert len(calls) == 3 and "item_aliases" in calls[1]
+    assert "DISTINCT to_id, from_id" in calls[2]
+    assert "rel_type IN {fixes:Array(String)} AND to_id IN {ids:Array(UUID)}" in calls[2]
     monkeypatch.setattr(qi, "query_rows", up)
     await s.changelog_entries(ORG, PUB, version="26.3", term="Keeper")
     sql, params, _ = up.calls[-1]
@@ -399,6 +426,7 @@ class _Src:
             "component_risk_latest": {
                 "MergeTree": {
                     "component": "MergeTree",
+                    "snapshot_date": "2026-09-15",
                     "total_bugs": 40,
                     "open_bugs": 3,
                     "gap_ratio": 0.2,
@@ -512,6 +540,190 @@ async def test_router_serves_restricted_and_marks_failures_and_empties(wired) ->
     assert ans.sections[0].status == "planned" and "items_by_number" not in s.calls
 
 
+# ---- what the source provides ----------------------------------------------------
+
+
+def _checked_source(monkeypatch, described: dict[str, dict[str, str]]) -> list[str]:
+    """Every read passes the contract check of a source described as `described`; a
+    statement on a table the source lacks fails as upstream fails it, any other reads no
+    row. Returns the statements read, the check's own left out."""
+    from server.tracker.app import contract as ct
+
+    seen: list[str] = []
+
+    async def _q(sql, params=None, *, credential="qa", **kw):
+        if "system.columns" in sql:
+            return [
+                {"table": t, "name": c, "type": ty}
+                for t, cols in described.items()
+                for c, ty in cols.items()
+            ]
+        if "AS sampled" in sql:  # the check's feature sample
+            return []
+        seen.append(" ".join(sql.split()))
+        for table in re.findall(r"qa_intelligence\.(\w+)", sql):
+            if table not in described:
+                raise RuntimeError(f"Code: 60. Unknown table qa_intelligence.{table}")
+        return []
+
+    monkeypatch.setattr(ct, "_enforce", True)
+    monkeypatch.setattr(qi, "query_rows", _q)
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_prs_touching_is_not_provided_by_a_source_without_pr_file_lists(monkeypatch) -> None:
+    """A source without `github_prs.affected_file_paths` reads it as `[]`, which would
+    answer "no merged PR touched this path": the section is `not_provided`, unread."""
+    from tests.unit.test_tracker_sources import _full_schema
+
+    described = _full_schema()
+    del described["github_prs"]["affected_file_paths"]
+    seen = _checked_source(monkeypatch, described)
+    ans = await router.answer("PRs last week touching src/Storage/", org=ORG, tracker_namespace=PUB)
+    (sec,) = ans.sections
+    assert sec.template == "prs_touching" and sec.status == "not_provided" and seen == []
+    assert "rows" not in sec.as_dict() and sec.ms == 0.0
+    assert sec.as_dict()["lacking"] == ["github_prs.affected_file_paths"]
+    assert router.render_lines(ans) == [
+        "Merged PRs touching this path: not provided, it needs github_prs.affected_file_paths "
+        "(template prs_touching)."
+    ]
+    # `memory.ask` answers such a question from memories, not with a record of nothing
+    assert await ask._catalogue("PRs last week touching src/Storage/", ORG, PUB, "x") == ([], "")
+
+
+@pytest.mark.asyncio
+async def test_test_gaps_is_not_provided_by_a_source_without_the_risk_snapshot(monkeypatch) -> None:
+    """No `component_risk_snapshot`: the section is `not_provided`, where the read would
+    fail on the absent table and answer `tracker_unavailable`."""
+    from tests.unit.test_tracker_sources import _full_schema
+
+    described = _full_schema()
+    del described["component_risk_snapshot"]
+    seen = _checked_source(monkeypatch, described)
+    ans = await router.answer(
+        "Top 10 components by untested bug ratio this year", org=ORG, tracker_namespace=PUB
+    )
+    assert [(s.template, s.status) for s in ans.sections] == [("test_gaps", "not_provided")]
+    assert seen == []
+    # a source whose contract fails still answers `tracker_unavailable`
+    del described["github_issues"]["title"]
+    reports.reset_for_tests()
+    ans = await router.answer(
+        "Top 10 components by untested bug ratio this year", org=ORG, tracker_namespace=PUB
+    )
+    assert ans.sections[0].status == "tracker_unavailable" and seen == []
+
+
+@pytest.mark.asyncio
+async def test_the_snapshot_reads_need_its_counts_not_only_the_table(monkeypatch) -> None:
+    """A `component_risk_snapshot` with only its minimum reads `total_bugs` and
+    `gap_ratio` as 0: `test_gaps` would answer `empty` and `component_risk` a row of
+    zeros. Both sections are `not_provided`, unread, and the risk reader the component
+    routes call directly answers no row."""
+    from tests.unit.test_tracker_contract_aliases import minimum
+    from tests.unit.test_tracker_sources import _full_schema
+
+    described = _full_schema(component_risk_snapshot=minimum("component_risk_snapshot"))
+    seen = _checked_source(monkeypatch, described)
+    ans = await router.answer(
+        "Top 10 components by untested bug ratio this year", org=ORG, tracker_namespace=PUB
+    )
+    assert [(s.template, s.status) for s in ans.sections] == [("test_gaps", "not_provided")]
+    s = src.TrackerSource(ORG, PUB)
+    step = cat.Step("component_risk", {"components": ["Storage"]}, "component named")
+    assert (await router._run_step(s, ORG, PUB, step, False)).status == "not_provided"
+    assert await s.component_risk_latest(ORG, PUB, ["Storage"]) == {}
+    assert seen == []
+
+
+@pytest.mark.asyncio
+async def test_the_component_routes_leave_out_an_undescribed_risk_snapshot(monkeypatch) -> None:
+    """A credential refused the first optional table's DESCRIBE leaves the risk snapshot
+    undescribed. `tracker.component` and the ask route answer the component's open
+    issues without the risk row, unread, where a refused read would answer
+    `tracker_unavailable`; the `component_risk` section, which is that row, reads it."""
+    from server.tracker.api.models import TrackerComponentInput
+    from tests.unit.test_tracker_sources import _full_schema, _hidden_catalogue
+
+    seen = _hidden_catalogue(
+        monkeypatch,
+        _full_schema(),
+        refused="checks",
+        unreadable=frozenset({"component_risk_snapshot"}),
+    )
+    out = await h.handle_tracker_component(
+        TrackerComponentInput(org=ORG, namespace=PUB, component="Storage")
+    )
+    assert not out.tracker_unavailable and out.risk == {}
+    assert await ask._component(src.TrackerSource(ORG, PUB), ORG, PUB, "Storage") == ([], "")
+    assert seen and all("FROM qa_intelligence.github_issues" in q for q in seen)
+    step = cat.Step("component_risk", {"components": ["Storage"]}, "component named")
+    sec = await router._run_step(src.TrackerSource(ORG, PUB), ORG, PUB, step, False)
+    assert sec.status == "tracker_unavailable"
+    assert "FROM qa_intelligence.component_risk_snapshot" in seen[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_section_reads_as_before_on_a_source_not_checked_yet(monkeypatch) -> None:
+    """The first section of a process finds no report: its admission runs the contract
+    check before the verdict, so a source that provides the template's data is read,
+    never answered `not_provided`; and with no contract enforced the read runs as
+    written."""
+    from server.tracker.app import contract as ct
+    from tests.unit.test_tracker_sources import _full_schema
+
+    seen = _checked_source(monkeypatch, _full_schema())
+    assert reports.cached("qa") is None
+    ans = await router.answer(
+        "Top 10 components by untested bug ratio this year", org=ORG, tracker_namespace=PUB
+    )
+    assert ans.sections[0].status == "empty" and reports.cached("qa") is not None
+    assert len(seen) == 1 and "FROM qa_intelligence.component_risk_snapshot" in seen[0]
+    monkeypatch.setattr(ct, "_enforce", False)
+    reports.reset_for_tests()
+    src.reset_cache_for_tests()
+    ans = await router.answer("PRs last week touching src/Storage/", org=ORG, tracker_namespace=PUB)
+    assert ans.sections[0].status == "empty" and "affected_file_paths" in seen[-1]
+
+
+@pytest.mark.asyncio
+async def test_an_incident_context_is_not_provided_without_either_incident_table(
+    monkeypatch,
+) -> None:
+    """Neither `core_incidents` nor the incident lifecycle table: the incident's section
+    is `not_provided`, unread, where a read would fail on the absent table. With the
+    lifecycle table and no incident repository the lifecycle is read alone, and the
+    absent incidents table never is. With neither the lifecycle table nor an incident
+    repository, the section names the unset repository with the absent table."""
+    from tests.unit.test_tracker_sources import _full_schema
+
+    monkeypatch.setattr(settings, "tracker_restricted_repos_json", '{"incident": "acme/incidents"}')
+    described = _full_schema()
+    del described["core_incidents"], described["slack_incidents"]
+    seen = _checked_source(monkeypatch, described)
+    ans = await router.answer("incident #2124", org=ORG, tracker_namespace=PRIV)
+    assert [(s.template, s.status) for s in ans.sections] == [("incident_context", "not_provided")]
+    assert seen == []
+    monkeypatch.setattr(settings, "tracker_restricted_repos_json", "")
+    described = _full_schema()
+    del described["core_incidents"]
+    reports.reset_for_tests()
+    seen = _checked_source(monkeypatch, described)
+    ans = await router.answer("incident #2124", org=ORG, tracker_namespace=PRIV)
+    assert [(s.template, s.status) for s in ans.sections] == [("incident_context", "empty")]
+    assert len(seen) == 1 and "FROM qa_intelligence.slack_incidents FINAL" in seen[0]
+    described = _full_schema()
+    del described["slack_incidents"]
+    reports.reset_for_tests()
+    seen = _checked_source(monkeypatch, described)
+    ans = await router.answer("incident #2124", org=ORG, tracker_namespace=PRIV)
+    (sec,) = ans.sections
+    assert sec.status == "not_provided" and seen == []
+    assert sec.lacking == ["LOOM_TRACKER_RESTRICTED_REPOS_JSON.incident", "slack_incidents"]
+
+
 def test_op_is_registered_experimental_viewer_read() -> None:
     op = OPERATIONS_BY_NAME["tracker.answer"]
     assert op.required_role == Role.VIEWER and op.maturity == "experimental" and op.idempotent
@@ -592,7 +804,12 @@ async def test_release_blockers_order_by_severity_rank_not_alphabet(monkeypatch)
             return [{"sid": f"{REPO}#{n}"} for n in sev]
         if "FROM qa_intelligence.github_issues" in sql:
             return [
-                {"source_id": f"{REPO}#{n}", "severity_level": s, "assignees": []}
+                {
+                    "id": str(legacy_id("github_issue", f"{REPO}#{n}")),
+                    "source_id": f"{REPO}#{n}",
+                    "severity_level": s,
+                    "assignees": [],
+                }
                 for n, s in sev.items()
             ]
         return []

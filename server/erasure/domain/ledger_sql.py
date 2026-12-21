@@ -25,6 +25,21 @@ SESSION_ROW_LIVE = "requested_at > now() - INTERVAL 6 DAY"
 # Every row but a session row past those 6 days.
 LIVE_SESSION_ROWS = f"(scope_type != 'session' OR {SESSION_ROW_LIVE})"
 
+# A speaker saga's scope as a fence reads it: its namespaces and decision reach, a few
+# hundred bytes, never the stored scope (up to about 1.7 MB of selections). Every fence
+# statement selects `{FENCE_SCOPE_VALUE} AS scope_value`; an unreadable value builds a
+# text `scopes.speaker_fence_of` refuses, which its caller takes as "may cover".
+FENCE_SCOPE_VALUE = """if(scope_type = 'speaker',
+    concat('{"v":"speaker:fence","namespaces":', JSONExtractRaw(scope_value, 'namespaces'),
+           ',"decisions_reach":', JSONExtractRaw(scope_value, 'decisions_reach'), '}'),
+    scope_value)"""
+# The same text for a Postgres ledger read (`loom.erasure_ledger`).
+PG_FENCE_SCOPE_VALUE = (
+    "CASE WHEN scope_type = 'speaker' THEN json_build_object('v', 'speaker:fence', "
+    "'namespaces', scope_value::jsonb -> 'namespaces', "
+    "'decisions_reach', scope_value::jsonb -> 'decisions_reach')::text ELSE scope_value END"
+)
+
 # An erasure still open for a reader that started at `since`: not completed, or completed
 # after it, less the clock margin.
 UNFINISHED_SINCE = """(status != 'completed'

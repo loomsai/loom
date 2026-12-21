@@ -1,0 +1,30 @@
+instance:
+  instance_id: <instance_id>
+  repo: <repo>
+  base_commit: <base_commit>
+  problem_statement: <problem_statement>
+
+setup:
+  testbed_dir: .
+
+  already_done:
+    - description: Repository checked out at the base commit
+      state: the directory you start in holds <repo> at <base_commit> as a single commit, with no other history; its remote cannot be reached
+
+    - description: Dependencies installed
+      state: the repository is installed, editable, in the Python environment on PATH; the install's output is in ../setup.log
+
+    - description: Tests runnable
+      state: what the repository's own tests need to start is installed in that environment
+
+output:
+  patch: Everything left changed in the repository when you finish, collected for you
+
+instructions: |
+  1. The repository is already set up: do not clone, check out or install it again
+  2. Fix the bug described in problem_statement in the repository you start in
+  3. You should not include tests in the generated patch.
+  4. Everything left changed in the repository is your patch; remove scratch and test files before you finish.
+     That means the files you created to reproduce or check the bug, and the changes you made to tests.
+     The repository's own files stay.
+  5. Do not remove the repository folder and do not write a prediction file: the patch is collected from it

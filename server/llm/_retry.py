@@ -7,10 +7,8 @@ from tenacity import AsyncRetrying
 from server.clients import _retry
 
 
-def retrying() -> AsyncRetrying:
-    """`llm_retry_attempts` attempts, backoff capped at `llm_retry_max_wait_s`."""
+def retrying(upstream: str) -> AsyncRetrying:
+    """Retries of one call to `upstream` within `llm_retry_total_s`."""
     from server.settings import settings
 
-    return _retry.retrying(
-        attempts=settings.llm_retry_attempts, max_wait_s=settings.llm_retry_max_wait_s
-    )
+    return _retry.retrying(total_s=settings.llm_retry_total_s, upstream=upstream)

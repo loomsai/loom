@@ -57,6 +57,7 @@ memory_bulk_set = Operation(
     idempotent=True,
     required_role=Role.WRITER,
     audit=False,
+    criticality="batch",
 )
 
 memory_set_from_messages = Operation(
@@ -68,6 +69,7 @@ memory_set_from_messages = Operation(
     idempotent=False,  # each call re-runs the LLM and emits new versions
     required_role=Role.WRITER,
     audit=False,
+    criticality="background",
 )
 
 
@@ -126,4 +128,5 @@ memory_import_curated = Operation(
     idempotent=False,
     required_role=Role.WRITER,
     audit=True,
+    criticality="batch",
 )

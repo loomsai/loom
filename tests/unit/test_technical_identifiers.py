@@ -2,25 +2,22 @@
 
 from __future__ import annotations
 
-from server.memory.app.ask.identifiers import (
-    _injectable_identifiers,
-    _technical_identifiers,
-    next_identifiers,
-)
+from server.memory.app.ask.identifiers import _injectable_identifiers, next_identifiers
+from server.memory.domain.query_planner import technical_identifiers
 from server.memory.domain.synth_policy import CHEAP, STRONG, SynthFeatures, decide
 
 
 def test_symbols_files_and_quoted_errors_are_identifiers() -> None:
-    assert "partitionId" in _technical_identifiers(
+    assert "partitionId" in technical_identifiers(
         "false injectivity claims of toFixedString and partitionId"
     )
-    assert "toFixedString" in _technical_identifiers(
+    assert "toFixedString" in technical_identifiers(
         "false injectivity claims of toFixedString and partitionId"
     )
-    assert "convertColumnToType.cpp" in _technical_identifiers(
+    assert "convertColumnToType.cpp" in technical_identifiers(
         "changes to convertColumnToType.cpp and the erasure"
     )
-    assert _technical_identifiers(
+    assert technical_identifiers(
         'the logical error "Join is supported only for pipelines with one output port"'
     ) == ["Join is supported only for pipelines with one output port"]
     assert "ZooKeeperMetadataTransaction" in _injectable_identifiers(
@@ -30,12 +27,12 @@ def test_symbols_files_and_quoted_errors_are_identifiers() -> None:
 
 def test_product_words_and_prose_are_not_identifiers() -> None:
     assert (
-        _technical_identifiers(
+        technical_identifiers(
             "What do we know about lightweight update patch parts wrong results in ClickHouse?"
         )
         == []
     )
-    assert _technical_identifiers("Which platform did I gain the most followers on?") == []
+    assert technical_identifiers("Which platform did I gain the most followers on?") == []
 
 
 class _Hit:

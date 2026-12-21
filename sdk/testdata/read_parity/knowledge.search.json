@@ -1,0 +1,280 @@
+{
+  "op": "knowledge.search",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "query": "staging cluster deploys Tuesday",
+    "top_k": 2
+  },
+  "answer": {
+    "results": [
+      {
+        "ref": "doc:c62982a356cee578c1e577fc",
+        "created_at": null,
+        "authority": "unrated",
+        "evidence": "discovery",
+        "matched_by": ["words", "meaning"],
+        "text_range": {
+          "char_start": 19,
+          "char_end": 120,
+          "line_start": 3,
+          "line_end": 4
+        },
+        "rerank_score": null,
+        "ranked_by": "fusion",
+        "next": {
+          "op": "knowledge.get",
+          "arguments": {
+            "source_uri": "parity/runbook.md",
+            "namespace": "team"
+          }
+        },
+        "use_guidance": {
+          "next_step": "validate_lead",
+          "reasons": ["required_evidence_unknown", "review_unknown", "source_asserted", "dispute_unknown"],
+          "source_class": "asserted",
+          "lifecycle": {
+            "status": "current",
+            "procedure_status": "not_applicable",
+            "review_requirement": "unknown"
+          },
+          "review": "unknown",
+          "freshness": {
+            "source": "not_applicable",
+            "code": "not_applicable"
+          },
+          "dispute": "unknown"
+        },
+        "source_uri": "parity/runbook.md",
+        "chunk_idx": 0,
+        "content": "Deploys to the staging cluster run every Tuesday and Thursday.\nRoll back with the previous image tag.",
+        "tags": ["parity"],
+        "distance": 0.5779088735580444,
+        "similarity": 0.42209112644195557,
+        "namespace": "team",
+        "ingested_at": "2026-12-20T09:07:10",
+        "title": "Release runbook",
+        "source_link": null,
+        "source_modified_at": null,
+        "discussion": null,
+        "section_path": ["Release runbook"],
+        "section": "Release runbook",
+        "lexical_score": 4.258325044751394,
+        "score": 0.03278688524590164,
+        "source": "knowledge",
+        "span": "",
+        "span_start": 0,
+        "span_end": 0,
+        "span_similarity": 0.0,
+        "siblings_folded": 0,
+        "agent": "-",
+        "session_id": "-",
+        "source_class": "asserted",
+        "revision": 1,
+        "format": "",
+        "block_type": "",
+        "locator": null,
+        "keys_matched": [],
+        "noise": false,
+        "synced_from": null,
+        "code_state": "",
+        "code_changed_since": "",
+        "code_rev": "",
+        "code_moved": [],
+        "stale_anchors": [],
+        "derived_from_changes": [],
+        "replaced_by": null,
+        "decision_changes": [],
+        "text_owner": {
+          "kind": "loom",
+          "repo": "",
+          "repo_name": "",
+          "repo_path": "",
+          "link": "",
+          "source_name": "",
+          "source_link": "",
+          "redraft": ""
+        },
+        "stale_note": "",
+        "hidden": ""
+      },
+      {
+        "ref": "doc:791bbcee2c17d2f6cfc37911",
+        "created_at": "2026-12-03T14:04:00+00:00",
+        "authority": "unrated",
+        "evidence": "discovery",
+        "matched_by": ["meaning"],
+        "text_range": {
+          "char_start": 18,
+          "char_end": 94,
+          "line_start": 3,
+          "line_end": 6
+        },
+        "rerank_score": null,
+        "ranked_by": "fusion",
+        "next": {
+          "op": "knowledge.get",
+          "arguments": {
+            "source_uri": "slack://T0123ABCD/C0123ABCD/1796306640.000000",
+            "namespace": "team"
+          }
+        },
+        "use_guidance": {
+          "next_step": "validate_lead",
+          "reasons": ["required_evidence_unknown", "review_unknown", "freshness_unknown", "dispute_unknown"],
+          "source_class": "imported",
+          "lifecycle": {
+            "status": "current",
+            "procedure_status": "not_applicable",
+            "review_requirement": "unknown"
+          },
+          "review": "unknown",
+          "freshness": {
+            "source": "unknown",
+            "code": "not_applicable"
+          },
+          "dispute": "unknown"
+        },
+        "source_uri": "slack://T0123ABCD/C0123ABCD/1796306640.000000",
+        "chunk_idx": 0,
+        "content": "Monitor (14:04 UTC): Disk usage high\nHost: db-1\n\nAna Lima (14:09 UTC): on it",
+        "tags": ["source-kind:design_doc", "source:chat", "channel:c0123abcd", "created:2026-12"],
+        "distance": 0.9484074711799622,
+        "similarity": 0.05159252882003784,
+        "namespace": "team",
+        "ingested_at": "2026-12-20T09:07:15",
+        "title": "#ops · thread started 14:04 UTC · 3 Dec 2026",
+        "source_link": null,
+        "source_modified_at": "2026-12-03T14:09:00+00:00",
+        "discussion": {
+          "kind": "chat",
+          "title": "#ops · thread started 14:04 UTC · 3 Dec 2026",
+          "topic": "#ops",
+          "item_time": "2026-12-03T14:09:00Z",
+          "recording_link": null,
+          "recording_files": 0,
+          "time_precision": "turn",
+          "confidence_available": false,
+          "low_confidence_spans": [],
+          "offset_text": "",
+          "turns": [
+            {
+              "turn_id": 1,
+              "speaker": "Monitor",
+              "author_kind": "bot",
+              "offset_start_ms": null,
+              "offset_end_ms": null,
+              "recording_file": 0,
+              "said_at": "2026-12-03T14:04:00Z",
+              "permalink": "https://acme.slack.com/archives/C0123ABCD/p1796306640000000",
+              "char_start": 0,
+              "char_end": 47,
+              "asr_confidence": null
+            },
+            {
+              "turn_id": 2,
+              "speaker": "Ana Lima",
+              "author_kind": "person",
+              "offset_start_ms": null,
+              "offset_end_ms": null,
+              "recording_file": 0,
+              "said_at": "2026-12-03T14:09:00Z",
+              "permalink": "https://acme.slack.com/archives/C0123ABCD/p1796306940000000?thread_ts=1796306640.000000&cid=C0123ABCD",
+              "char_start": 49,
+              "char_end": 76,
+              "asr_confidence": null
+            }
+          ],
+          "turn_count": 2,
+          "speakers": ["Monitor", "Ana Lima"],
+          "turns_truncated": false
+        },
+        "section_path": ["3 Dec 2026 UTC"],
+        "section": "3 Dec 2026 UTC",
+        "lexical_score": 0.0,
+        "score": 0.016129032258064516,
+        "source": "knowledge",
+        "span": "",
+        "span_start": 0,
+        "span_end": 0,
+        "span_similarity": 0.0,
+        "siblings_folded": 0,
+        "agent": "-",
+        "session_id": "-",
+        "source_class": "imported",
+        "revision": 1,
+        "format": "",
+        "block_type": "",
+        "locator": {
+          "authors": [
+            {
+              "name": "Monitor",
+              "at": "2026-12-03T14:04:00+00:00",
+              "permalink": "https://acme.slack.com/archives/C0123ABCD/p1796306640000000"
+            },
+            {
+              "name": "Ana Lima",
+              "at": "2026-12-03T14:09:00+00:00",
+              "permalink": "https://acme.slack.com/archives/C0123ABCD/p1796306940000000?thread_ts=1796306640.000000&cid=C0123ABCD"
+            }
+          ],
+          "authors_total": 2
+        },
+        "keys_matched": [],
+        "noise": false,
+        "synced_from": {
+          "name": "chat",
+          "kind": "slack",
+          "document_id": "C0123ABCD/1796306640.000000",
+          "synced_at": "",
+          "uploaded_by": ""
+        },
+        "code_state": "",
+        "code_changed_since": "",
+        "code_rev": "",
+        "code_moved": [],
+        "stale_anchors": [],
+        "derived_from_changes": [],
+        "replaced_by": null,
+        "decision_changes": [],
+        "text_owner": {
+          "kind": "source",
+          "repo": "",
+          "repo_name": "",
+          "repo_path": "",
+          "link": "",
+          "source_name": "chat",
+          "source_link": "",
+          "redraft": ""
+        },
+        "stale_note": "",
+        "hidden": ""
+      }
+    ],
+    "reranked_by": "",
+    "embedding_model": "fake-ngram-3072",
+    "namespaces_skipped": [],
+    "stale_dropped": 0,
+    "vector_methods": ["brute_force"],
+    "vector_index_skipped": [],
+    "lexical_methods": ["text"],
+    "tie_shortlisted_legs": [],
+    "coverage": {
+      "complete": true,
+      "legs": [
+        {
+          "leg": "knowledge",
+          "state": "searched",
+          "hits": 2,
+          "lexical": "exhaustive"
+        }
+      ],
+      "sources": [],
+      "withheld": {},
+      "trimmed": {},
+      "summary": "Searched documents."
+    },
+    "code_note": ""
+  },
+  "volatile": []
+}

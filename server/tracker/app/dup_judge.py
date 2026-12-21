@@ -7,9 +7,9 @@ candidates' own text and labels each `duplicate` (the same defect: same
 failing code path, same error under the same conditions), `related` (the
 same area or pattern, another defect) or `different`. A `duplicate` label on
 a related-band candidate promotes it; nothing is ever demoted, a recorded
-`related_to` is never promoted (the graph's word beats the judge's), and the
-call fails open: no label, nothing changes. Pure: the caller fetches the
-text and passes the client.
+`references` is never promoted (the graph's word beats the judge's), and the
+call fails open: no label, nothing changes. The caller fetches the text and passes the
+client.
 """
 
 from __future__ import annotations
@@ -19,8 +19,10 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from server.core.errors import caller_text
+from server.core.errors import ModelEndpointInsecure, caller_text
 from server.llm import customer
+from server.observability import degradations
+from server.tracker.domain.contract import REL_REFERENCES
 from server.tracker.domain.llm_reply import clip, json_object
 
 log = logging.getLogger(__name__)
@@ -113,7 +115,9 @@ async def judge(
 ) -> Judgement:
     """One call over the candidates the caller chose (title + body head each).
     Fails open: `ran=False` and empty labels on any error but a call the
-    model-call switch holds (`customer.HOLDS`), which the request answers."""
+    model-call switch holds (`customer.HOLDS`), which the request answers; a call held
+    for a plain-HTTP or keyless endpoint (`ModelEndpointInsecure`) sent nothing and fails
+    open too."""
     numbers = [int(c.get("number") or 0) for c in candidates if int(c.get("number") or 0) > 0]
     if llm is None or not numbers or not (title or body):
         return Judgement()
@@ -127,6 +131,10 @@ async def judge(
                 max_tokens=80 + 60 * len(numbers),
                 response_format={"type": "json_object"},
             )
+    except ModelEndpointInsecure as e:
+        # Held unsent (logged where held): the fit's verdict stands.
+        degradations.partial("llm", "dupcheck_judge_skipped", e)
+        return Judgement(error=caller_text(e))
     except customer.HOLDS:
         raise
     except Exception as e:  # noqa: BLE001 — a judge never breaks the verdict
@@ -152,7 +160,7 @@ def apply(
 ) -> Any:
     """Fold the judgement into the op's answer: a related-band item the judge
     labels `duplicate` becomes `duplicate` (unless the record says
-    `related_to`), the verdict follows, `undecided` clears when a duplicate is
+    `references`), the verdict follows, `undecided` clears when a duplicate is
     confirmed; every judged item carries `judge: {label, reason}`; the answer
     carries a `judge` block. A candidate under the related line (`unserved`)
     that the judge labels `duplicate` is served as one (`inserted`);
@@ -177,7 +185,7 @@ def apply(
         lab = judgement.labels.get(n)
         if lab is None:
             continue
-        if lab == "duplicate" and str(cand.get("relation_recorded") or "none") != "related_to":
+        if lab == "duplicate" and str(cand.get("relation_recorded") or "none") != REL_REFERENCES:
             it = dict(cand)
             it["relation"] = "duplicate"
             it["judge"] = {"label": lab, "reason": judgement.reasons.get(n, "")}
@@ -200,7 +208,7 @@ def apply(
         if (
             lab == "duplicate"
             and it.get("relation") == "related"
-            and str(it.get("relation_recorded") or "none") != "related_to"
+            and str(it.get("relation_recorded") or "none") != REL_REFERENCES
         ):
             it["relation"] = "duplicate"
             reason = judgement.reasons.get(n) or ""

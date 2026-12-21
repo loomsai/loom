@@ -50,7 +50,7 @@ func requestIdempotencyKey(ctx context.Context, policy operationPolicy) (string,
 		}
 		return key, nil
 	}
-	if policy.replayable() {
+	if policy.resendable() {
 		return newRequestID()
 	}
 	return "", nil

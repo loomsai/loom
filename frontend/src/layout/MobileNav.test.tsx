@@ -27,12 +27,13 @@ const row = (role: MyNamespaceEntry["role"]): MyNamespaceEntry => ({
 });
 
 beforeEach(() => {
-  useStore.setState({ view: "memories", whoami: null, identity, myNamespaces: null });
+  useStore.setState({ view: "memories", whoami: null, identity, myNamespaces: null, policiesOn: false });
 });
 
 describe("mobileMoreItems", () => {
   it("lists every sidebar route: MAIN, the admin drawer and Setup", () => {
-    const ids = mobileMoreItems(admin, null, NS, null, "counted").flatMap((g) => g.items.map((i) => i.id));
+    // Policies is listed while the deployment checks them.
+    const ids = mobileMoreItems(admin, null, NS, null, "counted", true).flatMap((g) => g.items.map((i) => i.id));
     const expected: View[] = [
       ...MAIN.map((m) => m.id),
       ...ADMIN_BASE.map((m) => m.id),
@@ -47,7 +48,9 @@ describe("mobileMoreItems", () => {
 
   it("uses the sidebar's labels verbatim", () => {
     const labels = new Map(
-      mobileMoreItems(admin, null, NS, null, "counted").flatMap((g) => g.items.map((i) => [i.id, i.label] as const)),
+      mobileMoreItems(admin, null, NS, null, "counted", true).flatMap((g) =>
+        g.items.map((i) => [i.id, i.label] as const),
+      ),
     );
     for (const m of [...MAIN, ...ADMIN_BASE]) {
       if (PRIMARY_IDS.includes(m.id)) continue;
@@ -62,6 +65,12 @@ describe("mobileMoreItems", () => {
     expect(ids(admin)).toContain("admin:users");
     expect(ids(writer)).toContain("admin:health");
     expect(ids(writer)).not.toContain("admin:users");
+    // A token of `*` administers no org, whatever role it holds; a platform admin's of `*` does.
+    const star = { ...writer, org: "*", roles: ["ORG_ADMIN"] };
+    expect(ids(star)).not.toContain("admin:users");
+    expect(ids(star)).not.toContain("admin:guardrails");
+    expect(ids({ ...admin, org: "*" })).toContain("admin:users");
+    expect(ids({ ...writer, roles: ["ORG_ADMIN"] })).toContain("admin:users");
   });
 
   it("a viewer without an admin claim sees no ADMIN group (jwt-only namespace, the audit's case)", async () => {
@@ -80,7 +89,7 @@ describe("mobileMoreItems", () => {
   it("follows the sidebar's 8540 gate: no Admin group for a writer or viewer of the namespace", () => {
     const groups = (role: MyNamespaceEntry["role"]) =>
       mobileMoreItems(writer, [row(role)], NS, null, "counted").map((g) => g.group);
-    expect(groups("admin")).toEqual(["Context", "Agent activity", "Sources", "Review", "Observe", "Workspace"]);
+    expect(groups("admin")).toEqual(["Context", "Agent activity", "Sources", "Rules", "Observe", "Workspace"]);
     for (const role of ["writer", "viewer"] as const)
       expect(groups(role), role).toEqual(["Context", "Agent activity", "Sources", "Workspace"]);
   });
@@ -88,15 +97,15 @@ describe("mobileMoreItems", () => {
   // Fails if the sheet keeps the Review queue among its Admin groups or in a group of its
   // own, so that it lists the page twice or away from where the rail has it.
   it("the sheet's Admin groups hold no Review queue and there is no separate Review group", () => {
-    const badges = { conflicts: 1, proposals: 1, autoResolved: false, overCap: false, newAgents: 0 };
+    const badges = { review: 2, conflicts: true, overCap: false, newAgents: 0 };
     const where = (role: MyNamespaceEntry["role"]) =>
       mobileMoreItems(writer, [row(role)], NS, badges, "counted")
         .filter((g) => g.items.some((i) => i.id === "admin:review_queue"))
         .map((g) => g.group);
     for (const role of ["admin", "writer", "viewer"] as const) expect(where(role), role).toEqual(["Context"]);
-    const forAdmin = mobileMoreItems(writer, [row("admin")], NS, badges, "counted");
-    expect(forAdmin.find((g) => g.group === "Review")?.items.map((i) => i.id)).toEqual([
-      "admin:guardrails",
+    // Guardrails is for an org admin; Policies is listed while the deployment checks them.
+    const forAdmin = mobileMoreItems(writer, [row("admin")], NS, badges, "counted", true);
+    expect(forAdmin.find((g) => g.group === "Rules")?.items.map((i) => i.id)).toEqual([
       "admin:policies",
       "admin:legal_holds",
       "admin:suites",
@@ -109,7 +118,7 @@ describe("mobileMoreItems", () => {
 
 describe("MobileNav", () => {
   it("opens a More sheet with a link for every sidebar route", async () => {
-    useStore.setState({ whoami: admin });
+    useStore.setState({ whoami: admin, policiesOn: true });
     render(<MobileNav />);
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "More" }));
@@ -132,7 +141,7 @@ describe("MobileNav", () => {
     useStore.setState({
       whoami: viewer,
       myNamespaces: [row("viewer")],
-      adminBadges: { conflicts: 2, proposals: 1, autoResolved: false, overCap: false, newAgents: 0 },
+      adminBadges: { review: 3, overCap: false, newAgents: 0 },
     });
     try {
       const { unmount } = render(<MobileNav />);
@@ -174,8 +183,36 @@ describe("MobileNav", () => {
   it("marks the current primary tab", () => {
     useStore.setState({ view: "knowledge" });
     render(<MobileNav />);
-    expect(screen.getByRole("link", { name: "Library" })).toHaveAttribute("aria-current", "page");
+    expect(screen.getByRole("link", { name: "Documents" })).toHaveAttribute("aria-current", "page");
     expect(screen.getByRole("link", { name: "Memories" })).not.toHaveAttribute("aria-current");
+    // A new tab loads Documents as /library, which every build serves.
+    expect(screen.getByRole("link", { name: "Documents" })).toHaveAttribute("href", "/library");
+  });
+
+  // Fails when the bar draws a second Library tab, or the sheet leaves out Document
+  // sources, opens the Library without its Sources panel, or marks it current elsewhere.
+  it("keeps one Library tab and lists Document sources in the sheet", async () => {
+    useStore.setState({ whoami: writer, myNamespaces: [row("writer")], view: "knowledge" });
+    history.replaceState(null, "", "/library?namespace=team-a");
+    render(<MobileNav />);
+    const nav = screen.getByRole("navigation", { name: "Sections" });
+    expect(
+      within(nav)
+        .getAllByRole("link", { name: /^Document/ })
+        .map((a) => a.textContent?.trim()),
+    ).toEqual(["Documents"]);
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More" }));
+    const entry = await screen.findByRole("link", { name: "Document sources" });
+    expect(entry).toHaveAttribute("href", "/library?namespace=team-a&sources=open");
+    expect(entry).not.toHaveAttribute("aria-current");
+    await user.click(entry);
+    expect(useStore.getState().view).toBe("knowledge");
+    expect(new URLSearchParams(window.location.search).get("sources")).toBe("open");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "More" }));
+    expect(await screen.findByRole("link", { name: "Document sources" })).toHaveAttribute("aria-current", "page");
+    history.replaceState(null, "", "/");
   });
 
   // Fails if a route of the Memories section leaves no tab current, or marks More.
@@ -188,10 +225,10 @@ describe("MobileNav", () => {
 });
 
 describe("the tabs", () => {
-  it("are Memories, Library, Runs and More: the assistant opens from the top bar", () => {
+  it("are Memories, Documents, Runs and More: the assistant opens from the top bar", () => {
     render(<MobileNav />);
     const nav = screen.getByRole("navigation", { name: "Sections" });
-    expect([...nav.children].map((e) => e.textContent?.trim())).toEqual(["Memories", "Library", "Runs", "More"]);
+    expect([...nav.children].map((e) => e.textContent?.trim())).toEqual(["Memories", "Documents", "Runs", "More"]);
     expect(nav.querySelector('[data-focus-key="assistant-launcher"]')).toBeNull();
   });
 

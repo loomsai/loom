@@ -21,6 +21,7 @@ _PLUGIN_SKILLS = (
     "loom-promote",
     "loom-session",
     "loom-setup",
+    "loom-source-spec",
 )
 
 EXPECTED: dict[str, set[str]] = {

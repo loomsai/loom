@@ -8,7 +8,8 @@ or a package download gets the same answer:
 - the port is 443, 22, or the job's own remote's port;
 - the host resolves, and every address it resolves to is public
   (`server.core.hosts.vet_host`): loopback, private, link-local (the cloud
-  metadata address), multicast and the like are refused;
+  metadata address), multicast and the like are refused. A host listed in
+  `code_egress_private_hosts` may also be loopback or private, never link-local;
 - the proxy connects to the address it vetted, never to the name again, so a
   second DNS answer cannot point the tunnel inward.
 
@@ -32,6 +33,7 @@ from dataclasses import dataclass
 
 from server.core.hosts import vet_host
 from server.settings import settings
+from server.settings.catalog import ascii_host
 
 logger = logging.getLogger("loom.code_index.egress")
 
@@ -54,7 +56,11 @@ async def vet_connect(
     port = int(port_text)
     if not 1 <= port <= 65535 or port not in allowed_ports:
         return 403, f"port {port} is not allowed", "", 0
-    refusal, address = await vet_host(host)
+    try:
+        listed = ascii_host(host) in settings.code_egress_private_host_set()
+    except ValueError:  # IDNA cannot encode it: no entry names it
+        listed = False
+    refusal, address = await vet_host(host, private_listed=listed)
     if refusal:
         return 403, refusal, "", 0
     return 200, "", address, port

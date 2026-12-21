@@ -166,11 +166,12 @@ def _after(row: Row, p: Position, t: _Table) -> bool:
 async def test_a_cursor_too_long_to_store_is_never_cut_and_never_skips_a_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    long_org = "o" * 2048
+    wide = pass_context.MAX_CURSOR
+    long_org = "o" * wide
     t = _Table(
         _rows("a", 3)
         + _rows(long_org, 9)
-        + _rows("b", 9, agent="x" * 1024, key="y" * 1024)
+        + _rows("b", 9, agent="x" * wide, key="y" * 1024)
         + _rows("c", 2)
     )
     _use(monkeypatch, t)

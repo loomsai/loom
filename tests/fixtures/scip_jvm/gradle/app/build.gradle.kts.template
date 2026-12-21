@@ -1,0 +1,12 @@
+plugins {
+    kotlin("jvm") version "2.1.21"
+    java
+}
+
+repositories {
+    mavenCentral()
+}
+
+kotlin {
+    jvmToolchain(21)
+}

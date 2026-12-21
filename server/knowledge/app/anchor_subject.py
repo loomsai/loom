@@ -247,7 +247,7 @@ class DocumentAnchors:
                         version=version_after(r["version"], at),
                         covered=1,
                         checked_commit=anchor_follow.checked_at(r, r["state"], head),
-                        checked_at=at,
+                        checked_at=anchor_follow.check_time(r["state"], r["checked_at"], at),
                     )
                     for key in wave
                     for r in found.get(key, [])

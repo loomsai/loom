@@ -23,7 +23,10 @@ class StubCH:
         self.rows = rows or []
 
     async def query_all(
-        self, sql: str, params: dict[str, Any] | None = None
+        self,
+        sql: str,
+        params: dict[str, Any] | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         self.calls.append((" ".join(sql.split()), dict(params or {})))
         return self.rows

@@ -8,8 +8,10 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from server.operations.reply_shape import ReplyChars
 
-class InsightsSqlAccessInput(BaseModel):
+
+class InsightsSqlAccessInput(ReplyChars):
     org: str
     namespace: str
 

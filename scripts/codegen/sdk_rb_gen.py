@@ -36,6 +36,8 @@ if str(ROOT) not in sys.path:  # run as a file
 from scripts.codegen.common import (  # noqa: E402
     GeneratedFile,
     OpFacts,
+    applied_fields,
+    every_agent_ops,
     pascal,
     past_time_ops,
     session_content_ops,
@@ -83,6 +85,8 @@ RESERVED_CONSTANTS = frozenset(
         "Error",
         "Generated",
         "Memory",
+        "NotApplied",
+        "NotAppliedError",
         "OpGroup",
         "OpSpec",
         "RetryAfter",
@@ -134,6 +138,12 @@ def _words(values: list[str]) -> str:
     return "%w[" + " ".join(values) + "].freeze" if values else "[].freeze"
 
 
+def _pairs(fields: dict[str, str]) -> str:
+    """A frozen Ruby Hash of string keys and values, in `fields`' order."""
+    pairs = ", ".join(f"{json.dumps(k)} => {json.dumps(v)}" for k, v in fields.items())
+    return "{ " + pairs + " }.freeze"
+
+
 def _summary(schema: dict[str, object]) -> str:
     text = str(schema.get("description") or "").strip().split("\n")[0]
     return text if len(text) <= 160 else text[:157].rstrip() + "..."
@@ -175,7 +185,8 @@ def build_ops() -> str:
         "    # of its group (`client.memory.set(...)` is `memory.set`).",
         "    # A method's comment names the op's role, `read-only` when the registry declares that",
         "    # a call changes nothing a reader could observe, `Idempotency-Key` when the client",
-        "    # sends one that the server deduplicates on, and a maturity other than stable.",
+        "    # sends one, `no replay` when the server keeps no answer of a keyed call, and a",
+        "    # maturity other than stable.",
         "    module Generated",
         "      # The declared spec of every served op, by name; the HTTP path is /v1/<name>.",
         "      OPS = {",
@@ -186,7 +197,9 @@ def build_ops() -> str:
             f"        {json.dumps(facts.name)} => OpSpec.new({json.dumps(facts.name)}, "
             f"{json.dumps(group)}, {json.dumps(method)}, {str(facts.idempotent).lower()}, "
             f"{str(facts.read_only).lower()}, {json.dumps(facts.role)}, "
-            f"{json.dumps(facts.maturity)}, {_words(fields)}, {_words(required)}),"
+            f"{json.dumps(facts.maturity)}, {_words(fields)}, {_words(required)}"
+            + ("" if facts.replays else ", false")
+            + "),"
         )
     out += [
         "      }.freeze",
@@ -203,12 +216,29 @@ def build_ops() -> str:
         ],
         "      }.freeze",
         "",
+        "      # Each op whose request fields a client checks were applied: per field, in the",
+        "      # order the server lists them, the answer field only a server that applied it",
+        "      # sends (empty when ignored_args alone tells). A field of each entries item is",
+        "      # written entries[].<name>.",
+        "      APPLIED_FIELDS = {",
+        *[
+            f"        {json.dumps(name)} => {_pairs(fields)},"
+            for name, fields in applied_fields().items()
+        ],
+        "      }.freeze",
+        "",
         # One row per op, never one %w[...] line: two changes that each add such an op
         # then merge into the table the generator writes for both.
         "      # The session-content ops: a client with a session protection store refuses to send",
         "      # one on its own once the store reads anything but clean.",
         "      SESSION_CONTENT_OPS = [",
         *[f"        {json.dumps(name)}," for name in session_content_ops()],
+        "      ].freeze",
+        "",
+        '      # The reads whose agent defaults to every agent\'s rows: Client#call sends "*"',
+        "      # there, not the bound agent, unless the input names one.",
+        "      EVERY_AGENT_OPS = [",
+        *[f"        {json.dumps(name)}," for name in every_agent_ops()],
         "      ].freeze",
         "",
     ]
@@ -241,6 +271,8 @@ def _group_class(group: str, ops: list[tuple[str, OpFacts, list[str], str]]) -> 
             traits.append("read-only")
         if facts.idempotent and not facts.read_only:
             traits.append("Idempotency-Key")
+        if not facts.replays and not facts.read_only:
+            traits.append("no replay")
         if facts.maturity != "stable":
             traits.append(facts.maturity)
         out += [""] if i else []

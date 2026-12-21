@@ -21,13 +21,15 @@ from server.core.hashing import sha256_value as _content_sha256
 from server.core.nesting import MAX_NESTING, nests_past
 from server.core.vectors import codes_state
 from server.embedding import get_embedder
+from server.identity.app.namespace_autoregister import ownerless_advisory
 from server.identity.app.request_scope import request_scope
 from server.llm import customer
+from server.memory.api.models_common import proposal_next_hint
 from server.memory.api.models_crud import (
     MemorySetInput,
     MemorySetOutput,
 )
-from server.memory.app import blacklist_guard, pg_admission, scan_ceiling
+from server.memory.app import blacklist_guard, kind_status, pg_admission, scan_ceiling
 from server.memory.app import provenance as app_provenance
 from server.memory.app.reused_vectors import ReusedVectors
 from server.memory.app.set_commit import (
@@ -70,6 +72,7 @@ log = logging.getLogger(__name__)
 # Leaf module (no internal imports) shared with memory.app.retrieval to
 # avoid a circular import.
 from server.memory.domain.memory_types import (  # noqa: E402
+    NOT_SEARCHABLE_ADVISORIES,
     is_embedded,
     is_searchable_type,
     judged_alone,
@@ -203,11 +206,9 @@ async def handle_memory_set(
         # `error`, then re-raised untouched — this is an accounting hook, not error handling.
         count_write(_WRITE_OUTCOME_UNMAPPED)
         raise
-    # A base64, double-encoded or over-cap value is stored as given (a value is a value) and
-    # the response says so once per shape, so the agent can fix its side.
-    advisories = value_shape_advisories(input.value, input.memory_type)
-    if advisories:
-        out.advisories = [*out.advisories, *advisories]
+    # A first write that registered the name with no owner says who completes it.
+    if ownerless := ownerless_advisory(input.org, input.namespace):
+        out.advisories = [*out.advisories, ownerless]
     if not out.noop:  # a merge or a dry run stores nothing
         scan_ceiling.flag_write(input.org, input.namespace)
     return out
@@ -285,8 +286,9 @@ async def _set_resolve_type(input: MemorySetInput) -> tuple[MemorySetInput, str,
             _retype.reason,
         )
 
-    # Server-side non-searchable-type guard. episodic/profile carry NO embedding and never
-    # surface in memory.search — durable, recallable content written there (e.g. PR
+    # Server-side non-searchable-type guard. memory.search never returns episodic or
+    # profile rows (an episodic row has no embedding; a profile row's serves only
+    # profile.render and search.query) — durable, recallable content written there (e.g. PR
     # summaries stored as episodic) is invisible to recall. MCP strips these from the type
     # enum, but the SDK/HTTP path can still send them, so the guard belongs HERE,
     # server-side. Warn loudly (greppable + a telemetry counter) rather than reject, since a
@@ -294,8 +296,8 @@ async def _set_resolve_type(input: MemorySetInput) -> tuple[MemorySetInput, str,
     if not is_searchable_type(resolved_memory_type):
         log.warning(
             "memory.set wrote a NON-SEARCHABLE memory_type=%r (org=%s ns=%s "
-            "key=%s): it gets no embedding and will NOT appear in "
-            "memory.search. Use 'semantic' for recallable memories.",
+            "key=%s): memory.search will NOT return it. Use 'semantic' for recallable "
+            "memories.",
             resolved_memory_type,
             input.org,
             input.namespace,
@@ -620,8 +622,8 @@ def _set_build_memory_row(w: _SetWrite) -> None:
         "char_limit": input.char_limit,
         "pinned": 1 if input.pinned else 0,
         "memory_id": memory_id,
-        # The head's kind status and set-aside tags are the server's: a caller's tags
-        # replace only the others.
+        # The head's reserved tags (kind status, set-aside, decision people) are the
+        # server's: a caller's tags replace only the others.
         "tags": carry_state(input.tags or (), existing.tags if existing is not None else ()),
         "created_at": preserved_created_at,
         "updated_at": now_naive,
@@ -763,6 +765,12 @@ async def _memory_set_once(input: MemorySetInput, *, embedder: Any = None) -> Me
     version = next_version()
 
     input, resolved_memory_type, retyped_from = await _set_resolve_type(input)
+    # A base64, double-encoded or over-cap value is stored as given (a value is a value), and
+    # so is a type memory.search leaves out: the answer says so once per line, a dry run
+    # included, by the type the classify hook resolved, so the agent can fix its side.
+    advice = value_shape_advisories(input.value, resolved_memory_type)
+    if unsearchable := NOT_SEARCHABLE_ADVISORIES.get(resolved_memory_type):
+        advice.append(unsearchable)
 
     _cfg_task, head = await _set_fetch_existing(input)
     existing = head if head is not None and head.tombstoned_at is None else None
@@ -774,6 +782,7 @@ async def _memory_set_once(input: MemorySetInput, *, embedder: Any = None) -> Me
     # anything is embedded.
     _restated, _pin_refusal = _guard_existing_row(existing, input, retyped_from)
     if _pin_refusal is not None:
+        _pin_refusal.advisories = [*_pin_refusal.advisories, *advice]
         return _pin_refusal
 
     expires_at = await _set_expiry(input, existing, _cfg_task, resolved_memory_type)
@@ -792,12 +801,21 @@ async def _memory_set_once(input: MemorySetInput, *, embedder: Any = None) -> Me
         w.policy = await pg_memory.policy_generations(input.org)
     review, rules = await _review_outcome(w, ch)
     # The commit check of this pass reads the rule no second time.
-    with review_policy.known(rules):
-        out = await _set_decided(w, ch, _cfg_task, embedder, review=review)
+    try:
+        with review_policy.known(rules):
+            out = await _set_decided(w, ch, _cfg_task, embedder, review=review)
+    finally:
+        if w.inserted:
+            # The status of the hypotheses this row's evidence or retype changes, once the
+            # row is in, whether a follow-up failed or not: a retry finds it as the head.
+            await kind_status.after_set([w.memory_row], [head])
     if not out.noop:
         out._row = w.memory_row
     if review and _waits_for_review(out):
         out.advisories = [review_policy.SET_ADVISORY, *out.advisories]
+    out.advisories = [*out.advisories, *advice]
+    if out.status == "proposed" and not out.next:
+        out.next = proposal_next_hint(input.namespace)
     return out
 
 

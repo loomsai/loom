@@ -10,9 +10,7 @@ the namespaces read (`run_tally` of `server/memory/store/receipt_reads.py`).
 from __future__ import annotations
 
 import asyncio
-import re
 from datetime import UTC, datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -25,7 +23,6 @@ from server.tasks.domain.reliance import Revision
 from server.tasks.domain.session_runs import SESSION_RUN_ID_SQL, is_session_run_id
 from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl, run
 
-ROOT = Path(__file__).resolve().parents[2]
 needs_clickhouse = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 
 V1 = 1_780_000_000_000_000_001
@@ -35,6 +32,8 @@ H1 = "a" * 64
 H2 = "b" * 64
 T0 = datetime(2026, 3, 1, 12, 0, 0)
 NOW = datetime(2026, 6, 1, 9, 30, 15, 250000)
+# The receipt retention by default (`retention_read_receipts_days`).
+DAYS = 190
 
 
 def _pair(version: int, sha256: str, at: int = 0, receipts: int = 1) -> ServedPair:
@@ -358,52 +357,98 @@ def test_the_pair_cap_fits_one_parameter() -> None:
 def test_the_window_defaults_rounds_and_refuses() -> None:
     days = timedelta(days=1)
     # No bound: 30 days up to now, `until` ending after now's second.
-    assert ro.window_of(None, None, NOW) == (
+    assert ro.window_of(None, None, NOW, DAYS) == (
         datetime(2026, 5, 2, 9, 30, 15),
         datetime(2026, 6, 1, 9, 30, 16),
     )
     # An `until` later than now is now; an aware bound is read in UTC.
     later = (NOW + days).replace(tzinfo=UTC)
     since = datetime(2026, 5, 30, 11, 0, 0, 900000, tzinfo=timezone(timedelta(hours=2)))
-    assert ro.window_of(since, later, NOW) == (
+    assert ro.window_of(since, later, NOW, DAYS) == (
         datetime(2026, 5, 30, 9, 0, 0),
         datetime(2026, 6, 1, 9, 30, 16),
     )
     # `until` on a whole second is exclusive as given.
     whole = datetime(2026, 5, 31, 0, 0, 0)
-    assert ro.window_of(whole - days, whole, NOW) == (whole - days, whole)
+    assert ro.window_of(whole - days, whole, NOW, DAYS) == (whole - days, whole)
 
     backwards = "since must be before until and before now"
-    assert ro.window_of(whole, whole, NOW) == backwards
-    assert ro.window_of(whole, whole - days, NOW) == backwards
-    assert ro.window_of(NOW + days, None, NOW) == backwards
+    assert ro.window_of(whole, whole, NOW, DAYS) == backwards
+    assert ro.window_of(whole, whole - days, NOW, DAYS) == backwards
+    assert ro.window_of(NOW + days, None, NOW, DAYS) == backwards
     too_long = "the window spans at most 190 days, as long as a read receipt is kept; shorten it"
-    assert ro.window_of(NOW - 191 * days, None, NOW) == too_long
-    assert isinstance(ro.window_of(NOW - 190 * days, None, NOW), tuple)
+    assert ro.window_of(NOW - 191 * days, None, NOW, DAYS) == too_long
+    assert isinstance(ro.window_of(NOW - 190 * days, None, NOW, DAYS), tuple)
     # An offset that takes a bound out of the calendar is refused, not raised.
     edge = datetime(9999, 12, 31, 23, 0, tzinfo=timezone(timedelta(hours=-5)))
-    assert isinstance(ro.window_of(None, edge, NOW), str)
+    assert isinstance(ro.window_of(None, edge, NOW, DAYS), str)
     start = datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=5)))
-    assert isinstance(ro.window_of(start, None, NOW), str)
+    assert isinstance(ro.window_of(start, None, NOW, DAYS), str)
     # A window that starts before 1970 is refused: a receipt's time cannot hold the bound,
     # and the statement would fail on it.
     out_of_range = "since and until must be dates between 1970 and 9999"
-    assert ro.window_of(datetime(1, 1, 1), datetime(1, 2, 1), NOW) == out_of_range
+    assert ro.window_of(datetime(1, 1, 1), datetime(1, 2, 1), NOW, DAYS) == out_of_range
     before = datetime(1969, 12, 31, 23, 59, 59)
-    assert ro.window_of(before, datetime(1970, 1, 2), NOW) == out_of_range
-    assert isinstance(ro.window_of(datetime(1970, 1, 1), datetime(1970, 1, 2), NOW), tuple)
+    assert ro.window_of(before, datetime(1970, 1, 2), NOW, DAYS) == out_of_range
+    assert isinstance(ro.window_of(datetime(1970, 1, 1), datetime(1970, 1, 2), NOW, DAYS), tuple)
     # So is an `until` whose default start falls before 1970, or out of the calendar.
-    assert ro.window_of(None, datetime(1970, 1, 10), NOW) == out_of_range
-    assert ro.window_of(None, datetime(1, 1, 5), NOW) == out_of_range
+    assert ro.window_of(None, datetime(1970, 1, 10), NOW, DAYS) == out_of_range
+    assert ro.window_of(None, datetime(1, 1, 5), NOW, DAYS) == out_of_range
 
 
-def test_the_longest_window_is_the_records_retention() -> None:
-    schema = (ROOT / "schemas" / "schema.sql").read_text(encoding="utf-8")
-    table = schema.split("CREATE TABLE IF NOT EXISTS loom.read_receipts\n", 1)[1].split(";", 1)[0]
-    [days] = re.findall(r"TTL ts \+ toIntervalDay\((\d+)\)", table)
+class _PastTheWindow(Exception):
+    """The handler accepted its window and went on to its first read."""
 
-    assert int(days) == ro.MAX_WINDOW_DAYS
-    assert ro.DEFAULT_WINDOW_DAYS <= ro.MAX_WINDOW_DAYS
+
+def _first_read() -> None:
+    raise _PastTheWindow
+
+
+@pytest.mark.parametrize("name", ["revision_compare", "revision_runs"])
+def test_the_longest_window_is_the_records_retention(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """Both revision reads bound their window by the receipt retention as set at call
+    time: a window past it would read receipts retention has dropped."""
+    import importlib
+
+    from server.core.datetimes import naive_utc_now
+    from server.core.errors import ValidationError
+    from server.settings import settings
+    from server.settings.catalog import StorageSettings
+    from server.tasks.api.models_revision import RunCompareRevisionsInput, RunRevisionRunsInput
+
+    field = StorageSettings.model_fields["retention_read_receipts_days"]
+    shortest = next(m.ge for m in field.metadata if hasattr(m, "ge"))
+    assert field.default == DAYS and ro.DEFAULT_WINDOW_DAYS <= shortest
+
+    async def namespaces(org: str, namespace: str, named: list[str]) -> list[str]:
+        return [namespace]
+
+    h = importlib.import_module(f"server.tasks.app.{name}")
+    monkeypatch.setattr(h, "readable_namespaces", namespaces)
+    monkeypatch.setattr(h, "get_client", _first_read)
+    monkeypatch.setattr(settings, "retention_read_receipts_days", 365)
+
+    def asked(days: int) -> None:
+        since = naive_utc_now() - timedelta(days=days)
+        if name == "revision_compare":
+            handled = h.handle_run_compare_revisions(
+                RunCompareRevisionsInput(
+                    org="o", namespace=TEAM, key=KEY, baseline="1", compared="2", since=since
+                )
+            )
+        else:
+            handled = h.handle_run_revision_runs(
+                RunRevisionRunsInput(org="o", namespace=TEAM, key=KEY, since=since)
+            )
+        asyncio.run(handled)
+
+    with pytest.raises(_PastTheWindow):
+        asked(300)  # past the default retention, inside the one set
+    longer = "the window spans at most 365 days, as long as a read receipt is kept; shorten it"
+    with pytest.raises(ValidationError, match=longer):
+        asked(366)
 
 
 # ------------------------------------------------------------------ the runs of an entry

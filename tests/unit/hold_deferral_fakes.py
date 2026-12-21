@@ -72,7 +72,13 @@ class Records:
     uri_reads: int = 0
 
     def add(
-        self, uri: str, cause: str, *, source_name: str = "weekly", change_id: str = ""
+        self,
+        uri: str,
+        cause: str,
+        *,
+        source_name: str = "weekly",
+        change_id: str = "",
+        mechanism: str = "",
     ) -> None:
         self.rows.append(
             Removal(
@@ -88,6 +94,7 @@ class Records:
                 source_uri=uri,
                 address_sha256=hashlib.sha256(uri.encode()).hexdigest(),
                 change_id=change_id,
+                mechanism=mechanism,
             )
         )
 

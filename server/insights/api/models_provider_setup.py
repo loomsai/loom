@@ -10,7 +10,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StringConstraints, model_validator
 
-from server.settings.catalog import DEFAULT_LOCAL_EMBEDDING_MODEL, LOCAL_EMBEDDING_MODELS
+from server.settings.catalog import (
+    DEFAULT_LOCAL_EMBEDDING_MODEL,
+    LOCAL_EMBEDDING_MODELS,
+    is_http_url,
+)
 
 ModelName = Annotated[
     str,
@@ -47,12 +51,34 @@ class SetupModel(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
 
+def local_llm_api_root(url: str) -> str:
+    """A root the dashboard can display and a client can append a path to."""
+    root = url.strip().rstrip("/")
+    if not is_http_url(root) or urlsplit(root).username is not None or "\\" in root or " " in root:
+        raise ValueError("Specify an HTTP(S) API root without URL credentials, query or fragment")
+    return root
+
+
 class LLMSetup(SetupModel):
-    provider: Literal["openai", "anthropic", "bedrock"]
+    provider: Literal["openai", "anthropic", "bedrock", "local"]
     model: ModelName
+    # Keep hosted configurations readable by replicas that reject unknown fields.
+    base_url: str = Field(default="", max_length=2048, exclude_if=lambda value: not value)
     # Omitted jobs inherit the main model or retain their disabled state.
     overrides: dict[ModelJob, ModelName] = Field(default_factory=dict)
     verification_models: list[ModelName] | None = Field(default=None, max_length=8)
+
+    @model_validator(mode="after")
+    def validate_provider(self) -> "LLMSetup":
+        if self.provider == "local":
+            self.base_url = local_llm_api_root(self.base_url)
+            # The installer leaves verification off for small local models.
+            # A verifier can discard a fact the user wanted to keep.
+            if self.verification_models is None:
+                self.verification_models = []
+        elif self.base_url:
+            raise ValueError("An LLM API root requires the local provider")
+        return self
 
 
 class EmbeddingSetup(SetupModel):
@@ -103,7 +129,8 @@ class EmbeddingSetup(SetupModel):
 
 
 class ProviderSetupInput(SetupModel):
-    llm: LLMSetup
+    # Omission keeps the startup LLM, including its per-job settings.
+    llm: LLMSetup | None = None
     embedding: EmbeddingSetup
     # Omission means retain an existing credential. Never return this field.
     # SecretStr masks repr/JSON; handlers must also sanitize validation errors.
@@ -124,6 +151,9 @@ class ProviderSetupStatus(SetupModel):
     source: Literal["environment", "dashboard"]
     llm_provider: str
     llm_model: str
+    llm_source: Literal["environment", "dashboard"]
+    llm_base_url: str = ""
+    environment_llm_provider: str
     embedding_provider: str
     embedding_model: str
     embedding_dimensions: int
@@ -164,6 +194,7 @@ class ProviderCheck(SetupModel):
         "ready",
         "missing_key",
         "unsupported_provider",
+        "endpoint_not_allowed",
         "invalid_credentials",
         "quota_or_rate_limit",
         "model_unavailable",

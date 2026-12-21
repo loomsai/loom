@@ -18,7 +18,9 @@ parts since the listing. A table whose mask fails or is killed is left masked: a
 of the pass, which goes on to the next table. On a cluster (a Replicated database's own, or
 the several servers `LOOM_CH_CLUSTER` lists) each read asks every server, and a mask has
 finished once every server lists it finished. A server that does not answer, such as one
-restarting, is asked again until the deadline below, and fails the table's leg only then.
+restarting, is asked again until the deadline below, and fails the table's leg only then, or
+the whole pass when the read is one the pass opens with: the cluster, the masked tables and
+those with a mutation running.
 
 90 minutes into the pass it stops waiting: a table whose mask still runs then is left
 masked, and so is each table it has not masked yet, which gets its mask at once, behind any
@@ -42,7 +44,10 @@ tables leaves the cursor as it was, so the next look starts a pass again, which 
 the tables still masked. Every pass changes no row a read sees.
 
 Each look publishes the seconds past the interval since the start of the last pass in which
-no table's mask failed (`loom.erasure.compaction_overdue_seconds`).
+no table's mask failed (`loom.erasure.compaction_overdue_seconds`). Before any pass has gone
+through its tables, the first look leaves its own time as that start in the cursor, so a
+pass that never gets through, such as one whose listing a replica refuses, is reported
+overdue an interval after it.
 """
 
 from __future__ import annotations
@@ -109,28 +114,23 @@ async def run_pass() -> dict[str, Any]:
     global _watch
     ch = get_client()
     with record_pass(WORKER) as rec:
-        cursor = _cursor()
         now = int(time.time())
+        last, clean = _cursor() or _save_first_look(now)
         interval = _interval_s()
-        if cursor is not None:
-            last, clean = cursor
-            _publish(clean + interval)
-            if now - last < interval:
-                stamped = await _stamp_watched(ch, last)
-                rec.outcome = {"items_done": stamped, "last_pass_started": _iso(last)}
-                return rec.outcome
+        _publish(clean + interval)
+        if now - last < interval:
+            stamped = await _stamp_watched(ch, last)
+            rec.outcome = {"items_done": stamped, "last_pass_started": _iso(last)}
+            return rec.outcome
         # Taken before the listing: a saga completed before it has its masks listed.
         started = naive_utc_now()
-        cluster = await reclaim_store.cluster(ch)
-        masked = await reclaim_store.masked_tables(ch, cluster)
         deadline = time.monotonic() + _TABLES_DEADLINE_S
-        # The tables with a mutation running go last, so a slow one holds back no other.
-        busy = [t for t in masked if await reclaim_store.mutations_running(ch, t, cluster)]
-        since = cursor[0] if cursor is not None else None
+        cluster, tables = await _cluster_and_tables(ch, deadline)
+        since = last or None
         applied = 0
         left_tables: set[str] = set()
         failed = False
-        for table in [t for t in masked if t not in busy] + busy:
+        for table in tables:
             try:
                 if await _compact(ch, cluster, table, deadline, since):
                     applied += 1
@@ -143,7 +143,8 @@ async def run_pass() -> dict[str, Any]:
                 left_tables.add(table)
                 failed = True
         # The start of the last pass with no failed mask: this one, else the last.
-        clean = cursor[1] if failed and cursor is not None else now
+        if not failed:
+            clean = now
         pass_context.set_cursor(json.dumps([now, clean]))
         _publish(clean + interval)
         ended = naive_utc_now()
@@ -177,14 +178,37 @@ def _interval_s() -> int:
 
 
 def _cursor() -> tuple[int, int] | None:
-    """(when the last pass that went through its tables started, when the last one in
-    which no table's mask failed started), Unix seconds, from the cursor they left; None
-    before the first."""
+    """(when the last pass that went through its tables started, when the last one in which
+    no table's mask failed started), Unix seconds, from the cursor; None before the first
+    look. The first is 0 until a pass has gone through its tables, and the second is the
+    first look (`_save_first_look`) until one has gone through with no failed mask."""
     try:
         last, clean = json.loads(pass_context.resume_cursor())
         return int(last), int(clean)
     except (TypeError, ValueError):
         return None
+
+
+def _save_first_look(now: int) -> tuple[int, int]:
+    """Leave the cursor of a look before any pass has gone through its tables for the looks
+    after it and the next lease holder, and return it: no such pass yet, and the gauge
+    counts from this look."""
+    pass_context.set_cursor(json.dumps([0, now]))
+    return 0, now
+
+
+async def _cluster_and_tables(ch: Any, deadline: float) -> tuple[str, list[str]]:
+    """The cluster the reads ask, and the masked tables in the order the pass takes them:
+    the fewest masked bytes first, and those with a mutation running last, so a slow one
+    holds back no other."""
+    cluster = await _until_answered(deadline, reclaim_store.cluster, ch)
+    masked = await _until_answered(deadline, reclaim_store.masked_tables, ch, cluster)
+    busy = [
+        t
+        for t in masked
+        if await _until_answered(deadline, reclaim_store.mutations_running, ch, t, cluster)
+    ]
+    return cluster, [t for t in masked if t not in busy] + busy
 
 
 async def _stamp_watched(ch: Any, last: int) -> int:

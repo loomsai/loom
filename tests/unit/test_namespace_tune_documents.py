@@ -1,10 +1,11 @@
-"""namespace.tune's document drafts: the chunk size and stride, and an extractor route per
-format.
+"""namespace.tune's document drafts: the window of the documents' main content class, and
+an extractor route per format.
 
-A chunking draft rests on the namespace's documents cut again in process at the current
-values and at the proposed ones, by the chunker each one's write path uses (a text
-document's text, an ingested one's stored artifact); it is drafted only when the sample
-breaks a rule, and the sample is reported either way. An extractor route is drafted only
+A chunking draft rests on the namespace's documents classed and cut again in process at
+their class's window and at the proposed ones, in the serving embedder's tokens, by the
+chunker each one's write path uses (a text document's text, an ingested one's stored
+artifact); it is drafted only when the sample breaks the rule, and the sample is reported
+either way. An extractor route is drafted only
 for a format the jobs or the coverage name and another configured service declares, and
 never shows a service's URL. Decision extraction has no instruction to draft. A section
 that cannot be read is skipped, not raised. The statements run on clickhouse-local in
@@ -13,6 +14,8 @@ test_namespace_tune_documents_sql.py.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -20,8 +23,11 @@ import pytest
 from server.identity.api.models_namespace_tune import NamespaceTuneInput
 from server.knowledge.app import tune
 from server.knowledge.app.extractors import Service, endpoint_for
+from server.knowledge.domain.chunking import TurnSpan, turn_spans
+from server.knowledge.domain.discussion import Turn, TurnMap
 from server.knowledge.domain.extract.artifact import Artifact, Block, Coverage
 from server.settings import settings
+from tests.unit.embedder_tokens import TokenEmbedder, set_windows
 from tests.unit.withheld_copies import withhold
 
 SECRET = "http://user:token@pdf-extractor:8080"
@@ -36,6 +42,7 @@ def _long_sections(uri: str, sections: int = 3, chars: int = 4000) -> dict[str, 
 def _row(uri: str, text: str, **kw: Any) -> dict[str, Any]:
     return {
         "source_uri": uri,
+        "revision": 1,
         "title": "T",
         "description": "",
         "ingestion_id": "",
@@ -43,6 +50,9 @@ def _row(uri: str, text: str, **kw: Any) -> dict[str, Any]:
         "doc_format": "markdown",
         "chars": len(text),
         "text": text,
+        "metadata": "{}",
+        "blob_content_type": "",
+        "original_filename": "",
         **kw,
     }
 
@@ -54,6 +64,9 @@ class Docs:
         self.sample = [_long_sections(f"docs/{i}.md") for i in range(6)]
         self.live = 6
         self.limit: int | None = 8191
+        # The serving embedder; None: a hosted one with a limit of `limit`, counting a token
+        # per word.
+        self.embedder: Any = None
         self.unavailable: list[dict[str, Any]] = []
         self.coverage: list[dict[str, Any]] = []
         self.services = [Service("LOOM_DOCUMENT_EXTRACTOR_URL", DEFAULT, frozenset({"markdown"}))]
@@ -100,9 +113,7 @@ class Docs:
             "endpoint_for",
             lambda fmt, media="": self.routed.get((fmt, media)) or self.routed.get(fmt, DEFAULT),
         )
-        monkeypatch.setattr(
-            tune, "_embedder", reader("embedder", lambda: ("text-embedding-3-small", self.limit))
-        )
+        monkeypatch.setattr(tune, "_embedder", reader("embedder", self._embedder))
 
         async def locate(org: str, ns: str, sha: str) -> Any:
             data = self.artifacts.get(sha)
@@ -113,9 +124,15 @@ class Docs:
 
         monkeypatch.setattr(tune.blobs, "locate", locate)
         monkeypatch.setattr(tune.blobs, "read", read)
-        monkeypatch.setattr(settings, "knowledge_chunk_size", 1500)
-        monkeypatch.setattr(settings, "knowledge_chunk_stride", 1230)
+        set_windows(monkeypatch, 400, 0.82)
         monkeypatch.setattr(settings, "namespace_tune_document_sample", 50)
+
+    def _embedder(self) -> Any:
+        return self.embedder or SimpleNamespace(
+            model_name="text-embedding-3-small",
+            max_input_tokens=self.limit,
+            count_tokens=TokenEmbedder().count_tokens,
+        )
 
 
 @pytest.fixture
@@ -144,29 +161,29 @@ def _target(out: Any, target: str) -> list[Any]:
 
 
 @pytest.mark.asyncio
-async def test_sections_cut_by_the_size_draft_a_larger_one_with_its_before_and_after(
+async def test_sections_cut_by_the_window_draft_a_larger_one_with_its_before_and_after(
     docs: Docs,
 ) -> None:
     out, skipped = await _drafts()
     (p,) = _target(out, "settings.knowledge_chunking")
     before, after = p.preview.before, p.preview.after
-    # Every 4000-character section is cut at 1500; at 4500 none is.
-    assert (before.size, before.stride, before.sections, before.sections_cut) == (
-        1500,
-        1230,
-        18,
-        18,
-    )
-    assert (after.size, after.sections_cut, after.over_input_limit) == (4500, 0, 0)
-    # The stride keeps its ratio to the size.
-    assert after.stride == round(1230 * 4500 / 1500)
+    # Every 800-word section is cut at 400 tokens; at 1200 none is.
+    assert (before.content_class, before.window_tokens, before.stride_share) == ("prose", 400, 0.82)
+    assert (before.sections, before.sections_cut) == (18, 18)
+    assert before.max_input_tokens <= 400
+    assert (after.content_class, after.window_tokens, after.sections_cut) == ("prose", 1200, 0)
+    assert after.stride_share == 0.82 and after.max_input_tokens <= 1200
     assert out.chunking.current == before and out.chunking.documents == 6
+    assert out.chunking.classes == {"prose": 6}
     assert out.chunking.cap == 50 and out.chunking.population == 6 and out.chunking.unread == 0
     assert after.chunks < before.chunks
     assert p.apply.op == "settings.set" and p.apply.via == "admin_route"
-    assert p.apply.args == {"name": "knowledge_chunk_size", "value": 4500, "expected": 1500}
-    (stride,) = p.apply_also
-    assert stride.args == {"name": "knowledge_chunk_stride", "value": 3690, "expected": 1230}
+    assert p.apply.args == {"name": "knowledge_window_tokens_prose", "value": 1200, "expected": 400}
+    assert p.apply_also == []
+    assert (p.current, p.proposed) == (
+        "knowledge_window_tokens_prose=400",
+        "knowledge_window_tokens_prose=1200",
+    )
     assert p.apply.required_role == "platform_admin" and p.effect == "future"
     assert p.evidence.supporting_count == 6 and p.evidence.counter_count == 0
     assert p.evidence.documents == [f"docs/{i}.md" for i in range(5)]
@@ -174,18 +191,34 @@ async def test_sections_cut_by_the_size_draft_a_larger_one_with_its_before_and_a
         "every namespace" in p.scope
         and "rechunk command" in p.historical
         and any(r.startswith("loom rechunk") for r in p.refs)
-        and {
-            "settings.set knowledge_chunk_size",
-            "settings.set knowledge_chunk_stride",
-            "expected",
-        }
-        <= set(p.refs)
+        and {"settings.set knowledge_window_tokens_prose", "expected"} <= set(p.refs)
     )
     assert not any(r in p.historical + p.rationale + p.limits for r in p.refs)
     assert p.affected_agents == ["sync"] and p.affected_agents_total == 1
     # No document text leaves the draft.
     assert "word word" not in out.chunking.model_dump_json() + p.model_dump_json()
     assert tune.DECISIONS_SKIPPED in skipped
+
+
+@pytest.mark.asyncio
+async def test_the_class_with_the_most_documents_is_judged(docs: Docs) -> None:
+    code = "\n".join(f"def f{i}(x):\n    return x + {i}\n" for i in range(40))
+    docs.sample += [_row(f"src/m{i}.py", code, doc_format="text") for i in range(2)]
+    out, _ = await _drafts()
+    assert out.chunking.classes == {"prose": 6, "code": 2}
+    assert out.chunking.current.content_class == "prose"
+    (p,) = _target(out, "settings.knowledge_chunking")
+    assert p.apply.args["name"] == "knowledge_window_tokens_prose"
+    # The code documents are reported, not judged: the counter-evidence is the class's.
+    assert p.evidence.counter_count == 0
+
+
+@pytest.mark.asyncio
+async def test_an_empty_sample_reports_nothing_and_drafts_nothing(docs: Docs) -> None:
+    docs.sample = []
+    out, skipped = await _drafts()
+    assert out.chunking is None and not _target(out, "settings.knowledge_chunking")
+    assert not [s for s in skipped if s.startswith("chunking")]
 
 
 @pytest.mark.asyncio
@@ -226,10 +259,12 @@ async def test_an_unknown_input_limit_drafts_no_larger_size_and_says_why(docs: D
     out, skipped = await _drafts()
     assert not out.proposals
     assert out.chunking.input_token_limit is None
-    assert out.chunking.current.over_input_limit is None
+    assert out.chunking.current.sections_cut == 18
     assert any(
         "input limit is not known" in s
-        and s.startswith("chunking: the chunk size (settings.set knowledge_chunk_size) cuts")
+        and s.startswith(
+            "chunking: the prose window (settings.set knowledge_window_tokens_prose) cuts"
+        )
         for s in skipped
     )
 
@@ -241,23 +276,47 @@ async def test_too_few_documents_judge_no_section_rule(docs: Docs) -> None:
     assert not out.proposals
     assert any(
         "fewer than the 5" in s
-        and s.startswith("chunking: the chunk size (settings.set knowledge_chunk_size) cuts")
+        and s.startswith(
+            "chunking: the prose window (settings.set knowledge_window_tokens_prose) cuts"
+        )
         for s in skipped
     )
 
 
 @pytest.mark.asyncio
-async def test_inputs_over_the_limit_draft_the_largest_smaller_size_that_fits(
+async def test_a_window_at_the_embedders_bound_is_measured_there_and_drafts_nothing(
     docs: Docs,
 ) -> None:
-    # About 375 tokens per 1500-character window; a 300-token limit is passed by each.
+    # A 300-token limit bounds a window at 270: the 400-token setting is measured there,
+    # the largest window allowed, so no section is cut by it.
     docs.limit = 300
+    out, skipped = await _drafts()
+    assert not _target(out, "settings.knowledge_chunking")
+    cur = out.chunking.current
+    assert cur.window_tokens == 270 and 0 < cur.max_input_tokens <= 270
+    assert cur.sections == 18 and cur.sections_cut == 0
+    assert not [s for s in skipped if s.startswith("chunking")]
+
+
+@pytest.mark.asyncio
+async def test_windows_are_counted_by_the_embedders_own_tokenizer(docs: Docs) -> None:
+    """Fails when the sample is counted with cl100k rather than the embedder's count: a
+    run of dots is a token or two there, and a token per dot here, so each section of
+    about 1,300 tokens is cut into windows."""
+    dotted = ("word " + "." * 20 + " ") * 60
+    docs.sample = [
+        _row(f"docs/{i}.md", "\n\n".join(f"# Part {j}\n\n{dotted}" for j in range(3)))
+        for i in range(6)
+    ]
+    docs.embedder = TokenEmbedder(limit=800)
     out, _ = await _drafts()
+    assert out.chunking.input_token_limit == 800
+    cur = out.chunking.current
+    assert cur.sections_cut == cur.sections == 18
+    assert 300 < cur.max_input_tokens <= 400
     (p,) = _target(out, "settings.knowledge_chunking")
-    assert p.preview.before.over_input_limit > 0
-    assert p.preview.after.over_input_limit == 0
-    assert p.preview.after.size < 1500
-    assert "300-token limit" in p.rationale
+    # The largest window the embedder allows, 720, is the first that keeps none whole.
+    assert "token-test-embedder" in p.rationale and p.preview.after.window_tokens <= 720
 
 
 @pytest.mark.asyncio
@@ -270,8 +329,9 @@ async def test_an_ingested_document_is_cut_from_its_stored_artifact(docs: Docs) 
         _row("files/gone.sql", "", ingestion_id="j2", artifact_sha256="b" * 64, doc_format="sql"),
     ]
     out, _ = await _drafts()
-    # One chunk per statement, as knowledge.ingest cut them; none cut by the size.
+    # One chunk per statement, as knowledge.ingest cut them; none cut by the window.
     assert out.chunking.current.chunks == 30 and out.chunking.current.sections_cut == 0
+    assert out.chunking.classes == {"code": 1}
     assert out.chunking.documents == 1 and out.chunking.unread == 1
     assert not out.proposals
 
@@ -281,6 +341,14 @@ async def test_a_text_too_long_to_sample_is_counted_unread(docs: Docs) -> None:
     docs.sample.append(_row("docs/huge.md", "", chars=tune.MAX_DOCUMENT_CHARS + 1))
     out, _ = await _drafts()
     assert out.chunking.documents == 6 and out.chunking.unread == 1
+
+
+@pytest.mark.asyncio
+async def test_as_many_documents_as_the_rule_needs_load_at_the_per_document_bound() -> None:
+    n = tune.MIN_SAMPLE_DOCUMENTS
+    rows = [_row(f"docs/{i}.md", "x" * tune.MAX_DOCUMENT_CHARS) for i in range(n)]
+    docs, unread = await tune._load("o", "ns", rows)
+    assert (len(docs), unread) == (n, 0)
 
 
 @pytest.mark.asyncio
@@ -349,6 +417,28 @@ async def test_a_format_no_configured_service_declares_is_said_not_invented(
     assert not _target(out, "settings.document_extractors_json")
     assert any(
         s.startswith("extractor.pdf:") and "no configured extractor declares pdf" in s
+        for s in skipped
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_audio_file_no_transcriber_takes_is_said_by_its_own_code(docs: Docs) -> None:
+    """Its format is its row's, so a job with no file name to read it by groups too."""
+    docs.unavailable = [
+        {
+            "source_uri": "files/call",
+            "filename": "",
+            "content_type": "",
+            "declared_format": "audio",
+            "ingestion_id": "j1",
+        }
+    ]
+    out, skipped = await _drafts(sample_limit=1)
+    assert not _target(out, "settings.document_extractors_json")
+    assert any(
+        s.startswith("extractor.audio:")
+        and "(no_extractor)" in s
+        and "no configured extractor declares audio" in s
         for s in skipped
     )
 
@@ -484,51 +574,17 @@ def _two_paragraph_sections(uri: str, sha: str, docs: Docs) -> dict[str, Any]:
 
 
 @pytest.mark.asyncio
-async def test_a_chunk_size_of_zero_drafts_nothing_and_reports_the_sample(
+async def test_the_smallest_window_still_drafts_a_larger_one(
     docs: Docs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 0)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 0)
-    docs.sample = [_two_paragraph_sections(f"docs/{i}.md", f"{i}" * 64, docs) for i in range(5)]
-    out, skipped = await _drafts()
-    assert not out.proposals
-    assert out.chunking is not None and out.chunking.documents == 5
-    assert out.chunking.current.size == 0
-    assert (
-        "chunking: the chunk size (settings.set knowledge_chunk_size) is 0 (no window: a text document is "
-        "one chunk, an ingested one a chunk per block); no size is drafted" in skipped
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_negative_chunk_size_is_named_as_it_is(
-    docs: Docs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "knowledge_chunk_size", -5)
-    out, skipped = await _drafts()
-    assert not out.proposals
-    assert any(
-        s.startswith(
-            "chunking: the chunk size (settings.set knowledge_chunk_size) is -5 (no window"
-        )
-        for s in skipped
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_size_below_the_smallest_drafted_one_still_drafts_a_larger_size(
-    docs: Docs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # The chunker takes any positive size: 100 cuts every 150-character paragraph, and
-    # 400, the first candidate at or above the smallest drafted size that packs both
-    # paragraphs of a section, keeps each section whole.
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 100)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 80)
+    # 32 tokens cuts every 30-word paragraph with its context, and the first candidate
+    # that packs both paragraphs of a section keeps each section whole.
+    set_windows(monkeypatch, 32)
     docs.sample = [_two_paragraph_sections(f"docs/{i}.md", f"{i}" * 64, docs) for i in range(5)]
     out, _ = await _drafts()
     (p,) = _target(out, "settings.knowledge_chunking")
-    assert p.preview.before.size == 100 and p.preview.after.size == 400
-    assert p.preview.after.sections_cut == 0 and p.preview.after.stride == 320
+    assert p.preview.before.window_tokens == 32 and p.preview.before.sections_cut == 15
+    assert p.preview.after.window_tokens == 96 and p.preview.after.sections_cut == 0
 
 
 @pytest.mark.asyncio
@@ -572,46 +628,23 @@ async def test_two_unreachable_extractors_are_read_at_once(
 
 
 @pytest.mark.asyncio
-async def test_each_candidate_size_is_tried_once(
+async def test_each_candidate_window_is_tried_once(
     docs: Docs, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     tried: list[int] = []
     measure = tune._measure
 
-    def counting(d: Any, size: int, stride: int, limit: Any) -> Any:
-        tried.append(size)
-        return measure(d, size, stride, limit)
+    def counting(d: Any, cls: Any, budget: int, *a: Any) -> Any:
+        tried.append(budget)
+        return measure(d, cls, budget, *a)
 
     monkeypatch.setattr(tune, "_measure", counting)
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 100)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 80)
-    # Sections no candidate keeps whole: every one is tried, each once, nearest first.
-    docs.sample = [_long_sections(f"docs/{i}.md") for i in range(6)]
+    set_windows(monkeypatch, 100)
+    # Sections no candidate keeps whole: every one is tried, each once, nearest first,
+    # each a multiple of 16 tokens.
     out, skipped = await _drafts()
-    assert tried == [100, 200, 300, 400]
-    assert any(
-        "none of the chunk sizes (settings.set knowledge_chunk_size) tried (200, 300, 400)" in s
-        for s in skipped
-    )
-
-
-@pytest.mark.asyncio
-async def test_inputs_over_the_limit_at_the_smallest_size_say_so(
-    docs: Docs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "knowledge_chunk_size", tune.MIN_CHUNK_SIZE)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 150)
-    docs.limit = 10
-    out, skipped = await _drafts()
-    assert not out.proposals
-    assert any(
-        s.startswith("chunking: ")
-        and s.endswith(
-            f"the chunk size (settings.set knowledge_chunk_size), {tune.MIN_CHUNK_SIZE}, is at or below the "
-            f"smallest drafted size, {tune.MIN_CHUNK_SIZE}"
-        )
-        for s in skipped
-    ), skipped
+    assert tried == [100, 144, 192, 288, 400]
+    assert any("none of the windows tried (144, 192, 288, 400 tokens)" in s for s in skipped)
 
 
 @pytest.mark.asyncio
@@ -660,43 +693,6 @@ async def test_a_media_type_route_is_the_service_a_source_goes_to(
     assert any(
         s.startswith("extractor.pdf: 1 source failed because no extractor took the format")
         and "declares pdf now" in s
-        for s in skipped
-    ), skipped
-
-
-@pytest.mark.asyncio
-async def test_inputs_over_the_limit_below_the_smallest_size_name_the_value_in_force(
-    docs: Docs, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(settings, "knowledge_chunk_size", 150)
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", 120)
-    docs.limit = 10
-    out, skipped = await _drafts()
-    assert not out.proposals
-    assert any(
-        s.endswith(
-            f"the chunk size (settings.set knowledge_chunk_size), 150, is at or below the smallest drafted "
-            f"size, {tune.MIN_CHUNK_SIZE}"
-        )
-        for s in skipped
-    ), skipped
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("stride", [0, -3])
-async def test_a_stride_of_zero_or_less_drafts_nothing_and_names_it(
-    docs: Docs, monkeypatch: pytest.MonkeyPatch, stride: int
-) -> None:
-    # The chunkers window nothing at such a stride: a section longer than the size is one
-    # chunk. A draft would scale it to a stride of 1.
-    monkeypatch.setattr(settings, "knowledge_chunk_stride", stride)
-    out, skipped = await _drafts()
-    assert not out.proposals
-    assert out.chunking is not None and out.chunking.current.sections_cut == 0
-    assert any(
-        s.startswith(
-            f"chunking: the chunk stride (settings.set knowledge_chunk_stride) is {stride} (no window"
-        )
         for s in skipped
     ), skipped
 
@@ -969,3 +965,102 @@ def test_the_page_says_each_lost_capability_in_the_servers_words() -> None:
     body = page.read_text(encoding="utf-8").split("const CAPABILITY_WORDS", 1)[1].split("};", 1)[0]
     words = dict(re.findall(r'(\w+): "([^"]+)"', body))
     assert words == tune._CAPABILITY_WORDS
+
+
+def _chat(uri: str) -> tuple[dict[str, Any], TurnMap]:
+    """A sampled chat's row and its turn map: ten turns of two speakers."""
+    text, turns = "", []
+    for i, who in enumerate(["ana", "ben"] * 5):
+        text += "\n\n" if text else ""
+        line = f"{who}: " + "word " * 60
+        turns.append(
+            Turn(i + 1, who, -1, None, None, None, len(text), len(text) + len(line), "", None)
+        )
+        text += line
+    tm = TurnMap("chat", "slack_thread", None, "turn", None, "", "", (), tuple(turns), (), False)
+    return _row(uri, text, metadata='{"source_kind": "slack"}'), tm
+
+
+def _cut_turns(monkeypatch: pytest.MonkeyPatch) -> list[tuple[TurnSpan, ...]]:
+    """The turns each text document of the draft is cut with."""
+    seen: list[tuple[TurnSpan, ...]] = []
+    real = tune.chunk_document
+
+    def cut(text: str, **kw: Any) -> Any:
+        seen.append(tuple(kw.get("turns", ())))
+        return real(text, **kw)
+
+    monkeypatch.setattr(tune, "chunk_document", cut)
+    return seen
+
+
+async def test_sampled_chats_are_cut_at_their_turns_read_in_one_read(
+    docs: Docs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    chats = [_chat(f"slack://c/{i}") for i in range(5)]
+    docs.sample = [row for row, _ in chats] + [_long_sections("docs/a.md")]
+    reads: list[list[tuple[str, int]]] = []
+
+    async def turn_maps(org: str, ns: str, pairs: list[tuple[str, int]]) -> Any:
+        reads.append(list(pairs))
+        return {(row["source_uri"], 1): tm for row, tm in chats}
+
+    monkeypatch.setattr(tune.discussion_reads, "turn_maps", turn_maps)
+    seen = _cut_turns(monkeypatch)
+    out, skipped = await _drafts()
+    assert reads == [[(f"slack://c/{i}", 1) for i in range(5)]]
+    assert not [s for s in skipped if s.startswith("chunking")]
+    assert out.chunking.classes == {"chat": 5, "prose": 1}
+    # The chats are the class judged, and every cut of one (the same text, so the same
+    # turns) snaps to its turns.
+    assert seen and set(seen) == {turn_spans(chats[0][1])}
+
+
+async def test_an_unread_turn_map_cuts_the_chats_unsnapped_and_says_so(
+    docs: Docs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs.sample = [_chat(f"slack://c/{i}")[0] for i in range(5)]
+
+    async def turn_maps(*_: Any) -> Any:
+        raise RuntimeError("the turn maps are not readable")
+
+    monkeypatch.setattr(tune.discussion_reads, "turn_maps", turn_maps)
+    seen = _cut_turns(monkeypatch)
+    out, skipped = await _drafts()
+    assert [s for s in skipped if s.startswith("chunking")] == ["chunking.turns: RuntimeError"]
+    assert out.chunking.classes == {"chat": 5} and seen and not any(seen)
+
+
+async def test_an_uploaded_transcript_is_cut_from_its_rendered_text_at_its_turns(
+    docs: Docs, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row, chat = _chat("files/standup.vtt")
+    tm = replace(chat, kind="meeting", item_type="meeting_transcript")
+    # Its stored artifact: a paragraph block per turn, which renders back to its text.
+    blocks = tuple(Block(f"b{i}", "paragraph", p) for i, p in enumerate(row["text"].split("\n\n")))
+    docs.artifacts["c" * 64] = Artifact(
+        "transcript", "ref", "1", blocks, Coverage("turns", 10, 10)
+    ).to_json()
+    docs.sample = [
+        {
+            **row,
+            "text": "",
+            "metadata": '{"ingested_format": "transcript"}',
+            "ingestion_id": "j1",
+            "artifact_sha256": "c" * 64,
+            "doc_format": "transcript",
+        }
+    ]
+    reads: list[list[tuple[str, int]]] = []
+
+    async def turn_maps(org: str, ns: str, pairs: list[tuple[str, int]]) -> Any:
+        reads.append(list(pairs))
+        return {("files/standup.vtt", 1): tm}
+
+    monkeypatch.setattr(tune.discussion_reads, "turn_maps", turn_maps)
+    monkeypatch.setattr(tune, "chunk_artifact", None)  # its write never cuts the artifact
+    seen = _cut_turns(monkeypatch)
+    out, _ = await _drafts()
+    assert reads == [[("files/standup.vtt", 1)]]
+    assert out.chunking.classes == {"transcript": 1} and out.chunking.documents == 1
+    assert seen and set(seen) == {turn_spans(tm)}

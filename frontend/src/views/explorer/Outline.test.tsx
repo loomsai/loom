@@ -184,3 +184,58 @@ describe("Outline", () => {
     expect(row).toHaveAttribute("tabindex", "0");
   });
 });
+
+// A closure is drawn as a walk: a tree by hop, the seed its root. Each row's metadata names
+// the chain of facts behind it (`via:`) in place of the edge that reached it, in the facts'
+// own direction, and the tree keeps its keys.
+describe("Outline of a closure", () => {
+  function reached(entity: string, path: string[], parent: string): XNode {
+    return node(entity, { hop: path.length - 1, path, parent, via_relation: "depend_on", chain: [] });
+  }
+  const cart = reached("cart", ["loom", "cart"], "loom");
+  const pricing = reached("pricing", ["loom", "cart", "pricing"], "cart");
+  const order = [cart, pricing];
+  const children = new Map([
+    ["loom", [cart]],
+    ["cart", [pricing]],
+  ]);
+
+  function closure(direction: "out" | "in", onSelect: OutlineProps["onSelect"] = () => {}) {
+    return mount(order, {
+      model: {
+        seed: "loom",
+        seedCommunityId: null,
+        nodes: new Map(order.map((n) => [n.entity, n])),
+        truncated: false,
+        closure: { relation: "depends_on", direction },
+      },
+      children,
+      onSelect,
+    });
+  }
+
+  it("names each row's chain of facts by hop, and selects a row from the keys", async () => {
+    const picked: unknown[] = [];
+    const user = userEvent.setup();
+    closure("out", (s) => picked.push(s));
+    const row = screen.getByRole("treeitem", { name: /^pricing/ });
+    expect(row).toHaveAccessibleName("pricing · hop 2 · via: loom -depends_on-> cart -depends_on-> pricing");
+    expect(within(row).getByText("hop 2 · via: loom -depends_on-> cart -depends_on-> pricing")).toBeInTheDocument();
+    screen.getByRole("treeitem", { name: /^cart/ }).focus();
+    await user.keyboard("{ArrowDown}");
+    expect(row).toHaveFocus();
+    await user.keyboard("{Enter}");
+    await user.keyboard("{ArrowUp} ");
+    expect(picked).toEqual([
+      { kind: "node", entity: "pricing" },
+      { kind: "node", entity: "cart" },
+    ]);
+  });
+
+  it("writes an in closure's chain toward the seed", () => {
+    closure("in");
+    expect(screen.getByRole("treeitem", { name: /^pricing/ })).toHaveTextContent(
+      "via: pricing -depends_on-> cart -depends_on-> loom",
+    );
+  });
+});

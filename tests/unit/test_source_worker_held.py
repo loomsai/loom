@@ -69,6 +69,7 @@ def test_a_hold_is_recorded_under_the_address_end_without_an_upstream_revision()
                 "passed": 4,
                 "failed": 1,
                 "unavailable": 0,
+                "drifted": 0,
                 "listed": False,
             }
         },

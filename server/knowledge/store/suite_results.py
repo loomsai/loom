@@ -33,18 +33,30 @@ _NEWEST = f"argMax(({', '.join(_SET_COLUMNS)}), {_DECIDES})"
 # The groups `newest_counts` reads in one statement. A group is one content of a key
 # at one revision: a page of 500 keys reaches the bound past 40 groups a key.
 _MAX_GROUPS = 20_000  # not a setting: a statement past it is read again in halves
+_GROUPS = (
+    "FROM loom.knowledge_suite_results "
+    "WHERE org = {org:String} AND namespace = {ns:String} "
+    "AND memory_key IN {keys:Array(String)} AND target_kind = {kind:String} "
+    "GROUP BY memory_key, suite, content_sha256, suite_revision "
+    "LIMIT {lim:UInt32})"
+)
 # The deciding set's outcomes alone: no case id, no baseline, no `config`.
 _COUNTS = (
     "SELECT memory_key, suite, content_sha256, suite_revision, sets, "
     "countEqual(newest, 'pass') AS passed, countEqual(newest, 'fail') AS failed, "
     "countEqual(newest, 'unavailable') AS unavailable FROM ("
     "SELECT memory_key, suite, content_sha256, suite_revision, count() AS sets, "
-    f"argMax(candidate, {_DECIDES}) AS newest "
-    "FROM loom.knowledge_suite_results "
-    "WHERE org = {org:String} AND namespace = {ns:String} "
-    "AND memory_key IN {keys:Array(String)} AND target_kind = {kind:String} "
-    "GROUP BY memory_key, suite, content_sha256, suite_revision "
-    "LIMIT {lim:UInt32})"
+    f"argMax(candidate, {_DECIDES}) AS newest " + _GROUPS
+)
+# The same with the deciding set's case ids and outcomes, taken together, for a suite
+# whose drifted cases are left out of the counts.
+_COUNTS_WITH_CASES = (
+    "SELECT memory_key, suite, content_sha256, suite_revision, sets, "
+    "newest.1 AS case_ids, newest.2 AS candidate, "
+    "countEqual(newest.2, 'pass') AS passed, countEqual(newest.2, 'fail') AS failed, "
+    "countEqual(newest.2, 'unavailable') AS unavailable FROM ("
+    "SELECT memory_key, suite, content_sha256, suite_revision, count() AS sets, "
+    f"argMax((case_ids, candidate), {_DECIDES}) AS newest " + _GROUPS
 )
 _SETS = (
     "SELECT content_sha256, suite_revision, sets, failed_sets, "
@@ -128,20 +140,23 @@ async def newest_counts(
     keys: Collection[str],
     *,
     target_kind: str,
+    cases: bool = False,
     ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
     """The sets of kind `target_kind` (`memory` or `document`) that name any of `keys`,
     memory keys or documents' addresses, grouped by `memory_key`, suite, content hash
     and revision: how many sets the group holds (`sets`) and its newest set's cases by
-    outcome (`passed`, `failed`, `unavailable`), the set `sets_for` takes. The keys are
-    bound a slice at a time, each under the field limit. A slice with more groups than
-    one statement reads is read again in two halves, and one key with more raises: a
-    cut read could drop the group that decides a state."""
+    outcome (`passed`, `failed`, `unavailable`), the set `sets_for` takes; with `cases`,
+    that set's `case_ids` and `candidate` too. The keys are bound a slice at a time,
+    each under the field limit. A slice with more groups than one statement reads is
+    read again in two halves, and one key with more raises: a cut read could drop the
+    group that decides a state."""
     client = ch or _default_client()
+    sql = _COUNTS_WITH_CASES if cases else _COUNTS
 
     async def read(part: list[str], lim: int) -> list[dict[str, Any]]:
         params = {"org": org, "ns": namespace, "keys": part, "kind": target_kind, "lim": lim}
-        rows: list[dict[str, Any]] = await client.query_all(_COUNTS, params=params)
+        rows: list[dict[str, Any]] = await client.query_all(sql, params=params)
         return rows
 
     return await in_slices(keys, read)

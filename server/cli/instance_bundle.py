@@ -36,7 +36,7 @@ from server.core.shielded import in_thread
 from server.identity.domain.instance_map import org_refusal, quoted
 
 FORMAT = "loom-instance-bundle"
-VERSION = 2
+VERSION = 3
 MANIFEST = "manifest.json"
 ORIGINALS = "originals"
 _CHUNK = 1 << 20
@@ -221,8 +221,9 @@ _ORIGINAL = re.compile(ORIGINALS + r"/[0-9a-f]{64}")
 
 _SLICE_S = 0.05  # not a setting: the longest a scan keeps the event loop
 # Past any record an export writes under the default limits: a document's text is at most
-# `knowledge_ingest_max_chunks` chunks `knowledge_chunk_stride` characters apart, or one
-# request of `max_request_bytes`. An export refuses a record past it.
+# `knowledge_ingest_max_chunks` windows of the `knowledge_window_tokens_*` settings, a few
+# characters a token, or one request of `max_request_bytes`. An export refuses a record
+# past it.
 _RECORD_MAX = 256 << 20  # not a setting: what one record may hold in memory
 
 

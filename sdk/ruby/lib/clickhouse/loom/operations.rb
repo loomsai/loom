@@ -4,12 +4,22 @@ module ClickHouse
   module Loom
     # The declared spec of one served op (Generated::OPS holds one per op). +fields+
     # are the names its input accepts, +required+ the ones it cannot do without (the
-    # org, namespace and agent among them come from the client's identity).
+    # org, namespace and agent among them come from the client's identity). +replays+ is
+    # false where the op declares replays=False (the server keeps no answer of a keyed
+    # call to it), and nil otherwise; a read-only op keeps no answer whatever it declares.
     OpSpec = Struct.new(:name, :group, :method_name, :idempotent, :read_only, :role, :maturity,
-                        :fields, :required) do
-      # Whether a call gets an Idempotency-Key the server deduplicates on.
-      def deduplicated?
+                        :fields, :required, :replays) do
+      # Whether a call gets an Idempotency-Key and is resent after a timeout or a cut-off
+      # answer: an idempotent op that is not read-only.
+      def resendable?
         idempotent && !read_only
+      end
+
+      # Whether the server answers a resend under the call's Idempotency-Key with the first
+      # answer. An op that keeps no replay runs again instead, which is safe for an
+      # idempotent one.
+      def deduplicated?
+        resendable? && replays != false
       end
     end
 

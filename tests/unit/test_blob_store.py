@@ -150,16 +150,13 @@ def test_a_delete_with_a_min_age_spares_a_fresh_row_and_counts_what_went() -> No
     assert asyncio.run(blobs.delete("o", "ns", [], min_age_s=3600, ch=ch)).gone == 0
 
 
-@pytest.mark.parametrize("postgres", [True, False])
-def test_unreferenced_is_one_namespace_after_a_cursor(
-    monkeypatch: pytest.MonkeyPatch, postgres: bool
-) -> None:
+def test_unreferenced_is_one_namespace_after_a_cursor(monkeypatch: pytest.MonkeyPatch) -> None:
     """The candidates read is bounded by the namespace on both sides of the NOT
-    IN, so no statement scans every tenant's documents. Under the Postgres authority
-    it is sequentially consistent, so a row published after the owed read is seen; under
-    ClickHouse's there is no such read before it, and it costs no replica sync."""
+    IN, so no statement scans every tenant's documents. No owed read comes before it,
+    so it costs no replica sync. Under the Postgres authority the candidates are catalog
+    rows (tests/unit/test_document_catalog_pg.py)."""
     seen: dict[str, Any] = {}
-    monkeypatch.setattr(pg, "enabled", lambda: postgres)
+    monkeypatch.setattr(pg, "enabled", lambda: False)
 
     class _Rec:
         async def query_all(self, sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:
@@ -168,13 +165,14 @@ def test_unreferenced_is_one_namespace_after_a_cursor(
             return [{"sha": "a" * 64}]
 
     got = asyncio.run(blobs.unreferenced("o", "ns", 60, 10, after="0" * 64, ch=_Rec()))
-    assert got == ["a" * 64] and seen["sequential"] is postgres
+    assert got == blobs.Unreferenced(["a" * 64], "") and seen["sequential"] is False
     sql = seen["sql"]
     assert "HAVING max(created_at) < now64(3) - INTERVAL {age:UInt32} SECOND" in sql
-    # the originals, the documents naming them, and the uploads and jobs holding them; under
-    # the Postgres authority the uploads are Postgres's (`uploads_holding`)
-    assert sql.count("org = {org:String} AND namespace = {ns:String}") == (3 if postgres else 4)
-    assert ("loom.knowledge_uploads" in sql) is not postgres
+    # the originals, the documents naming them, the uploads and jobs holding them, the ended
+    # jobs that release a media upload, and the archive import jobs holding their parts
+    assert sql.count("org = {org:String} AND namespace = {ns:String}") == 6
+    assert "loom.knowledge_uploads" in sql and "loom.knowledge_ingestions" in sql
+    assert "loom.knowledge_source_archive_imports" in sql
     assert "sha256 > {after:String}" in sql and "FROM loom.documents FINAL" in sql
     from server.knowledge.store.documents import LIVE_ORIGINAL_SQL
 
@@ -209,7 +207,9 @@ def test_under_postgres_an_unpublished_commits_original_is_spared_and_needed(
 
     async def unreferenced(org, ns, min_age_s, limit, *, after=""):
         order.append("clickhouse")
-        return [owed_sha, gone_sha] if after == "" else []
+        if after == "":
+            return blobs.Unreferenced([owed_sha, gone_sha], gone_sha)
+        return blobs.Unreferenced([], "")
 
     deleted: list[list[str]] = []
 
@@ -217,11 +217,17 @@ def test_under_postgres_an_unpublished_commits_original_is_spared_and_needed(
         deleted.append(list(shas))
         return blobs.Deleted(len(shas))
 
+    positions: list[str] = []
+
+    async def put(org: str, consumer: str, ns: str, scope: str, row: Any) -> None:
+        positions.append(row.value)
+
     monkeypatch.setattr(blobs, "unreferenced", unreferenced)
     monkeypatch.setattr(blobs, "delete", delete)
+    monkeypatch.setattr(blob_gc.pg_cursors, "put", put)
     monkeypatch.setattr(blob_gc, "_BATCH", 2)
     assert asyncio.run(blob_gc.sweep_namespace("o", "ns", 60)) == 1
-    assert deleted == [[gone_sha]]
+    assert deleted == [[gone_sha]] and positions == [gone_sha, ""]
     # A page, then the empty one after it.
     assert order == ["postgres", "clickhouse", "uploads", "postgres", "clickhouse"]
     order.clear()

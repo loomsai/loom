@@ -4,17 +4,19 @@ code.conventions.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, field_validator
 
 from server.code.api.models_common import _CodeIdentity
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 # not a setting: the request schema publishes it as `files`' limit
 CONVENTIONS_FILES_MAX = 400
 
 
-class CodeSettingFactsInput(_CodeIdentity):
+class CodeSettingFactsInput(_CodeIdentity, ReplyChars):
     """One ClickHouse setting, the four places that define it: its
     declaration and tier (production / important / beta / experimental /
     obsolete), every default change with the release it shipped in, whether
@@ -40,24 +42,24 @@ class CodeSettingFactsOutput(BaseModel):
     # of the answer is unread
     causes: list[str] = Field(default_factory=list)
     # {file, line, type, default, description, tier, alias}
-    declaration: dict[str, Any] = Field(default_factory=dict)
+    declaration: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # The declaration's tier (production | important | beta | experimental | obsolete); ''
     # without a declaration.
     tier: str = ""
     # [{version, old, new, reason, line}], newest release first
-    history: list[dict[str, Any]] = Field(default_factory=list)
+    history: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # {randomized, file, line, sampler, randomizer}
-    randomized_in_ci: dict[str, Any] = Field(default_factory=dict)
+    randomized_in_ci: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # test files under tests/ whose chunks name the setting (a floor)
     tests_total: int = 0
     # {setting, ok}: the positive control this call ran; ok=False ⇒ a name with no
     # declaration is unknown
-    control: dict[str, Any] = Field(default_factory=dict)
+    control: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Id of this call's trace row ('' for an invalid name); pass it to `code.outcome`.
     trace_run_id: str = ""
 
 
-class CodeConventionsInput(_CodeIdentity):
+class CodeConventionsInput(_CodeIdentity, ReplyChars):
     """The repository's recurring maintainer checks as facts over one PR's
     diff: a setting added or re-defaulted without a SettingsChangesHistory
     entry; the same setting's docs mention; a new
@@ -104,7 +106,7 @@ class CodeConventionsOutput(BaseModel):
     # The ledger PR's title; '' when the PR is not in the ledger or none was named.
     title: str = ""
     # The ledger PR's labels.
-    labels: list[str] = Field(default_factory=list)
+    labels: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # bug_fix | improvement | new_feature | performance | not_for_changelog |
     # build | ci | documentation | backward_incompatible | experimental | ''
     category: str = ""
@@ -127,11 +129,11 @@ class CodeConventionsOutput(BaseModel):
     diff_truncated: bool = False
     # [{rule, verdict: violated|satisfied|not_applicable|unknown|unusual,
     #   evidence: [{path, line, text, ...}], epistemic: exact|lower_bound, note}]
-    rules: list[dict[str, Any]] = Field(default_factory=list)
+    rules: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     # verdict -> count over `rules`
     summary: dict[str, int] = Field(default_factory=dict)
     # {coverage_symbol, ok, ran}: the coverage control rule 7 depends on
-    control: dict[str, Any] = Field(default_factory=dict)
+    control: Annotated[dict[str, Any], CONTENT] = Field(default_factory=dict)
     # Why part of the answer is weaker: PR not in the ledger, merged into another branch, commit
     # not in the mirror, `head_sha` not placed against the indexed head (a state or record read
     # failed), diff cut, supplied-diff pre-image; empty when none applies.

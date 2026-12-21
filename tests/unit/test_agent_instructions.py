@@ -666,6 +666,10 @@ def test_check_prose_flags_filler_and_internal_details() -> None:
         "```bash ssh 10.0.0.5\n"
         "```\n"
         "```leverage``` is inline code, and we leverage it\n"
+        'set "PATH": "/opt/homebrew/bin:/usr/bin:/bin"\n'
+        "the launcher searches /usr/bin, /bin and /opt/local/bin\n"
+        "Node is under /opt/local, or under /opt/homebrew.\n"
+        "see /opt/loom-data/x, /opt/Homebrew, /opt/homebrewed, /opt/local-data and /opt/local.d\n"
     )
     out = _check_prose("-", stdin=text)
     assert out.returncode == 1
@@ -680,6 +684,11 @@ def test_check_prose_flags_filler_and_internal_details() -> None:
         "-:10: /home/alice -> remove a home directory path",
         "-:11: 10.0.0.5 -> remove a private IP address",
         "-:13: leverage -> use",
+        "-:17: /opt/Homebrew -> remove a host path",
+        "-:17: /opt/homebrewed -> remove a host path",
+        "-:17: /opt/local-data -> remove a host path",
+        "-:17: /opt/local.d -> remove a host path",
+        "-:17: /opt/loom-data -> remove a host path",
     ]
     assert _check_prose("-", stdin="Search keeps pinned rows.\n").returncode == 0
     assert _check_prose("/nonexistent").returncode == 2

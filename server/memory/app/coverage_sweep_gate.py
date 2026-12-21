@@ -10,23 +10,29 @@ a property of the namespace, so the switch lives on `loom.namespaces`:
 
 Resolved once per ingest (not per segment) and TTL-cached like the capture
 consent; fails OPEN to "inherit" — a lookup failure must not silently change
-what an ingest extracts.
+what an ingest extracts. Under the Postgres authority the switch is read from the
+registry's head, and a registry notice drops the entry it names.
 """
 
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
 
+from server.core import pg, pg_registry
+from server.core.registry_snapshots import NamedEntries
 from server.core.ttl_cache import MISS, TtlCache
 from server.settings import settings
 
 log = logging.getLogger(__name__)
 
 # (org, namespace) -> the override or None, kept the TTL from its read's start
-_cache: TtlCache[tuple[str, str], bool | None] = TtlCache(
-    lambda: settings.memory_coverage_sweep_gate_ttl_s, name="memory.coverage_sweep", maxsize=5000
+_cache: NamedEntries[bool | None] = NamedEntries(
+    TtlCache(
+        lambda: settings.memory_coverage_sweep_gate_ttl_s,
+        name="memory.coverage_sweep",
+        maxsize=5000,
+    )
 )
 
 
@@ -62,25 +68,30 @@ async def resolve(org: str, namespace: str) -> bool | None:
     hit = _cache.get(key, MISS)
     if hit is not MISS:
         return hit
-    started = time.monotonic()
+    before = _cache.before_read(org)
     override = await _load(org, namespace)
-    _cache.put(key, override, started=started)
+    _cache.put(key, override, before)
     return override
 
 
 async def _load(org: str, namespace: str) -> bool | None:
     try:
-        from server.core.ch import get_client
+        if pg.enabled():
+            row = await pg_registry.row(org, namespace, ("coverage_sweep",))
+        else:
+            from server.core.ch import get_client, sequential_reads
 
-        row = await get_client().query_one(
-            """
-            SELECT coverage_sweep
-            FROM loom.namespaces FINAL
-            WHERE org = {org:String} AND namespace = {ns:String}
-            LIMIT 1
-            """,
-            params={"org": org, "ns": namespace},
-        )
+            # Sequential: the read after a register may reach a replica its insert has not.
+            with sequential_reads():
+                row = await get_client().query_one(
+                    """
+                    SELECT coverage_sweep
+                    FROM loom.namespaces FINAL
+                    WHERE org = {org:String} AND namespace = {ns:String}
+                    LIMIT 1
+                    """,
+                    params={"org": org, "ns": namespace},
+                )
     except Exception as e:  # noqa: BLE001 — fail open to the density gate
         log.warning("coverage-sweep lookup failed for %s/%s (%s); inheriting", org, namespace, e)
         return None
@@ -93,6 +104,6 @@ async def _load(org: str, namespace: str) -> bool | None:
 def invalidate(org: str = "", namespace: str = "") -> None:
     """Drop the cached answer so a namespace write applies on the next ingest."""
     if org and namespace:
-        _cache.pop((org, namespace), None)
+        _cache.pop((org, namespace))
     else:
         _cache.clear()

@@ -73,6 +73,14 @@ def _commit_rename(repo: Path, old: str, new: str) -> str:
     return _commit(repo, f"rename {old} to {new}")
 
 
+@pytest.fixture(autouse=True)
+def _typescript_compiler(request: pytest.FixtureRequest) -> None:
+    """The TypeScript harness reads its project file lists with the compiler."""
+    callspec = getattr(request.node, "callspec", None)
+    if callspec is not None and callspec.params.get("tier") == "typescript":
+        request.getfixturevalue("ts_compiler")
+
+
 class _Window:
     def __init__(self, tmp_path: Path, tier: str) -> None:
         script, indexer_env, ext = _TIERS[tier]

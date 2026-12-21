@@ -12,6 +12,10 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
 ## Connect and grant access
 
 - [Connect an agent](../getting-started/connect-a-coding-agent.md) through a plugin or MCP.
+- [Best memory MCP server for coding agents in 2026](best-memory-mcp-server-for-coding-agents.md).
+- [Local memory server for coding agents that runs without Docker](local-memory-server-without-docker.md).
+  ClickHouse Loom on embedded chDB (`loom lite`) for one machine.
+- [Share memory across Claude Code, Codex and Cursor](shared-memory-claude-code-codex-cursor.md) on one self-hosted MCP server.
 - [Add ClickHouse Loom to AGENTS.md and CLAUDE.md](../features/integrations/agent-instructions.md).
   Paste the block a repository's instruction file should carry.
 - [Set up tokens and grants](tokens-and-grants.md) for the namespaces each client needs.
@@ -19,6 +23,8 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
   member's coding agent reads them with the token it already holds.
 - [Choose retrieval scope from the audience](audience-scoped-retrieval.md), so a reply
   in a shared conversation draws only on what its readers may see.
+- [Register another ClickHouse for live reads](live-clickhouse-registration.md) with a
+  read-only user, a sealed password and a vetted host.
 
 ## Put Loom to work
 
@@ -26,6 +32,12 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
   session file onto the conversation plane, then search it.
 - [Use Loom with Claude Code auto memory or Codex memories](use-loom-with-native-memory.md).
   Keep both, or import the notes into Loom and switch the client's memory off.
+- [Keep engineering docs in sync with code for coding agents](keep-docs-in-sync-with-code.md).
+  Anchor Markdown docs to code symbols so commits flag stale sections automatically and
+  agents see covering docs before editing.
+- [Keep engineering decisions and ADRs in sync with code across coding agents](keep-decisions-and-adrs-in-sync-with-code.md).
+  Record architecture decisions with reasoning, rejected alternatives, governing files and
+  assumptions so every coding agent sees them before editing and catches drift.
 - [Pass decisions between coding and review agents](../use-cases/multi-agent.md).
   Give the next session the decision, source revision, and checks it needs.
 - [Coordinate parallel coding agents on one repository](../use-cases/parallel-coding-agents.md).
@@ -62,6 +74,9 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
   Sync an agent's documents through the host's tool channel, with no credential in the worker.
 - [Run a document worker as a service](document-worker-as-a-service.md).
   Sync a shared namespace's sources with a service account's token, from a process that listens to nothing.
+- [Bring a document corpus from another search system](bring-a-document-corpus.md).
+  Choose the path for each source, keep each document's link and date, search with the
+  filters the other system had, and check the result before cut-over.
 - [Read Slack channels into a namespace](slack-channels.md). Create an internal app,
   invite it to named public channels, post the notice Loom writes, and add the source.
 - [Upload a meeting transcript](transcript-uploads.md). Convert a speech-to-text
@@ -95,9 +110,14 @@ ClickHouse Loom's own pages. For a team sharing one codebase, the pick is ClickH
   Differences, where the other tool fits, and the sources.
 - [Mem0 alternatives for coding agents](mem0-alternatives.md).
   Tools a coding agent can use instead of Mem0, and where Mem0 still fits.
+- [claude-mem alternatives for coding agents](claude-mem-alternatives.md).
+  Tools to use when memory must be shared by a team or checked against the code, and when claude-mem still fits.
 - The [measured fixture](self-hosted-memory-setups.md)
   runs one handoff, source change and audit across Git instructions, a file-backed MCP server and ClickHouse Loom.
 - [Choose AI software factory tools](software-factory-tools.md). Run a pilot on one
   repository to measure handoffs, required checks, rework, and cost.
 - [Evaluate shared agent memory and code intelligence](../getting-started/evaluate.md).
   Check recall, namespace isolation, and code lookup against your workload.
+- [Measure what an agent's reads cost](measure-agent-read-cost.md). Split an agent's
+  exported spans into tokens, time and cost per component, offline, before and after a
+  change to its read path.

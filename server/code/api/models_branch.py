@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
 from server.code.api.models_common import _CodeIdentity
+from server.core.content_tag import CONTENT
+from server.operations.reply_shape import ReplyChars
 
 
-class CodeBranchDiffInput(_CodeIdentity):
+class CodeBranchDiffInput(_CodeIdentity, ReplyChars):
     """The files, then the definitions, that `namespace` has and `against` lacks or holds
     differently: both branches' indexed heads compared tip to tip, files by blob. Both
     namespaces must be readable; an unreadable one refuses the call."""
@@ -40,7 +42,7 @@ class CodeBranchDiffInput(_CodeIdentity):
 
 
 class BranchDiffDefinition(BaseModel):
-    path: str
+    path: Annotated[str, CONTENT]
     qualified_name: str
     kind: str
     # added | removed | changed, seen from `namespace`: an added definition is one
@@ -54,11 +56,11 @@ class BranchDiffDefinition(BaseModel):
     # The span and signature on `namespace`'s side (0 and '' for a removed definition).
     start_line: int = 0
     end_line: int = 0
-    signature: str = ""
+    signature: Annotated[str, CONTENT] = ""
     # The span and signature on `against`'s side (0 and '' for an added definition).
     base_start_line: int = 0
     base_end_line: int = 0
-    base_signature: str = ""
+    base_signature: Annotated[str, CONTENT] = ""
 
 
 class BranchDiffSide(BaseModel):
@@ -77,7 +79,7 @@ class BranchDiffOverlap(BaseModel):
     git_head: str
     # Each definition both namespaces change against `against`: path, qualified_name,
     # kind, `change` here and `change_there`.
-    definitions: list[dict[str, Any]] = Field(default_factory=list)
+    definitions: Annotated[list[dict[str, Any]], CONTENT] = Field(default_factory=list)
     definitions_total: int = 0
 
 
@@ -110,9 +112,9 @@ class CodeBranchDiffOutput(BaseModel):
     heads_stable: bool = True
     # Paths `namespace` has and `against` lacks, removed paths the other way round, and
     # paths both have with a different blob; each list is sorted and cut at `limit`.
-    files_added: list[str] = Field(default_factory=list)
-    files_removed: list[str] = Field(default_factory=list)
-    files_changed: list[str] = Field(default_factory=list)
+    files_added: Annotated[list[str], CONTENT] = Field(default_factory=list)
+    files_removed: Annotated[list[str], CONTENT] = Field(default_factory=list)
+    files_changed: Annotated[list[str], CONTENT] = Field(default_factory=list)
     files_added_total: int = 0
     files_removed_total: int = 0
     files_changed_total: int = 0

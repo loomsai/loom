@@ -2,9 +2,11 @@
 (`server/core/invisible_chars.py`) for its ports outside the server: the fixture
 tests/fixtures/invisible_chars.json they test against, and the range tables of the
 Python SDK (`sdk/python/loom/_invisible_ranges.py`) and the dashboard
-(`frontend/src/lib/invisibleRanges.ts`), which write each as a visible escape.
+(`frontend/src/lib/invisibleRanges.ts`), which write each as a visible escape, and of
+the coding-agent plugins (`integrations/claude-code-plugin/lib/invisible-ranges.mjs`),
+which read a repository address without them.
 
-    python scripts/codegen/invisible_chars.py          # rewrite the three files
+    python scripts/codegen/invisible_chars.py          # rewrite the four files
     python scripts/codegen/invisible_chars.py --check  # exit 1 when one is stale
 """
 
@@ -69,6 +71,17 @@ def render_typescript() -> str:
     )
 
 
+def render_javascript() -> str:
+    rows = "".join(f"  [0x{a:04x}, 0x{b:04x}],\n" for a, b in _ranges())
+    return (
+        "// The first and last code point of each range of characters that render as nothing\n"
+        "// (server/core/invisible_chars.py); code-shunt.mjs reads a repository address\n"
+        "// without them.\n"
+        f"// {_GENERATED}\n"
+        f"export const INVISIBLE_RANGES = [\n{rows}];\n"
+    )
+
+
 TARGETS = (
     (GeneratedFile(ROOT / "tests" / "fixtures" / "invisible_chars.json", COMMAND), render),
     (
@@ -78,6 +91,13 @@ TARGETS = (
     (
         GeneratedFile(ROOT / "frontend" / "src" / "lib" / "invisibleRanges.ts", COMMAND),
         render_typescript,
+    ),
+    (
+        GeneratedFile(
+            ROOT / "integrations" / "claude-code-plugin" / "lib" / "invisible-ranges.mjs",
+            COMMAND,
+        ),
+        render_javascript,
     ),
 )
 

@@ -188,6 +188,24 @@ def test_the_index_step_reads_the_registry_before_it_looks_up_the_entry(
     ):
         asyncio.run(S._index_step("org", "code-x", "abc", 1, str(tmp_path / "paths")))
     assert looked_up == []
+    # The step's counting hook takes every argument report_embed does.
+    cost_accumulator.report_embed("text-embedding-3-large", 10, estimated=True)
+
+
+def test_index_cost_sums_each_steps_dollars_and_counts_an_unpriced_step_apart() -> None:
+    def step(mode: str, tokens: int, **priced: object) -> dict[str, object]:
+        return {"index": {"mode": mode, "wall_s": 1.0, "embed_tokens": tokens, **priced}}
+
+    cost = S.index_cost(
+        [
+            step("backfill", 1_000_000, embed_usd=0.13, embed_unpriced=False),
+            step("delta", 2_000_000, embed_usd=0.26, embed_unpriced=False),
+            step("delta", 500, embed_usd=0.0, embed_unpriced=True),  # an unpriced embedder
+            step("delta", 700),  # stopped before it priced its calls
+        ]
+    )
+    assert (cost["embed_tokens"], cost["embed_usd"], cost["unpriced_steps"]) == (3_001_200, 0.39, 2)
+    assert cost["by_mode"]["delta"]["n"] == 3
 
 
 class _BackfillStarted(Exception):

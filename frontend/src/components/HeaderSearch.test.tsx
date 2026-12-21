@@ -134,7 +134,7 @@ describe("HeaderSearch", () => {
     await user.type(input, "coffee");
     const best = await screen.findByRole("group", { name: "Best matches" });
     expect(best.querySelector("svg")?.outerHTML).not.toBe(recentIcon);
-    const library = await screen.findByRole("group", { name: "Library" });
+    const library = await screen.findByRole("group", { name: "Documents" });
     expect(library).not.toHaveTextContent("#beans");
     // The outlined chip a row's TagList draws.
     expect(screen.getByText("beans").closest(".chip")).toHaveClass("chip-outline");

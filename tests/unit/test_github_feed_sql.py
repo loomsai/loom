@@ -5,15 +5,16 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 
 import pytest
 
 from server.tracker.app import github_feed as app
 from server.tracker.domain import github_feed as domain
 from server.tracker.domain import linear_feed as linear_domain
+from server.tracker.domain.item_ids import item_id
+from server.tracker.domain.namespaces import TrackerNamespace
+from server.tracker.domain.scope import scope_sql
 from server.tracker.store import github_feed as store
-from server.tracker.store.source.base import SourceBase
 from server.tracker.store.source.embed import EmbedReads
 from tests.unit.ch_fake import RecordingCH
 from tests.unit.clickhouse_local import CLICKHOUSE, run
@@ -32,6 +33,11 @@ def _record():
         "VALUES ('team', 'widgets/repo', '00000000-0000-0000-0000-000000000001', "
         "1, '2100-01-01 00:00:00')",
     ]
+
+
+def _standard(repo):
+    """A standard namespace reading `repo`."""
+    return TrackerNamespace(org="team", namespace="feed", repos=(repo,))
 
 
 def _read(setup, sql, params=None):
@@ -87,7 +93,7 @@ async def test_late_comment_publication_advances_the_saved_tracker_cursor(view, 
         def repos(self):
             return ["widgets/repo"]
 
-        def _privacy(self):
+        def _item_scope(self, alias=""):
             return "is_private = 0 AND "
 
         async def _rows(self, name, sql, params, **kwargs):
@@ -216,22 +222,22 @@ async def test_contract_reader_keeps_publication_privacy_when_repository_metadat
             _insert_recorded(raw, item | app.identity("team") | {"repository": "widgets/repo"})
         )
     setup.extend(_insert_recorded(table, row) for row in ch.inserted(table))
-    ordinary = object.__new__(SourceBase)
-    ordinary.cfg = SimpleNamespace(restricted=False)
+    ordinary = scope_sql(_standard("widgets/repo"), view)
     rows = run(
         setup,
         f"SELECT 'ordinary' AS reach, body, is_private, toString(id) AS id FROM {view} FINAL "
-        f"WHERE {ordinary._privacy()}1 UNION ALL "
+        f"WHERE {ordinary.sql} UNION ALL "
         f"SELECT 'restricted' AS reach, body, is_private, toString(id) AS id FROM {view} FINAL",
+        ordinary.params,
     )
     body = "Item body\n" + ("New reply" if publication == "comment" else "")
     effective_private = int(bool(metadata_private or published_private))
-    kind = "github_issue" if view == "github_issues" else "github_pr"
-    identity = f"{kind}{'_private' if effective_private else ''}:widgets/repo#1"
+    # one id whatever the visibility: a private repository's row is the public row's item
+    family = "issue" if view == "github_issues" else "change"
     expected = {
         "body": body,
         "is_private": effective_private,
-        "id": str(uuid.uuid5(uuid.NAMESPACE_DNS, identity)),
+        "id": str(item_id(family, "widgets/repo#1")),
     }
     assert [row for row in rows if row["reach"] == "ordinary"] == (
         [] if effective_private else [{"reach": "ordinary", **expected}]
@@ -296,6 +302,91 @@ async def test_repository_controls_replace_future_versions_in_the_record(change)
     assert int(rows[0]["visible_items"]) == (0 if change == "hide" else 1)
 
 
+def _published(repo, number, *, node_id="", private=0):
+    """A fed issue row of `repo` as the writer stores it."""
+    data = dict(
+        number=number,
+        node_id=node_id,
+        body="Item body",
+        created_at="2025-01-02T00:00:00+00:00",
+        updated_at="2025-01-02T00:00:00+00:00",
+    )
+    row = domain.item_row(repo, data, is_pr=False)
+    return row | app.identity("team") | {"repository": repo, "is_private": private}
+
+
+def _repository(repo, *, private=0):
+    return (
+        "INSERT INTO feed_repositories "
+        "(org, repository, owner_uuid, is_private, available, visible_until) "
+        f"VALUES ('team', '{repo}', '00000000-0000-0000-0000-000000000001', "
+        f"{private}, 1, '2100-01-01 00:00:00')"
+    )
+
+
+@pytest.mark.parametrize("private", [0, 1])
+def test_a_transferred_item_keeps_its_id_through_the_view(private):
+    """An item transferred to another repository, private or not, keeps its node id, so the
+    view gives its new row the id of its old one."""
+    setup = [
+        *_record(),
+        _repository("widgets/other", private=private),
+        _insert_recorded("feed_issues", _published("widgets/repo", 1, node_id="I_kwAB1")),
+        _insert_recorded(
+            "feed_issues", _published("widgets/other", 3, node_id="I_kwAB1", private=private)
+        ),
+    ]
+    rows = run(setup, "SELECT source_id, toString(id) AS id FROM github_issues ORDER BY source_id")
+    assert rows == [
+        {"source_id": "widgets/other#3", "id": str(item_id("issue", "I_kwAB1"))},
+        {"source_id": "widgets/repo#1", "id": str(item_id("issue", "I_kwAB1"))},
+    ]
+
+
+def test_init_upgrades_a_record_written_before_upstream_ids():
+    """`init` on an older record adds `upstream_id` to its item tables and replaces its
+    views; a row written before reads `''` and keeps the `source_id` form until its next
+    fetch, and a row written after follows its node id."""
+    older = {
+        table: {
+            name: kind for name, kind in store.item_columns(view).items() if name != "upstream_id"
+        }
+        for view, table in (("github_issues", "feed_issues"), ("github_prs", "feed_prs"))
+    }
+    before = _published("widgets/repo", 1)
+    before.pop("upstream_id")
+    setup = [
+        "USE loom",
+        # the owner table `init` claims first
+        store.statements()[0],
+        store.create_table("feed_issues", older["feed_issues"], "org, repository, number"),
+        store.create_table("feed_prs", older["feed_prs"], "org, repository, number"),
+        "CREATE VIEW github_issues AS SELECT 1 AS id",
+        _insert_recorded("feed_issues", before),
+        *store.statements()[1:],
+        "INSERT INTO feed_owner (org, owner_uuid) "
+        "VALUES ('team', '00000000-0000-0000-0000-000000000001')",
+        _repository("widgets/repo"),
+        _insert_recorded("feed_issues", _published("widgets/repo", 2, node_id="I_kwAB2")),
+    ]
+    rows = run(
+        setup,
+        "SELECT source_id, upstream_id, toString(id) AS id FROM github_issues ORDER BY source_id",
+    )
+    assert rows == [
+        {
+            "source_id": "widgets/repo#1",
+            "upstream_id": "",
+            "id": str(item_id("issue", "widgets/repo#1")),
+        },
+        {
+            "source_id": "widgets/repo#2",
+            "upstream_id": "I_kwAB2",
+            "id": str(item_id("issue", "I_kwAB2")),
+        },
+    ]
+
+
 def test_linear_rows_read_through_the_issue_view_as_private_issues():
     team = "6f1d3c1e-2b9a-4c47-9a2e-0d6f2f1b8a11"
     issue = linear_domain.item_row(
@@ -344,7 +435,7 @@ def test_linear_rows_read_through_the_issue_view_as_private_issues():
         {
             "body": "Issue body\nLinear reply",
             "is_private": 1,
-            "id": str(uuid.uuid5(uuid.NAMESPACE_DNS, "github_issue_private:acme/ENG#7")),
+            "id": str(item_id("issue", "acme/ENG#7")),
             "url": "https://linear.app/acme/issue/ENG-7",
             "severity_level": "critical",
             "state_reason": "completed",
@@ -352,9 +443,8 @@ def test_linear_rows_read_through_the_issue_view_as_private_issues():
             "closed": "2025-01-02 00:00:04.000",
         }
     ]
-    ordinary = object.__new__(SourceBase)
-    ordinary.cfg = SimpleNamespace(restricted=False)
-    assert run(setup, select + f"WHERE {ordinary._privacy()}1") == []
+    ordinary = scope_sql(_standard("acme/ENG"), "github_issues")
+    assert run(setup, select + f"WHERE {ordinary.sql}", ordinary.params) == []
 
     class Restricted(EmbedReads):
         def __init__(self):
@@ -363,7 +453,7 @@ def test_linear_rows_read_through_the_issue_view_as_private_issues():
         def repos(self):
             return ["acme/ENG"]
 
-        def _privacy(self):
+        def _item_scope(self, alias=""):
             return ""
 
         async def _rows(self, name, sql, params, **kwargs):

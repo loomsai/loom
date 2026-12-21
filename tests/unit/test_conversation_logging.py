@@ -25,7 +25,7 @@ ORG = "acme"
 ANA = "ana@example.com"
 PERSONAL = "personal-ana"
 TEAM = "team-api"
-NOT_ADMIN = f"only an admin of {TEAM} can turn its recording on or off"
+NOT_ADMIN = f"only an admin of '{TEAM}' can turn its recording on or off"
 
 
 @pytest.fixture(autouse=True)

@@ -1,8 +1,9 @@
 """knowledge.move: documents moved to another namespace of the org, each with its chunks
 and their vectors, its original file, its tables and its metadata. The source keeps the
-document deleted, as `knowledge.delete` leaves it, so `knowledge.restore` there brings it
-back. The ordering, a cut-off move and an erasure meanwhile are in
-docs/architecture/failure-and-recovery.md, "Knowledge move"."""
+document deleted, and `knowledge.restore` there answers `moved` from the move's own audit
+row, written right after each document's tombstone (`_audit_moved`): it is restored, or
+moved back, from where it went. The ordering, a cut-off move and an erasure meanwhile are
+in docs/architecture/failure-and-recovery.md, "Knowledge move"."""
 
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ from typing import Any, Literal, NoReturn, TypeGuard
 
 from server.auth.context import current_auth
 from server.auth.gateway import personal_namespace
-from server.core import org_quota
+from server.core import governance_journal, org_quota, pg
 from server.core.ch import own_write_reads, sequential_reads
 from server.core.datetimes import naive_utc_now, naive_utc_now_ms
 from server.core.errors import HoldsUnreadableError, LegalHoldError, ValidationError
@@ -29,7 +30,7 @@ from server.core.pg_lease import PublicationPending
 from server.core.repo_base import _default_client
 from server.core.shielded import to_its_end
 from server.erasure.app import ledger_reads
-from server.erasure.domain.scopes import may_cover
+from server.erasure.domain.scopes import may_cover_documents
 from server.identity.app.namespace_autoregister import maybe_autoregister
 from server.knowledge.api.models_knowledge import (
     KnowledgeMoveInput,
@@ -39,6 +40,7 @@ from server.knowledge.api.models_knowledge import (
 )
 from server.knowledge.app import (
     anchoring,
+    attribution_optout,
     chunk_writes,
     discussion_writes,
     document_effects,
@@ -48,15 +50,25 @@ from server.knowledge.app import (
     legal_holds,
     link_effects,
     protection,
+    screening,
     source_claims,
+    suppression,
     writes,
 )
 from server.knowledge.app.document_effects import WriteContext
+from server.knowledge.app.removal_audit import address_sha256
 from server.knowledge.domain import document_review
-from server.knowledge.domain.discussion import TurnMap, discussion_kind
+from server.knowledge.domain.discussion import (
+    DiscussionItem,
+    ItemMeta,
+    TurnMap,
+    discussion_kind,
+    section_map,
+)
 from server.knowledge.domain.document_gate import NO_NEW_TEXT, DocumentAdmission
+from server.knowledge.domain.legal_holds import HoldsUnreadable, unreadable_message
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, json_object
-from server.knowledge.store import blobs, discussion_turns
+from server.knowledge.store import blobs, discussion_turns, held_items
 from server.knowledge.store import chunks as chunks_repo
 from server.knowledge.store import datasets as datasets_repo
 from server.knowledge.store import documents as documents_repo
@@ -64,6 +76,7 @@ from server.knowledge.store import restore as restore_repo
 from server.knowledge.store.documents import DocumentInsertRow, DocumentRow
 from server.knowledge.store.pg_documents import DocumentErased, HeadMoved
 from server.memory.app.provenance import writer_actor
+from server.memory.domain.lineage import item_time_of, item_type_of
 
 log = logging.getLogger(__name__)
 
@@ -81,7 +94,11 @@ class _ServesMore(Exception):
 
 # A source whose move raised one of these answers busy; the others still move. An original
 # the object store did not take is one of them.
-_BUSY = (LeaseUnavailable, HeadMoved, ObjectStoreError, _TakenBack)
+class _SuppressionUnread(Exception):
+    """The target's speaker suppression or holds could not be read: the move is busy."""
+
+
+_BUSY = (LeaseUnavailable, HeadMoved, ObjectStoreError, _TakenBack, _SuppressionUnread)
 _CLAIM_WAIT_S = 0.0  # not a setting: a held source answers busy at once, never waited for
 
 _AT_ONCE = 4  # not a setting: one request's fan-out; the ClickHouse pool bounds the total
@@ -103,6 +120,8 @@ class _Copy:
     there: DocumentRow | None
     # False while its row is committed and still owed to ClickHouse (Postgres authority).
     published: bool = True
+    # The held values and decisions it copied (`_copy_held`): its take-back undoes them.
+    held: screening.HeldWrite = screening.NO_HELD
 
 
 async def handle_knowledge_move(input: KnowledgeMoveInput) -> KnowledgeMoveOutput:
@@ -110,7 +129,8 @@ async def handle_knowledge_move(input: KnowledgeMoveInput) -> KnowledgeMoveOutpu
     transport checked writer on `namespace`; `to_namespace` is checked here, and one the
     caller cannot write answers found=False, never a 403 that says it exists. It never
     answers PUBLICATION_PENDING: a row committed under the Postgres authority counts as
-    written."""
+    written. A meeting moved names nobody on the target's attribution opt-out list once
+    the rewrite the call starts has run."""
     # not served: a move copies rows; it serves no text
     from server.auth.authz import Role, row_in_scope
 
@@ -163,11 +183,13 @@ async def handle_knowledge_move(input: KnowledgeMoveInput) -> KnowledgeMoveOutpu
         if admission.held:
             raise document_gate.refusal(admission)
         # A few sources at a time, each under its own claims. A failure that is not one
-        # source's (`_BUSY`) is raised once every source has answered, so the moves that
-        # finished are audited.
+        # source's (`_BUSY`) is raised once every source has answered, so the others still
+        # move.
         slots = asyncio.Semaphore(_AT_ONCE)
 
         reasons: dict[str, MoveReason] = {}
+        # The entry that kept each document refused `suppressed` out of the target.
+        suppressed: dict[str, str] = {}
         failures: list[tuple[str, Exception]] = []
         # Each source is added the moment its tombstone is in, under its claims: what
         # follows (their release, the table cleanup) may be cancelled.
@@ -176,15 +198,17 @@ async def handle_knowledge_move(input: KnowledgeMoveInput) -> KnowledgeMoveOutpu
         async def one(uri: str) -> None:
             async with slots:
                 try:
-                    reasons[uri] = await _move(docs.get(uri), to, started, moved, admission)
+                    reasons[uri] = await _move(
+                        docs.get(uri), to, started, moved, admission, suppressed
+                    )
                 except Exception as e:  # noqa: BLE001 — raised below, after the others
                     failures.append((uri, e))
 
-        try:
-            await asyncio.gather(*(one(u) for u in uris))
-        finally:
-            # A cancel of the request too: the moves that were made are audited.
-            await _audit_moved(input, to, [u for u in uris if u in moved])
+        await asyncio.gather(*(one(u) for u in uris))
+    if any(discussion_kind(json_object(docs[u].metadata)) == "meeting" for u in moved):
+        # A copy keeps its chunks, so the meeting maps moved in are read against the
+        # target's attribution opt-out list after the move, as a confirmed list is.
+        attribution_optout.schedule_rewrite(input.org, to)
     if failures:
         _raise_first(failures, docs, uris, moved)
     return KnowledgeMoveOutput(
@@ -195,7 +219,9 @@ async def handle_knowledge_move(input: KnowledgeMoveInput) -> KnowledgeMoveOutpu
             # made `_move` answer busy.
             _KnowledgeMoveResult(source_uri=u, moved=True, reason="")
             if u in moved
-            else _KnowledgeMoveResult(source_uri=u, reason=reasons[u])
+            else _KnowledgeMoveResult(
+                source_uri=u, reason=reasons[u], suppression_entry=suppressed.get(u, "")
+            )
             for u in uris
         ],
     )
@@ -208,8 +234,9 @@ def _raise_first(
     moved: set[str],
 ) -> NoReturn:
     """Raise the call's first failure; the others are logged. A hold refusal here was met
-    under one document's claims, by a hold placed, or the holds unread, since the call's
-    check: it refused that document alone, and its words say what the call moved."""
+    for one document: under its claims, by a hold placed, or the holds unread, since the
+    call's check, or by waiting erasures that could not be read (`_erasing`). It refused
+    that document alone, and its words say what the call moved."""
     for _, e in failures[1:]:
         log.warning("knowledge.move: another source failed too", exc_info=e)
     uri, first = failures[0]
@@ -252,23 +279,18 @@ async def _judge_move(
     )
 
 
-async def _audit_moved(input: KnowledgeMoveInput, to: str, moved: list[str]) -> None:
-    """The row where they went, run to its end however the request ends: the transport
-    writes its row under the source only for a call that answers."""
-    if not moved:
-        return
+async def _audit_moved(doc: DocumentRow, to: str) -> None:
+    """The move's own row where the document went, naming where it came from: the
+    transport writes its row under the source only for a call that answers."""
     from server.observability import audit
 
-    await to_its_end(
-        audit.emit(
-            event_type="knowledge.move",
-            org=input.org,
-            namespace=to,
-            actor=writer_actor(),
-            subject={"from_namespace": input.namespace, "source_uris": moved},
-            request_id=request_id_var.get() or "",
-        ),
-        name=f"knowledge.move audit {to}",
+    await audit.emit(
+        event_type="knowledge.move",
+        org=doc.org,
+        namespace=to,
+        actor=writer_actor(),
+        subject={"from_namespace": doc.namespace, "source_uris": [doc.source_uri]},
+        request_id=request_id_var.get() or "",
     )
 
 
@@ -278,6 +300,7 @@ async def _move(
     started: int,
     moved: set[str],
     admission: DocumentAdmission,
+    suppressed: dict[str, str],
 ) -> MoveReason:
     """One document: its reason, "" once moved, and its source added to `moved` once its
     tombstone is in. Its originals are stored first, outside the claims, once no whole copy
@@ -318,7 +341,16 @@ async def _move(
                 ) as held_second:
                     if held_second:
                         reason = await _claimed(
-                            doc, there, copying, dst, originals, arrived, started, moved, admission
+                            doc,
+                            there,
+                            copying,
+                            dst,
+                            originals,
+                            arrived,
+                            started,
+                            moved,
+                            admission,
+                            suppressed,
                         )
     except _BUSY:
         reason = "busy"
@@ -350,9 +382,13 @@ async def _claimed(
     started: int,
     moved: set[str],
     admission: DocumentAdmission,
+    suppressed: dict[str, str],
 ) -> MoveReason:
     """The move under the claims, of `doc` over `there`, both as read before them; with
-    `copying` false, `there` is an earlier move's whole copy and only the delete is left."""
+    `copying` false, `there` is an earlier move's whole copy and only the delete is left.
+    A meeting or chat whose text or title the target's speaker suppression would change
+    is refused `suppressed` (a copy cannot re-chunk), its entry named in `suppressed`, and
+    so is a document a keep-out entry of the target holds (`_kept_out`)."""
     # not served: a move copies rows; it serves no text
     org, src, uri = doc.org, doc.namespace, doc.source_uri
     # Written since they were read: the originals or the copy found may be others.
@@ -364,6 +400,9 @@ async def _claimed(
         now_there
     ) != documents_repo.version_of(there):
         return "busy"
+    # The copy and the tombstone are built from the rows as the claims hold them: a user
+    # erasure writes ERASED over a name in place, which moves no version.
+    doc, there = now_doc, now_there
     for ns in (src, dst):
         if await documents_repo.publication_may_land(org, ns, uri):
             return "busy"
@@ -379,6 +418,20 @@ async def _claimed(
         await legal_holds.assert_tags_kept(org, dst, {uri: (now_there, doc.tags)}, verb="move_over")
     earlier = None if copying else now_there  # an earlier move's whole copy
     moved_map = await _moved_map(doc, dst, earlier)
+    suppress = await _target_suppressor(doc, dst) if copying else None
+    if copying and (entry_id := await _kept_out(doc, dst, suppress)):
+        suppressed[uri] = entry_id
+        return "suppressed"
+    kept_out = None
+    if suppress is not None:
+        kept_out = await _target_suppression(doc, dst, suppress, moved_map)
+    if kept_out is not None:
+        result, _hold_ids = kept_out
+        if (result.item.text, result.item.title) != (doc.content, doc.title):
+            suppressed[uri] = result.entries[0]
+            return "suppressed"
+        if moved_map is not None:
+            moved_map = result.item.turn_map
     copy = (
         await _copy(doc, dst, there, originals, admission, turn_map=moved_map) if copying else None
     )
@@ -391,9 +444,13 @@ async def _claimed(
         # one or an earlier move's, already: read again before the source goes.
         erased = await _erasing(doc, arrived, dst, started)
         unchanged = not erased and await _head_is(doc)
-    except BaseException:  # a cancel too: a copy whose source stays live goes
+    except BaseException as e:  # a cancel too: a copy whose source stays live goes
         if copy is not None:
             await _take_back_held(copy)
+            # Unread waiting erasures count as an erasure owed. A cancel or another
+            # failure requests no reset: nothing says an erasure is owed.
+            if isinstance(e, HoldsUnreadableError):
+                await chunk_writes.reset_after_erasure(org, dst)
         raise
     if erased or not unchanged:
         # Taken back before the delete: the document stays where it was.
@@ -406,12 +463,88 @@ async def _claimed(
     # meanwhile: a tombstone that lands is a move made, and a refused one takes the copy
     # back.
     await to_its_end(
-        _delete_and_record(doc, moved, copy, _arrival(copy, now_there)),
+        _delete_and_record(doc, dst, moved, copy, _arrival(copy, now_there)),
         name=f"knowledge.move delete {uri}",
     )
+    if kept_out is not None:
+        await suppression.after_write(
+            org,
+            dst,
+            uri,
+            kept_out[0],
+            hold_ids=kept_out[1],
+            source_name="",
+            source_id="",
+            actor=writer_actor(),
+        )
     # Any other failure of the delete may follow its tombstone: the document is left in
     # both places, and a retry finds the copy and only deletes the source.
     return ""
+
+
+async def _target_suppressor(doc: DocumentRow, dst: str) -> suppression.Suppressor | None:
+    """The suppressor of `dst` for a meeting or chat moved into it, None for another
+    document. An unreadable entry list raises `_BUSY`."""
+    if not discussion_kind(json_object(doc.metadata)):
+        return None
+    try:
+        return await suppression.suppressor(doc.org, dst)
+    except suppression.SuppressionUnreadable as e:
+        raise _SuppressionUnread from e
+
+
+async def _kept_out(doc: DocumentRow, dst: str, suppress: suppression.Suppressor | None) -> str:
+    """The id of the keep-out entry of `dst` that holds `doc`'s version (a person erasure
+    there erased the document at its address whole, and its title or text writes one of
+    the person's forms), '' for none: tested with `suppress`, the target's suppressor a
+    meeting or chat read, else with one read of the entries that erased the address. An
+    unreadable entry list raises `_BUSY`."""
+    uri = doc.source_uri
+    try:
+        entry = await (
+            suppress.kept_out_by(uri, doc.title, doc.content)
+            if suppress is not None
+            else suppression.kept_out_by_store(doc.org, dst, uri, doc.title, doc.content)
+        )
+    except suppression.SuppressionUnreadable as e:
+        raise _SuppressionUnread from e
+    return entry.entry_id if entry is not None else ""
+
+
+async def _target_suppression(
+    doc: DocumentRow, dst: str, suppress: suppression.Suppressor, moved_map: TurnMap | None
+) -> tuple[suppression.SuppressionResult, tuple[int, ...]] | None:
+    """What `suppress`, the target namespace's speaker suppression, does to a meeting or
+    chat moved into it, with the holds there that keep its turns; None for one no entry
+    names. An unreadable hold list raises `_BUSY`."""
+    metadata = json_object(doc.metadata)
+    kind = discussion_kind(metadata)
+    if not kind or not suppress.entries:
+        return None
+    try:
+        held = await legal_holds.held_set(doc.org, dst)
+    except HoldsUnreadable as e:
+        raise _SuppressionUnread from e
+    item_time = item_time_of(metadata)
+    turn_map = moved_map or section_map(
+        kind=kind, item_type=item_type_of(metadata), item_time=item_time
+    )
+    meta = ItemMeta(
+        item_id=doc.source_uri,
+        address=doc.source_uri,
+        item_type=item_type_of(metadata),
+        item_time=item_time,
+        title=doc.title,
+        topic=turn_map.topic,
+    )
+    item = DiscussionItem(meta, doc.title, doc.content, turn_map, {})
+    try:
+        result, hold_ids = await suppression.apply_held(
+            suppress, item, org=doc.org, namespace=dst, held=held
+        )
+    except HoldsUnreadable as e:
+        raise _SuppressionUnread from e
+    return (result, hold_ids) if result.entries else None
 
 
 async def _moved_map(doc: DocumentRow, dst: str, earlier: DocumentRow | None) -> TurnMap | None:
@@ -475,14 +608,6 @@ def _table_shapes(catalogs: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     ]
 
 
-def _kept_protection(doc: DocumentRow, there: DocumentRow | None) -> dict[str, Any]:
-    """The protection of `there` when the moved `doc` has none: a protection stays at its
-    address, a deleted document's too, until its setter or an admin removes it."""
-    if doc.protected_by or there is None or not there.protected_by:
-        return {}
-    return protection.columns_of(there)
-
-
 async def _copy(
     doc: DocumentRow,
     dst: str,
@@ -515,7 +640,7 @@ async def _copy(
         revision=revision,
         actor=writer_actor(),
         **originals,
-        **_kept_protection(doc, there),
+        **protection.kept(doc, there),
     )
     copy = _Copy(doc, dst, version, _tables_of(catalogs, dst, version), models, row, there)
     try:
@@ -531,6 +656,8 @@ async def _copy(
         )
         if not landed:
             raise _TakenBack
+        copy = replace(copy, held=await _copy_held(doc, dst, revision))
+        await copy.held.insert()
         for catalog, table in zip(catalogs, copy.tables, strict=True):
             if not await datasets_repo.copy_snapshot(
                 catalog,
@@ -566,6 +693,15 @@ async def _copy(
             await _take_back_held(copy)
         raise
     return copy
+
+
+async def _copy_held(doc: DocumentRow, dst: str, revision: int) -> screening.HeldWrite:
+    """The document's held values and the decisions on them, as rows of its copy in `dst`
+    at `revision`: the copy's text keeps every placeholder where it stood, so each row
+    keeps its places, preview and sealed value. The source's rows go with its purge, as a
+    deleted document's do."""
+    rows = await held_items.rows_of(doc.org, doc.namespace, doc.source_uri)
+    return await screening.held_write([{**r, "namespace": dst, "revision": revision} for r in rows])
 
 
 def _arrival(copy: _Copy | None, there: DocumentRow | None) -> WriteContext | None:
@@ -610,16 +746,34 @@ async def _delete_source(doc: DocumentRow) -> bool:
     """Delete `doc` where it was, as `knowledge.delete` does, over its own version (under
     the Postgres authority, HeadMoved when a write took the source since); its tables go
     after the claims (`_forget_tables`). False when the tombstone is committed and still
-    owed to ClickHouse."""
+    owed to ClickHouse. The source's side alone is a removal: the copy where it went is
+    the row a restore lacks."""
     try:
-        await documents_repo.insert_one(
-            documents_repo.build_document_row(
-                doc, version=documents_repo.version_past(doc.version), superseded_at=naive_utc_now()
-            ),
-            admission=NO_NEW_TEXT,
-            over=doc.version,
-            retire_older=True,
-        )
+        async with governance_journal.removal(
+            "knowledge.move.source",
+            org=doc.org,
+            namespace=doc.namespace,
+            body={"addresses": [address_sha256(doc.source_uri)], "doc_id": doc.doc_id},
+            actor=writer_actor(),
+            in_pg_commit=pg.enabled(),
+        ):
+            # The stamp first: a writer's tombstone is never stamped after its version's
+            # second, which is how `loom authority migrate` tells it from an erasure's stamp.
+            deleted_at = naive_utc_now()
+            try:
+                await documents_repo.insert_one(
+                    documents_repo.build_document_row(
+                        doc,
+                        version=documents_repo.version_past(doc.version),
+                        superseded_at=deleted_at,
+                    ),
+                    admission=NO_NEW_TEXT,
+                    over=doc.version,
+                    retire_older=True,
+                )
+            except writes.STORE_REFUSALS:  # refused before it wrote anything: no record
+                governance_journal.removed_nothing()
+                raise
     except PublicationPending:  # committed: the delivery worker publishes it
         return False
     return True
@@ -635,20 +789,30 @@ async def _carry(doc: DocumentRow, dst: DocumentRow) -> None:
 
 
 async def _delete_and_record(
-    doc: DocumentRow, moved: set[str], copy: _Copy | None, arrival: WriteContext | None
+    doc: DocumentRow,
+    dst: str,
+    moved: set[str],
+    copy: _Copy | None,
+    arrival: WriteContext | None,
 ) -> None:
-    """Delete the source and record it moved; then the effects of the document where it
-    went (`arrival`) and of its tombstone, once the move stands."""
+    """Delete the source and record it moved, with the move's own row right after its
+    tombstone; then the effects of the document where it went (`arrival`) and of its
+    tombstone, once the move stands."""
     try:
         deleted = await _delete_source(doc)
     # Refused under the Postgres authority, or by a legal hold placed, or the holds unread,
     # since the call's check (the store refuses its tombstone): not deleted, and its copy
     # is taken back. The call's other documents still move (`_raise_first`).
-    except (HeadMoved, DocumentErased, LegalHoldError, HoldsUnreadableError):
+    except writes.STORE_REFUSALS:
         if copy is not None:
             await _remove_copy(copy)
         raise
     moved.add(doc.source_uri)
+    # Under the claims, within a moment of the tombstone it counts for
+    # (`deletions.removal_events`), or never: a row written once the claims are given up
+    # could land after a move back and a delete, and name that delete a move. A row that
+    # failed (audit writes fail open) leaves a plain delete.
+    await _audit_moved(doc, dst)
     if deleted and arrival is not None and arrival.row is not None:
         # the code state and the sources go with the text: the arrival's parse then finds
         # its anchors and open marks, and the source's tombstone none left to close
@@ -666,7 +830,11 @@ async def _forget_tables(doc: DocumentRow) -> None:
     """The tables of `doc`, deleted where it was: a failure is logged, as the document is
     deleted and the move made; a later delete of the source settles them."""
     try:
-        await datasets_repo.forget_published(doc.org, doc.namespace, {doc.source_uri: doc.version})
+        # Recorded by the source's removal, which wrote its record before the tombstone.
+        with governance_journal.journalled_by("knowledge.move.source"):
+            await datasets_repo.forget_published(
+                doc.org, doc.namespace, {doc.source_uri: doc.version}
+            )
     except Exception as e:  # the move is made: its tables' cleanup must not fail it
         log.warning(
             "knowledge.move: the tables of a moved %s stay where it was", doc.source_uri, exc_info=e
@@ -684,20 +852,22 @@ async def _remove_copy(copy: _Copy) -> None:
     its commit), its chunks, its turn map and its tables. Its originals stay for the
     sweep."""
     org, dst, uri, version = copy.doc.org, copy.dst, copy.doc.source_uri, copy.version
-    # The chunks are retired first, in one statement that ends inside the claims' TTL, so
-    # a later move reads the copy short (failure-and-recovery.md, "Knowledge move").
-    await chunks_repo.retire_versions(
-        org, dst, [(uri, version)], embedding_models=copy.models, when=naive_utc_now()
-    )
-    await documents_repo.drop_committed(org, dst, uri, version)
-    await restore_repo.delete_row(org, dst, uri, version)
-    await chunks_repo.delete_versions(org, dst, [(uri, version)])
-    if discussion_kind(json_object(copy.doc.metadata)):
-        revision = int(copy.row["revision"])
-        await discussion_turns.delete_revisions(_default_client(), org, dst, [(uri, revision)])
-    await datasets_repo.forget(org, dst, [uri], only=version)
-    for t in copy.tables:
-        await datasets_repo.forget_snapshot(t)
+    with governance_journal.not_journalled("knowledge.reingest"):
+        # The chunks are retired first, in one statement that ends inside the claims' TTL, so
+        # a later move reads the copy short (failure-and-recovery.md, "Knowledge move").
+        await chunks_repo.retire_versions(
+            org, dst, [(uri, version)], embedding_models=copy.models, when=naive_utc_now()
+        )
+        await documents_repo.drop_committed(org, dst, uri, version)
+        await restore_repo.delete_row(org, dst, uri, version)
+        await chunks_repo.delete_versions(org, dst, [(uri, version)])
+        if discussion_kind(json_object(copy.doc.metadata)):
+            revision = int(copy.row["revision"])
+            await discussion_turns.delete_revisions(_default_client(), org, dst, [(uri, revision)])
+        await datasets_repo.forget(org, dst, [uri], only=version)
+        for t in copy.tables:
+            await datasets_repo.forget_snapshot(t)
+    await copy.held.undo()
 
 
 async def _store_originals(doc: DocumentRow, dst: str) -> dict[str, Any]:
@@ -754,11 +924,18 @@ async def _arrived_s(doc: DocumentRow) -> int:
 async def _erasing(doc: DocumentRow, arrived: int, dst: str, started: int) -> bool:
     """Whether an unfinished erasure may reach the document where it is (unfinished when
     its text was written there, `arrived`) or the place it goes (unfinished when the move
-    `started`), as `knowledge.restore` reads the ledger."""
+    `started`), as `knowledge.restore` reads the ledger, or an erasure waits on either
+    address (`legal_holds.erasure_owed`, one read for both). A legal hold's release leg
+    runs a waiting erasure at the address alone: a copy carried away keeps what the leg
+    rewrites, and a document brought there is deleted with what the leg deletes.
+    HoldsUnreadableError when the waiting erasures cannot be read."""
     for ns, since in ((doc.namespace, arrived), (dst, started)):
         rows = await ledger_reads.unfinished_reaching(
             doc.org, ns, doc.user_id, since, ledger_reads.LEDGER_CLOCK_MARGIN_S
         )
-        if any(may_cover(str(r["scope_type"]), str(r["scope_value"]), ns) for r in rows):
+        if any(may_cover_documents(str(r["scope_type"]), str(r["scope_value"]), ns) for r in rows):
             return True
-    return False
+    try:
+        return bool(await legal_holds.erasure_owed(doc.org, [doc.namespace, dst], [doc.source_uri]))
+    except HoldsUnreadable as e:
+        raise HoldsUnreadableError(unreadable_message("move")) from e

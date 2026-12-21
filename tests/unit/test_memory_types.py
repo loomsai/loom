@@ -12,7 +12,11 @@ from __future__ import annotations
 
 import pytest
 
-from server.memory.domain.memory_types import NON_SEARCHABLE_TYPES, is_searchable_type
+from server.memory.domain.memory_types import (
+    NON_SEARCHABLE_TYPES,
+    NOT_SEARCHABLE_ADVISORIES,
+    is_searchable_type,
+)
 
 
 def test_episodic_is_non_searchable() -> None:
@@ -51,6 +55,12 @@ def test_non_searchable_is_frozen() -> None:
     assert isinstance(NON_SEARCHABLE_TYPES, frozenset)
     with pytest.raises(AttributeError):
         NON_SEARCHABLE_TYPES.add("anything")  # type: ignore[attr-defined]
+
+
+def test_every_type_memory_search_leaves_out_has_its_advisory() -> None:
+    """A write of a type memory.search leaves out says so (`memory.set` advisories), so a
+    type added to the set needs its line."""
+    assert set(NOT_SEARCHABLE_ADVISORIES) == NON_SEARCHABLE_TYPES
 
 
 def test_is_searchable_type_handles_empty_string() -> None:

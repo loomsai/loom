@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from server.memory.domain import served_label
+from server.memory.domain.check_flags import CHECK_LINE_START
 from server.memory.domain.definition_disputes import ALLOWED, ALTERNATIVES, BOTH_STAND, NOTE_KEY
 
 # The pack's first line. Recalled text can come from anyone who writes to the namespace, so
@@ -39,6 +40,8 @@ RECALLED_SECTIONS = frozenset(
         "knowledge",
         "conversations",
         "runs",
+        # admin-written text, escaped like recalled text so a term cannot open a tag
+        "vocabulary",
     }
 )
 
@@ -260,17 +263,56 @@ def _procedure_line(m: Any, label: str, steps: str, avoid: str) -> str:
 
 
 def _trim(text: str, char_budget: int) -> tuple[str, bool]:
+    """`text` cut to `char_budget` with a truncation mark; never between a decision's line
+    and its check lines (`item_safe_cut`)."""
     if len(text) <= char_budget:
         return text, False
     if char_budget <= 20:
-        return text[:char_budget], True
-    return text[: char_budget - 16].rstrip() + "\n...[truncated]", True
+        return text[: item_safe_cut(text, char_budget)], True
+    return text[: item_safe_cut(text, char_budget - 16)].rstrip() + "\n...[truncated]", True
+
+
+# A check line a decision's line is followed by (`check_flags.check_lines`), as the decisions
+# section prints it or, indented under its item, an evidence list.
+_CHECK_LINE = re.compile(rf"(?:  )?{CHECK_LINE_START}")
+
+
+def item_safe_cut(text: str, cut: int) -> int:
+    """Where to cut `text` so that no decision is left without its check lines: a cut
+    after the start of an item's `- [` line that has check lines among the lines under it
+    and before the end of the last of them moves back to the start of that `- [` line, so
+    the decision drops with them; any other cut stays where it is. An item's lines are its
+    `- [` line, then each line indented under it (`one_item`) or a check line."""
+    # The `- [` line of the item the cut falls in, up from the line holding the cut.
+    start = text.rfind("\n", 0, cut) + 1
+    while not text.startswith("- [", start):
+        if start == 0 or not _under_item(text, start):
+            return cut
+        start = text.rfind("\n", 0, start - 1) + 1
+    # The end of the item's last check line.
+    last_check = -1
+    newline = text.find("\n", start)
+    while newline != -1 and _under_item(text, newline + 1):
+        following = text.find("\n", newline + 1)
+        if _CHECK_LINE.match(text, newline + 1):
+            last_check = len(text) if following == -1 else following
+        newline = following
+    return start if start < cut < last_check else cut
+
+
+def _under_item(text: str, at: int) -> bool:
+    """Whether the line starting at `at` belongs to the item above it."""
+    return text.startswith("  ", at) or bool(_CHECK_LINE.match(text, at))
+
+
+# The fewest tokens a section's budget gives it, whatever the default or override says.
+SECTION_TOKENS_MIN = 80
 
 
 def _section_budget(input: Any, name: str, fallback_tokens: int) -> int:
     override = input.section_token_budgets.get(name)
     tokens = override if override is not None else fallback_tokens
-    return max(80, int(tokens)) * 4
+    return max(SECTION_TOKENS_MIN, int(tokens)) * 4
 
 
 # Query-independent sections lead, so the rendered pack starts with the
@@ -288,6 +330,7 @@ _DEFAULT_SECTION_ORDER = [
     "namespace_health",
     "namespace_guide",
     "mentor",
+    "vocabulary",
     "memory_stack",
     "memories",
     "taken_up_memories",
@@ -302,7 +345,8 @@ _DEFAULT_SECTION_ORDER = [
 # `namespace_health` is a 400-char block and `mentor` a 480-char block; a
 # `section_token_budgets` override raises either like any other.
 # `skills`, `other_namespaces` and `taken_up_memories` have one budget each in every
-# mode: together they are the most a pack exceeds `token_budget` by (`added_chars`).
+# mode: together, with the guides `other_namespaces` serves beside its budget, they are the
+# most a pack exceeds `token_budget` by (`added_chars`).
 _DEFAULT_SECTION_TOKENS: dict[str, dict[str, int]] = {
     "startup": {
         "skills": 200,
@@ -312,6 +356,7 @@ _DEFAULT_SECTION_TOKENS: dict[str, dict[str, int]] = {
         "namespace_health": 100,
         "namespace_guide": 200,
         "mentor": 120,
+        "vocabulary": 250,
         "profile": 700,
         "memories": 500,
         "taken_up_memories": 300,
@@ -329,6 +374,7 @@ _DEFAULT_SECTION_TOKENS: dict[str, dict[str, int]] = {
         "namespace_health": 100,
         "namespace_guide": 200,
         "mentor": 120,
+        "vocabulary": 250,
         "profile": 450,
         "memories": 750,
         "taken_up_memories": 300,
@@ -346,6 +392,7 @@ _DEFAULT_SECTION_TOKENS: dict[str, dict[str, int]] = {
         "namespace_health": 100,
         "namespace_guide": 200,
         "mentor": 120,
+        "vocabulary": 250,
         "profile": 350,
         "memories": 900,
         "taken_up_memories": 300,
@@ -363,6 +410,7 @@ _DEFAULT_SECTION_TOKENS: dict[str, dict[str, int]] = {
         "namespace_health": 100,
         "namespace_guide": 200,
         "mentor": 120,
+        "vocabulary": 250,
         "profile": 400,
         "memories": 700,
         "taken_up_memories": 300,
@@ -382,6 +430,7 @@ _BLOCK_LABELS = {
     "namespace_guide": "core.namespace_guide",
     "skills": "core.skills",
     "other_namespaces": "core.other_namespaces",
+    "vocabulary": "core.vocabulary",
     "memories": "recall.memories",
     "taken_up_memories": "recall.taken_up_memories",
     "procedures": "skill.procedures",
@@ -440,24 +489,34 @@ def _stable_sections(input: Any) -> set[str]:
         stable.add("memory_stack")
     if not (input.query or "").strip() and input.mode == "startup":
         stable.add("memories")
+    if input.mode == "startup":
+        # the index: names in kind and name order, the same for every reader and query
+        stable.add("vocabulary")
     return stable
 
 
 # The sections served on top of the caller's `token_budget`: the listing of
-# published skills and the content of other namespaces (their guides and pins, and
-# the hits a `taken_up` pack asks for), which spend none of the home sections' budget.
-ADDED_SECTIONS = frozenset({"skills", "other_namespaces", "taken_up_memories"})
+# published skills, the content of other namespaces (their guides and pins, and
+# the hits a `taken_up` pack asks for) and the team vocabulary, which spend none of the
+# home sections' budget.
+ADDED_SECTIONS = frozenset({"skills", "other_namespaces", "taken_up_memories", "vocabulary"})
 
 
 def added_chars(
-    ordered: list[tuple[str, str]], names: frozenset[str], default_tokens: dict[str, int]
+    ordered: list[tuple[str, str]],
+    names: frozenset[str],
+    default_tokens: dict[str, int],
+    extra_chars: dict[str, int],
 ) -> dict[str, int]:
     """What each rendered section of `names` adds to the character budget the pack is
     trimmed to: its body, its two tags and the blank line that separates it from the
-    next part. The body counts up to the section's default budget, so a
-    `section_token_budgets` value above the default is spent from `token_budget`."""
+    next part. The body counts up to the section's default budget and what it holds past
+    its budget (`extra_chars`: the other namespaces' guides), so a `section_token_budgets`
+    value above the default is spent from `token_budget`."""
     return {
-        name: min(len(body), default_tokens[name] * 4) + 2 * len(name) + 9
+        name: min(len(body), default_tokens[name] * 4 + extra_chars.get(name, 0))
+        + 2 * len(name)
+        + 9
         for name, body in ordered
         if body and name in names
     }

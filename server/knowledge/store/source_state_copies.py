@@ -1,6 +1,8 @@
 """The ClickHouse reads that copy the document sources' sync rows (`knowledge_source:<name>`
 rows of `loom.code_index_state`) into Postgres before a process serves in Postgres mode
-(`server/knowledge/app/source_states_boot.py`).
+(`server/knowledge/app/source_states_boot.py`), and the retirement queue
+(`knowledge_source_retire:<source id>` rows) and the exclusion lists of the same table at
+the first boot (`server/knowledge/app/sources_boot.py`).
 
 Each read is sequentially consistent: the copy runs once, and a replica that lacks the
 last inserts would copy an older version of a row, which the copy's `done` then keeps.
@@ -16,14 +18,10 @@ from datetime import datetime
 from typing import Any, NamedTuple
 
 from server.core.ch import sequential_reads
+from server.core.mode_steps import PAGE_ROWS
 from server.core.repo_base import _CHClient, _default_client
 from server.knowledge.domain.sources import STATE_KEY_PREFIX
 from server.knowledge.store.sources import STATE_TABLE, TABLE
-
-# Rows and detail bytes one page of the copy reads and commits; a larger row is a page
-# alone.
-PAGE_ROWS = 500  # not a setting: a bound on one statement and one transaction
-PAGE_BYTES = 16 * 1024 * 1024  # not a setting: as above
 
 
 class StateKey(NamedTuple):
@@ -42,11 +40,13 @@ class Registered(NamedTuple):
     created_at: datetime
 
 
-async def page_keys(after: tuple[str, str, str], *, ch: _CHClient | None = None) -> list[StateKey]:
+async def page_keys(
+    after: tuple[str, str, str], *, prefix: str = STATE_KEY_PREFIX, ch: _CHClient | None = None
+) -> list[StateKey]:
     """The next sync row keys past `after` (org, namespace, state_key), up to PAGE_ROWS, in
-    key order, each with its detail's length. The read skips FINAL, so its LIMIT stops it
-    once a page's rows are read; a key whose versions are not merged yet counts once, at
-    the longest detail the read saw."""
+    key order, each with its detail's length; `prefix` names the keys' kind, the sync rows'
+    by default. The read skips FINAL, so its LIMIT stops it once a page's rows are read; a
+    key whose versions are not merged yet counts once, at the longest detail the read saw."""
     with sequential_reads():
         rows = await (ch or _default_client()).query_all(
             "SELECT org, namespace, state_key, length(detail) AS size "
@@ -55,7 +55,7 @@ async def page_keys(after: tuple[str, str, str], *, ch: _CHClient | None = None)
             "AND (org > {org:String} OR (org = {org:String} AND (namespace > {ns:String} "
             "OR (namespace = {ns:String} AND state_key > {key:String})))) "
             f"ORDER BY org, namespace, state_key LIMIT {PAGE_ROWS}",
-            params={"prefix": STATE_KEY_PREFIX, "org": after[0], "ns": after[1], "key": after[2]},
+            params={"prefix": prefix, "org": after[0], "ns": after[1], "key": after[2]},
         )
     sizes: dict[tuple[str, str, str], int] = {}
     for r in rows:
@@ -64,23 +64,15 @@ async def page_keys(after: tuple[str, str, str], *, ch: _CHClient | None = None)
     return [StateKey(*key, size) for key, size in sizes.items()]
 
 
-def page_of(keys: list[StateKey]) -> list[StateKey]:
-    """The keys of `keys` one page copies: up to PAGE_BYTES of detail, the first at least."""
-    page: list[StateKey] = []
-    size = 0
-    for key in keys:
-        if page and size + key.size > PAGE_BYTES:
-            break
-        page.append(key)
-        size += key.size
-    return page
-
-
 async def page_rows(
-    first: StateKey, last: StateKey, *, ch: _CHClient | None = None
+    first: StateKey,
+    last: StateKey,
+    *,
+    prefix: str = STATE_KEY_PREFIX,
+    ch: _CHClient | None = None,
 ) -> list[dict[str, Any]]:
-    """The sync rows from `first` to `last`, in key order: state_key, state_value, detail
-    and updated_at with the key's org and namespace."""
+    """The rows under `prefix` from `first` to `last`, in key order: state_key,
+    state_value, detail and updated_at with the key's org and namespace."""
     with sequential_reads():
         return await (ch or _default_client()).query_all(
             "SELECT org, namespace, state_key, state_value, detail, updated_at "
@@ -92,7 +84,7 @@ async def page_rows(
             "OR (namespace = {n2:String} AND state_key <= {k2:String})))) "
             "ORDER BY org, namespace, state_key",
             params={
-                "prefix": STATE_KEY_PREFIX,
+                "prefix": prefix,
                 "o1": first.org,
                 "n1": first.namespace,
                 "k1": first.state_key,
@@ -126,12 +118,9 @@ async def registered(
 
 
 __all__ = [
-    "PAGE_BYTES",
-    "PAGE_ROWS",
     "Registered",
     "StateKey",
     "page_keys",
-    "page_of",
     "page_rows",
     "registered",
 ]

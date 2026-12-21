@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from server.identity.domain.read_scope import WHOLE_NAMESPACE, ReadFilters
 from server.memory.store import event_refs as store
 from server.memory.store.code_links import sweep_page
 from tests.unit import clickhouse_local
@@ -36,12 +37,15 @@ def _ref(
     cns: str = "code-w",
     ns: str = "n",
     gone: str = "NULL",
+    user: str = "-",
+    session: str = "-",
 ) -> str:
     return (
         "INSERT INTO loom.memory_event_refs (org, namespace, memory_id, code_namespace, ref, "
-        "agent, memory_key, cue, cue_version, inputs_hash, written_at, tombstoned_at, "
-        f"version) VALUES ('o', '{ns}', '{ID[name]}', '{cns}', '{ref}', 'a', 'k-{name}', "
-        f"'{cue}', 1, 'h', '2026-12-01 09:00:00', {gone}, {version})"
+        "agent, user_id, session_id, memory_key, cue, cue_version, inputs_hash, written_at, "
+        f"tombstoned_at, version) VALUES ('o', '{ns}', '{ID[name]}', '{cns}', '{ref}', 'a', "
+        f"'{user}', '{session}', 'k-{name}', '{cue}', 1, 'h', '2026-12-01 09:00:00', {gone}, "
+        f"{version})"
     )
 
 
@@ -81,16 +85,54 @@ async def test_the_reads_by_memory_answer_with_each_refs_newest_version() -> Non
 
 async def test_the_namespace_read_keeps_the_refs_that_can_mark_in_key_order() -> None:
     ch = _refs_ch(*ROWS, _ref("e", "20", 1, cns="code-g"))
-    got = await store.cued_in_namespace("o", "n", ch=ch)
+    got = await store.cued_in_namespace("o", "n", scope=WHOLE_NAMESPACE, ch=ch)
     assert [(r["memory_key"], r["ref"]) for r in got] == [
         ("k-a", "12"),
         ("k-c", "12"),
         ("k-e", "20"),
     ]
-    by_repo = await store.cued_in_namespace("o", "n", cns="code-g", ch=ch)
+    by_repo = await store.cued_in_namespace("o", "n", scope=WHOLE_NAMESPACE, cns="code-g", ch=ch)
     assert [r["memory_key"] for r in by_repo] == ["k-e"]
-    by_key = await store.cued_in_namespace("o", "n", keys=["k-c", "k-e"], limit=1, ch=ch)
+    by_key = await store.cued_in_namespace(
+        "o", "n", scope=WHOLE_NAMESPACE, keys=["k-c", "k-e"], limit=1, ch=ch
+    )
     assert [r["memory_key"] for r in by_key] == ["k-c"]
+
+
+OWN_USER = ReadFilters(scope="own_user", user_id="u1", session_id=None)
+OWN_SESSION = ReadFilters(scope="own_session", user_id="u1", session_id="s1")
+NO_REFS = ReadFilters(scope="own_user", user_id="u3", session_id=None)
+
+
+async def test_the_namespace_reads_stay_inside_the_read_scope() -> None:
+    """Refs of one user in two sessions, of a second user and of no user: under
+    `own_user` the namespace read answers the first user's, under `own_session` that
+    session's, and over the whole namespace all of them. The cued-ref check is false
+    under the scope of a user who holds none and true over the whole namespace."""
+    ch = _refs_ch(
+        _ref("a", "12", 1, cue="in_progress", user="u1", session="s1"),
+        _ref("b", "13", 1, cue="in_progress", user="u1", session="s2"),
+        _ref("c", "14", 1, cue="in_progress", user="u2", session="s1"),
+        _ref("d", "15", 1, cue="in_progress"),  # stamped '-': no user's
+    )
+
+    async def keys(scope: ReadFilters, **kw: Any) -> list[str]:
+        rows = await store.cued_in_namespace("o", "n", scope=scope, ch=ch, **kw)
+        return [r["memory_key"] for r in rows]
+
+    assert await keys(OWN_USER) == ["k-a", "k-b"]
+    assert await keys(OWN_SESSION) == ["k-a"]
+    assert await keys(WHOLE_NAMESPACE) == ["k-a", "k-b", "k-c", "k-d"]
+    assert await keys(OWN_USER, cns="code-w") == ["k-a", "k-b"]
+    assert await keys(OWN_USER, keys=["k-b", "k-c"]) == ["k-b"]
+
+    async def has(scope: ReadFilters) -> bool:
+        return await store.has_cued_refs("o", "n", ["code-w"], scope=scope, ch=ch)
+
+    assert await has(NO_REFS) is False
+    assert await has(OWN_USER) is True
+    assert await has(ReadFilters(scope="own_session", user_id="u1", session_id="s9")) is False
+    assert await has(WHOLE_NAMESPACE) is True
 
 
 async def test_the_repository_reads_name_where_refs_live() -> None:
@@ -111,11 +153,12 @@ async def test_the_cued_ref_check_honours_only_kept_wording() -> None:
         _ref("c", "12", 1, cue="until", cns=TAG),
         _ref("d", "12", 1, cue="in_progress", ns="other"),
     )
-    assert await store.has_cued_refs("o", "n", ["code-w"], ch=ch) is False
-    assert await store.has_cued_refs("o", "n", ["code-w", TAG], ch=ch) is True
-    assert await store.has_cued_refs("o", "other", ["code-w"], ch=ch) is True
+    whole = WHOLE_NAMESPACE
+    assert await store.has_cued_refs("o", "n", ["code-w"], scope=whole, ch=ch) is False
+    assert await store.has_cued_refs("o", "n", ["code-w", TAG], scope=whole, ch=ch) is True
+    assert await store.has_cued_refs("o", "other", ["code-w"], scope=whole, ch=ch) is True
     recording = _Recording()
-    assert await store.has_cued_refs("o", "n", [], ch=recording) is False
+    assert await store.has_cued_refs("o", "n", [], scope=whole, ch=recording) is False
     assert recording.reads == []
 
 
@@ -190,14 +233,17 @@ async def test_every_read_narrows_by_the_sort_key() -> None:
     keys = [("n", ID["a"])]
     await store.refs_for_memories("o", keys, ch=ch)
     await store.cued_for_memories("o", keys, ch=ch)
-    await store.cued_in_namespace("o", "n", ch=ch)
-    await store.cued_in_namespace("o", "n", keys=["k-a"], ch=ch)
-    await store.has_cued_refs("o", "n", ["code-w"], ch=ch)
+    for scope in (WHOLE_NAMESPACE, OWN_SESSION):
+        await store.cued_in_namespace("o", "n", scope=scope, ch=ch)
+        await store.cued_in_namespace("o", "n", scope=scope, keys=["k-a"], ch=ch)
+        await store.has_cued_refs("o", "n", ["code-w"], scope=scope, ch=ch)
     refs = [clickhouse_local.ddl("memory_event_refs"), _ref("a", "12", 1)]
     keyed = [_primary_keys(refs, sql, params) for sql, params in ch.reads]
-    # the reads by memory narrow by memory_id; the namespace reads by its prefix
+    # the reads by memory narrow by memory_id; the namespace reads by its prefix, under a
+    # read scope too
     assert keyed[0][:3] == keyed[1][:3] == ["org", "namespace", "memory_id"]
-    assert keyed[2][:2] == keyed[3][:2] == keyed[4][:2] == ["org", "namespace"]
+    assert len(keyed[2:]) == 6 and all(k[:2] == ["org", "namespace"] for k in keyed[2:])
+    assert all("scope_sid" in params for _, params in ch.reads[5:])
     ch = _Recording()
     await store.first_written("o", [_head(SHA["a"])], ch=ch)
     ((sql, params),) = ch.reads

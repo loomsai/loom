@@ -9,8 +9,9 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 from server.core.datetimes import parse_iso_dt
+from server.memory.api.models_common import set_next_hint
 from server.memory.app.conflicts import resolver_mark
-from server.memory.app.set_commit import peer_id_in_read_scope, set_next, set_peers
+from server.memory.app.set_commit import peer_id_in_read_scope, set_peers
 from server.memory.domain import memory_stage
 from server.memory.domain.conflicts import kept_versions
 
@@ -159,8 +160,9 @@ def stamp_proposals(plan: BulkVerdictPlan) -> dict[str, list[Any]]:
     memory row and on its embedding row, as memory.set stamps a proposed write: a
     duplicate verdict (the canonical already holds the fact) wins. A proposal retires
     no row, so each substitution becomes a conflict mark, which records the peers on
-    the proposal alone: acceptance runs no check again. Returns key -> those peers,
-    left live, for the entry's answer."""
+    the proposal alone: acceptance runs no check again. Its key is listed in
+    `conflicted` as a conflict verdict's is, and leaves it when the mark does not land.
+    Returns key -> those peers, left live, for the entry's answer."""
     for row in plan.memory_rows:
         if row.get("status") != "duplicate":
             row["status"] = "proposed"
@@ -172,6 +174,7 @@ def stamp_proposals(plan: BulkVerdictPlan) -> dict[str, list[Any]]:
     plan.conflict_marks += [
         (new_id, [str(p.memory_id) for p in refined]) for new_id, _key, refined in plan.refines
     ]
+    plan.conflicted += list(held)
     plan.refines = []
     return held
 
@@ -214,7 +217,7 @@ def _stamp_result(result: Any, v: Any, verdict: str) -> None:
     peers = set_peers(v)
     result.conflict_verdict = verdict
     result.peers = peers
-    result.next = set_next(verdict, peers)
+    result.next = set_next_hint(verdict, peers)
     if verdict == "rejected":
         blocker = str(getattr(v, "pinned_blocker_id", "") or "")
         result.pinned_blocker_id = peer_id_in_read_scope(v, blocker)

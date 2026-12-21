@@ -13,7 +13,7 @@ import httpx
 
 from server.clients._http import get_model_client
 from server.clients._http_errors import raise_for_status_with_detail
-from server.clients._retry import unavailable_after_retries
+from server.clients._retry import call_budget, unavailable_after_retries
 from server.core.errors import GatewayRequiredError
 from server.core.llm_provider import vertex_route
 from server.llm import customer, traits, vertex_auth
@@ -240,7 +240,12 @@ class VertexLLMClient:
         response_options = _response_options(call.response_format)
         timeout_s = settings.llm_request_timeout_s
         deadline = time.monotonic() + timeout_s
-        with unavailable_after_retries(self.provider, self.model), recording(_SOURCE):
+        # One retry budget for both sends: a starved-cap resend gets no second one.
+        with (
+            unavailable_after_retries(self.provider, self.model),
+            recording(_SOURCE),
+            call_budget(settings.llm_retry_total_s),
+        ):
             async with asyncio.timeout(timeout_s):
                 cap = traits.output_cap(self.model, call.max_tokens)
                 reply = await self._send(call, cap, response_options, deadline)
@@ -262,7 +267,7 @@ class VertexLLMClient:
     ) -> Reply:
         payload = _payload(call, cap, response_options)
         with generation_span(provider=self.provider, model=self.model) as gen:
-            async for attempt in retrying():
+            async for attempt in retrying(self.provider):
                 with attempt:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:

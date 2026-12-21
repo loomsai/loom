@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from datetime import timedelta
 from pathlib import Path
 
 SERVER = Path(__file__).resolve().parents[2] / "server"
@@ -11,12 +12,19 @@ BANNED = {"utcnow", "utcfromtimestamp", "localtime", "mktime", "today"}
 # Where each call takes the argument that makes it UTC by position (a zone, or
 # asctime's time tuple); none there reads the local clock.
 UTC_ARG_POSITION = {"now": 0, "astimezone": 0, "asctime": 0, "fromtimestamp": 1}
+# A module's clock seam another module calls, which the call's shape cannot tell from
+# `_dt.now()`: each answers aware UTC (`test_each_seam_answers_utc`), and its own body is
+# scanned in its module.
+SEAMS = {"source_access.now"}
 
 
 def _reads_local_clock(call: ast.Call) -> bool:
     if not isinstance(call.func, ast.Attribute):
         return False
     name = call.func.attr
+    owner = call.func.value
+    if isinstance(owner, ast.Name) and f"{owner.id}.{name}" in SEAMS:
+        return False
     if name in BANNED:
         return True
     if name not in UTC_ARG_POSITION:
@@ -65,6 +73,14 @@ def test_the_check_tells_local_readings_from_utc_ones() -> None:
         "time.asctime(time.gmtime())",
         "naive_utc_now()",
         "time.time_ns()",
+        "source_access.now()",
     ]
     assert [s for s in local if not judged(s)] == []
     assert [s for s in utc if judged(s)] == []
+
+
+def test_each_seam_answers_utc() -> None:
+    from server.knowledge.app import source_access
+
+    assert SEAMS == {"source_access.now"}
+    assert source_access.now().utcoffset() == timedelta(0)

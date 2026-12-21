@@ -1,0 +1,61 @@
+# Live legs: reads of a registered upstream at request time, counted per kind (a
+# registration's engine, or a fresh read's source kind) by each web process that ran them.
+# No rule names a registration; the runbooks say where the audit rows name it.
+groups:
+  - name: loom-live
+    rules:
+      # The share is the deployment's, per kind.
+      - alert: LoomLiveLegFailing
+        expr: |
+          (
+            sum by (kind) (rate(loom_live_legs_total{job="__JOB__",state="unavailable",reason="upstream_error"}[15m]))
+            / sum by (kind) (rate(loom_live_legs_total{job="__JOB__"}[15m]))
+          ) > 0.25
+          and sum by (kind) (increase(loom_live_legs_total{job="__JOB__"}[15m])) >= 20
+        for: 15m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of {{ $labels.kind }} live legs fail upstream"
+          description: "Live legs of this kind, a registration's engine or a fresh read's source kind, end unavailable: upstream_error. The live.leg audit rows name the registrations, and their live.breaker rows show which breakers opened."
+          runbook_url: __RUNBOOK_URL__#loomlivelegfailing
+      # Legs stopped at a bound: a limit set too low, or callers asking too broadly.
+      - alert: LoomLiveCeilingHits
+        expr: |
+          (
+            sum by (reason) (rate(loom_live_legs_total{job="__JOB__",state="cut_off"}[1h]))
+            / scalar(sum(rate(loom_live_legs_total{job="__JOB__"}[1h])))
+          ) > 0.2
+          and sum by (reason) (increase(loom_live_legs_total{job="__JOB__",state="cut_off"}[1h])) >= 20
+        for: 30m
+        labels:
+          severity: info
+          job: __JOB__
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of live legs stop at their {{ $labels.reason }} bound"
+          description: "Live legs end cut_off for this reason: the deadline, or a bound the engine holds one leg's answer to (bytes, hits or series). The runbook names the bound behind each reason."
+          runbook_url: __RUNBOOK_URL__#loomliveceilinghits
+      # Breakers are per process; a registration that stays down opens again after each
+      # cooldown.
+      - alert: LoomLiveBreakerOpen
+        expr: sum by (kind) (increase(loom_live_breaker_transitions_total{job="__JOB__",state="open"}[15m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $labels.kind }} live breakers opened {{ $value | humanize }} times in 15 minutes"
+          description: "A live registration keeps failing its upstream, so its breaker keeps opening and its legs read unavailable: breaker_open. The live.breaker audit rows name the registration."
+          runbook_url: __RUNBOOK_URL__#loomlivebreakeropen
+      # The gauge is set only on the workers-lease holder, which runs the check pass.
+      - alert: LoomRemoteRegistrationUnsafe
+        expr: max(loom_live_registrations_unsafe{job="__JOB__"}) > 0
+        for: 10m
+        labels:
+          severity: warning
+          job: __JOB__
+        annotations:
+          summary: "{{ $value }} live sources are refused or past their check age"
+          description: "A live source's last checklist run refused it, or no run passed within live_registration_check_max_age_s; its calls read unavailable. live.source.list shows it with serving refused or stale."
+          runbook_url: __RUNBOOK_URL__#loomremoteregistrationunsafe

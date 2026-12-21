@@ -149,8 +149,8 @@ async def embed_with_retired(
     """The vectors of `texts`, and of the replaced text ([] without one), in one provider
     request."""
     if not retired:
-        return await document_vectors(embedder, texts), []
-    vectors = await document_vectors(embedder, [*texts, retired])
+        return await document_vectors(embedder, texts, path="memory"), []
+    vectors = await document_vectors(embedder, [*texts, retired], path="memory")
     return vectors[:-1], vectors[-1]
 
 
@@ -621,6 +621,6 @@ async def _bulk_items(
     lost = lost[:room]
     if lost:
         # The one provider request a batch adds: these losers are known only after its insert.
-        vectors = await document_vectors(embedder, [text for *_, text in lost])
+        vectors = await document_vectors(embedder, [text for *_, text in lost], path="memory")
         items += [(head, row, v) for (head, row, _), v in zip(lost, vectors, strict=True)]
     return items

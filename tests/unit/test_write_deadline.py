@@ -21,6 +21,7 @@ from clickhouse_connect.driver.exceptions import DatabaseError
 import server.core.ch as ch_mod
 from server.auth import tenancy
 from server.core import background, idempotency, pg, request_tail, write_deadline
+from server.core.control_state import KeeperControlState
 from server.core.diagnostics import private_work
 from server.core.errors import RequestDeadlineError
 from server.erasure.api.erasure import ErasureRequestInput
@@ -166,6 +167,44 @@ async def test_a_retry_that_would_start_past_the_deadline_is_refused(
             await client.execute("INSERT INTO loom.memory SELECT * FROM loom.memory")
     writes = [sql for sql in fake.sent if sql == "insert" or sql.startswith("INSERT")]
     assert len(writes) == 1
+
+
+@pytest.mark.parametrize("delete", [False, True])
+async def test_a_control_state_retry_past_the_deadline_is_refused(
+    clock: ManualClock,
+    driver: tuple[ch_mod.CHClient, _Driver],
+    monkeypatch: pytest.MonkeyPatch,
+    delete: bool,
+) -> None:
+    """A compare-and-set and a delete are ALTERs, which the client sends past the deadline:
+    the store checks each attempt, and a check the caller has set runs before it."""
+    client, fake = driver
+    asked: list[int] = []
+
+    async def reconnect(seen: int | None = None) -> None:
+        return None
+
+    async def unchanged(sql: str, parameters: Any, settings: Any, **kwargs: Any) -> Any:
+        row = ("f:k", 1, "g1", "other", "{}")
+        names = ["key", "rev", "gen", "by", "body"]
+        return SimpleNamespace(column_names=names, result_rows=[row], summary={})
+
+    def fails_late() -> None:
+        clock.advance(R)
+        raise DatabaseError("Code: 242. DB::Exception: Table is in readonly mode")
+
+    monkeypatch.setattr(client, "_reconnect", reconnect)
+    monkeypatch.setattr(fake, "query", unchanged)
+    fake.during = fails_late
+    state = KeeperControlState(client)
+    write_deadline.start()
+    with ch_mod.checked_attempts(lambda: asked.append(1)), pytest.raises(RequestDeadlineError):
+        if delete:
+            await state.delete_if("f:k", 1, "g1")
+        else:
+            await state.cas("f:k", 1, "g1", {"n": 1})
+    assert len(fake.sent) == 1, fake.sent
+    assert len(asked) >= 2, "the caller's check runs before each attempt too"
 
 
 async def test_a_write_just_before_the_deadline_starts(
@@ -360,7 +399,7 @@ def test_the_tenancy_middleware_draws_after_a_me_route_starts_its_request() -> N
 # write deadline first; these callers draw none, and why.
 _DRAW_NONE = {
     ("server/auth/authz.py", "_check_restricted"): "runs after the gate drew it",
-    ("server/auth/source_registration.py", "validate"): "after the gate, or in a worker pass",
+    ("server/auth/source_registration.py", "_validate"): "after the gate, or in a worker pass",
     ("server/cli/_ch.py", "check_orgs"): "a CLI command",
     ("server/cli/instance_jobs.py", "_import"): "a worker pass",
 }

@@ -340,6 +340,136 @@ async fn a_redirect_is_a_response_and_the_base_path_is_preserved() {
     );
 }
 
+/// The message of the `Error::Api` a call makes of a redirect.
+const REDIRECT_SENTENCE: &str =
+    "the server answered a redirect, which the client does not follow: \
+     set base_url to the address it redirects to";
+
+/// The error an op call makes of a redirect: the status, the fixed sentence, and
+/// none of `withheld`, which the answer's body and its `Location` header hold.
+pub(super) fn assert_fixed_redirect_error(error: &Error, status: u16, withheld: &[&str]) {
+    let Error::Api(error) = error else {
+        panic!("status {status}: {error:?}");
+    };
+    assert_eq!(error.status, status);
+    assert_eq!(error.code, "HTTP_ERROR");
+    assert_eq!(error.message, REDIRECT_SENTENCE);
+    assert_eq!(error.category, None);
+    assert_eq!(error.retryable, Some(false));
+    assert_eq!(
+        (error.category(), error.retryable()),
+        (ErrorCategory::Input, false)
+    );
+    assert_eq!(error.retry_after_s, None);
+    assert_eq!(error.retry_after, None);
+    assert_eq!(error.detail, Value::Null);
+    let shown = format!("{error} {error:?}");
+    for part in withheld {
+        assert!(!shown.contains(part), "status {status}: {shown}");
+    }
+}
+
+#[tokio::test]
+async fn request_json_answers_a_redirect_with_the_fixed_error() {
+    // An error body that names a code, a category, a retry and a wait, and nothing.
+    let bodies = [
+        r#"{"detail":{"message":"word-a","code":"RATE_LIMITED","category":"capacity","retryable":true,"retry_after_s":9}}"#,
+        "",
+    ];
+    for status in [301, 302, 303, 307, 308] {
+        for body in bodies {
+            // A request that is followed or sent again is answered 200 and returns no error.
+            let server = Server::respond_with(|url| {
+                vec![
+                    response(
+                        status,
+                        body,
+                        &format!("Location: {url}/elsewhere\r\nRetry-After: 7\r\n"),
+                    ),
+                    unused_response(),
+                ]
+            });
+            let error = match server
+                .client()
+                .request_json::<Value>(RouteRequest::get("/v1/whoami"))
+                .await
+            {
+                Err(error) => error,
+                Ok(answer) => panic!("status {status}, body {body:?}: {answer}"),
+            };
+            assert_fixed_redirect_error(
+                &error,
+                status,
+                &["word-a", "RATE_LIMITED", "elsewhere", "127.0.0.1"],
+            );
+            let sent = server.request().await;
+            assert_eq!(sent.line, "GET /v1/whoami HTTP/1.1");
+            // The answer echoes no request id, so the error holds the sent one.
+            let Error::Api(api) = &error else {
+                unreachable!()
+            };
+            assert_eq!(
+                api.request_id.as_deref(),
+                Some(sent.headers["x-request-id"].as_str())
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), server.request())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    // The failure keeps the metadata of the answer it refuses.
+    let server = Server::new(vec![response(307, "", "X-Request-Id: echoed\r\n")]);
+    let failure = server
+        .client()
+        .request_json_with_options::<Value>(
+            RouteRequest::get("/v1/whoami"),
+            CallOptions::default().request_id("route-3"),
+        )
+        .await
+        .unwrap_err();
+    assert_fixed_redirect_error(&failure.error, 307, &[]);
+    let Error::Api(api) = &failure.error else {
+        unreachable!()
+    };
+    assert_eq!(api.request_id.as_deref(), Some("echoed"));
+    let metadata = failure.metadata.unwrap();
+    assert_eq!(metadata.status, Some(307));
+    assert_eq!(metadata.sent_request_id, "route-3");
+    assert_eq!(metadata.request_id, "echoed");
+    assert_eq!(metadata.attempts, 1);
+}
+
+#[tokio::test]
+async fn request_json_answers_a_status_that_is_not_2xx_and_no_redirect_with_its_error() {
+    for (status, body, code, message) in [
+        (
+            300,
+            r#"{"detail":{"message":"word-a","code":"VALIDATION"}}"#,
+            "VALIDATION",
+            "word-a",
+        ),
+        (304, "", "HTTP_ERROR", ""),
+    ] {
+        let server = Server::new(vec![response(status, body, ""), unused_response()]);
+        let error = match server
+            .client()
+            .request_json::<Value>(RouteRequest::get("/v1/whoami"))
+            .await
+        {
+            Err(Error::Api(error)) => error,
+            other => panic!("status {status}: {other:?}"),
+        };
+        assert_eq!(
+            (error.status, error.code.as_str(), error.message.as_str()),
+            (status, code, message)
+        );
+        assert_eq!(server.request().await.line, "GET /v1/whoami HTTP/1.1");
+    }
+}
+
 #[tokio::test]
 async fn a_colon_in_the_first_segment_stays_in_the_path() {
     let server = Server::new(vec![unused_response()]);

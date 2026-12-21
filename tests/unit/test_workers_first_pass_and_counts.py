@@ -262,7 +262,6 @@ def test_the_registry_wires_the_two_tracker_workers_with_their_tables_and_scopes
 
     monkeypatch.setattr(settings, "tracker_links_enabled", True)
     monkeypatch.setattr(settings, "tracker_test_daily_enabled", True)
-    monkeypatch.setattr(settings, "tracker_org", "clickhouse")
     # Which CI history the daily roll-up reads is configured,
     # here the ClickHouse deployment's (its public CI, for its public repository)
     monkeypatch.setattr(
@@ -277,6 +276,7 @@ def test_the_registry_wires_the_two_tracker_workers_with_their_tables_and_scopes
         tracker_sources_json(
             '{"ClickHouse/ClickHouse": "tracker-ch", "ClickHouse/example-private": "tracker-priv", "Other/repo": "tracker-other"}',
             restricted="tracker-priv",
+            org="clickhouse",
         ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())
@@ -375,6 +375,7 @@ async def test_tracker_links_stamps_the_namespace_it_reached(
         tracker_sources_json(
             '{"ClickHouse/ClickHouse": "tracker-ch", "ClickHouse/p": "tracker-priv"}',
             restricted="tracker-priv",
+            org="clickhouse",
         ),
     )
     monkeypatch.setattr(settings, "tracker_credentials_json", tracker_credentials_json())

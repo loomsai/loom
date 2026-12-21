@@ -1,6 +1,7 @@
 """memory.cross_promote and memory.copy_to: a memory copied into another
-namespace as a fresh row that names its source. `copy_one` is the write of a copy
-rule's run: one source memory proposed as the destination's copy of it."""
+namespace as a fresh row that names its source, stored with its search document. `copy_one`
+is the write of a copy rule's run: one source memory proposed as the destination's copy of
+it, which the embedding worker embeds."""
 
 from __future__ import annotations
 
@@ -10,7 +11,16 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
+from server.core import pg, pg_lease
 from server.core.datetimes import naive_utc_now
+from server.core.errors import ValidationError
+from server.core.listed_names import quoted_name, quoted_scope
+from server.core.naming import WILDCARD_REFUSED
+from server.core.vectors import codes_state
+from server.embedding import get_embedder
+from server.embedding.documents import document_vectors
+from server.identity.app.namespace_autoregister import refuse_new_name
+from server.identity.app.policy_gate import gate_row
 from server.identity.app.request_scope import request_scope
 from server.memory.api.models_lifecycle import (
     MemoryCopyToInput,
@@ -18,12 +28,16 @@ from server.memory.api.models_lifecycle import (
     MemoryCrossPromoteInput,
     MemoryCrossPromoteOutput,
 )
+from server.memory.app import after_write
 from server.memory.app.provenance import acting_actor
 from server.memory.domain import lock, trust
 from server.memory.domain.copy_outcome import Outcome, destination_outcome, source_exclusion
-from server.memory.domain.delete_marks import copied_trace, copy_rule_of
+from server.memory.domain.delete_marks import copied_trace, copy_rule_of, set_aside_marked
+from server.memory.domain.embed_text import embedding_texts
 from server.memory.domain.grounding import CITED
-from server.memory.store.rows import next_version, version_over
+from server.memory.domain.memory_types import is_embedded
+from server.memory.store.lifecycle import hear_new_rows
+from server.memory.store.rows import ROW_SIGNALS, next_version, search_document_row, version_over
 
 if TYPE_CHECKING:
     from server.identity.domain.read_scope import ReadFilters
@@ -91,7 +105,8 @@ def copied_memory_row(
     namespace. `proposed` stores the copy as a proposal, which is served only once a
     review accepts it. `origin` is stored as the copy's
     `source_trace`; without it the source's trace is carried, less a marker only the
-    server writes (`copied_trace`)."""
+    server writes (`copied_trace`). A set-aside decision's trace takes memory.set_aside's
+    prefix (`set_aside_marked`), which tells the upstream rule to read its state."""
     from server.memory.store import build_memory_version_row, uuid_or_none
 
     stamp = now or naive_utc_now()
@@ -105,6 +120,7 @@ def copied_memory_row(
         # its namespace keeps them and the grade.
         review.update(grounding="", evidence="")
     trace = copied_trace(getattr(src, "source_trace", "")) if origin is None else origin
+    trace = set_aside_marked(trace, src.memory_type, src.tags)
     return build_memory_version_row(
         src,
         org=org,
@@ -123,6 +139,57 @@ def copied_memory_row(
         cross_promoted_from_namespace=from_namespace,
         **{**_COPY_RESETS, **review},
     )
+
+
+async def _search_document(row: dict[str, Any], value: Any) -> dict[str, Any] | None:
+    """The search document of the copy `row`, whose value is `value`, embedded now from the
+    texts memory.set embeds (`embedding_texts`) under this deployment's embedder; None for
+    a copy no search leg serves, a 'high' one or a type with no vector (`is_embedded`). A
+    failed embedding raises, before anything is written."""
+    if not is_embedded(row["memory_type"], str(row.get("sensitivity") or "")):
+        return None
+    embedder = get_embedder()
+    # Before the version row lands beside an embedding the coded table refuses.
+    await codes_state.refuse_width("memory_embeddings", embedder.dim)
+    excerpt, embed_text, key_text = embedding_texts(
+        row["memory_type"], value, row["value"], row["memory_key"]
+    )
+    vectors = await document_vectors(
+        embedder, [embed_text, key_text] if key_text else [embed_text], path="memory"
+    )
+    document = search_document_row(
+        row,
+        embedding_model=embedder.model_name,
+        embedding=vectors[0],
+        key_embedding=vectors[1] if key_text else [0.0] * embedder.dim,
+        key_text=key_text,
+        excerpt=excerpt,
+    )
+    # The copy's dates and concepts (a copied extraction memory stays in a dated query's
+    # anchor pool), and its row's age.
+    return {**document, **{c: row[c] for c in ("created_at", *ROW_SIGNALS)}}
+
+
+async def _write_copy(row: dict[str, Any], value: Any, *, ch: Any) -> bool:
+    """Store a copy a person asked for with its search document (`_search_document`), so a
+    search finds it as soon as the call answers, as one memory.set wrote; a copy that has
+    none is stored alone. Whether it reached ClickHouse: False while its publication is
+    pending under the Postgres authority, which the caller answers after its audit."""
+    import server.memory.store as memory_repo
+
+    document = await _search_document(row, value)
+    if document is None:
+        try:
+            await memory_repo.insert_memory_versions([row], ch=ch)
+        except pg_lease.PublicationPending:
+            return False
+        return True
+    published = await memory_repo.insert_documented_versions([row], [document], ch=ch)
+    # Its version was drawn before the embedding call: a slow one indexes its own BM25
+    # stats, as memory.set's does (under Postgres the lane that sends it does).
+    if not pg.enabled():
+        after_write.index_late_rows([document], ch=ch)
+    return published
 
 
 async def copy_one(
@@ -239,8 +306,8 @@ async def handle_memory_cross_promote(
 ) -> MemoryCrossPromoteOutput:
     """Copy a source memory into the target namespace with cross_promoted_from_*
     lineage set. Requires admin on both source and target, and enforces the
-    target's blacklist. The copy is stored without a vector and queued for the
-    embedding worker, which embeds it under this deployment's embedder.
+    target's blacklist. The copy is stored with its search document, embedded in the
+    call under this deployment's embedder (`_write_copy`).
     """
     import uuid as _uuid
 
@@ -250,8 +317,9 @@ async def handle_memory_cross_promote(
     from server.core.ch import get_client as _get_client
     from server.core.errors import NotFoundError
     from server.memory.app.blacklist_guard import enforce_on_insert
-    from server.memory.app.embed_queue import queue_written
 
+    if input.to_namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
     ch = _get_client()
     caller = _resolve_subject_local()
 
@@ -262,11 +330,15 @@ async def handle_memory_cross_promote(
             input.from_org, ns, _Role.ADMIN, files_row=ns == input.to_namespace
         ):
             raise await scope_refusal(
-                f"{caller!r} is not an admin of {input.from_org}/{ns}; cannot cross-promote",
+                f"{quoted_name(caller)} is not an admin of "
+                f"{quoted_scope(input.from_org, ns)}; cannot cross-promote",
                 _Role.ADMIN,
                 input.from_org,
                 ns,
             )
+    # A copy starts its target as a first write does, judged once the caller may write it.
+    await refuse_new_name(input.from_org, input.to_namespace)
+    await gate_row("memory.cross_promote")
 
     # In from_namespace, the one the ADMIN check above covered: a row of the id in any
     # other namespace reads as not found, so the answer doesn't confirm it exists.
@@ -311,9 +383,9 @@ async def handle_memory_cross_promote(
         from_namespace=input.from_namespace,
         actor=acting_actor(),
     )
-    await memory_repo.insert_memory_versions([row], ch=ch)
-    # No vector is written here: the copy's stub queues it for the embedding worker.
-    await queue_written([row], ch=ch)
+    published = await _write_copy(row, src.value, ch=ch)
+    # A copied hypothesis holds status tags set against the source namespace's evidence.
+    await hear_new_rows([row])
 
     from server.observability import audit as _audit
 
@@ -333,6 +405,8 @@ async def handle_memory_cross_promote(
         },
         request_id=target_memory_id,
     )
+    if not published:
+        raise pg_lease.PublicationPending()
 
     return MemoryCrossPromoteOutput(
         promoted=True,
@@ -352,8 +426,8 @@ async def handle_memory_copy_to(
     UUID), this lets any user copy a memory they can READ into any namespace they
     can WRITE — no ADMIN required — and is addressed by (namespace, memory_key)
     the way the UI holds memories. Non-destructive: the source row stays; the
-    target row records cross_promoted_from_* lineage, is stored without a vector and
-    is queued for the embedding worker, which embeds it under this deployment's embedder.
+    target row records cross_promoted_from_* lineage and is stored with its search
+    document, embedded in the call under this deployment's embedder (`_write_copy`).
     """
     import json as _json
     import uuid as _uuid
@@ -364,9 +438,10 @@ async def handle_memory_copy_to(
     from server.core.ch import get_client as _get_client
     from server.core.errors import NotFoundError
     from server.memory.app.blacklist_guard import enforce_on_insert
-    from server.memory.app.embed_queue import queue_written
     from server.observability import audit as _audit
 
+    if input.to_namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
     ch = _get_client()
     caller = _resolve_subject_local()
 
@@ -375,19 +450,23 @@ async def handle_memory_copy_to(
     # check: a scoped token's ns_roles entry is its ceiling there.
     if not await row_in_scope(input.from_org, input.from_namespace, _Role.VIEWER):
         raise await scope_refusal(
-            f"{caller!r} cannot read {input.from_org}/{input.from_namespace}; cannot copy from it",
+            f"{quoted_name(caller)} cannot read "
+            f"{quoted_scope(input.from_org, input.from_namespace)}; cannot copy from it",
             _Role.VIEWER,
             input.from_org,
             input.from_namespace,
         )
     if not await row_in_scope(input.from_org, input.to_namespace, _Role.WRITER, files_row=True):
         raise await scope_refusal(
-            f"{caller!r} is not a writer of "
-            f"{input.from_org}/{input.to_namespace}; cannot copy into it",
+            f"{quoted_name(caller)} is not a writer of "
+            f"{quoted_scope(input.from_org, input.to_namespace)}; cannot copy into it",
             _Role.WRITER,
             input.from_org,
             input.to_namespace,
         )
+    # A copy starts its target as a first write does, judged once the caller may write it.
+    await refuse_new_name(input.from_org, input.to_namespace)
+    await gate_row("memory.copy_to")
 
     identity = memory_repo.Identity(
         org=input.from_org,
@@ -430,9 +509,9 @@ async def handle_memory_copy_to(
         from_namespace=input.from_namespace,
         actor=acting_actor(),
     )
-    await memory_repo.insert_memory_versions([row], ch=ch)
-    # No vector is written here: the copy's stub queues it for the embedding worker.
-    await queue_written([row], ch=ch)
+    published = await _write_copy(row, src.value, ch=ch)
+    # A copied hypothesis holds status tags set against the source namespace's evidence.
+    await hear_new_rows([row])
 
     await _audit.emit(
         event_type="memory.copy_to",
@@ -450,6 +529,8 @@ async def handle_memory_copy_to(
         },
         request_id=target_memory_id,
     )
+    if not published:
+        raise pg_lease.PublicationPending()
 
     return MemoryCopyToOutput(
         copied=True,
@@ -463,7 +544,6 @@ def _resolve_subject_local() -> str:
     """The caller's subject (`acting_subject`: the token's, or the single user of a
     single-user server only this machine reaches); refuses a caller with none."""
     from server.auth.single_user import acting_subject
-    from server.core.errors import ValidationError
 
     subject = acting_subject()
     if subject:

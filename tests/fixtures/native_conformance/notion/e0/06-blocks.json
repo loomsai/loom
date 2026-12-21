@@ -1,0 +1,16 @@
+{
+  "request": {
+    "method": "GET",
+    "path": "/v1/blocks/2b1e7c40-5a3d-4f6e-9c8b-000000000002/children",
+    "query": {
+      "page_size": "100"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": "{\"object\":\"list\",\"results\":[{\"object\":\"block\",\"id\":\"2b1e7c40-5a3d-4f6e-9c8b-00000000000b\",\"parent\":{\"type\":\"page_id\",\"page_id\":\"2b1e7c40-5a3d-4f6e-9c8b-000000000002\"},\"type\":\"paragraph\",\"has_children\":false,\"in_trash\":false,\"paragraph\":{\"rich_text\":[{\"type\":\"text\",\"text\":{\"content\":\"How to claim an expense.\"},\"plain_text\":\"How to claim an expense.\",\"annotations\":{\"bold\":false,\"italic\":false,\"strikethrough\":false,\"underline\":false,\"code\":false,\"color\":\"default\"},\"href\":null}],\"color\":\"default\"}}],\"next_cursor\":null,\"has_more\":false,\"type\":\"block\",\"block\":{}}"
+  }
+}

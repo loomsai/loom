@@ -1,0 +1,184 @@
+{
+ "resourceSpans": [
+  {
+   "resource": {
+    "attributes": [
+     {
+      "key": "service.name",
+      "value": {
+       "stringValue": "agent-a"
+      }
+     }
+    ]
+   },
+   "scopeSpans": [
+    {
+     "scope": {
+      "name": "example-agent"
+     },
+     "spans": [
+      {
+       "traceId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+       "spanId": "0000000000000001",
+       "name": "invoke_agent",
+       "kind": 1,
+       "startTimeUnixNano": "1772528400000000000",
+       "endTimeUnixNano": "1772528403000000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-cached-prefix"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+       "spanId": "0000000000000002",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528400100000000",
+       "endTimeUnixNano": "1772528402100000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-cached-prefix"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "10000"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "500"
+         }
+        },
+        {
+         "key": "gen_ai.usage.cache_read.input_tokens",
+         "value": {
+          "intValue": "6000"
+         }
+        },
+        {
+         "key": "gen_ai.usage.cache_creation.input_tokens",
+         "value": {
+          "intValue": "2000"
+         }
+        },
+        {
+         "key": "gen_ai.usage.reasoning.output_tokens",
+         "value": {
+          "intValue": "100"
+         }
+        },
+        {
+         "key": "gen_ai.tool.definitions",
+         "value": {
+          "stringValue": "[{\"name\": \"search_notes\", \"description\": \"search_notes tool. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them ea\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}}}, {\"name\": \"write_note\", \"description\": \"write_note tool. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each w\", \"input_schema\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}}}}]"
+         }
+        },
+        {
+         "key": "gen_ai.system_instructions",
+         "value": {
+          "stringValue": "[{\"type\": \"text\", \"content\": \"You answer questions from the team's notes. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working n\"}]"
+         }
+        },
+        {
+         "key": "gen_ai.input.messages",
+         "value": {
+          "stringValue": "[{\"role\": \"user\", \"parts\": [{\"type\": \"text\", \"content\": \"What changed in the retention policy? The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its worki\"}]}, {\"role\": \"assistant\", \"parts\": [{\"type\": \"text\", \"content\": \"The policy moved to ninety days. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working no\"}]}, {\"role\": \"user\", \"parts\": [{\"type\": \"text\", \"content\": \"Which teams does it cover? The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes here and reviews them each week before planning. The team keeps its working notes he\"}]}]"
+         }
+        }
+       ],
+       "status": {}
+      },
+      {
+       "traceId": "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+       "spanId": "0000000000000003",
+       "name": "chat claude-sonnet-5-5",
+       "kind": 1,
+       "startTimeUnixNano": "1772528405000000000",
+       "endTimeUnixNano": "1772528406000000000",
+       "attributes": [
+        {
+         "key": "session.id",
+         "value": {
+          "stringValue": "q-uncached-only"
+         }
+        },
+        {
+         "key": "gen_ai.operation.name",
+         "value": {
+          "stringValue": "chat"
+         }
+        },
+        {
+         "key": "gen_ai.request.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.response.model",
+         "value": {
+          "stringValue": "claude-sonnet-5-5"
+         }
+        },
+        {
+         "key": "gen_ai.usage.input_tokens",
+         "value": {
+          "intValue": "1000"
+         }
+        },
+        {
+         "key": "gen_ai.usage.output_tokens",
+         "value": {
+          "intValue": "200"
+         }
+        },
+        {
+         "key": "gen_ai.usage.cache_read.input_tokens",
+         "value": {
+          "intValue": "6000"
+         }
+        },
+        {
+         "key": "gen_ai.usage.cache_creation.input_tokens",
+         "value": {
+          "intValue": "2000"
+         }
+        }
+       ],
+       "status": {}
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}

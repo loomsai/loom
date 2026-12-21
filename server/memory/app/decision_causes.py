@@ -5,11 +5,15 @@ first match:
 1. the edge's own cause, when a privacy cause (an erasure's handoff, a kept edge whose
    record aged out);
 2. a privacy removal of the gone head's `doc_id` (any document's with no row): its cause;
-3. a restorable removal of that `doc_id`: `source_retired` or `store_retired`;
-4. a tombstone whose newest delete or move row is a move: `moved`;
-5. a tombstone the sync deleted (`source_sync.retire`): `store_retired`;
-6. any other tombstone: `deleted`;
-7. no row: `ttl` where documents expire, else `unknown`.
+3. a tombstone with a move row (`deletions.removal_events`): `moved`;
+4. a tombstone deleted by someone other than the sync: `deleted`, over a restorable
+   record of an earlier retirement that a restore undid (the restored document keeps its
+   `doc_id`);
+5. a restorable removal of that `doc_id`: its cause, `source_retired`, `store_retired`
+   or `copy_expired`, which a sync's retirement records before rule 6 reads its delete;
+6. a tombstone the sync deleted (`source_sync.retire`): `store_retired`;
+7. any other tombstone: `deleted`;
+8. no row: `ttl` where documents expire, else `unknown`.
 
 Rules 1 and 2 are the privacy causes that purge; a `deferred` record is never one."""
 
@@ -18,8 +22,7 @@ from __future__ import annotations
 import itertools
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta
-from typing import Final
+from datetime import datetime
 
 from server.core import pg
 from server.core.datetimes import as_aware_utc
@@ -39,9 +42,6 @@ from server.settings import settings
 
 DocRef = tuple[str, str]  # (doc_namespace, source_uri)
 CauseKey = tuple[str, str, str]  # (memory_key, doc_namespace, source_uri)
-# not a setting: a delete's audit row lands after its tombstone, and a clock skew between
-# the writer's hosts moves it either way by less than this
-EVENT_SLACK: Final = timedelta(seconds=60)
 
 
 def is_gone(facts: Mapping[DocRef, HeadFacts], ref: DocRef) -> bool:
@@ -116,18 +116,18 @@ def _cause(
     private = privacy_removal(records, doc_id)
     if private is not None:
         return private.cause, private.changed_at
+    # A move row or a person's delete row counts only for this tombstone; a restorable
+    # record can be of an earlier retirement a restore undid, as it keeps the doc_id.
+    if event is not None and event.event_type == "knowledge.move":
+        return "moved", None
+    if event is not None and event.actor != SYNC_WORKER_ACTOR:
+        return "deleted", None
     restorable = restorable_removal(records, doc_id)
     if restorable is not None:
         return restorable.cause, None
     if head is None:
         return ("ttl" if expiring.get(e.doc_namespace) else "unknown"), None
-    if event is not None and event.event_type == "knowledge.move":
-        return "moved", None
-    if (
-        event is not None
-        and event.event_type == "knowledge.delete"
-        and (event.actor == SYNC_WORKER_ACTOR)
-    ):
+    if event is not None and event.event_type == "knowledge.delete":
         return "store_retired", None
     return "deleted", None
 
@@ -135,9 +135,8 @@ def _cause(
 async def _events(
     org: str, gone: Sequence[LineageEdge], facts: Mapping[DocRef, HeadFacts]
 ) -> dict[DocRef, RemovalEvent]:
-    """The newest delete or move row of each tombstoned address, one read per document
-    namespace; an older row is of an earlier deletion a restore undid, and does not
-    count."""
+    """The move row, else the newest delete row, of each tombstoned address that counts
+    for its tombstone (`deletions.removal_events`), one read per document namespace."""
     deleted_at: dict[DocRef, datetime] = {}
     for e in gone:
         head = facts.get(e.address)
@@ -148,10 +147,8 @@ async def _events(
         by_ns[dns][uri] = at
     out: dict[DocRef, RemovalEvent] = {}
     for dns, uris in sorted(by_ns.items()):
-        since = min(uris.values()) - EVENT_SLACK
-        for uri, event in (await document_state.removal_events(org, dns, uris, since)).items():
-            if event.ts >= uris[uri] - EVENT_SLACK:
-                out[(dns, uri)] = event
+        for uri, event in (await document_state.removal_events(org, dns, uris)).items():
+            out[(dns, uri)] = event
     return out
 
 

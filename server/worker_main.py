@@ -5,10 +5,11 @@ process's: `python -m server.worker_main --lease-fd N --alive-fd M`, started by
 It runs the supervisor and only what the workers use: the ClickHouse client,
 the provider configuration (and the participant row a provider transition
 waits for), the event emitter, the tracker and repository registries, the
-provisioned source workers' directory and the similarity gates, and, with `LOOM_CELL`
-set, the cell's own rows (its passes verify tokens) and its cell heartbeat
-(`instances.start_cell_heartbeat`). No port, no instance row, no migrations, no token
-state.
+provisioned source workers' directory and the similarity gates, with `LOOM_CELL` set the
+cell's own rows (its passes verify tokens), and under the Postgres authority its cell
+heartbeat (`instances.start_cell_heartbeat`), whatever `LOOM_CELL` says: the row carries its
+provider participant id, by which the `loom cell` commands count it as writing from this
+Postgres. No port, no instance row, no migrations, no token state.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import threading
 from typing import Any
 
 from server import boot
-from server.core import instances, retirement
+from server.core import instances, pg, retirement
 from server.knowledge.app.mcp_worker_runtime import source_worker_runtime
 from server.settings import settings
 from server.workers import child, leader
@@ -46,6 +47,7 @@ async def _start_services(ch: Any) -> list[asyncio.Task[None]]:
     from server.core.ch import query_tag, set_query_tag
     from server.core.model_work_gate import get_model_work_gate
     from server.insights.app.provider_runtime import load_active_configuration, refresh_loop
+    from server.live.app import egress_hosts
     from server.observability import get_emitter
     from server.tracker.app import registry_sources
 
@@ -68,6 +70,8 @@ async def _start_services(ch: Any) -> list[asyncio.Task[None]]:
             track(asyncio.create_task(refresh_loop(), name="provider-configuration-refresh")),
             track(asyncio.create_task(_trackers(), name="loom-tracker-sources-refresh")),
             track(await repo_registry.start_refresher(ch)),
+            # The live source re-check vets the hosts the org's approved specs list.
+            track(await egress_hosts.start_refresher(ch)),
             # The workers read LIVE settings too: their passes see the deployment's overrides.
             track(boot.start_runtime_overrides()),
         ]
@@ -164,7 +168,10 @@ async def _serve(fd: int, alive_fd: int) -> None:
             # The passes verify tokens and judge the gate as the parent does: the child
             # reads the cell's rows itself.
             services += await boot.start_cell_state()
-            services.append(retirement.get_gate().track(await instances.start_cell_heartbeat()))
+        if pg.enabled():
+            # Outside a cell a failed first write is only logged, as later ones are.
+            heartbeat = await instances.start_cell_heartbeat(required=bool(settings.cell))
+            services.append(retirement.get_gate().track(heartbeat))
         services += await _start_services(ch)
         supervisor = get_supervisor()
         # The source sync's worker copies read through the provisioned source workers; their

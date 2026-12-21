@@ -2,7 +2,8 @@
 labels, per-item flip rate, run health and the withheld verdict, the paired
 clustered bootstrap over majority labels, the pass|fail|unresolved verdict,
 the few-cluster sign-flip confirmation, the score gate for fractional items,
-the judge TPR/FPR correction, and the evaluation-read defaults."""
+the judge TPR/FPR correction, the judged-set size under a judge's J, and the
+evaluation-read defaults."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ import json
 import random
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 
@@ -21,9 +22,14 @@ from bench._gate import (
     DEFAULT_FAILURE_LIMIT,
     FEW_CLUSTERS,
     SEARCH_MEASUREMENT_FIELDS,
+    VERDICTS,
+    WORST_FIRST,
     GateResult,
     JudgeCalibration,
+    JudgeFloorError,
+    RunHealth,
     ScoreGateResult,
+    Verdict,
     WithheldResult,
     add_gate_arguments,
     agreement,
@@ -32,6 +38,7 @@ from bench._gate import (
     gate_from_args,
     identical_share,
     is_unstable,
+    judged_set_size,
     labels_by_key,
     majority_label,
     mean_labels,
@@ -42,6 +49,7 @@ from bench._gate import (
     parse_calibration,
     printed_lines,
     verdict_for,
+    worst,
 )
 from bench.bootstrap import paired_bootstrap, t_interval
 
@@ -124,6 +132,29 @@ def test_verdict_pass_fail_and_the_two_unresolved_reasons() -> None:
     assert v == "unresolved" and "under-powered" in reason
     # a non-inferiority threshold: the arm may be up to 0.5 pp worse
     assert verdict_for(-0.2, -0.4, 0.1, band_pp=4.0, min_delta_pp=-0.5)[0] == "pass"
+
+
+def test_every_verdict_a_gate_gives_is_in_the_vocabulary() -> None:
+    assert set(VERDICTS) == {"pass", "fail", "unresolved", "withheld"}
+    assert VERDICTS == get_args(Verdict)
+    given = {
+        verdict_for(3.0, 1.0, 5.0, band_pp=4.0)[0],
+        verdict_for(-3.0, -5.0, -1.0, band_pp=4.0)[0],
+        verdict_for(0.0, -1.0, 1.0, band_pp=4.0)[0],
+        verdict_for(0.0, -1.0, 1.0, band_pp=2.5)[0],
+    }
+    assert given == {"pass", "fail", "unresolved"}
+    health = RunHealth(expected=0, unfinished=0, broken=0, reasons={})
+    assert WithheldResult(0, health, health, 0.05, "no items").verdict in VERDICTS
+
+
+def test_the_worst_of_several_verdicts_follows_the_verdict_order() -> None:
+    assert sorted(WORST_FIRST) == sorted(VERDICTS)
+    assert worst(["pass", "unresolved", "fail"]) == "fail"
+    assert worst(["fail", "withheld"]) == "withheld"
+    assert worst([]) == "pass"
+    with pytest.raises(ValueError, match="not a verdict"):
+        worst(["advisory"])
 
 
 def test_an_unresolved_reason_prints_the_tested_distance() -> None:
@@ -879,6 +910,56 @@ def _capture() -> None:
     rows = _golden_rows()
     GOLDEN.write_text(json.dumps(rows, indent=1, ensure_ascii=False) + "\n")
     print(f"wrote {len(rows)} gate records to {GOLDEN}")
+
+
+# ------------------------------------------------------------------ verdict vocabulary
+
+
+@pytest.mark.parametrize(
+    "j, margin_pp, size",
+    [(1.0, 7, 250), (1.0, 5, 490), (0.8, 7, 391), (0.6, 7, 695), (0.7, 2, 6250), (1.0, 1.4, 6250)],
+)
+def test_judged_set_size_is_exact(j: float, margin_pp: float, size: int) -> None:
+    # In binary floats 0.7² and 1.4² are not exact, and the ceiling lands one question high.
+    assert judged_set_size(j, margin_pp) == size
+
+
+def test_judged_set_size_refuses_a_weak_judge_and_a_bad_margin() -> None:
+    with pytest.raises(JudgeFloorError, match="below the 0.6 floor"):
+        judged_set_size(0.59, 7)
+    for j, margin_pp in ((1.0, 0), (1.0, -7), (1.1, 7)):
+        with pytest.raises(ValueError) as caught:
+            judged_set_size(j, margin_pp)
+        assert not isinstance(caught.value, JudgeFloorError)
+
+
+def test_verdict_for_gives_only_verdict_members() -> None:
+    members = set(get_args(Verdict))
+    seen = set()
+    for lb in (-6.0, -2.0, 0.5, 3.0):
+        for width in (0.5, 4.0, 9.0):
+            for band in (DEFAULT_BAND_PP, 1.0, 8.0):
+                for threshold in (-5.0, 0.0, 2.0):
+                    verdict, _ = verdict_for(
+                        lb + width / 2, lb, lb + width, band_pp=band, min_delta_pp=threshold
+                    )
+                    seen.add(verdict)
+    assert seen <= members and seen == {"pass", "fail", "unresolved"}
+
+
+def test_withheld_result_keeps_its_record() -> None:
+    health = RunHealth(expected=4, unfinished=1, broken=0, reasons={})
+    result = WithheldResult(1, health, health, 0.05, "an arm has unfinished items")
+    assert result.verdict == "withheld"
+    one = {"expected": 4, "unfinished": 1, "broken": 0, "reasons": {}, "broken_share": 0.0}
+    assert result.as_dict() == {
+        "excluded": 1,
+        "health_a": one,
+        "health_b": one,
+        "failure_limit": 0.05,
+        "reason": "an arm has unfinished items",
+        "verdict": "withheld",
+    }
 
 
 def test_existing_gate_records_and_lines_are_byte_identical() -> None:

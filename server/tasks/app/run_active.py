@@ -55,7 +55,7 @@ from server.tasks.api.models_run import (
 from server.tasks.app import linked_runs, repo_ref, run_board, run_visibility
 from server.tasks.app.run_progress import WAIT_KEYS, RunWaits, run_waits, state_facts
 from server.tasks.app.run_visibility import NO_REACH, RepoReach
-from server.tasks.domain.repo_ref import NO_REPO, RepoRef
+from server.tasks.domain.repo_ref import NO_REPO, RepoRef, run_repo_name
 from server.tasks.domain.run_states import (
     CLOSED_STATUSES,
     CLOSED_WITHIN_ANY,
@@ -332,7 +332,7 @@ def _asked(plan: _Plan, rows: Sequence[RunStateRow], my_repos: bool) -> dict[str
     """The repositories whose presence the call asks for, each with the name it is shown
     by until the registry names it: those `repos` resolve to, as sent, and with `my_repos`
     those of the caller's own active runs (the first `MY_REPOS`, newest activity first),
-    as the run reported it."""
+    by the run's stored name as `run_repo_name` answers it."""
     asked = {ref.repo_id: sent for sent, ref in plan.refs if ref.repo_id}
     if not my_repos:
         return asked
@@ -340,7 +340,7 @@ def _asked(plan: _Plan, rows: Sequence[RunStateRow], my_repos: bool) -> dict[str
     for row in rows:
         rid = str(row.get("repo_id") or "")
         if rid and row.get("status") == "active" and str(row.get("actor") or "") in plan.own:
-            mine.setdefault(rid, str(row.get("repo_name") or ""))
+            mine.setdefault(rid, run_repo_name(row.get("repo_name")))
             if len(mine) == MY_REPOS:
                 break
     return asked | {rid: name for rid, name in mine.items() if rid not in asked}
@@ -632,7 +632,7 @@ def _view(
         "actor": stored.get("actor") or "",
         "user_id": stored.get("user_id") or head.get("user_id") or "-",
         "session_id": stored.get("session_id") or head.get("session_id") or "-",
-        "repo": stored.get("repo_name") or "",
+        "repo": run_repo_name(stored.get("repo_name")),
         "repo_id": stored.get("repo_id") or "",
         "branch": stored.get("branch") or "",
         "head_sha": stored.get("head_sha") or "",

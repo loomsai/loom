@@ -654,25 +654,17 @@ async def test_high_fence_finishes_all_stores_under_repeated_cancellation(
 
 
 def _publishing(monkeypatch, *, refused: BaseException | None = None) -> list[str]:
-    """A publication's Postgres side that answers, or refuses at its policy check; the
-    names of the leases left to expire."""
-    from contextlib import asynccontextmanager
-
+    """A publication under ClickHouse alone, where it takes the refusal fence, whose policy
+    check answers or refuses; the names of the leases left to expire."""
     from server.core import leases, pg
     from server.memory.store import refusals
-
-    @asynccontextmanager
-    async def transaction():
-        yield object()
 
     async def check(*_args, **_kw):
         if refused is not None:
             raise refused
 
-    monkeypatch.setattr(pg, "enabled", lambda: True)
-    monkeypatch.setattr(pg, "transaction", transaction)
-    monkeypatch.setattr(refusals, "lock_postgres", AsyncMock())
-    monkeypatch.setattr(refusals, "check_postgres", check)
+    monkeypatch.setattr(pg, "enabled", lambda: False)
+    monkeypatch.setattr(refusals, "check_clickhouse", check)
     expired: list[str] = []
     let_expire = leases.Lease.let_expire
 
@@ -701,10 +693,10 @@ def _late_send() -> BaseException:
     "failure", [_late_send, _pre_send_refusal, lambda: TimeoutError("outcome unknown")]
 )
 async def test_an_insert_that_fails_inside_the_publication_leaves_its_fences_to_expire(
-    lease_row_table, monkeypatch, failure
+    memory_insert_keeper, monkeypatch, failure
 ):
     """Whatever the insert raised, its send may have started: its stripe of each scope
-    stays held, as a row of `loom.leases`, until its TTL, and none is released."""
+    stays held, as a Keeper key, until its TTL, and none is released."""
     from server.memory.store import refusals
 
     expired = _publishing(monkeypatch)
@@ -713,14 +705,14 @@ async def test_an_insert_that_fails_inside_the_publication_leaves_its_fences_to_
     with pytest.raises(type(error)):
         async with refusals.publication(object(), rows):
             raise error
-    assert sorted(expired) == sorted(lease_row_table.rows)
+    assert sorted(expired) == sorted(memory_insert_keeper.keys)
     assert [len(set(expired) & set(g.slots)) for g in refusals.fence_slots(rows)] == [1, 1, 1]
     assert len(expired) == 3
 
 
 @pytest.mark.asyncio
 async def test_a_policy_refusal_before_the_send_releases_its_fences(
-    lease_row_table, memory_insert_keeper, monkeypatch
+    memory_insert_keeper, monkeypatch
 ):
     from server.core.errors import ValidationError
     from server.memory.store import refusals
@@ -730,6 +722,6 @@ async def test_a_policy_refusal_before_the_send_releases_its_fences(
     with pytest.raises(ValidationError):
         async with refusals.publication(object(), rows):
             pytest.fail("a refused publication reached its insert")
-    assert expired == [] and lease_row_table.rows == {}
-    assert "held" in lease_row_table.sent  # they were taken
-    assert memory_insert_keeper.sql == []
+    assert expired == [] and memory_insert_keeper.keys == {}
+    taken = [sql for sql in memory_insert_keeper.sql if sql.startswith("INSERT INTO")]
+    assert taken  # they were taken

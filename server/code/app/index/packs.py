@@ -226,6 +226,7 @@ async def tracker_section_rows(
     from server.tracker.app.facts import fact_of, tracker_fact_line
     from server.tracker.app.source import tracker_source
     from server.tracker.domain import bisect as bi
+    from server.tracker.domain.contract import REL_BACKPORT_OF, REL_CAUSED_BY, REL_FIXES
 
     await refresh_overrides()  # the links as of the refresh interval, branches included
     tracker_ns = tracker_namespace_for(org, ns)
@@ -242,7 +243,7 @@ async def tracker_section_rows(
             org,
             tracker_ns,
             [f"{rows[pr_number]['repo']}#{pr_number}"],
-            ["fixes", "caused_by", "backports"],
+            [REL_FIXES, REL_CAUSED_BY, REL_BACKPORT_OF],
         )
         if rows.get(pr_number)
         else []

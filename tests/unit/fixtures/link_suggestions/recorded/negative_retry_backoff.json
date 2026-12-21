@@ -1,0 +1,36 @@
+{
+  "about": "Rows on nearby topics with no relation stated between them.",
+  "synthetic": true,
+  "negative": true,
+  "model": "gpt-6.1-sol",
+  "reasoning_effort": "none",
+  "prompt_version": "suggest-2",
+  "prompt_sha256": "fdcc883b86ce76a653045314748a01a0df35220f4b61b1c6f95cefc023bb200b",
+  "new_rows": [
+    {
+      "label": "N1",
+      "key": "retry_backoff",
+      "value": "HTTP retries back off exponentially up to five attempts.",
+      "tags": [
+        "source_role:assistant"
+      ]
+    }
+  ],
+  "candidates": [
+    {
+      "label": "S1",
+      "key": "hyp:upstream-flaky",
+      "value": "The upstream API drops one request in a thousand.",
+      "kind": "hypothesis",
+      "status": "open"
+    }
+  ],
+  "reply": {
+    "kinds": [],
+    "links": []
+  },
+  "gold": {
+    "kinds": [],
+    "links": []
+  }
+}

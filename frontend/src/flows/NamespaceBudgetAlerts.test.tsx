@@ -18,7 +18,7 @@ const namespace: NamespaceInfo = {
 };
 
 it("saves a separate user cap and can disable its warning inbox", async () => {
-  const save = vi.fn().mockResolvedValue(undefined);
+  const save = vi.fn().mockResolvedValue([]);
   render(<NamespaceBudgetAlerts namespace={namespace} locked={false} save={save} />);
   const cap = screen.getByLabelText("Daily cap per user (USD)");
   fireEvent.change(cap, { target: { value: "3.5" } });
@@ -31,7 +31,7 @@ it("saves a separate user cap and can disable its warning inbox", async () => {
 });
 
 it("rejects partial or negative caps and cancels a draft with Escape", async () => {
-  const save = vi.fn().mockResolvedValue(undefined);
+  const save = vi.fn().mockResolvedValue([]);
   render(<NamespaceBudgetAlerts namespace={namespace} locked={false} save={save} />);
   const cap = screen.getByLabelText("Daily cap per user (USD)");
   for (const value of ["", "-1"]) {

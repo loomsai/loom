@@ -969,9 +969,11 @@ def test_the_cursor_keeps_the_agent_or_names_the_place_past_it() -> None:
     long_agent = key | {"agent": "a" * MAX_CURSOR, "memory_key": "k"}
     assert cursor_text(long_agent) == '{"past": ["o", "n"]}'
     assert cursor_key(cursor_text(long_agent, past=True)) == {"org": "o", "namespace": "n"}
-    # a non-ASCII agent name is measured in the characters the store keeps
-    cjk_agent = key | {"agent": "代" * 200, "memory_key": "k"}
-    assert cursor_key(cursor_text(cjk_agent)) == start | {"agent": "代" * 200, "memory_key": ""}
+    # a non-ASCII agent name is measured in the characters the store keeps: this one fits as
+    # itself, not escaped
+    cjk = "代" * (MAX_CURSOR // 2)
+    cjk_agent = key | {"agent": cjk, "memory_key": "k"}
+    assert cursor_key(cursor_text(cjk_agent)) == start | {"agent": cjk, "memory_key": ""}
     assert cursor_text(None) == "[]" and cursor_key("[]") is None and cursor_key("") is None
     # a cursor that is not one of this worker's forms reads as none
     assert cursor_key(json.dumps(["o", "n", "a", "u", "s", "k"])) is None

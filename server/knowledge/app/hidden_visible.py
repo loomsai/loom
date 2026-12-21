@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from server.auth import machines
 from server.core.ch import get_client
-from server.core.errors import OverloadedError, ValidationError
+from server.core.errors import ValidationError
 from server.knowledge.app import document_rules
 from server.knowledge.domain import hidden_text, mark_notes
 from server.knowledge.store import chunks as chunks_repo
@@ -45,12 +45,7 @@ async def require_person_on_fleet() -> None:
 async def require_fleet() -> None:
     """503 `rollout_incomplete` until every live replica runs `HIDDEN_VISIBLE_MIGRATION`:
     an older replica drops a person's choice and publishes a recheck as a new revision."""
-    if not await machines.fleet_at(get_client(), hidden_text.HIDDEN_VISIBLE_MIGRATION):
-        raise OverloadedError(
-            mark_notes.refusal_text("rollout_incomplete"),
-            retry_after_s=30,
-            reason="rollout_incomplete",
-        )
+    await machines.require_fleet(get_client(), hidden_text.HIDDEN_VISIBLE_MIGRATION)
 
 
 def _chosen(asked: list[str], detected: set[str]) -> set[str]:
@@ -82,11 +77,16 @@ def plan_visible(
 ) -> VisibleEdit:
     """The edit `asked` makes of `head`, whose served chunks, read with their text, are
     `chunks`: each entry a detected passage `head` holds now (422 `hidden_passage_unknown`
-    naming the first that is not), `all_current` every one. Spans that do not verify hold
-    no passage. A chunk is served only once every passage it may hold is shown
-    (`hidden_text.reflagged`). Pure."""
+    naming the first that is not), `all_current` every one; a held secret's placeholder
+    is no such passage: it holds no text of the value, which is sealed apart. Spans that
+    do not verify hold no passage. A chunk is served only once every passage it may hold
+    is shown (`hidden_text.reflagged`). Pure."""
     spans = hidden_text.row_spans(head)
-    detected = {s.passage_sha256 for s in spans if s.reason in hidden_text.DETECTED}
+    detected = {
+        s.passage_sha256
+        for s in spans
+        if s.reason in hidden_text.DETECTED and s.reason != hidden_text.HELD
+    }
     chosen = detected if asked == "all_current" else _chosen(asked, detected)
     visible = tuple(sorted(chosen))
     reviewed = sorted(detected)

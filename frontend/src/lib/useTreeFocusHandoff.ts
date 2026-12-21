@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { focusViewHeading } from "./place";
 
 /** The Library tree's landmark name, which the focus handoff finds it by. */
-export const LIBRARY_PLACES_LABEL = "Library places";
+export const LIBRARY_PLACES_LABEL = "Document places";
 
 /** The place picker's name, shown where no tree is: the page hands it the focus when the tree goes. */
 export const PLACE_PICKER_LABEL = "Show the documents of";

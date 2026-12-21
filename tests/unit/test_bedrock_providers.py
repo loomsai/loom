@@ -358,7 +358,12 @@ async def test_required_gateway_refuses_native_before_sdk_call(monkeypatch):
     monkeypatch.setattr(bedrock.asyncio, "to_thread", sdk)
     with pytest.raises(GatewayRequiredError):
         await bedrock.call(
-            "converse", {"modelId": "model"}, customer.Customer(), request_timeout_s=5.0, attempts=1
+            "converse",
+            {"modelId": "model"},
+            customer.Customer(),
+            request_timeout_s=5.0,
+            total_s=60,
+            upstream="bedrock",
         )
     sdk.assert_not_called()
 

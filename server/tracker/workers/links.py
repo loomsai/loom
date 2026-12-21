@@ -49,9 +49,7 @@ def due_scope() -> list[tuple[str, str]]:
     restricted ones are skipped by the pass, so they are not in scope."""
     from server.tracker.domain.namespaces import configured_namespaces
 
-    return sorted(
-        (cfg.org, ns) for ns, cfg in configured_namespaces().items() if not cfg.restricted
-    )
+    return [(cfg.org, cfg.namespace) for cfg in configured_namespaces() if not cfg.restricted]
 
 
 @dataclass
@@ -123,8 +121,8 @@ async def _run(
     repo = repo or TrackerLinksRepo()
     make = source_factory or tracker_source
     refused = await org_registry.work_refused()
-    namespaces = sorted(configured_namespaces().items())
-    for ns, cfg in org_registry.taken(namespaces, refused, lambda item: item[1].org):
+    for cfg in org_registry.taken(configured_namespaces(), refused, lambda cfg: cfg.org):
+        ns = cfg.namespace
         if cfg.restricted:
             # the table would hold the private record's titles in loom; a
             # restricted namespace answers `not_computed` until a title-free

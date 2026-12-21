@@ -17,6 +17,7 @@ from server.auth.answer_tokens import ANSWER_JTI_PREFIX
 from server.auth.delegation import Delegated
 from server.auth.jwt import AuthInfo, TokenError, mint_token, verify_token
 from server.auth.session_protection import protected_for, request_declaration
+from server.observability.traffic_class import set_current_traffic_class
 from server.operations.base import Role
 from server.transport.request_scope import HTTPApplication
 
@@ -189,15 +190,19 @@ async def test_the_runtime_fixes_the_callers_declaration_in_the_answer(
         )
 
     monkeypatch.setattr(runtime, "delegate", delegate)
+    # The answer's class rides in the token too, and a delegation from it drops it.
+    set_current_traffic_class("bench", "claim")
     with request_declaration({"headers": [_HEADER] if caller_protected else []}):
         token = await runtime.answer_token(parent, "example", "notes", mirrored=mirrored)
     answer = verify_token(token)
+    assert answer.traffic_class == "bench"
     assert answer.session_protection is caller_protected
     assert answer.answer_mirrors is (caller_protected and mirrored)
     with request_declaration({"headers": [] if caller_protected else [_HEADER]}):
         assert protected_for(answer) is caller_protected
         child = verify_token((await delegate(answer)).mint("sa:child"))
         assert not child.session_protection
+        assert child.traffic_class == ""
         assert not child.answer_mirrors
         assert not protected_for(child)
         # A forged local field is not inherited by ordinary delegation either.

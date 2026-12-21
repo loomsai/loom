@@ -21,8 +21,9 @@ meaning. Where a trade-off is measured, the page names the command that measures
 > server with the providers you will deploy, and re-baseline after any embedder change.
 
 For a single slow request, read its `Server-Timing` header (`app` against `handler`, `ch`
-and `pg`) and its `system.query_log` rows before touching a setting
-([debugging](debugging.md)).
+and `pg`; the last two are sent to a request that reads the whole namespace, and the
+ledger row has them for every request) and its `system.query_log` rows before touching a
+setting ([debugging](debugging.md)).
 Per-operation cost across the deployment is one query over `log_comment`:
 
 ```sql
@@ -60,7 +61,8 @@ deployment and overridden per request, so a change can be A/B-tested on one call
 > **Warning:** a threshold tuned on one embedder is wrong on the next. With
 > `LOOM_ADAPTIVE_THRESHOLDS=false`, or on a fake embedder, re-bench (`make bench-quick`,
 > `make bench-quality-gate`) after every embedder change. `calibration.get` shows which
-> tier produced the gates in force for a namespace.
+> tier (`namespace`, `cluster` or `scalar`) set the gates calibration gives a namespace;
+> the namespace's own thresholds and a search's `min_similarity` outrank them.
 
 ## Vector reads
 
@@ -192,8 +194,9 @@ Some of the largest wins are in the request:
   on `context.pack` and `code.search`.
 - Load context once per task (`context.pack`) instead of one search per step.
 - Use `retrieval_budget` to pick a cheaper or deeper search profile per call.
-- Retry idempotent ops with an `Idempotency-Key` header (the SDKs generate one): a
-  replay returns the stored response instead of running the op again.
+- Retry an idempotent op that is not read-only with an `Idempotency-Key` header (the
+  SDKs generate one for each call of such an op): a replay returns the stored response
+  instead of running the op again.
 
 ## Related
 

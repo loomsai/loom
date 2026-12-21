@@ -49,6 +49,12 @@ def placeholders(doc: dict[str, Any]) -> set[str]:
     return {p for r in rules(doc) for p in PLACEHOLDER.findall(str(r))}
 
 
+def web_deadline(docs: list[dict[str, Any]]) -> int:
+    """The web Deployment's `progressDeadlineSeconds`."""
+    (web,) = [d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "loom"]
+    return int(web["spec"]["progressDeadlineSeconds"])
+
+
 def boot_guards(found: list[dict[str, Any]]) -> dict[str, str]:
     """The offset of each readings rule's boot guard."""
     guards = {}
@@ -115,6 +121,14 @@ def main() -> int:
     assert boot_guards(rules(doc)) == dict.fromkeys(BOOT_GUARDED, "900s"), boot_guards(rules(doc))
     slow = rules(rule_doc(render(*sets(*ON, *POSTGRES, "probes.startup.failureThreshold=180"))))
     assert boot_guards(slow) == dict.fromkeys(BOOT_GUARDED, "1800s"), boot_guards(slow)
+    # A startup timeout above the period is the time each try takes: the budget, the alerts'
+    # boot guards and the rollout's deadline follow it (20 s x 90 tries).
+    patient = render(*sets(*ON, *POSTGRES, "probes.startup.timeoutSeconds=20"))
+    assert boot_guards(rules(rule_doc(patient))) == dict.fromkeys(BOOT_GUARDED, "1800s")
+    assert [web_deadline(rendered) for rendered in (render(*sets(*ON, *POSTGRES)), patient)] == [
+        900 + 300,
+        1800 + 300,
+    ]
     # A process exports before its startup probe passes, so LoomTelemetryAbsent's hold
     # stays fixed.
     (absent,) = [r for r in slow if r["alert"] == "LoomTelemetryAbsent"]

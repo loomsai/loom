@@ -13,8 +13,11 @@ and calls no model."""
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.identity.api.models_namespace_tune import TuneApply
 from server.memory.domain.curator import DRAFT_OPEN_MAX, State, StatusSection
 
@@ -59,7 +62,8 @@ class CuratorProposals(BaseModel):
     oldest_days: int = 0
     # Facts first written as a proposal in the last 7 days, whatever was decided since.
     filed_7d: int = 0
-    # Proposals accepted or rejected in the last 7 days.
+    # Decisions on proposals in the last 7 days that stand: `accepted_7d` plus
+    # `rejected_7d`.
     decided_7d: int = 0
     # True when `pending` is over the most proposals memory.proposals reads for one
     # listing (`memory_proposals_scan_cap`): the listing shows the newest of them, or the
@@ -75,7 +79,8 @@ class CuratorProposals(BaseModel):
     # Why the section could not be computed, or "".
     unavailable: str = ""
     # Proposals accepted, and rejected, in the last 7 days: one for each decision the
-    # audit log holds, whoever made it. `decided_7d` is their sum.
+    # audit log holds, whoever made it, except a rejection that was undone (reopened),
+    # whose proposal waits again and counts in `pending`. `decided_7d` is their sum.
     accepted_7d: int = 0
     rejected_7d: int = 0
     # The same over the last 30 days.
@@ -83,7 +88,8 @@ class CuratorProposals(BaseModel):
     rejected_30d: int = 0
     # Decisions a person made against the model's stored opinion, in the last 30 days
     # or since `overridden_since` when that is later: an acceptance of a proposal the
-    # model said does not fit the guide, or a rejection of one it said fits.
+    # model said does not fit the guide, or a rejection of one it said fits that was not
+    # undone.
     overridden_30d: int = 0
     # How far back the stored opinions behind `overridden_30d` reach, UTC to the
     # millisecond: a decision before it is not counted. Null when no stored opinion
@@ -171,7 +177,7 @@ class CuratorFinding(BaseModel):
     # or has no live head (`source_gone`), `document:` and the document's address, or
     # `knowledge:<namespace>/<address>` for a mined decision's document in another
     # namespace.
-    ref: str = ""
+    ref: Annotated[str, CONTENT] = ""
     # The write that applies the finding. For a flagged or stale fact and for a pin
     # candidate it carries the content hash memory.get serves for the fact, and leaves
     # the value to the person. Null for such a fact whose hash a report does not cite: a
@@ -228,10 +234,12 @@ class CuratorReports(BaseModel):
     """The namespace's open problem reports in counts, and the documents they are about.
     A report is open until it is resolved or dismissed. No word of a report is served."""
 
-    # The open reports of each kind. A `missing` report flags no fact and no document.
+    # The open reports of each kind. A `missing` report flags no fact and no document, nor
+    # does a `remove` one (a removal request, which the Reports tab resolves).
     missing: int = 0
     incorrect: int = 0
     outdated: int = 0
+    remove: int = 0
     # When the oldest open report of any kind was filed, in UTC to the millisecond; null
     # when none is open.
     oldest_at: str | None = None
@@ -243,11 +251,11 @@ class CuratorReports(BaseModel):
     # proposal or is in a conflict, a document read in a mirrored copy, and an address
     # the namespace holds no document at. Those `limit` cut are not counted here.
     not_listed: int = 0
-    # `too_large` when more facts and documents are reported than the section reads: no
-    # `problem_reported` item and no document is listed, `not_listed` is 0, and the
-    # counts by kind and `oldest_at` are served. `unreadable` when a report read failed:
-    # no `problem_reported` item is listed and every figure is 0, not computed. "" when
-    # the reports were read.
+    # `too_large` when more facts and documents, or more open reports on them, are reported
+    # than the section reads: no `problem_reported` item and no document is listed,
+    # `not_listed` is 0, and the counts by kind and `oldest_at` are served. `unreadable`
+    # when a report read failed: no `problem_reported` item is listed and every figure is 0,
+    # not computed. "" when the reports were read.
     unavailable: str = ""
 
 
@@ -513,7 +521,7 @@ class CuratorDraftEvidence(BaseModel):
     # With `found`: the document's text around the quotes, in the form quotes are
     # compared in; excerpts that do not touch are set apart by an empty line. Plain
     # text, never markup. Empty with any other verdict.
-    passage: str = ""
+    passage: Annotated[str, CONTENT] = ""
     # With `found`: each quote's [start, end] in code points of `passage`, in order;
     # quotes that overlap are one span.
     quote_spans: list[list[int]] = Field(default_factory=list)
@@ -532,7 +540,7 @@ class CuratorDraft(BaseModel):
     content_sha256: str
     # The question the draft answers; null when `question_state` is `expired`, and
     # for a draft that answers a report.
-    question: str | None = None
+    question: Annotated[str | None, CONTENT] = None
     # `current` while `knowledge.gaps.list` shows the question; `expired` once it does
     # not: the question left the namespace's gaps, or the gaps are not shown. Always
     # `current` for a draft that answers a report.

@@ -14,19 +14,21 @@ import { toast } from "../components/Toast";
 import { Alert, Loading, SectionHeading } from "../components/ui";
 import { ChoiceGroup } from "../components/ui/ChoiceGroup";
 import { ApiError } from "../lib/errors";
-import { humanizeError } from "../lib/errorWords";
-import { listTimeTitle } from "../lib/format";
 import { useMounted } from "../lib/hooks";
 import {
   letBackInRuleConfirm,
-  PRIVACY_WORDS,
   retentionNotReady,
   ruleLabel,
   type KnowledgeSourceDetail,
   type RuleOut,
 } from "../lib/knowledgeSources";
-import { isOpAbsent } from "../lib/opAbsent";
 import {
+  AUTHOR_BY,
+  type AuthorBy,
+  isPreviewStale,
+  MEMBER_BY,
+  type MemberBy,
+  NOTE_CHARS,
   occurrenceWindow,
   previewLines,
   removeRuleLine,
@@ -35,6 +37,7 @@ import {
   RULE_CHOICES,
   RULE_WORDS,
   ruleAddedToast,
+  rulesErrorLine,
   rulesInOrder,
   ruleDeleteLines,
   ruleRemovalLine,
@@ -43,31 +46,8 @@ import {
   type RuleInput,
   type RuleKind,
 } from "../lib/sourceRules";
+import { RuleSamples } from "./RuleSamples";
 import { ErrorNote } from "./TaskDialogFrame";
-
-/** The `retry_after_s` of the server's rules fleet gate (`require_rules_fleet`). */
-const FLEET_WAIT_S = 30;
-/** The server's bound on a rule's note (`source_rules.NOTE_CHARS`). */
-const NOTE_CHARS = 200;
-
-/** A refused rules call in words, by its code and `detail.reason`; the server's own words
- *  for a value it refused, and the usual sentence for anything else. */
-export function rulesErrorLine(e: unknown): string {
-  if (isOpAbsent(e) && !(e instanceof ApiError && e.code === "RESOURCE_NOT_FOUND")) return RULE_WORDS.notSupported;
-  if (e instanceof ApiError) {
-    const reason = e.detail.reason;
-    if (e.code === "AUTH_INSUFFICIENT") return RULE_WORDS.adminOnly;
-    if (e.code === "OVERLOADED" && e.detail.retry_after_s === FLEET_WAIT_S) return PRIVACY_WORDS.fleet;
-    if (e.code === "RULE_UNCHECKABLE") return RULE_WORDS.uncheckable;
-    if (e.code === "BAD_CONFIG" && reason === "rule_limit") return RULE_WORDS.limit;
-    if (e.code === "PRECONDITION_FAILED" && reason === "preview_stale") return RULE_WORDS.stale;
-    if (e.code === "PRECONDITION_FAILED" && reason === "change_unreadable") return PRIVACY_WORDS.changeUnreadable;
-    if (e.code === "CONFIRM_REQUIRED") return PRIVACY_WORDS.typeName;
-    if (e.code === "HOLDS_UNREADABLE") return PRIVACY_WORDS.holds;
-    if ((e.code === "BAD_CONFIG" || e.code === "RESOURCE_NOT_FOUND") && e.serverMessage) return e.serverMessage;
-  }
-  return humanizeError(e);
-}
 
 /** The add form as typed. */
 interface Fields {
@@ -76,6 +56,14 @@ interface Fields {
   meetingId: string;
   date: string;
   timezone: string;
+  thread: string;
+  /** How a Slack participant rule names the person; "" until picked, read from `attendee`. */
+  by: MemberBy | "";
+  /** Who an author rule matches; `author` is the account's ID. */
+  authorBy: AuthorBy;
+  author: string;
+  container: string;
+  chars: string;
   note: string;
 }
 
@@ -86,13 +74,32 @@ function emptyFields(): Fields {
     meetingId: "",
     date: "",
     timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    thread: "",
+    by: "",
+    authorBy: "account",
+    author: "",
+    container: "",
+    chars: "",
     note: "",
   };
 }
 
+/** A Slack member ID: U or W, then capitals and digits, at least one a digit. */
+const MEMBER_ID = /^[UW](?=[A-Z0-9]*\d)[A-Z0-9]{8,}$/;
+
+/** How a typed person reads until one is picked: with an "@" an email, a member ID's shape
+ *  a member ID, anything else a name. */
+export function memberBy(who: string): MemberBy {
+  if (who.includes("@")) return "email";
+  return MEMBER_ID.test(who) ? "slack_user_id" : "speaker_name";
+}
+
 /** The rule the form asks for; null until its value is complete. An attendee with an "@"
- *  is an email, anything else a name as shown in the meeting. */
-export function ruleOf(kind: RuleKind | "", f: Fields): RuleInput | null {
+ *  is an email, anything else a name as shown; on a Slack source the person picks email,
+ *  member ID or name, preset from what they typed. A thread is its link, which the server
+ *  parses. An author is one account's ID or any bot; a length is 1 to 1,000,000 characters,
+ *  sent as typed digits. */
+export function ruleOf(kind: RuleKind | "", f: Fields, source = ""): RuleInput | null {
   const note = f.note.trim() ? { note: f.note.trim() } : {};
   const meeting = f.meetingId.replace(/\s+/g, "");
   switch (kind) {
@@ -103,13 +110,34 @@ export function ruleOf(kind: RuleKind | "", f: Fields): RuleInput | null {
     case "participant": {
       const who = f.attendee.trim();
       if (!who) return null;
-      return { kind, value: who.includes("@") ? { email: who } : { speaker_name: who }, ...note };
+      const by = source === "slack" ? f.by || memberBy(who) : who.includes("@") ? "email" : "speaker_name";
+      return { kind, value: { [by]: who }, ...note };
+    }
+    case "thread": {
+      const link = f.thread.trim();
+      return link.startsWith("https://") ? { kind, value: { permalink: link }, ...note } : null;
     }
     case "meeting":
       return /^\d{9,12}$/.test(meeting) ? { kind, value: { meeting_id: meeting }, ...note } : null;
     case "occurrence":
       if (!/^\d{9,12}$/.test(meeting) || !occurrenceWindow(f.date.trim(), f.timezone.trim())) return null;
       return { kind, value: { meeting_id: meeting, date: f.date.trim(), timezone: f.timezone.trim() }, ...note };
+    case "author": {
+      if (f.authorBy === "non_human") return { kind, value: { non_human: "true" }, ...note };
+      const author = f.author.trim();
+      return author && !/\s/.test(author) && !author.startsWith("*")
+        ? { kind, value: { author_id: author }, ...note }
+        : null;
+    }
+    case "container": {
+      const container = f.container.trim();
+      return container ? { kind, value: { container_id: container }, ...note } : null;
+    }
+    case "min_length": {
+      const chars = f.chars.trim();
+      const n = Number(chars);
+      return /^\d+$/.test(chars) && n >= 1 && n <= 1_000_000 ? { kind, value: { chars }, ...note } : null;
+    }
   }
   return null;
 }
@@ -127,6 +155,7 @@ export function SourceRulesSection({
   detail,
   openAt,
   onWritten,
+  children,
 }: {
   org: string;
   namespace: string;
@@ -137,6 +166,8 @@ export function SourceRulesSection({
   openAt?: { rule: string };
   /** The server took a change: the source is read again. */
   onWritten: () => void;
+  /** The section's last fields: a Slack source's opt-out reaction. */
+  children?: ReactNode;
 }) {
   const { name, kind } = detail;
   const id = { org, namespace };
@@ -190,7 +221,7 @@ export function SourceRulesSection({
       if (mounted.current) go({ kind: "preview", rule, out, stale });
     } catch (e) {
       if (!mounted.current) return;
-      setError(rulesErrorLine(e));
+      setError(rulesErrorLine(e, kind));
       go({ kind: "form" });
     }
   };
@@ -206,16 +237,16 @@ export function SourceRulesSection({
         would ? { add: [rule], confirm: typed.trim(), preview_sha256: would.preview_sha256 } : { add: [rule] },
       );
       if (!mounted.current) return;
-      toast(ruleAddedToast(name, done.pending_changes), "ok");
+      toast(ruleAddedToast(name, done.pending_changes, rule.kind), "ok");
       onWritten();
     } catch (e) {
       if (!mounted.current) return;
       // The stored items moved since the preview, or a rule that matched nothing now
       // matches: a new preview shows them.
-      const stale = e instanceof ApiError && e.code === "PRECONDITION_FAILED" && e.detail.reason === "preview_stale";
+      const stale = isPreviewStale(e);
       const asks = e instanceof ApiError && e.code === "CONFIRM_REQUIRED" && !would;
       if (stale || asks) void preview(rule, true);
-      else setError(rulesErrorLine(e));
+      else setError(rulesErrorLine(e, kind));
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -229,7 +260,7 @@ export function SourceRulesSection({
       if (mounted.current) go({ kind: "removing", rules: chosen, out });
     } catch (e) {
       if (!mounted.current) return;
-      setError(rulesErrorLine(e));
+      setError(rulesErrorLine(e, kind));
       go({ kind: "list" });
     }
   };
@@ -243,7 +274,7 @@ export function SourceRulesSection({
       toast(out.removed || `Removed the exclusion rule from ${name}.`, "ok");
       onWritten();
     } catch (e) {
-      if (mounted.current) setError(rulesErrorLine(e));
+      if (mounted.current) setError(rulesErrorLine(e, kind));
     } finally {
       if (mounted.current) setBusy(false);
     }
@@ -278,7 +309,7 @@ export function SourceRulesSection({
       );
       break;
     case "form": {
-      const rule = ruleOf(choice, fields);
+      const rule = ruleOf(choice, fields, kind);
       body = (
         <div className="space-y-3">
           <Title type="h4" size="sm" id={stepId} tabIndex={-1}>
@@ -293,7 +324,7 @@ export function SourceRulesSection({
             }}
             options={(choices ?? []).map((c) => ({ value: c.kind, label: c.label }))}
           />
-          {choice && <RuleFields kind={choice} fields={fields} onFields={setFields} />}
+          {choice && <RuleFields kind={choice} source={kind} fields={fields} onFields={setFields} />}
           {actions(
             <>
               {cancel}
@@ -418,12 +449,24 @@ export function SourceRulesSection({
       <SectionHeading label={RULE_WORDS.heading} level={3} id={headingId} focusable />
       {body}
       {error && <ErrorNote>{error}</ErrorNote>}
+      {children}
     </section>
   );
 }
 
-/** The fields of one rule kind. */
-function RuleFields({ kind, fields, onFields }: { kind: RuleKind; fields: Fields; onFields: (f: Fields) => void }) {
+/** The fields of one rule kind, worded for the source's kind. */
+function RuleFields({
+  kind,
+  source,
+  fields,
+  onFields,
+}: {
+  kind: RuleKind;
+  source: string;
+  fields: Fields;
+  onFields: (f: Fields) => void;
+}) {
+  const slack = source === "slack";
   const hintId = useId();
   const noteId = useId();
   const set = (patch: Partial<Fields>) => onFields({ ...fields, ...patch });
@@ -433,27 +476,52 @@ function RuleFields({ kind, fields, onFields }: { kind: RuleKind; fields: Fields
       {kind === "title_contains" && (
         <div>
           <TextField
-            label="Title contains"
+            label={slack ? RULE_WORDS.firstMessage : "Title contains"}
             value={fields.text}
             maxLength={64}
             onChange={(v) => set({ text: v })}
             aria-describedby={hintId}
           />
           <p id={hintId} className="mt-1 text-xs text-text-muted">
-            {RULE_WORDS.titleHelp}
+            {slack ? RULE_WORDS.firstMessageHelp : RULE_WORDS.titleHelp}
           </p>
         </div>
       )}
       {kind === "participant" && (
         <div>
           <TextField
-            label="Attendee's email or name"
+            label={slack ? RULE_WORDS.member : "Attendee's email or name"}
             value={fields.attendee}
             onChange={(v) => set({ attendee: v })}
             aria-describedby={hintId}
           />
           <p id={hintId} className="mt-1 text-xs text-text-muted">
-            {RULE_WORDS.attendeeHelp}
+            {slack ? RULE_WORDS.memberHelp : RULE_WORDS.attendeeHelp}
+          </p>
+          {slack && (
+            <div className="mt-2">
+              <ChoiceGroup
+                label={RULE_WORDS.matchBy}
+                inline
+                value={fields.by || memberBy(fields.attendee.trim())}
+                onChange={(v) => set({ by: v })}
+                options={MEMBER_BY}
+              />
+            </div>
+          )}
+        </div>
+      )}
+      {kind === "thread" && (
+        <div>
+          <TextField
+            label={RULE_WORDS.threadLink}
+            value={fields.thread}
+            placeholder="https://acme.slack.com/archives/C0123ABCD/p1733234567000100"
+            onChange={(v) => set({ thread: v })}
+            aria-describedby={hintId}
+          />
+          <p id={hintId} className="mt-1 text-xs text-text-muted">
+            {RULE_WORDS.threadHelp}
           </p>
         </div>
       )}
@@ -468,6 +536,60 @@ function RuleFields({ kind, fields, onFields }: { kind: RuleKind; fields: Fields
           />
           <p id={hintId} className="mt-1 text-xs text-text-muted">
             {RULE_WORDS.meetingIdHelp}
+          </p>
+        </div>
+      )}
+      {kind === "author" && (
+        <div>
+          <ChoiceGroup
+            label={RULE_WORDS.authorBy}
+            inline
+            value={fields.authorBy}
+            onChange={(v) => set({ authorBy: v })}
+            options={AUTHOR_BY}
+          />
+          {fields.authorBy === "account" && (
+            <div className="mt-2">
+              <TextField
+                label={RULE_WORDS.author}
+                value={fields.author}
+                placeholder="U0123ABCD"
+                onChange={(v) => set({ author: v })}
+                aria-describedby={hintId}
+              />
+              <p id={hintId} className="mt-1 text-xs text-text-muted">
+                {RULE_WORDS.authorHelp}
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+      {kind === "container" && (
+        <div>
+          <TextField
+            label={RULE_WORDS.channel}
+            value={fields.container}
+            placeholder="C0123ABCD"
+            onChange={(v) => set({ container: v })}
+            aria-describedby={hintId}
+          />
+          <p id={hintId} className="mt-1 text-xs text-text-muted">
+            {RULE_WORDS.channelHelp}
+          </p>
+        </div>
+      )}
+      {kind === "min_length" && (
+        <div>
+          <TextField
+            label={RULE_WORDS.minLength}
+            value={fields.chars}
+            inputMode="numeric"
+            placeholder="200"
+            onChange={(v) => set({ chars: v })}
+            aria-describedby={hintId}
+          />
+          <p id={hintId} className="mt-1 text-xs text-text-muted">
+            {RULE_WORDS.minLengthHelp}
           </p>
         </div>
       )}
@@ -544,24 +666,7 @@ function PreviewStep({
             {line}
           </p>
         ))}
-      {!!first?.sample.length && (
-        <ul className="max-h-48 overflow-y-auto divide-y divide-border text-xs">
-          {first.sample.map((s, i) => (
-            <li key={`${s.title}:${i}`} className="py-1">
-              <span className="block break-words">{s.title}</span>
-              <span className="block text-text-muted break-words">
-                {[
-                  s.first_line && s.first_line !== s.title ? s.first_line : "",
-                  listTimeTitle(s.item_time),
-                  `${s.matched_field}: ${s.matched_text}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
+      {!!first?.sample.length && <RuleSamples samples={first.sample} />}
       {would &&
         ruleDeleteLines(would, out.previews).map((line) => (
           <p key={line} className="text-sm">

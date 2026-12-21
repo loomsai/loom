@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { Chip, SectionHeading } from "../../../components/ui";
 import {
   componentFacets,
-  FLAGS,
+  flagFacets,
   hasFacets,
   severityFacets,
   WINDOWS,
@@ -15,9 +15,10 @@ import {
  * PatternsFacets — the left pane in Patterns mode. The
  * chips are the board's own vocabulary: components with their open
  * counts, the severities present, the three flags (untested, flaky,
- * bisected), and the window the board and the gaps snapshot are asked
- * for. Component, severity and flag chips filter the board client-side
- * and narrow a cell's drill-down; the window re-asks the server.
+ * bisected; untested only where the tracker records linked tests), and
+ * the window the board and the gaps snapshot are asked for. Component,
+ * severity and flag chips filter the board client-side and narrow a
+ * cell's drill-down; the window re-asks the server.
  */
 
 export interface PatternsFacetsProps {
@@ -138,7 +139,7 @@ export function PatternsFacets({ board, facets, onFacets, trackerNamespace, kind
         actions={clear}
       >
         <div className="flex flex-wrap gap-1">
-          {FLAGS.map((f: Flag) => (
+          {flagFacets(board, facets.flags).map((f: Flag) => (
             <Chip
               key={f}
               label={f}

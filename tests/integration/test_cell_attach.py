@@ -29,7 +29,16 @@ import pytest
 
 from server.cli import cell as cell_cli
 from server.cli import cell_attach, cell_attach_pg, cell_prepare
-from server.core import cell, cell_probe, cell_sync, cell_triggers, instances, pg
+from server.core import (
+    cell,
+    cell_probe,
+    cell_sync,
+    cell_triggers,
+    instances,
+    pg,
+    pg_instances,
+    pg_mirrors,
+)
 from server.core import ch as ch_core
 from server.core.cell_ch import Refusal, Refused
 from server.core.schema import pg_migrate
@@ -205,10 +214,8 @@ async def cell_stores(
         rows = await real_live(ch, all_deployments=all_deployments)
         return [r for r in rows if r["instance_id"] in ids]
 
-    async def read_recent(
-        ch: Any, *, window_s: float, since: str | None = None
-    ) -> list[dict[str, Any]]:
-        rows = await real_recent(ch, window_s=window_s, since=since)
+    async def read_recent(*, window_s: float, since: Any = None) -> list[dict[str, Any]]:
+        rows = await real_recent(window_s=window_s, since=since)
         return [r for r in rows if r["instance_id"] in ids]
 
     stores = {"ch": ch, "ids": ids, "tag": tag, "deployment": deployment, "db": cell_db}
@@ -251,32 +258,31 @@ async def cell_stores(
     finally:
         cell.set_deployment_id("")
         await _close_cell_stores(
-            ch, deployment, ids, tag, (cell_dsn, cell_db), (router_dsn, router_db), sys.exception()
+            ch, deployment, tag, (cell_dsn, cell_db), (router_dsn, router_db), sys.exception()
         )
 
 
 async def _close_cell_stores(
     ch: Any,
     deployment: str,
-    ids: list[str],
     tag: str,
     cell_database: tuple[str, str],
     router_database: tuple[str, str],
     first: BaseException | None,
 ) -> None:
-    # Every operation owns an exact database, deployment, heartbeat id or org prefix.
+    # Every operation owns an exact database, deployment or org prefix.
     cleanup = [
         ch.execute(
             "ALTER TABLE loom.storage_authority DELETE WHERE deployment_id = {d:String} "
             "SETTINGS mutations_sync = 2",
             {"d": deployment},
         ),
-        # The cell rows go with the cell's database.
-        ch.execute(
-            f"ALTER TABLE {instances.TABLE} DELETE WHERE has({{ids:Array(String)}}, instance_id)",
-            {"ids": ids},
+        # The memory rows and the rows its views copied them into; the instance and cell
+        # rows go with the cell's database.
+        *(
+            ch.execute(f"DELETE FROM {table} WHERE startsWith(org, {{p:String}})", {"p": tag})
+            for table in ("loom.memory", "loom.memory_versions", "loom.memory_code_link_queue")
         ),
-        ch.execute("DELETE FROM loom.namespaces WHERE startsWith(org, {p:String})", {"p": tag}),
         ch.disconnect(),
         pg.close_pool(),
         directory.close(),
@@ -293,6 +299,14 @@ async def _close_cell_stores(
                 first.add_note(f"store cleanup also failed: {type(error).__name__}")
     if first is not None:
         raise first
+
+
+async def _insert_mirror_rows(ch: Any, rows: list[dict[str, Any]]) -> None:
+    """Registry rows in ClickHouse alone, as rows written before a copy to the Postgres
+    head. The attach does not scan a mirror: its orgs are its Postgres head's. Under the
+    Postgres authority only the sender writes the mirror otherwise."""
+    with pg_mirrors.publishing():
+        await ch.insert("loom.namespaces", rows)
 
 
 def _value(**keys: Any) -> str:
@@ -317,14 +331,14 @@ async def _beat(
     **keys: Any,
 ) -> None:
     """One process's heartbeat rows, as `instances.tick` writes them."""
-    ch = stores["ch"]
     if instance_id not in stores["ids"]:
         stores["ids"].append(instance_id)
-    await ch.insert(
-        instances.TABLE, [{**instances.row(stopped=stopped), "instance_id": instance_id}]
-    )
-    if cell_name is not None:
-        await pg.execute(instances._UPSERT_CELL, instance_id, cell_name, mode, _value(**keys))
+    async with pg.transaction() as conn:
+        await pg_instances.upsert(
+            conn, {**instances.row(stopped=stopped), "instance_id": instance_id}
+        )
+        if cell_name is not None:
+            await conn.execute(instances._UPSERT_CELL, instance_id, cell_name, mode, _value(**keys))
 
 
 async def _prepare(stores: dict[str, Any], network: _Network) -> None:
@@ -395,15 +409,14 @@ async def test_a_recording_first_cell_attaches_to_serving(cell_stores, capsys) -
     await _prepare(stores, network)
     capsys.readouterr()
     # Orgs a recording cell holds: a tenancy row alone, a Postgres data row, a ClickHouse
-    # row, and one name no request can carry (skipped and named).
+    # row, and one name no request can carry (skipped and named). The ClickHouse rows are
+    # in a table the scan reads, not a security mirror, whose orgs are its head's.
     await pg.execute("INSERT INTO loom.tenancy (org) VALUES ($1)", tag + "signed-in")
     await pg.execute("INSERT INTO loom.scope_generations (org, scope) VALUES ($1, '*')", tag + "pg")
-    await stores["ch"].insert(
-        "loom.namespaces",
-        [
-            {"org": tag + "ch", "namespace": "n", "owner_email": ""},
-            {"org": tag + "bad\x00org", "namespace": "n", "owner_email": ""},
-        ],
+    await stores["ch"].execute(
+        "INSERT INTO loom.memory (org, namespace, memory_key) SETTINGS async_insert = 0 "
+        "VALUES ({ch:String}, 'n', 'k'), ({bad:String}, 'n', 'k')",
+        {"ch": tag + "ch", "bad": tag + "bad\x00org"},
     )
     assert await _attach(stores, network) == 0
     report = json.loads(capsys.readouterr().out)
@@ -414,7 +427,7 @@ async def test_a_recording_first_cell_attaches_to_serving(cell_stores, capsys) -
     assert {o for o in placed if o.startswith(tag)} == mine
     held = {r["org"] for r in await pg.fetch("SELECT org FROM loom.tenancy")}
     assert held == placed
-    assert any("clickhouse loom.namespaces" in k for k in report["skipped"]["malformed"])
+    assert repr(tag + "bad\x00org") in report["skipped"]["malformed"]["clickhouse loom.memory"]
     row = await _row()
     assert (row.state, row.mode, row.placed) == ("serving", "enforced", len(placed))
     async with pg.dedicated() as conn:
@@ -863,31 +876,6 @@ async def test_doctor_names_the_same_holders_settings_and_subscriptions(cell_sto
         await pg.execute(f"REVOKE ALL ON SCHEMA loom FROM {role}")
         await _admin(f"ALTER ROLE {role} RESET ALL")
         await _admin(f"DROP ROLE {role}")
-
-
-@pytest.mark.asyncio
-async def test_doctor_grades_the_postgres_payload_clearing_runs_on(
-    cell_stores, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from server.cli import doctor_cell
-    from server.core import settings_overrides
-
-    # The cell tests call doctor_cell in-process on the loaded settings.
-    monkeypatch.setattr(settings, "pg_payload_clear_enabled", True)
-    try:
-        grade, detail = await doctor_cell._clearing_reads(cell_stores["ch"])
-    finally:
-        settings_overrides.adopt({})  # restores what the refresh applied
-    version = int(await pg.fetchval("SHOW server_version_num"))
-    vacuum = await pg.fetchval(
-        "SELECT setting::bigint FROM pg_settings WHERE name = 'autovacuum_work_mem'"
-    )
-    ready = version >= 170000 and vacuum >= 1024 * 1024
-    assert grade == ("PASS" if ready else "WARN"), detail
-    if version < 170000:
-        assert detail.startswith(f"Postgres {version // 10000}: below 17"), detail
-    if vacuum < 1024 * 1024:
-        assert "autovacuum_work_mem is " in detail, detail
 
 
 @pytest.mark.asyncio

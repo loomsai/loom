@@ -1,6 +1,7 @@
 """A document's source link and source date are checked once, on the way into its
 metadata: the link by the rule a worker's upload applies, the date as a time with an
-offset inside the range the `dated_at` column reads."""
+offset inside the range the `dated_at` column reads. What a native write stamps of an
+item (its creation time, author and item type) is checked the same way."""
 
 from __future__ import annotations
 
@@ -10,8 +11,12 @@ import pytest
 
 from server.core.errors import ValidationError
 from server.knowledge.domain.source_fields import (
+    MAX_AUTHOR_CHARS,
     MAX_LINK_CHARS,
     fold,
+    stamped,
+    stored_author,
+    stored_created,
     stored_date,
     stored_link,
 )
@@ -139,3 +144,31 @@ def test_metadata_that_agrees_with_the_field_is_stored_once() -> None:
             source_link=LINK,
             source_modified_at=sent,
         ) == {"source_link": LINK, "source_modified_at": "2024-05-01T10:00:00+00:00"}
+
+
+def test_a_creation_time_is_never_the_epoch_or_a_time_without_an_offset() -> None:
+    assert stored_created("1970-01-01T00:00:00Z") is None
+    assert stored_created("1970-01-01T00:00:01Z") == "1970-01-01T00:00:01+00:00"
+    assert stored_created("2024-05-01T10:00:00") is None
+    assert stored_created("") is None
+
+
+@pytest.mark.parametrize("name", ["ann@example.com", "Ann Lee <ann@example.com>"])
+def test_an_author_holding_an_email_address_is_left_out(name: str) -> None:
+    assert stored_author(name) == ""
+
+
+def test_an_author_is_one_line_cut_to_its_bound() -> None:
+    assert stored_author("Zoë 张") == "Zoë 张"
+    assert stored_author(" Ann\nLee\t ") == "Ann Lee"
+    assert stored_author("x" * (MAX_AUTHOR_CHARS + 10)) == "x" * MAX_AUTHOR_CHARS
+
+
+def test_stamped_adds_only_the_keys_it_knows() -> None:
+    assert stamped("2024-05-01T10:00:00Z", "Ann Lee", item_type="slack_thread") == {
+        "source_created_at": "2024-05-01T10:00:00+00:00",
+        "source_author": "Ann Lee",
+        "source_item_type": "slack_thread",
+    }
+    assert stamped("1970-01-01T00:00:00Z", "ann@example.com") == {}
+    assert stamped(None, "") == {}

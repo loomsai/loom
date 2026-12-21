@@ -38,7 +38,7 @@ from server.cli._client import (
     server_shown,
 )
 from server.cli._ingest_http import ledger_reader
-from server.cli._ingest_off_record import LedgerMark, OffView, ledger_scope, off_view
+from server.cli._ingest_off_record import LedgerRead, OffView, ledger_scope, off_view
 from server.cli._ingest_sessions import BATCH_RE, StatusLine, new_batch_id, no_token
 from server.cli._proposed import stored_as_proposal
 from server.cli._transcript_exports import redact_secrets
@@ -55,7 +55,7 @@ from server.cli.native_memory import (
     native_mark,
     native_memory_line,
 )
-from server.code.domain.index.remote import repo_tag
+from server.code.domain.index.remote import reference_tag
 from server.core.hashing import sha256_text, sha256_value
 
 # not a setting: one op call
@@ -117,8 +117,7 @@ def wait_s(out: dict[str, Any]) -> float:
 def failure_line(status: int, out: dict[str, Any]) -> str:
     if status == 0:
         return f"no answer from Loom: {str(out.get('detail', ''))[:200]}"
-    detail = out.get("detail")
-    return _client.detail_line(status, "", None if isinstance(detail, str) else detail)
+    return _client.detail_line(status, "", _client.answered_detail(out))
 
 
 class OpCaller:
@@ -356,7 +355,7 @@ def off_checker(
     project_folder: str,
     home: Path,
     tmp: Path,
-    ledger: Callable[[str], LedgerMark | None],
+    ledger: LedgerRead,
     status: StatusLine | None = None,
     sessions: int = 0,
 ) -> Callable[[NativeEntry], str]:
@@ -607,12 +606,14 @@ def project_scope(project: Path, me: str) -> tuple[str, str]:
     real path: Claude Code keeps one notes folder per main checkout, so a linked worktree
     keys the notes as its main checkout does, while a second clone, another project of
     the same name or another person's checkout at the same path keys its own. The tag is
-    the repository's `repo:<10 hex>`, which the plugin's captures carry, else
+    the repository's `repo:<10 hex>`, which the plugin's captures carry from the same
+    remote (`reference_tag` and the plugins reduce it by one rule, and `checkout_remote`
+    names the one bound the plugins add), else
     `project:<name>` with the checkout's own name, as they carry it."""
     root = os.path.realpath(native_memory.main_root(project).path)
     digest = sha256_text(f"{me}\0{root}")[:8]
     scope = f"{slug(Path(root).name or 'default')}-{digest}"
-    if tag := repo_tag(native_memory.checkout_remote(project, os.environ)):
+    if tag := reference_tag(native_memory.checkout_remote(project, os.environ)):
         return scope, tag
     override = os.environ.get("LOOM_PROJECT_NAME", "").strip()
     return scope, f"project:{override or project.name or 'default'}"
@@ -1144,8 +1145,9 @@ def _add_native_import_parser(sub: Any) -> None:
         "--namespace",
         default="",
         help="default: where the plugin hooks write: under LOOM_PROJECT_SCOPE=namespace the "
-        "project's own (LOOM_PROJECT_NAME, else the checkout's name), else LOOM_NAMESPACE, "
-        "~/.loom/config.json, the token's first namespace, coding",
+        "project's own (LOOM_PROJECT_NAME as given, else the checkout's name lowercased with "
+        "each run of other characters one hyphen), else LOOM_NAMESPACE, "
+        "~/.loom/config.json, the token's saves_to, its first namespace, coding",
     )
     p.add_argument(
         "--agent",

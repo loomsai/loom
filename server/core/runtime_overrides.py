@@ -5,7 +5,8 @@
 The admin route writes the row, then applies it in its own process; every
 process re-reads the table every `runtime_overrides_refresh_seconds`, so an
 override binds the whole deployment within that interval and outlives a
-restart or a move to another host.
+restart or a move to another host. Under the Postgres authority the table is in
+Postgres (`server.core.pg_overrides`).
 """
 
 from __future__ import annotations
@@ -13,12 +14,17 @@ from __future__ import annotations
 import json
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from server.core import pg, pg_generations, pg_overrides
 from server.core.ch_errors import error_code
 from server.core.errors import BackendUnavailableError, LoomServerError
+from server.core.governance_fields import UNREAD
 from server.core.logging_config import log_value
 from server.core.repo_base import _CHClient, _default_client
+
+if TYPE_CHECKING:
+    from server.core.mode_steps import Step
 
 logger = logging.getLogger("loom.runtime_overrides")
 
@@ -62,32 +68,86 @@ _REFUSED_CODES = frozenset({16, 47, 60, 164, 497})
 # Rows already reported as unparsable: said once per row, not on every refresh.
 _unparsed: set[tuple[str, str, str]] = set()
 
+# Under Postgres: the `config` generation the table was last read at, what that read
+# parsed to and the version of each key it held, kept until the generation moves.
+_read_at: tuple[int, Snapshot, dict[tuple[str, tuple[str, ...]], int]] | None = None
+
 
 class OverrideNotStoredError(LoomServerError):
-    """409 — ClickHouse refused to store the override (a read-only user, for
-    example), so no process changed; the server log has the reason. Not a 503:
-    the refusal repeats until the deployment's ClickHouse user changes."""
+    """409 — the store refused the override (a read-only user, for example), so no
+    process changed; the server log has the reason. Not a 503: the refusal repeats
+    until the deployment's database user changes."""
 
     code = "OVERRIDE_NOT_STORED"
     status_code = 409
 
 
-async def put(kind: str, key: tuple[str, ...], value: Any, *, ch: _CHClient | None = None) -> None:
-    version = await _write(kind, key, json.dumps(value), deleted=0, ch=ch)
+async def put(
+    kind: str,
+    key: tuple[str, ...],
+    value: Any,
+    *,
+    default: Any = UNREAD,
+    ch: _CHClient | None = None,
+) -> None:
+    """Store an override of `kind` for `key`. `default`: the value in force with none, in
+    the shape of `value` (the deployment default), which the governance journal compares
+    a first override with."""
+    version = await _write(kind, key, json.dumps(value), deleted=0, default=default, ch=ch)
     _own[(kind, key)] = (value, version, time.monotonic_ns())
 
 
-async def clear(kind: str, key: tuple[str, ...], *, ch: _CHClient | None = None) -> None:
-    version = await _write(kind, key, "null", deleted=1, ch=ch)
+async def clear(
+    kind: str, key: tuple[str, ...], *, default: Any = UNREAD, ch: _CHClient | None = None
+) -> None:
+    """Clear `key`'s override of `kind`: `default` applies again, as for `put`."""
+    version = await _write(kind, key, "null", deleted=1, default=default, ch=ch)
     _own[(kind, key)] = (None, version, time.monotonic_ns())
 
 
 async def _write(
+    kind: str,
+    key: tuple[str, ...],
+    value: str,
+    *,
+    deleted: int,
+    default: Any,
+    ch: _CHClient | None,
+) -> int:
+    """Store one row; returns its version. A refused write raises
+    `OverrideNotStoredError`, one a retry may store `BackendUnavailableError` (under
+    Postgres, the 503 `server.core.pg` raises)."""
+    # Imported here: the ClickHouse client imports this module.
+    from server.core import governance_journal
+
+    row = {"kind": kind, "key": json.dumps(list(key)), "value": value, "deleted": deleted}
+    return await governance_journal.governed_write(
+        TABLE, [row], lambda: _store(kind, key, value, deleted=deleted, ch=ch), default=default
+    )
+
+
+async def _store(
     kind: str, key: tuple[str, ...], value: str, *, deleted: int, ch: _CHClient | None
 ) -> int:
-    """Store one row; returns its version. A refused write raises `OverrideNotStoredError`,
-    one a retry may store `BackendUnavailableError`."""
     global _last_version
+    if pg.enabled():
+        try:
+            return await pg_overrides.write(
+                kind, json.dumps(list(key)), value, deleted=deleted == 1
+            )
+        except LoomServerError:
+            raise  # already typed by server.core.pg
+        except Exception as e:  # a refusal (no privilege, no table) repeats: the caller's 409
+            logger.warning(
+                "runtime override %s %s not stored: %s",
+                log_value(kind),
+                log_value(key),
+                log_value(e),
+            )
+            raise OverrideNotStoredError(
+                f"the override was not stored: Postgres refused the write to {TABLE}; "
+                "no process changed"
+            ) from e
     client = ch or _default_client()
     row = {"kind": kind, "key": json.dumps(list(key)), "value": value, "deleted": deleted}
     try:
@@ -116,9 +176,41 @@ async def _write(
 async def load(*, ch: _CHClient | None = None) -> Snapshot:
     """kind → key → value, cleared keys left out. A row that does not parse is
     skipped, the rest adopted."""
-    rows = await (ch or _default_client()).query_all(
-        f"SELECT kind, key, value, deleted, version FROM {TABLE} FINAL"
-    )
+    if pg.enabled():
+        out, seen = await _read_postgres()
+    else:
+        out, seen = _parse(
+            await (ch or _default_client()).query_all(
+                f"SELECT kind, key, value, deleted, version FROM {TABLE} FINAL"
+            )
+        )
+    now = time.monotonic_ns()
+    for (kind, key), (value, version, written) in list(_own.items()):
+        if seen.get((kind, key), -1) >= version or now - written > _OWN_HOLD_NS:
+            del _own[(kind, key)]  # the read shows it (or a newer write)
+        elif value is None:
+            out.get(kind, {}).pop(key, None)
+        else:
+            out.setdefault(kind, {})[key] = value
+    return out
+
+
+async def _read_postgres() -> tuple[Snapshot, dict[tuple[str, tuple[str, ...]], int]]:
+    """The table as of the `config` generation read first: read again only when that
+    generation is not the one of the last read. A copy of the snapshot, which `load`
+    changes."""
+    global _read_at
+    generation = await pg_generations.current(pg_generations.CONFIG)
+    if _read_at is None or _read_at[0] != generation:
+        _read_at = (generation, *_parse(await pg_overrides.rows()))
+    _, out, seen = _read_at
+    return {kind: dict(keys) for kind, keys in out.items()}, seen
+
+
+def _parse(
+    rows: list[dict[str, Any]],
+) -> tuple[Snapshot, dict[tuple[str, tuple[str, ...]], int]]:
+    """The stored overrides, cleared keys left out, and the version of every key."""
     out: Snapshot = {}
     seen: dict[tuple[str, tuple[str, ...]], int] = {}
     for r in rows:
@@ -132,15 +224,39 @@ async def load(*, ch: _CHClient | None = None) -> Snapshot:
         seen[(kind, key)] = version
         if not deleted:
             out.setdefault(kind, {})[key] = value
-    now = time.monotonic_ns()
-    for (kind, key), (value, version, written) in list(_own.items()):
-        if seen.get((kind, key), -1) >= version or now - written > _OWN_HOLD_NS:
-            del _own[(kind, key)]  # the read shows it (or a newer write)
-        elif value is None:
-            out.get(kind, {}).pop(key, None)
-        else:
-            out.setdefault(kind, {})[key] = value
-    return out
+    return out, seen
+
+
+_COPY_PAGE = 1000  # not a setting: rows a page of the copy reads and inserts
+
+
+def copy_step(ch: Any) -> Step:
+    """Under the Postgres authority, the first boot's one-time step that copies the rows,
+    cleared ones too, into the Postgres table a page at a time in key order, leaving a row
+    already copied as it is (`pg_overrides.copy_rows`). The rows have no org, so no erasure
+    reaches them and no saga's scope is left out; the ClickHouse table is left as it was,
+    read by nothing under Postgres."""
+    # Not at import: the ClickHouse client's module imports this one.
+    from server.core import mode_steps
+
+    async def page(after: list[str] | None) -> mode_steps.Page:
+        kind, key = after or ("", "")
+        found = await ch.query_all(
+            f"SELECT kind, key, value, deleted, version FROM {TABLE} FINAL "
+            "WHERE kind > {kind:String} OR (kind = {kind:String} AND key > {key:String}) "
+            "ORDER BY kind, key LIMIT {n:UInt32}",
+            params={"kind": kind, "key": key, "n": _COPY_PAGE},
+        )
+        if not found:
+            return mode_steps.Page(None, None)
+        cursor = [str(found[-1]["kind"]), str(found[-1]["key"])]
+
+        async def insert(conn: Any) -> int:
+            return await pg_overrides.copy_rows(conn, found)
+
+        return mode_steps.Page(insert, cursor if len(found) == _COPY_PAGE else None)
+
+    return mode_steps.Step(page)
 
 
 def _warn_unparsed(r: dict[str, Any], e: Exception) -> None:

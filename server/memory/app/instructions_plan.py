@@ -34,6 +34,7 @@ import numpy as np
 from server.code.app.index.instructions_lint import is_instruction_file
 from server.core.datetimes import naive_utc_now, to_naive_utc
 from server.core.errors import ValidationError
+from server.embedding.documents import fit_inputs
 from server.embedding.embedder import embedder_is_fake, get_embedder
 from server.identity.app.namespace import namespace_is_own
 from server.identity.app.request_scope import request_scope
@@ -952,8 +953,10 @@ class _Planner:
             return None
         try:
             with traced("instructions.embed"):
+                embedder = get_embedder()
                 return await asyncio.wait_for(
-                    get_embedder().embed_many(texts), timeout=EMBED_TIMEOUT_S
+                    embedder.embed_many(await fit_inputs(embedder, texts, path="memory")),
+                    timeout=EMBED_TIMEOUT_S,
                 )
         except Exception as e:  # noqa: BLE001 — the close-match check is additive; lexical tiers stand
             degradations.partial(_PLAN, "close_match_unavailable", e)

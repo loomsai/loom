@@ -18,7 +18,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from server.code.domain.index.remote import parse_remote, repo_tag
+from server.code.domain.index.remote import entry_tag, parse_remote
 from server.code.domain.index.repos import RepoConfig
 from server.settings import settings
 
@@ -197,11 +197,11 @@ def gap_of(cov: EventCoverage) -> OutOfDateGap | None:
 def coverage_for(cfg: RepoConfig | None, cause: CoverageCause, *, tag: str = "") -> EventCoverage:
     """The coverage of the entry `cfg` for `cause`, as a surface that serves one entry to a
     caller who may read it shows it: `{host}` reads the entry's own forge host. `tag` is
-    the `repo:` tag the caller asked about, derived from the entry's remote when not
+    the `repo:` tag the caller asked about, the entry's own (`entry_tag`) when not
     given. None: the repository is not indexed here and `tag` is all that is known of it."""
     repo = display_repo(cfg) if cfg else ""
     if cfg and not tag:
-        tag = repo_tag(cfg.git_remote or cfg.repo)
+        tag = entry_tag(cfg.git_remote, cfg.repo)
     if not cause:
         return EventCoverage(repo=repo, repo_tag=tag, state="on", line="on")
     text = CAUSES[cause]

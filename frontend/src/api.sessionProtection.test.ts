@@ -78,13 +78,18 @@ afterEach(() => {
 
 describe("the declaration", () => {
   it("every request carries the declaration", async () => {
-    const { api, vitals } = await tab();
+    const { api, vitals, chat } = await tab();
     const sent = stubFetch(() => json({ authenticated: true }));
     await api.post("/v1/memory.list", { org: "acme" }, undefined, { idempotencyKey: "k1" });
     await api.getJson("/v1/me/sharing-summary");
     await api.getResponse("/v1/knowledge.download?id=d1");
     await api.postFile("/v1/knowledge.upload?name=a.txt", new Blob(["a"]));
-    await api.postStreaming("/v1/assistant/chat/completions", {}, { Accept: "text/event-stream" }, AbortSignal.abort());
+    await chat.postStreaming(
+      "/v1/assistant/chat/completions",
+      {},
+      { Accept: "text/event-stream" },
+      AbortSignal.abort(),
+    );
     await api.whoami();
     await api.whoami("another.token.sig");
     view(vitals);

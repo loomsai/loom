@@ -4,7 +4,10 @@ announced on `loom_generation` once it commits; why it waits for the commit:
 docs/architecture/storage-layout.md#cache-generations.
 
 A notice is `kind:generation:org[:namespace]`, the namespace last so a reserved name that
-holds ':' still parses.
+holds ':' still parses. `kind_rows` and `current` read generations on the pool, for a reader
+that does not wait for a notice: the poll-only `config` and `providers` kinds (no notice is
+sent), and `blacklist` where `server/memory/app/blacklist_guard.py` says (why: the same
+page).
 """
 
 from __future__ import annotations
@@ -19,6 +22,12 @@ from server.core.logging_config import log_value
 log = logging.getLogger(__name__)
 
 CHANNEL = "loom_generation"
+# The runtime overrides' kind, on org '' (`server.core.pg_overrides`).
+CONFIG = "config"
+# The model provider configurations' kind, on org ''
+# (`server.insights.store.pg_provider_configuration`): apart from `config`, since a rebuild
+# writes its checkpoint every few seconds for as long as it runs.
+PROVIDERS = "providers"
 
 _BUMP = (
     "INSERT INTO loom.cache_generations AS g (org, kind, generation) VALUES ($1, $2, 1) "
@@ -32,6 +41,8 @@ _NOTIFY = (
     "FROM unnest($2::text[]) AS n"
 )
 READ_ALL = "SELECT org, kind, generation FROM loom.cache_generations"
+_KIND = "SELECT org, generation FROM loom.cache_generations WHERE kind = $1"
+_KIND_OF = f"{_KIND} AND org = ANY($2::text[])"
 
 
 def notice(kind: str, generation: int, org: str, namespace: str = "") -> str:
@@ -55,18 +66,38 @@ async def send(notices: Sequence[str]) -> None:
     await pg.execute(_NOTIFY, CHANNEL, list(notices))
 
 
-async def notify(notices: Sequence[str]) -> None:
-    """Send `notices` after the commit that bumped them, tried twice, then logged."""
+async def notify(notices: Sequence[str], *, strict: bool = False) -> None:
+    """Send `notices` after the commit that bumped them, tried twice, then logged. With
+    `strict` the second failure raises instead, so the change answers an error rather than
+    success unheard."""
     if not notices:
         return
     for attempt in (1, 2):
         try:
             await send(notices)
             return
-        except Exception as e:  # noqa: BLE001 — the change committed; the caches' TTL bounds it
+        except Exception as e:  # logged: the TTL bounds a change; re-raised for a strict one
             if attempt == 2:
+                if strict:
+                    raise
                 log.warning(
                     "cache generations: notices %s not sent: %s",
                     log_value(", ".join(notices)),
                     log_value(e),
                 )
+
+
+async def kind_rows(kind: str, orgs: Sequence[str] | None = None) -> dict[str, int]:
+    """Each org's generation of `kind`, read on the pool: every org's, or only `orgs`' (by
+    the primary key). An org with no row has generation 0 and is left out."""
+    if orgs is None:
+        rows = await pg.fetch(_KIND, kind)
+    else:
+        rows = await pg.fetch(_KIND_OF, kind, list(orgs))
+    return {str(r["org"]): int(r["generation"]) for r in rows}
+
+
+async def current(kind: str, org: str = "") -> int:
+    """`org`'s generation of `kind` now, 0 before its first bump: a poll-only kind's reader
+    reads its rows again only when this is not the generation it last read them at."""
+    return (await kind_rows(kind, [org])).get(org, 0)

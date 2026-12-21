@@ -1,11 +1,12 @@
 """A copied tracker record keeps upstream identities and complete cursor boundaries."""
 
-import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from server.tracker.domain import github_feed as feed
+from server.tracker.domain.columns import COLUMNS_READ
+from server.tracker.domain.item_ids import item_id
 
 NOW = datetime(2025, 1, 2, tzinfo=UTC)
 
@@ -25,8 +26,8 @@ def item(number: int, seconds: int = 0, **fields):
 
 def test_copied_item_matches_contract_identity_and_defaults():
     row = feed.item_row("widgets/repo", item(7), is_pr=False)
-    assert row["source_id"] == "widgets/repo#7"
-    assert row["id"] == uuid.uuid5(uuid.NAMESPACE_DNS, "github_issue:widgets/repo#7")
+    assert row["source_id"] == "widgets/repo#7" and row["upstream_id"] == ""
+    assert row["id"] == item_id("issue", "widgets/repo#7")
     assert row["author"] == "reader" and row["number"] == 7
     assert row["closed_at"] == datetime(1970, 1, 1, tzinfo=UTC)
     assert row["labels"] == [] and row["is_private"] == 0
@@ -53,6 +54,22 @@ def test_pr_keeps_merge_metadata_and_leaves_review_evidence_unknown():
     assert row["reviewers"] == [] and row["base_branch"] == "main"
     assert row["review_requests_test"] is None and row["has_test"] is None
     assert row["additions"] == 8 and row["deletions"] == 2
+
+
+@pytest.mark.parametrize("is_pr", [False, True])
+def test_a_fed_item_names_every_column_an_item_table_reads(is_pr):
+    row = feed.item_row("widgets/repo", item(7), is_pr=is_pr)
+    assert set(row) == set(COLUMNS_READ["github_prs" if is_pr else "github_issues"])
+
+
+@pytest.mark.parametrize("is_pr,family", [(False, "issue"), (True, "change")])
+def test_a_fed_item_keeps_its_id_through_a_transfer_or_a_visibility_change(is_pr, family):
+    """The id follows the host's node id, which a transfer or a visibility change keeps."""
+    before = feed.item_row("widgets/repo", item(7, node_id="I_kwAB7"), is_pr=is_pr)
+    moved = feed.item_row("widgets/other", item(3, node_id="I_kwAB7"), is_pr=is_pr)
+    assert before["upstream_id"] == moved["upstream_id"] == "I_kwAB7"
+    assert before["id"] == moved["id"] == item_id(family, "I_kwAB7")
+    assert before["source_id"] != moved["source_id"]
 
 
 def test_full_budget_replays_last_incomplete_timestamp():
@@ -132,10 +149,12 @@ def test_invalid_update_time_refuses_checkpoint_and_content():
 
 
 @pytest.mark.parametrize("scope", ["team_feed.*", "`team_feed`.*"])
-def test_writer_grants_accept_only_direct_record_and_metadata_authority(scope):
+@pytest.mark.parametrize("upgrade", ["", ", ALTER ADD COLUMN, DROP VIEW"])
+def test_writer_grants_accept_only_direct_record_and_metadata_authority(scope, upgrade):
+    """`init` adds a column to an older record's item tables and replaces its views."""
     feed.writer_grants(
         [
-            f"GRANT SELECT, INSERT, CREATE TABLE, CREATE VIEW ON {scope} TO writer",
+            f"GRANT SELECT, INSERT, CREATE TABLE, CREATE VIEW{upgrade} ON {scope} TO writer",
             "GRANT SELECT ON system.columns TO writer",
         ],
         "team_feed",
@@ -150,6 +169,8 @@ def test_writer_grants_accept_only_direct_record_and_metadata_authority(scope):
         ["GRANT SELECT ON system.* TO writer"],
         ["GRANT SELECT ON other.* TO writer"],
         ["GRANT SELECT ON team_feed.* TO writer WITH GRANT OPTION"],
+        ["GRANT ALTER ON team_feed.* TO writer"],
+        ["GRANT DROP TABLE ON team_feed.* TO writer"],
         ["GRANT reader_role TO writer"],
         ["GRANT SELECT ON team_feed.* TO writer", "GRANT ALL ON *.* TO writer"],
     ],

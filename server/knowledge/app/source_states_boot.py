@@ -25,7 +25,7 @@ import time
 from datetime import timedelta
 from typing import Any
 
-from server.core import pg, pg_cursors
+from server.core import mode_steps, pg, pg_cursors
 from server.core.ch import query_tag
 from server.core.datetimes import as_aware_utc
 from server.knowledge.app.sources import SOURCES_LEASE_TTL_S
@@ -73,7 +73,7 @@ async def _walk(conn: Any, after: tuple[str, str, str], ch: Any) -> int:
     started = time.monotonic()
     copied_heads = copied_members = detail_bytes = 0
     while keys := await copies.page_keys(after, ch=ch):
-        page = copies.page_of(keys)
+        page = mode_steps.page_of((k, k.size) for k in keys)
         rows = await copies.page_rows(page[0], page[-1], ch=ch)
         registered = await copies.registered(page[0], page[-1], ch=ch)
         last = page[-1]

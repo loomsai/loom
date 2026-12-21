@@ -1,20 +1,27 @@
-"""A source's exclusion rules, the pure part: a typed value parsed into the keys the sync
-and governance compare (and every refusal), the occurrence window across daylight-saving
-changes, a Slack thread link into its thread's key, a stored row decoded only when its
-keys are the value's, and a rule matched against what an item says of itself."""
+"""A source's exclusion rules: a typed value parsed into the keys the sync and governance
+compare (and every refusal), the occurrence window across daylight-saving changes, a
+Slack thread link into its thread's key, a stored row decoded only when its keys are the
+value's, a rule matched against what an item says of itself, the field rules (author,
+label, container, path, length) and what a fetch and a write add for them, the profile
+rows of the rules table, which no reader takes for a rule, and the kinds the dashboard
+offers."""
 
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from server.core.errors import BadConfigError
+from server.knowledge.app.source_rules import decoded
 from server.knowledge.domain import source_rules as sr
-from server.knowledge.domain.discussion import ItemMeta, speaker_key
+from server.knowledge.domain.discussion import ItemMeta, Participant, Turn, TurnMap, speaker_key
+from server.knowledge.domain.source_profile import PROFILE_RULE_KINDS
 from server.knowledge.domain.source_rules import (
     Rule,
     RuleSet,
@@ -26,6 +33,9 @@ from server.knowledge.domain.source_rules import (
     parse_rule,
     thread_value,
 )
+from server.knowledge.domain.sources import KnowledgeSource
+from server.knowledge.store import source_rules as store
+from tests.unit.ch_fake import RecordingCH
 
 ROOT = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 12, 13, 13, 0, tzinfo=UTC)
@@ -86,7 +96,8 @@ def test_each_kind_parses_into_its_keys() -> None:
 @pytest.mark.parametrize(
     ("source_kind", "kind", "value", "note", "reason"),
     [
-        ("slack", "title_contains", {"text": "abc"}, "", "kind_not_ready"),
+        ("web", "title_contains", {"text": "abc"}, "", "kind_not_ready"),
+        ("slack", "meeting", {"meeting_id": "12345678901"}, "", "rule_kind"),
         ("notion", "participant", {"email": "a@b.c"}, "", "rule_kind"),
         ("recording", "thread", {"permalink": "x"}, "", "rule_kind"),
         ("recording", "nope", {"text": "abc"}, "", "rule_kind"),
@@ -268,6 +279,57 @@ def test_a_row_this_build_cannot_read_is_unreadable_never_no_rule(row: dict[str,
         decode_rule(row, source_kind="recording")
 
 
+# ---- profile rows ----
+
+SID = "11111111-2222-4333-8444-555555555555"
+DECKS = KnowledgeSource(org="o", namespace="n", name="decks", kind="gdrive", source_id=SID)
+
+
+def _stored(rule_id: str, kind: str, value: dict[str, str], keys: list[str], v: int) -> Any:
+    return _row(kind, value, keys, rule_id=rule_id, source_id=SID, version=v)
+
+
+def test_decoded_skips_profile_rows() -> None:
+    """A profile row is neither a rule nor unreadable, and adds no version a caller
+    compares."""
+    rows = [_stored("r_1", "title_contains", {"text": "Salary"}, ["t:salary"], 10)]
+    rows += [
+        _stored(f"p_{kind}_a", kind, {"pattern": "ACME-[0-9]+"}, [], 20 + n)
+        for n, kind in enumerate(PROFILE_RULE_KINDS)
+    ]
+    rules, bad = decoded(DECKS, rows)
+    assert [r.rule_id for r in rules.rules] == ["r_1"]
+    assert rules.versions == (("r_1", 10),)
+    assert bad == []
+
+
+def test_decoded_still_refuses_an_unknown_kind() -> None:
+    rows = [
+        _stored("r_1", "title_contains", {"text": "Salary"}, ["t:salary"], 10),
+        _stored("r_2", "future_kind", {"x": "y"}, ["x:y"], 11),
+    ]
+    rules, bad = decoded(DECKS, rows)
+    assert [r.rule_id for r in rules.rules] == ["r_1"]
+    assert bad == ["r_2"]
+
+
+@pytest.mark.source_controls  # the real statements, not the unit stubs
+async def test_every_exclusion_reader_skips_profile_kinds() -> None:
+    """The filter is in the statement, so profile rows use up no read limit; the read
+    that blanks a removed source's rows takes them too."""
+    ch = RecordingCH(strict=False)
+    await store.read_active("o", "n", ["decks"], ch=ch)
+    await store.active_rule_ids("o", [("n", "decks")], ch=ch)
+    await store.rules_version("o", "n", "decks", ch=ch)
+    await store.ruled_sources(ch=ch)
+    await store.read_active("o", "n", ["decks"], with_profile=True, ch=ch)
+    *readers, blanking = ch.calls
+    for call in readers:
+        assert "kind NOT IN {profile_kinds:Array(String)}" in call.sql, call.sql
+        assert call.params["profile_kinds"] == list(PROFILE_RULE_KINDS)
+    assert "profile_kinds" not in blanking.sql and "profile_kinds" not in blanking.params
+
+
 # ---- matching ----
 
 
@@ -401,3 +463,359 @@ def test_each_rule_row_is_its_tables_columns() -> None:
     schema = set(column_names("knowledge_source_rules", materialized=False))
     for row in (added, removed, rewritten):
         assert set(row) == schema, set(row) ^ schema
+
+
+# ---- field rules ----
+
+WIKI = {"label": "listing", "path_prefix": "listing", "min_length": "fetch"}
+
+
+@pytest.fixture
+def wiki(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `wiki` kind whose native spec takes label and path rules on its listing and a
+    length rule at write, as a native kind declares them (`KindSpec.admission`)."""
+    real = sr.kinds.spec
+
+    def spec(kind: str) -> Any:
+        return SimpleNamespace(admission=WIKI) if kind == "wiki" else real(kind)
+
+    monkeypatch.setattr(sr.kinds, "spec", spec)
+
+
+def test_the_rule_kinds_migration_names_its_file_and_holds_no_statement() -> None:
+    files = list((ROOT / "schemas/migrations").glob("*_source_rule_kinds_gate.sql"))
+    assert [p.name for p in files] == [f"{sr.RULE_KINDS_MIGRATION:03d}_source_rule_kinds_gate.sql"]
+    lines = [ln for ln in files[0].read_text().splitlines() if ln.strip()]
+    assert all(ln.startswith("--") for ln in lines)
+
+
+@pytest.mark.usefixtures("wiki")
+def test_each_field_kind_parses_into_its_key() -> None:
+    assert parse_rule("slack", "author", {"author_id": " U0123ABCD "}, "") == (
+        "author",
+        {"author_id": "U0123ABCD"},
+        ("u:u0123abcd",),
+    )
+    assert parse_rule("slack", "author", {"non_human": "true"}, "")[2] == (sr.BOT_AUTHOR,)
+    assert parse_rule("slack", "container", {"container_id": "C0123ABCD"}, "")[1:] == (
+        {"container_id": "C0123ABCD"},
+        ("k:C0123ABCD",),
+    )
+    assert parse_rule("recording", "min_length", {"chars": "0500"}, "")[1:] == (
+        {"chars": "500"},
+        ("n:500",),
+    )
+    _, stored, keys = parse_rule("wiki", "label", {"label": "Security  Review"}, "")
+    assert stored == {"label": "Security  Review"} and keys == ("l:security review",)
+    assert parse_rule("wiki", "path_prefix", {"path": "eng//runbooks/"}, "")[1:] == (
+        {"path": "/eng/runbooks"},
+        ("p:/eng/runbooks",),
+    )
+    # The limits themselves are taken.
+    for kind, value in (
+        ("author", {"author_id": "a" * sr.ID_MAX}),
+        ("container", {"container_id": "c" * sr.ID_MAX}),
+        ("min_length", {"chars": str(sr.MIN_LENGTH_MAX)}),
+        ("min_length", {"chars": "1"}),
+    ):
+        parse_rule("slack", kind, value, "")
+    parse_rule("wiki", "label", {"label": "l" * sr.LABEL_MAX}, "")
+    parse_rule("wiki", "path_prefix", {"path": "/" + "p" * (sr.PATH_MAX - 1)}, "")
+
+
+@pytest.mark.usefixtures("wiki")
+@pytest.mark.parametrize(
+    ("source_kind", "kind", "value", "reason"),
+    [
+        ("recording", "author", {"author_id": "ana"}, "rule_kind"),
+        ("slack", "label", {"label": "security"}, "rule_kind"),
+        ("slack", "path_prefix", {"path": "/eng"}, "rule_kind"),
+        ("gdrive", "container", {"container_id": "F1"}, "rule_kind"),
+        ("slack", "author", {"author_id": "a" * (sr.ID_MAX + 1)}, "value"),
+        ("slack", "author", {"author_id": "ana ito"}, "value"),
+        ("slack", "author", {"author_id": "*bot"}, "value"),
+        ("slack", "author", {"non_human": "yes"}, "value"),
+        ("slack", "author", {"author_id": "U1", "non_human": "true"}, "value"),
+        ("slack", "container", {"container_id": "c" * (sr.ID_MAX + 1)}, "value"),
+        ("slack", "container", {"channel_id": "C1"}, "value"),
+        ("slack", "min_length", {"chars": "0"}, "min_length"),
+        ("slack", "min_length", {"chars": "abc"}, "min_length"),
+        ("slack", "min_length", {"chars": "-5"}, "min_length"),
+        ("slack", "min_length", {"chars": str(sr.MIN_LENGTH_MAX + 1)}, "min_length"),
+        ("slack", "min_length", {"chars": "\u0661\u0662"}, "min_length"),
+        ("wiki", "label", {"label": "l" * (sr.LABEL_MAX + 1)}, "label_long"),
+        ("wiki", "path_prefix", {"path": "/" + "p" * sr.PATH_MAX}, "path_long"),
+        # Bounded as stored, with the leading `/` it gains.
+        ("wiki", "path_prefix", {"path": "p" * sr.PATH_MAX}, "path_long"),
+        ("wiki", "label", {"label": "  "}, "value"),
+    ],
+)
+def test_every_field_rule_refusal_names_its_reason(
+    source_kind: str, kind: str, value: dict[str, str], reason: str
+) -> None:
+    with pytest.raises(BadConfigError) as e:
+        parse_rule(source_kind, kind, value, "")
+    assert e.value.to_detail()["reason"] == reason
+
+
+def test_an_existing_kind_s_preview_form_is_unchanged() -> None:
+    """A dry run made before the field kinds shipped hashes the same added rule."""
+    form = json.dumps(sr.canonical("title_contains", {"text": "Salary"}), sort_keys=True)
+    assert form == '{"kind": "title_contains", "value": {"text": "Salary"}}'
+
+
+def test_the_kinds_each_source_kind_takes() -> None:
+    assert sr.kinds_of("slack") == {"thread", "participant", "title_contains", "document"} | {
+        "author",
+        "container",
+        "min_length",
+    }
+    assert sr.kinds_of("recording") - sr.KINDS_OF["recording"] == {"min_length"}
+    assert sr.kinds_of("web") == frozenset()
+
+
+def test_an_author_rule_compares_ids_without_case_and_a_bot_rule_any_bot() -> None:
+    person = _rule("slack", "author", {"author_id": "U0123ABCD"})
+    bot = _rule("slack", "author", {"non_human": "true"}, "r_2")
+    rules = RuleSet((person, bot), kind="slack")
+    thread = _meta(item_type="slack_thread", author_id="u0123abcd", author_non_human=False)
+    hit = rules.match(person, thread)
+    assert hit is not None and (hit.field, hit.text) == ("author", "u0123abcd")
+    assert rules.match(bot, thread) is None
+    assert rules.excludes(_meta(item_type="slack_thread", author_non_human=True)) == "r_2"
+    long_id = "B" + "0" * sr.MATCHED_CHARS
+    by_bot = rules.match(bot, _meta(author_id=long_id, author_non_human=True))
+    assert by_bot is not None and by_bot.text == long_id[: sr.MATCHED_CHARS]
+    other = _meta(item_type="slack_thread", author_id="U9", author_non_human=False)
+    assert rules.excludes(other) is None
+    unknown = _meta(item_type="slack_thread")
+    assert rules.unchecked(unknown) == ("r_1", "r_2")
+    assert rules.why_unchecked(person, unknown) == "no_author"
+    # A channel-day's author is each message's, judged by its parts.
+    day = _meta(item_type="slack_channel_day", author_id="U0123ABCD", item_rules_only=True)
+    assert rules.match(person, day) is None and rules.unchecked(day) == ()
+
+
+def test_a_channel_day_takes_part_kinds_by_its_parts_and_every_other_kind_whole() -> None:
+    """Fails when the gate's match and the preview disagree on whether a kind judges a
+    channel-day whole: both read PART_KINDS."""
+    assert sr.PART_KINDS == {"participant", "title_contains", "author", "thread"}
+    day = _meta(
+        item_type="slack_channel_day",
+        channel_id="C0123ABCD",
+        thread_ts="1700000000.000100",
+        first_line="salary review",
+        participant_slack_ids=("U0123ABCD",),
+        author_id="U0123ABCD",
+        item_rules_only=True,
+        fetched=True,
+        chars=5,
+    )
+    rules = {
+        "thread": _rule("slack", "thread", {"channel_id": "C0123ABCD", "thread_ts": day.thread_ts}),
+        "participant": _rule("slack", "participant", {"slack_user_id": "U0123ABCD"}),
+        "title_contains": _rule("slack", "title_contains", {"text": "salary"}),
+        "author": _rule("slack", "author", {"author_id": "U0123ABCD"}),
+        "container": _rule("slack", "container", {"container_id": "C0123ABCD"}),
+        "min_length": _rule("slack", "min_length", {"chars": "10"}),
+    }
+    ruleset = RuleSet(tuple(rules.values()), kind="slack")
+    judged_whole = {kind for kind, r in rules.items() if ruleset.match(r, day) is not None}
+    assert judged_whole == set(rules) - sr.PART_KINDS
+
+
+def test_a_container_rule_reads_a_chat_item_s_channel() -> None:
+    rule = _rule("slack", "container", {"container_id": "C0123ABCD"})
+    rules = RuleSet((rule,), kind="slack")
+    assert rules.excludes(_meta(item_type="slack_thread", channel_id="C0123ABCD")) == "r_1"
+    assert rules.excludes(_meta(item_type="slack_thread", channel_id="c0123abcd")) is None
+    day = _meta(item_type="slack_channel_day", channel_id="C0123ABCD", item_rules_only=True)
+    assert rules.excludes(day) == "r_1"
+    assert rules.why_unchecked(rule, _meta(item_type="slack_thread")) == "no_container"
+
+
+@pytest.mark.usefixtures("wiki")
+def test_a_label_and_a_path_rule_match_what_the_item_says() -> None:
+    label = _rule("wiki", "label", {"label": "Security"})
+    path = _rule("wiki", "path_prefix", {"path": "/eng/runbooks"}, "r_2")
+    rules = RuleSet((label, path), kind="wiki")
+    page = _meta(item_type="other_document", labels=("public", "SECURITY"), path="/docs/a")
+    hit = rules.match(label, page)
+    assert hit is not None and (hit.field, hit.text) == ("label", "SECURITY")
+    assert rules.match(path, page) is None
+    for under in ("/eng/runbooks", "eng/runbooks/deploy.md", "/eng//runbooks/x/"):
+        assert rules.match(path, _meta(path=under, labels=())) is not None, under
+    for beside in ("/eng/runbooks-old", "/eng", "/other/eng/runbooks"):
+        assert rules.match(path, _meta(path=beside, labels=())) is None, beside
+    everything = _rule("wiki", "path_prefix", {"path": "/"})
+    assert RuleSet((everything,), kind="wiki").match(everything, _meta(path="a")) is not None
+    silent = _meta(item_type="other_document")
+    assert rules.unchecked(silent) == ("r_1", "r_2")
+    assert [rules.why_unchecked(r, silent) for r in (label, path)] == ["no_labels", "no_path"]
+    assert rules.unchecked(_meta(labels=(), path="/x")) == ()
+
+
+def test_a_length_rule_is_decided_at_write_never_counted_unchecked_on_a_listing() -> None:
+    rule = _rule("recording", "min_length", {"chars": "500"})
+    rules = RuleSet((rule,), kind="recording")
+    listed = _meta()
+    assert rules.why_unchecked(rule, listed) == sr.AT_WRITE
+    assert rules.unchecked(listed) == () and rules.excludes(listed) is None
+    short = sr.Fetched(chars=499).onto(listed)
+    hit = rules.match(rule, short)
+    assert hit is not None and (hit.field, hit.text) == ("length", "499")
+    assert rules.excludes(sr.Fetched(chars=500).onto(listed)) is None
+    # A fetched item whose length is not known (a stored copy read without it) is unchecked.
+    assert rules.why_unchecked(rule, _meta(fetched=True)) == "no_chars"
+
+
+def _chat_map(who: Participant, author_kind: str = "") -> TurnMap:
+    turn = Turn(1, who.name, 0, None, None, None, 0, 5, "", None, author_kind=author_kind)  # type: ignore[arg-type]
+    return TurnMap(
+        kind="chat",
+        item_type="slack_thread",
+        item_time=None,
+        time_precision="turn",
+        recording_start=None,
+        recording_link="",
+        topic="",
+        participants=(who,),
+        turns=(turn,),
+        low_confidence=(),
+        confidence_available=False,
+    )
+
+
+def test_a_turn_s_writer_is_its_participant_s_id_and_kind() -> None:
+    person = _chat_map(Participant("Ana", "", "U0123ABCD"), "person")
+    assert person.author_of(person.turns[0]) == ("U0123ABCD", False)
+    bot = _chat_map(Participant("Build bot", "", "B0000BOT1"), "bot")
+    assert bot.author_of(bot.turns[0]) == ("B0000BOT1", True)
+    agent = _chat_map(Participant("Helper", "", "A0000AGT1"), "agent")
+    assert agent.author_of(agent.turns[0]) == ("A0000AGT1", True)
+    marked = _chat_map(Participant("Hook", "", "", non_human=True))
+    assert marked.author_of(marked.turns[0]) == (None, True)
+    unsaid = _chat_map(Participant("Ana", "", ""))
+    assert unsaid.author_of(unsaid.turns[0]) == (None, None)
+
+
+def test_a_fetch_adds_its_length_and_keeps_who_the_item_says_started_it() -> None:
+    seen = sr.Fetched.of("slack", "hello world", ("label:security",))
+    assert (seen.chars, seen.labels) == (11, None)  # a slack item carries no labels
+    listed = _meta(item_type="slack_thread", author_id="U0123ABCD", author_non_human=False)
+    read = seen.onto(listed)
+    assert read.fetched and read.chars == 11
+    assert (read.author_id, read.author_non_human) == ("U0123ABCD", False)
+    assert (seen.onto(_meta()).author_id, seen.onto(_meta()).author_non_human) == (None, None)
+
+
+@pytest.mark.usefixtures("wiki")
+def test_a_fetch_reads_labels_from_the_kind_s_label_tags() -> None:
+    seen = sr.Fetched.of(
+        "wiki", "text", ("label:Security", "space:ENG", "label: ", "label:Security")
+    )
+    assert seen.labels == ("Security",)
+    assert seen.onto(_meta(labels=("public",))).labels == ("public",)
+    assert sr.labels_of(()) == ()
+
+
+def test_a_write_records_container_labels_and_path_never_the_author() -> None:
+    meta = _meta(
+        container="PRJ-12",
+        labels=tuple(f"label {n}" for n in range(60)) + ("x" * 150,),
+        path="/eng/runbooks",
+        author_id="U0123ABCD",
+    )
+    md = sr.recorded_fields(meta)
+    assert set(md) == {sr.CONTAINER_KEY, sr.LABELS_KEY, sr.PATH_KEY}
+    assert md[sr.CONTAINER_KEY] == "PRJ-12" and md[sr.PATH_KEY] == "/eng/runbooks"
+    assert md[sr.LABELS_KEY] == [f"label {n}" for n in range(sr.STORED_LABELS)]
+    assert "U0123ABCD" not in json.dumps(md)
+    assert sr.recorded_fields(_meta()) == {}
+
+
+@pytest.mark.usefixtures("wiki")
+def test_a_copy_known_to_carry_no_label_reads_back_as_none_not_unknown() -> None:
+    """Fails when an item known to carry no label is stored as one that never said, so
+    a preview or sweep counts its copy unchecked (`no_labels`) though the write decided
+    every label rule on it."""
+    md = sr.recorded_fields(_meta(labels=()))
+    assert md == {sr.LABELS_KEY: []}
+    copy = sr.stored_meta(_meta(), md, chars=None)
+    assert copy.labels == ()
+    rule = _rule("wiki", "label", {"label": "security"})
+    rules = RuleSet((rule,), kind="wiki")
+    assert rules.why_unchecked(rule, copy) == "" and rules.excludes(copy) is None
+
+
+@pytest.mark.usefixtures("wiki")
+def test_a_write_records_no_value_a_cut_could_match_wrongly() -> None:
+    """Fails when a container or label longer than a rule may name is stored cut, where
+    the cut could equal a rule the whole value does not, or when a long path's record
+    matches other path rules than the whole path does."""
+    container, label = "C" * (sr.ID_MAX + 1), "x" * (sr.LABEL_MAX + 1)
+    md = sr.recorded_fields(_meta(container=container, labels=(label, "ok")))
+    assert sr.CONTAINER_KEY not in md and md[sr.LABELS_KEY] == ["ok"]
+    # No rule can name a label that long, so its item is known to carry none a rule names.
+    assert sr.recorded_fields(_meta(labels=(label,))) == {sr.LABELS_KEY: []}
+    folder = "/" + "a" * 600
+    long_path = f"{folder}//{'b' * 600}/c.md"
+    assert sr.recorded_fields(_meta(path=long_path))[sr.PATH_KEY] == folder
+    first = "/" + "z" * (sr.PATH_MAX + 5) + "/c"
+    assert sr.recorded_fields(_meta(path=first))[sr.PATH_KEY] == "/"
+    stored = sr.stored_meta(_meta(), sr.recorded_fields(_meta(path=long_path)), chars=None)
+    for prefix, hit in ((folder, True), ("/" + "a" * 599, False), ("/other", False), ("/", True)):
+        rule = _rule("wiki", "path_prefix", {"path": prefix})
+        rules = RuleSet((rule,), kind="wiki")
+        whole = rules.match(rule, _meta(path=long_path)) is not None
+        assert whole is hit and (rules.match(rule, stored) is not None) is hit, prefix
+
+
+def test_a_stored_copy_reads_what_its_write_recorded() -> None:
+    md = {sr.CONTAINER_KEY: "PRJ-12", sr.LABELS_KEY: ["security"], sr.PATH_KEY: "/eng"}
+    copy = sr.stored_meta(_meta(), md, chars=40)
+    assert (copy.container, copy.labels, copy.path, copy.chars) == (
+        "PRJ-12",
+        ("security",),
+        "/eng",
+        40,
+    )
+    assert copy.fetched
+    bare = sr.stored_meta(_meta(), {sr.LABELS_KEY: "security", sr.PATH_KEY: ""}, chars=None)
+    assert (bare.container, bare.labels, bare.path, bare.chars) == (None, None, None, None)
+    # What the kind's own meta says wins over the metadata.
+    assert sr.stored_meta(_meta(container="C1"), md, chars=None).container == "C1"
+
+
+@pytest.mark.usefixtures("wiki")
+def test_a_stored_field_rule_decodes_only_with_its_value_s_keys() -> None:
+    rule = decode_rule(_row("path_prefix", {"path": "/eng"}, ["p:/eng"]), source_kind="wiki")
+    assert rule.match_keys == ("p:/eng",)
+    bot = decode_rule(_row("author", {"non_human": "true"}, ["u:*bot"]), source_kind="slack")
+    assert bot.match_keys == (sr.BOT_AUTHOR,)
+    for row, kind in (
+        (_row("author", {"author_id": "U1"}, ["u:U1"]), "slack"),  # the key is lower case
+        (_row("path_prefix", {"path": "eng/"}, ["p:/eng"]), "wiki"),  # not as stored
+        (_row("min_length", {"chars": "05"}, ["n:5"]), "slack"),
+        (_row("min_length", {"chars": "5"}, ["n:5"]), "web"),  # the kind takes no rule
+        (_row("label", {"label": "x"}, ["l:x"]), "slack"),
+    ):
+        with pytest.raises(RulesUnreadable):
+            decode_rule(row, source_kind=kind)
+
+
+def test_the_dashboard_offers_each_source_kind_the_rules_it_takes() -> None:
+    """Fails when Add a rule (frontend/src/lib/sourceRules.ts `RULE_CHOICES`) offers a kind
+    the server refuses on a source kind, or leaves one out; a document rule is added from
+    the Library instead."""
+    text = (ROOT / "frontend/src/lib/sourceRules.ts").read_text(encoding="utf-8")
+    block = text[text.index("export const RULE_CHOICES") :]
+    block = block[: block.index("\n};\n")]
+    offered: dict[str, set[str]] = {}
+    for line in block.splitlines()[1:]:
+        if m := re.match(r"\s{2}(\w+): \[", line):
+            source_kind = m.group(1)
+            offered[source_kind] = set()
+        offered[source_kind] |= set(re.findall(r'kind: "(\w+)"', line))
+    served = set(sr.KINDS_OF) | set(sr.STAGE)
+    assert offered == {k: set(sr.kinds_of(k)) - {"document"} for k in served}

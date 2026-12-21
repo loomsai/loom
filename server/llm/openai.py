@@ -365,9 +365,8 @@ class OpenAILLMClient:
         from server.observability.genai import generation_span
         from server.observability.provider_health import recording
 
-        # Span covers the WHOLE retry loop: tenacity retries up to 4
-        # attempts and only the last one's usage is returned, so timing a
-        # single attempt would under-report latency by up to 4x.
+        # Span covers the WHOLE retry loop: only the last attempt's usage is
+        # returned, so timing a single attempt would under-report latency.
         with generation_span(provider=self.provider, model=self.model) as gen:
             # A failure after the retries (or a non-retryable one, or an
             # unreadable answer) marks the provider failing for /v1/health.
@@ -397,7 +396,7 @@ class OpenAILLMClient:
             **customer.headers(who),
         }
         payload = wire.payload(model, call)
-        async for attempt in retrying():
+        async for attempt in retrying(self.provider):
             with attempt:
                 gen.note_attempt()
                 r = await _post(client, url, headers, payload)

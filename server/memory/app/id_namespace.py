@@ -5,6 +5,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from server.core.datetimes import naive_utc_now, to_naive_utc
+from server.core.errors import ValidationError
+from server.core.naming import WILDCARD_REFUSED
 from server.operations.base import Role
 
 if TYPE_CHECKING:
@@ -35,6 +37,14 @@ async def namespace_for_id(
         return None
     request_work.note_row_namespace(org, reachable[0])
     return reachable[0]
+
+
+def refuse_wildcard_row(namespace: str) -> None:
+    """A row stored under `*` is read and erased, never revised: a write by id names no
+    namespace the transports could refuse (`gates.wildcard_refusal`), so each writer by id
+    calls this on the row's own namespace."""
+    if namespace == "*":
+        raise ValidationError(WILDCARD_REFUSED)
 
 
 async def live_head_by_id(org: str, namespace: str, memory_id: str) -> MemoryRow | None:

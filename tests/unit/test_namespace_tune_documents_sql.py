@@ -2,7 +2,8 @@
 
 The sample picks live documents by a hash of their source_uri, the same pick on every
 read, reads a text document's text only when it is short enough and never an ingested
-one's (its artifact is read instead), and folds a document written twice under FINAL.
+one's (its artifact is read instead), and folds a document written twice under FINAL. A
+text too long to load spends none of the sample's total under the app's own bounds.
 The writers count documents per agent. The per-format reads find the sources whose current
 job failed format_unavailable (not one a later write replaced, not one whose newer job
 published) with what their format is read from, and the published extractions per format
@@ -16,9 +17,10 @@ from typing import Any
 
 import pytest
 
+from server.knowledge.app import tune
 from server.knowledge.store import inspect as inspect_store
 from server.knowledge.store import tune as store
-from tests.unit.clickhouse_local import CLICKHOUSE, ddl, run
+from tests.unit.clickhouse_local import CLICKHOUSE, LocalCH, ddl, run
 
 pytestmark = pytest.mark.skipif(CLICKHOUSE is None, reason="clickhouse binary not installed")
 
@@ -170,7 +172,11 @@ def test_the_writers_count_live_documents_per_agent() -> None:
 
 
 def test_the_sources_failed_for_their_format_carry_what_it_is_read_from() -> None:
-    rows = _go(inspect_store.format_unavailable_sources("o", "ns", lease_s=120.0, ch=_Local()))
+    rows = _go(
+        inspect_store.format_unavailable_sources(
+            "o", "ns", lease_s=120.0, cancels=None, ch=_Local()
+        )
+    )
     got = {
         r["source_uri"]: (r["ingestion_id"], r["filename"], r["content_type"], r["declared_format"])
         for r in rows
@@ -219,3 +225,40 @@ def test_the_sample_reads_text_only_up_to_its_total() -> None:
     assert texts and sum(int(r["chars"]) for r in texts) <= 40
     cut = [r for r in every if not r["artifact_sha256"] and int(r["chars"]) <= 20]
     assert [r["source_uri"] for r in texts] == [r["source_uri"] for r in cut][: len(texts)]
+
+
+def test_a_text_too_long_to_load_spends_none_of_the_sample() -> None:
+    """Under namespace.tune's own bounds, a text longer than the whole sample, first in
+    hash order, is left unread and spends none of the total: every text after it is read
+    and loaded."""
+    uris = [f"docs/{i}.md" for i in range(12)]
+    order = [
+        r["u"]
+        for r in run(
+            [],
+            "SELECT arrayJoin({uris:Array(String)}) AS u ORDER BY cityHash64(u), u",
+            {"uris": uris},
+        )
+    ]
+    big, small = order[0], order[1:]
+    # Two characters a repeat: one repeat makes at most 1,000,000.
+    local = LocalCH(
+        ddl("documents"),
+        "INSERT INTO loom.documents (org, namespace, source_uri, content, version) "
+        f"SELECT 'o', 'ns', '{big}', repeat('xy', {tune.MAX_SAMPLE_CHARS // 2 + 1}), 1",
+        *(_doc(u, content="y" * 10_000) for u in small),
+    )
+    rows = _go(
+        store.sample_documents(
+            "o",
+            "ns",
+            limit=50,
+            max_chars=tune.MAX_DOCUMENT_CHARS,
+            total_chars=tune.MAX_SAMPLE_CHARS,
+            ch=local,
+        )
+    )
+    assert [r["source_uri"] for r in rows] == order
+    assert rows[0]["text"] == "" and all(r["text"] == "y" * 10_000 for r in rows[1:])
+    docs, unread = _go(tune._load("o", "ns", rows))
+    assert unread == 1 and [d.uri for d in docs] == small

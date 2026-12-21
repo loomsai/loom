@@ -205,7 +205,7 @@ async def _owned(monkeypatch, *, fault=None):
 
     proc = Process()
     monkeypatch.setattr(child.asyncio, "create_subprocess_exec", AsyncMock(return_value=proc))
-    lease = SimpleNamespace(fresh=lambda: True, remaining_s=lambda: 10)
+    lease = SimpleNamespace(fresh=lambda: True, remaining_s=lambda: 10, token=None)
     workers = child.ChildWorkers(lease, retire_child=barrier.retire_reaped_process)
     await workers._spawn()
     if fault == "parent_changed":
@@ -224,7 +224,7 @@ async def test_naturally_exited_owned_child_is_retired_within_restart_delay(monk
     class StopLoop(Exception):
         pass
 
-    async def record_with_elapsed_proof(_, *, ch=None):
+    async def record_with_elapsed_proof(_, *, ch=None, last_beat=None):
         clock[0] += 0.4
 
     async def stop_after_restart_delay(delay):

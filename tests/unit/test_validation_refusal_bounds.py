@@ -10,7 +10,7 @@ import logging
 from typing import Any
 
 import pytest
-from pydantic import BaseModel, ValidationError, create_model
+from pydantic import BaseModel, ValidationError, create_model, model_validator
 
 import server.transport.mcp_call as mcp_call
 from server.core.errors import (
@@ -21,10 +21,10 @@ from server.core.errors import (
     cut_text,
     listed_errors,
 )
+from server.core.listed_names import NAME_NOT_SHOWN
 from server.operations.base import Operation
 from server.operations.registry import ALL_OPERATIONS
 from server.transport._common import errors_more, validation_errors
-from server.transport.arg_check import NAME_NOT_SHOWN
 from tests.unit.nesting_transports import IDENT, Transports, arrays, probe, wire
 
 _REAL = {op.name: op for op in ALL_OPERATIONS}
@@ -255,12 +255,13 @@ def test_an_ordinary_refusal_reads_as_it_is_documented(env: dict[str, Any]) -> N
 
 
 @pytest.mark.parametrize(
-    "org", ["b" * 100_000, ["b" * 100_000]], ids=["a-long-string", "a-list-holding-one"]
+    "org", ["b" * 2_048, ["b" * 100_000]], ids=["the-longest-sent", "a-list-holding-one"]
 )
 def test_the_org_refusal_does_not_repeat_an_org_that_cannot_be_listed(
     env: dict[str, Any], org: Any
 ) -> None:
-    """Fails when the refusal of another org repeats a name past the listing bound."""
+    """Fails when the refusal of another org repeats a name past the listing bound: the
+    longest org a call may send (2,048 bytes), or one that is no string."""
     op = env["ops"]["memory.get"]
     answer = env["wired"].frames(op, {**IDENT, "org": org, "memory_key": "k"}, batch=False)
     assert answer.status_code == 200
@@ -433,3 +434,20 @@ def test_a_listed_error_keeps_scalar_context_and_leaves_out_the_rest() -> None:
         },
         {"type": "value_error", "loc": [], "msg": "m"},
     ]
+
+
+class _Picky(BaseModel):
+    a: int = 0
+
+    @model_validator(mode="after")
+    def _pick(self) -> _Picky:
+        raise ValueError("pick one")
+
+
+def test_a_validators_refusal_is_listed_in_its_own_words() -> None:
+    """Fails when a ValueError a validator raises is listed with pydantic's
+    "Value error, " in front of its sentence."""
+    with pytest.raises(ValidationError) as refused:
+        _Picky()
+    [listed] = validation_errors(refused.value)
+    assert (listed["type"], listed["loc"], listed["msg"]) == ("value_error", [], "pick one")

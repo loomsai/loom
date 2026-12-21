@@ -1,7 +1,8 @@
-"""The payload restore horizon: how long after ClickHouse came to hold a revision the
-Postgres authority keeps its payload, so a restore from any ClickHouse backup a restore may
-use finds it again (docs/architecture/storage-authority.md, "Payload clearing"). The payload
-clearing worker clears past it; the journal's partition worker reports how far past it the
+"""The restore horizon: how long the Postgres authority's journal keeps a revision after its
+commit, or after its delivery when that came more than `pg_memory.LATE_DELIVERY_S` later, so
+a restore from any ClickHouse backup a restore may use finds it again
+(docs/operations/backup-and-recovery.md, "The Postgres journal and a ClickHouse restore").
+The journal's partition worker drops the partitions past it and reports how far past it the
 oldest partition's hour ended."""
 
 from __future__ import annotations
@@ -11,8 +12,9 @@ import math
 from server.core import pg
 from server.settings import settings
 
-# Minutes the horizon keeps beyond the backup interval: the replica a backup reads lagging
-# the one that took the insert, and clock skew between Postgres and the backup host
+# Minutes the horizon keeps beyond the backup interval: up to `pg_memory.LATE_DELIVERY_S`
+# from a commit to an unstamped delivery, the replica a backup reads lagging the one that
+# took the insert, and clock skew between Postgres and the backup host
 # (docs/operations/backup-and-recovery.md).
 # not a setting: the documented horizon arithmetic is built on it
 BACKUP_MARGIN_MINUTES = 60

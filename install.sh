@@ -67,13 +67,32 @@ main() {
     }'
   }
 
+  # bool_of VALUE: true or false for a value the server reads as a boolean, in any
+  # letter case; nothing for another value.
+  bool_of() {
+    case $(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') in
+      1 | t | true | y | yes | on) printf true ;;
+      0 | f | false | n | no | off) printf false ;;
+    esac
+  }
+
   # Settings this run is given that .env keeps, so a later `docker compose` in the
-  # install directory, which reads only .env, uses the same address and images.
+  # install directory, which reads only .env, uses the same address and images. The
+  # adoption telemetry switch is kept on its own, after them.
   KEPT_SETTINGS="LOOM_PORT LOOM_BIND_HOST LOOM_IMAGE_REPOSITORY LOOM_EXTRACTOR_IMAGE_REPOSITORY LOOM_CLICKHOUSE_IMAGE"
   # given KEY: the value this run was given for KEY, empty when none.
   given() {
     eval "printf '%s' \"\${$1-}\""
   }
+  # LOOM_ADOPTION_TELEMETRY_ENABLED given to this run, read as true or false as the
+  # server reads a boolean; another value stops the run before .env is written. Empty
+  # when none was given, whatever the caller's environment holds as `telemetry`.
+  telemetry=
+  if [ -n "${LOOM_ADOPTION_TELEMETRY_ENABLED-}" ]; then
+    telemetry=$(bool_of "$LOOM_ADOPTION_TELEMETRY_ENABLED")
+    [ -n "$telemetry" ] \
+      || fail "LOOM_ADOPTION_TELEMETRY_ENABLED takes true or false: $LOOM_ADOPTION_TELEMETRY_ENABLED"
+  fi
   for key in $KEPT_SETTINGS; do
     case $(given "$key") in
       *[!A-Za-z0-9._:/@-]*) fail "$key has a character .env cannot keep: $(given "$key")" ;;
@@ -232,16 +251,28 @@ main() {
     printf '"%s"' "$(printf '%s' "$1" | sed 's/[\\"$]/\\&/g')"
   }
 
-  # get_env KEY: KEY's value in .env, empty when the file or the key is missing;
-  # one pair of quotes around it, or an unquoted value's trailing comment, is
-  # dropped, as Compose reads it.
+  # get_env KEY: KEY's value on its last line in .env, empty when the file or the key
+  # is missing. As Compose does, it drops leading blanks, ends a quoted value at its
+  # closing quote (an escaped \" does not end it) and drops the rest of the line, and
+  # drops an unquoted value's trailing comment and blanks. Escapes and ${...} stay as
+  # written.
   get_env() {
     [ -f "$INSTALL_DIR/.env" ] || return 0
     awk -F= -v key="$1" '
       $1 == key { value = substr($0, length(key) + 2) }
       END {
-        if (value ~ /^".*"$/ || value ~ /^\047.*\047$/) value = substr(value, 2, length(value) - 2)
-        else { sub(/[ \t]+#.*$/, "", value); sub(/[ \t]+$/, "", value) }
+        sub(/^[ \t]+/, "", value)
+        quote = substr(value, 1, 1)
+        if (quote == "\"" || quote == "\047") {
+          inner = ""
+          for (i = 2; i <= length(value); i++) {
+            c = substr(value, i, 1)
+            if (c == quote) break
+            if (c == "\\" && quote == "\"") { c = c substr(value, i + 1, 1); i++ }
+            inner = inner c
+          }
+          value = inner
+        } else { sub(/[ \t]+#.*$/, "", value); sub(/[ \t]+$/, "", value) }
         print value
       }
     ' "$INSTALL_DIR/.env"
@@ -339,6 +370,8 @@ main() {
     mv "$tmp_dir/env.updated" "$INSTALL_DIR/.env"
   }
 
+  # A new install, until its memory check passes (below).
+  pending="$INSTALL_DIR/.memory-check-pending"
   # .env holds the JWT secret and any ClickHouse password, so it is never
   # world-readable, not even between a write and the chmod.
   saved_umask=$(umask)
@@ -355,7 +388,7 @@ main() {
       "$bundle/env.example" >"$INSTALL_DIR/.env"
     printf 'Created %s/.env\n' "$INSTALL_DIR"
     # A new install gets the memory check once it is up (below); an upgrade does not.
-    : >"$INSTALL_DIR/.memory-check-pending"
+    : >"$pending"
   else
     printf 'Preserved existing %s/.env\n' "$INSTALL_DIR"
     had_env=1
@@ -405,6 +438,26 @@ main() {
   for key in $KEPT_SETTINGS; do
     [ -z "$(given "$key")" ] || set_env "$key" "$(given "$key")"
   done
+  # The adoption telemetry switch this run was given, read as true or false above. On is
+  # the default, so a run that turns it on leaves no line that sets it: where .env holds
+  # no commented opt-out line (the template's), the first such line becomes one, so the
+  # template's "uncomment to turn it off" still has a line to uncomment.
+  case $telemetry in
+    false) set_env LOOM_ADOPTION_TELEMETRY_ENABLED false ;;
+    true)
+      awk -v off="# LOOM_ADOPTION_TELEMETRY_ENABLED=false" -v key="LOOM_ADOPTION_TELEMETRY_ENABLED=" '
+        { line[NR] = $0 }
+        $0 == off { commented = 1 }
+        END {
+          for (i = 1; i <= NR; i++) {
+            if (index(line[i], key) != 1) print line[i]
+            else if (!commented) { print off; commented = 1 }
+          }
+        }
+      ' "$INSTALL_DIR/.env" >"$tmp_dir/env.updated"
+      mv "$tmp_dir/env.updated" "$INSTALL_DIR/.env"
+      ;;
+  esac
   # A model server on this machine (Ollama) for Loom's model jobs, no key:
   # offered on a new install when Ollama answers here. An install already set up keeps
   # its models (the dashboard's Models & keys does not show in .env).
@@ -428,11 +481,10 @@ main() {
     # hosted model's judgment: both off rather than on the small model.
     set_env LOOM_MEMORY_EXTRACT_VERIFY_MODELS ""
     set_env LOOM_MEMORY_CONFLICT_RESOLVER_ENABLED false
-    # A CPU reads a long prompt for minutes; the hosted default would cut it short. A
-    # server that timed out once answers no faster on a retry, so a call is tried once,
-    # and the extraction queue's pass (its lease follows) outlasts several calls.
+    # A CPU reads a long prompt for minutes; the hosted default would cut it short. An
+    # attempt that long outlasts the retry budget, so a call that timed out is not tried
+    # again, and the extraction queue's pass (its lease follows) outlasts several calls.
     set_env LOOM_LLM_REQUEST_TIMEOUT_S 900
-    set_env LOOM_LLM_RETRY_ATTEMPTS 1
     set_env LOOM_EXTRACTION_QUEUE_MAX_BATCHES_PER_PASS 1
     set_env LOOM_EXTRACTION_QUEUE_MAX_PASS_SECONDS 3600
     # A replay too long for this machine fails on its second try rather than hold the
@@ -457,8 +509,35 @@ main() {
     [ "$(uname -s)" = Darwin ] \
       || printf 'With Docker Engine on Linux the container reaches Ollama only beyond loopback: run Ollama with OLLAMA_HOST=0.0.0.0 and keep port 11434 closed to the network\n'
   fi
+  # The model server on this machine answers the container over plain HTTP with no key,
+  # so restricted content goes to it only while this allowance names its host. A new
+  # local preset or an upgraded one gets it; an allowance already in .env stays as it is.
+  case $(get_env LOOM_LOCAL_LLM_BASE_URL) in
+    *://host.docker.internal | *://host.docker.internal[:/]*)
+      grep -q '^LOOM_MODEL_ENDPOINT_INSECURE_ALLOWED=' "$INSTALL_DIR/.env" \
+        || set_env LOOM_MODEL_ENDPOINT_INSECURE_ALLOWED '{"host.docker.internal":"the model server on this machine"}'
+      ;;
+  esac
   chmod 600 "$INSTALL_DIR/.env"
   umask "$saved_umask"
+
+  # Said on every run while .env leaves telemetry on, before the server starts; the marker
+  # cannot tell a first start from a later one, so the Ctrl-C step is stated as a condition.
+  if [ "$(bool_of "$(get_env LOOM_ADOPTION_TELEMETRY_ENABLED)")" != false ]; then
+    printf '\nAdoption telemetry is on. The server sends ClickHouse a usage report every 12 hours and an activity snapshot every 30 minutes: an installation UUID, versions, request and active-user counts, and the email domains of namespace contact addresses with their activity, which the public adoption page lists (https://loom.clickhouse.com/adoption). No full email address, name, content or credential is sent.\n'
+    if [ ! -f "$pending" ] && [ "$SKIP_START" = 1 ]; then
+      # A rerun that starts nothing would leave the running server as it is, and
+      # recreating it now would also start the release and settings this run wrote.
+      printf 'The server reports while it runs. To turn it off, set LOOM_ADOPTION_TELEMETRY_ENABLED=false in %s/.env before the server next starts on these files (the install command without LOOM_SKIP_START=1 starts it).' "$INSTALL_DIR"
+    elif [ ! -f "$pending" ]; then
+      printf 'The server reports while it runs. To turn it off, run the install command again with LOOM_ADOPTION_TELEMETRY_ENABLED=false in front of `sh loom-install.sh`.'
+    elif [ "$SKIP_START" = 1 ]; then
+      printf 'If the server of this install has not run before, no report has gone out: to turn it off before it starts, run the install command again with LOOM_ADOPTION_TELEMETRY_ENABLED=false in front of `sh loom-install.sh`.'
+    else
+      printf 'If the server of this install has not run before, its first report goes out once it starts. To keep it from going out, stop this run with Ctrl-C while the images download, before Compose starts the server, and run the install command again with LOOM_ADOPTION_TELEMETRY_ENABLED=false in front of `sh loom-install.sh`.'
+    fi
+    printf ' What is sent: https://github.com/%s/blob/main/docs/features/observability/telemetry.md#self-hosted-adoption\n' "$REPOSITORY"
+  fi
 
   if [ "$SKIP_START" = 1 ]; then
     printf 'Installed Loom %s stack files in %s\n' "$version" "$INSTALL_DIR"
@@ -578,7 +657,6 @@ main() {
   found() {
     grep -q '"found"[[:space:]]*:[[:space:]]*true' "$tmp_dir/api.out"
   }
-  pending="$INSTALL_DIR/.memory-check-pending"
   # A new install, until its check passes: also a rerun after a run that stopped
   # before this point (a taken port, a failed pull) or whose check failed.
   first_up=

@@ -127,6 +127,123 @@ async def test_under_postgres_the_newer_of_the_head_and_clickhouse_answers(
     assert "superseded_at IS NULL" not in sql  # a newer deleted row outranks a live one
 
 
+class _LaggingRows(StubCH):
+    """A replica that lags: `behind` answers a read without sequential consistency and
+    `current` one with it, each filtered to the columns the statement selects.
+    `sequential` holds, per statement, whether it read with sequential consistency."""
+
+    def __init__(self, behind: dict[str, Any], current: dict[str, Any]) -> None:
+        super().__init__()
+        self.behind, self.current = behind, current
+        self.sequential: list[bool] = []
+
+    async def query_all(self, sql, params=None):
+        from server.core import ch as ch_module
+
+        self.sequential.append(ch_module.sequential_reads_active())
+        row = self.current if self.sequential[-1] else self.behind
+        narrow = "protected_at" in sql and "content" not in sql
+        keep = ("source_uri", "version", "protected_by", "protected_at")
+        return [{c: row[c] for c in keep} if narrow else row]
+
+
+@pytest.mark.asyncio
+@pytest.mark.review_rules  # the store's own read of a protection, not the stand-in
+@pytest.mark.parametrize(("ch_version", "reads"), [(5, [False]), (6, [False, True])])
+async def test_under_postgres_an_own_write_read_answers_no_name_an_erasure_replaced(
+    monkeypatch: pytest.MonkeyPatch, ch_version: int, reads: list[bool]
+) -> None:
+    """Fails when an own-write read answers a name a user erasure replaced, as a replica
+    read without sequential consistency still holds it: a write would store the name
+    again under its claim. At the head's version (the first case) the head, which the
+    erasure rewrites before ClickHouse, answers for a person column it holds as
+    `<erased>`, in one statement; every other column is ClickHouse's, a name the head
+    still holds too. A row newer than its head (the second case) is read again with
+    sequential consistency and answers as that read holds it. A read that is no own
+    write sends the one statement in both cases."""
+    from server.core import pg
+    from server.erasure.domain.scopes import ERASED
+    from server.knowledge.store import documents, pg_documents
+
+    ana, bo, uri = "human:ana@example.com", "human:bo@example.com", "kb://policy.md"
+    behind = {
+        **_doc_row(),
+        "version": ch_version,
+        "title": "clickhouse",
+        "published_by": ana,
+        "protected_by": ana,
+        "protected_at": datetime(2026, 5, 1, tzinfo=UTC),
+        "hidden_visible_by": bo,
+    }
+    rewritten = {"published_by": ERASED, "protected_by": ERASED}
+    head = {**behind, "version": 5, "title": "head", **rewritten}
+
+    async def _heads(
+        org: str, namespace: str, uris: list[str], *, columns: tuple[str, ...]
+    ) -> dict[str, Any]:
+        row = {c: head[c] for c in columns} if columns else head
+        return {uri: pg_documents.Head(row, owed=False)}
+
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_documents, "heads", _heads)
+    ch = _LaggingRows(behind, {**behind, **rewritten})
+    out = await get_one("clickhouse", "ns", uri, own_write=True, ch=ch)
+    assert out is not None and ch.sequential == reads
+    assert (out.title, out.published_by, out.protected_by, out.hidden_visible_by) == (
+        "clickhouse",
+        ERASED,
+        ERASED,
+        bo,
+    )
+    # A read of the protection alone answers the same name, in as many statements.
+    ch = _LaggingRows(behind, {**behind, **rewritten})
+    assert (await documents.protections("clickhouse", "ns", [uri], ch=ch))[uri] == (
+        ERASED,
+        behind["protected_at"],
+    )
+    assert ch.sequential == reads
+    ch = _LaggingRows(behind, {**behind, **rewritten})
+    assert await get_one("clickhouse", "ns", uri, ch=ch) is not None
+    assert ch.sequential == [False]
+
+
+@pytest.mark.asyncio
+async def test_under_postgres_an_own_write_read_reads_a_deleted_source_with_no_head_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fails when an own-write read answers a deleted source that has no head as a
+    replica read without sequential consistency holds it: a restore writes that row
+    back, with a name a user erasure replaced since. Fails too when a read that is no
+    own write sends a second statement for it."""
+    from server.core import pg
+    from server.erasure.domain.scopes import ERASED
+    from server.knowledge.store import pg_documents
+
+    async def _heads(
+        org: str, namespace: str, uris: list[str], *, columns: tuple[str, ...]
+    ) -> dict[str, Any]:
+        return {}
+
+    ana, uri = "human:ana@example.com", "kb://policy.md"
+    behind = {
+        **_doc_row(),
+        "superseded_at": datetime(2026, 5, 2, tzinfo=UTC),
+        "protected_by": ana,
+        "hidden_visible_by": ana,
+    }
+    current = {**behind, "protected_by": ERASED, "hidden_visible_by": ERASED}
+    monkeypatch.setattr(pg, "enabled", lambda: True)
+    monkeypatch.setattr(pg_documents, "heads", _heads)
+    ch = _LaggingRows(behind, current)
+    out = await get_one("clickhouse", "ns", uri, include_superseded=True, own_write=True, ch=ch)
+    assert out is not None and out.superseded_at is not None
+    assert (out.protected_by, out.hidden_visible_by) == (ERASED, ERASED)
+    assert ch.sequential == [False, True]
+    ch = _LaggingRows(behind, current)
+    out = await get_one("clickhouse", "ns", uri, include_superseded=True, ch=ch)
+    assert out is not None and out.protected_by == ana and ch.sequential == [False]
+
+
 @pytest.mark.asyncio
 async def test_under_postgres_a_newer_deleted_row_hides_the_live_head(
     monkeypatch: pytest.MonkeyPatch,
@@ -362,14 +479,16 @@ async def test_under_postgres_a_published_head_an_older_build_purged_is_dropped(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("read", ["get_many_by_uris", "revision_heads", "document_heads"])
-async def test_under_postgres_an_own_write_read_rereads_only_live_sources_with_no_head(
+async def test_under_postgres_an_own_write_read_rereads_the_sources_with_no_head(
     monkeypatch: pytest.MonkeyPatch, read: str
 ) -> None:
     """Read without sequential consistency, a live source with no head may be a row
     since erased or taken back: with `own_write` it is read again with sequential
     consistency, in the statement that confirms a published head ClickHouse lacks. A
-    head-backed source and a deleted one with no head are not read again. The first read
-    is without sequential consistency inside a caller's sequential scope too."""
+    read of rows reads a deleted source with no head again too, since a write stores
+    what it holds; a read of heads alone does not. A head-backed source at its head's
+    version is not read again. The first read is without sequential consistency inside
+    a caller's sequential scope too."""
     from server.core import ch as ch_module
     from server.core import pg
     from server.knowledge.store import documents, pg_documents
@@ -427,7 +546,7 @@ async def test_under_postgres_an_own_write_read_rereads_only_live_sources_with_n
     uris = ["a", "b", "c", "d"]
     expected = [
         (uris, False),
-        (["d", "b"] if read == "get_many_by_uris" else ["b"], True),
+        (["d", "b", "c"] if read == "get_many_by_uris" else ["b"], True),
     ]
 
     ch = _CH()
@@ -439,7 +558,7 @@ async def test_under_postgres_an_own_write_read_rereads_only_live_sources_with_n
         await reader("o", "n", uris, own_write=True, ch=ch)
     assert [(p["uris"], p["sequential"]) for _, p in ch.query_all_calls] == expected
 
-    # Without the flag b is not read again.
+    # Without the flag neither b nor c is read again.
     ch = _CH()
     await reader("o", "n", uris, own_write=False, ch=ch)
     reread = [p["uris"] for _, p in ch.query_all_calls[1:]]

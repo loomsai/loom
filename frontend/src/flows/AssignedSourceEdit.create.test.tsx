@@ -71,10 +71,12 @@ const assigned = (over: Record<string, unknown> = {}) => ({
 
 type Handler = (body: Record<string, unknown>, signal?: AbortSignal) => unknown;
 
-/** Answer the form's calls; a call with no handler fails the test. */
-function serve(handlers: { preview?: Handler; assign?: Handler; add?: Handler } = {}) {
+/** Answer the form's calls; a call with no handler fails the test. `lists`: what
+ *  `ops.capabilities` says of access lists. */
+function serve(handlers: { preview?: Handler; assign?: Handler; add?: Handler; lists?: "pending" | "enforced" } = {}) {
   const byPath: Record<string, Handler | undefined> = {
     "/v1/connection.list": () => ({ connections: [] }),
+    "/v1/ops.capabilities": () => ({ access_lists: handlers.lists ?? "pending" }),
     [ADD]: handlers.add,
     [PREVIEW]: handlers.preview,
     [ASSIGN]: handlers.assign,
@@ -208,6 +210,7 @@ describe("assigning a source to a worker subject from Add a source", () => {
       text("Profile digest"),
       screen.getByRole("radiogroup", { name: "Selection" }),
       text("Items"),
+      screen.getByRole("radiogroup", { name: "Who reads" }),
       number("Document limit"),
       screen.getByRole("checkbox", { name: "Start paused" }),
     ];
@@ -223,7 +226,9 @@ describe("assigning a source to a worker subject from Add a source", () => {
     expect(describedBy(text("Worker subject"))).toBe(
       "The subject of the agent that reads the source. It cannot be your own.",
     );
-    expect(describedBy(text("Reader"))).toBe("The reader the host uses for this connection, as the host names it.");
+    expect(describedBy(text("Reader"))).toBe(
+      "The reader the host uses for this connection, as the host names it. Its options are set in the worker's profile; a reader that reports them shows them on the source after its first sync.",
+    );
     expect(describedBy(text("Profile digest"))).toBe("Enter 64 hexadecimal characters.");
     expect(describedBy(text("Items"))).toBe("1 to 1,000 ids, one a line. Every reader of the namespace sees them.");
     expect(describedBy(number("Document limit"))).toBe("The most documents this source keeps.");
@@ -745,5 +750,94 @@ describe("assigning a source to a worker subject from Add a source", () => {
     type(number("Generation"), "0");
     expect(text("Profile digest")).toHaveAttribute("aria-invalid", "true");
     expect(await axeViolations(document.body)).toEqual([]);
+  });
+
+  describe("who reads the copies", () => {
+    const MIRRORED = "Only the people each document's list names";
+    const mirroredRadio = () => screen.getByRole("radio", { name: MIRRORED });
+
+    // Fails when a source can be made mirrored before every replica stores lists, or the
+    // choice is hidden instead of saying why it is not offered.
+    it("before every replica stores lists the choice is listed, unavailable, with its reason", async () => {
+      serve({ preview: () => previewed(), lists: "pending" });
+      open();
+      await choose();
+      await waitFor(() => expect(sent("/v1/ops.capabilities")).toHaveLength(1));
+      expect(screen.getByRole("radio", { name: "Everyone in this namespace" })).toBeChecked();
+      expect(describedBy(mirroredRadio())).toBe("Needs every replica on this release");
+      await userEvent.click(mirroredRadio());
+      expect(mirroredRadio()).not.toBeChecked();
+      expect(screen.queryByRole("spinbutton", { name: "Trust each list for" })).toBeNull();
+      fill();
+      await review();
+      // A source read by everyone sends no `access`: a new source reads `namespace`.
+      expect(sent(PREVIEW)).toEqual([BODY]);
+    });
+
+    // Fails when the bound is sent in the unit typed, the limits show before the server
+    // answered them, or a change to the field leaves the answered limits on screen.
+    it("a mirrored source sends its access and its bound in seconds, and shows the answered limits", async () => {
+      serve({
+        lists: "enforced",
+        preview: () =>
+          previewed({
+            access_rule: {
+              reader_policy: "source_permission_checked",
+              stores_copy: true,
+              later_matches: false,
+              limits: ["groups_not_expanded"],
+            },
+            permission_lag_bound_min_s: 600,
+            permission_lag_bound_max_s: 604_800,
+            permission_lag_bound_default_s: 86_400,
+          }),
+      });
+      open();
+      await choose();
+      fill();
+      await waitFor(() => expect(mirroredRadio()).not.toHaveAttribute("aria-disabled", "true"));
+      await userEvent.click(mirroredRadio());
+      const trust = await screen.findByRole("spinbutton", { name: "Trust each list for" });
+      expect(describedBy(trust)).toBe("Limits show when you review");
+      type(trust, "2");
+      await review();
+      expect(sent(PREVIEW)).toEqual([{ ...BODY, access: "mirrored", permission_lag_bound_s: 7200 }]);
+      expect(describedBy(trust)).toBe(
+        "Between 10 minutes and 168 hours, the cap a platform admin sets for this deployment; 24 hours when left empty",
+      );
+      await userEvent.click(screen.getByRole("radio", { name: "Minutes" }));
+      expect(describedBy(trust)).toBe("Limits show when you review");
+      await review();
+      expect(sent(PREVIEW).at(-1)).toEqual({ ...BODY, access: "mirrored", permission_lag_bound_s: 120 });
+    });
+
+    // Fails when the server's refusal of the bound shows away from its field, or the
+    // field loses what was typed.
+    it("a refused bound shows under its field with the input kept", async () => {
+      const words =
+        "permission_lag_bound_s is at least 600 s on this deployment: each list must be read again before it expires";
+      serve({
+        lists: "enforced",
+        preview: () => {
+          throw refusal(422, "BAD_CONFIG", words);
+        },
+      });
+      open();
+      await choose();
+      fill();
+      await waitFor(() => expect(mirroredRadio()).not.toHaveAttribute("aria-disabled", "true"));
+      await userEvent.click(mirroredRadio());
+      const trust = await screen.findByRole("spinbutton", { name: "Trust each list for" });
+      await userEvent.click(screen.getByRole("radio", { name: "Minutes" }));
+      type(trust, "5");
+      await review();
+      expect(trust).toHaveAttribute("aria-invalid", "true");
+      expect(describedBy(trust)).toBe(words);
+      expect(trust).toHaveValue(5);
+      // Said once, under the field, and not again in the form's alert.
+      expect(screen.getAllByText(words)).toHaveLength(1);
+      expect(alerts().filter((a) => a.includes(words))).toEqual([]);
+      expect(await axeViolations(document.body)).toEqual([]);
+    });
   });
 });

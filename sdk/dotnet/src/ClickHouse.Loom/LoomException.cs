@@ -57,10 +57,23 @@ public sealed class LoomException : Exception
     /// <summary>The whole <c>detail</c> object, for the fields a code adds (such as <c>current_sha256</c>).</summary>
     public JsonElement Detail { get; }
 
-    /// <summary>The error for a non-2xx answer: the envelope's fields, else the status's class.</summary>
+    // The message of the error for an answer with a redirect status. It holds no part of the
+    // answer's body or of its Location header.
+    private const string RedirectMessage =
+        "the server answered a redirect, which the client does not follow: set BaseUrl to the address it redirects to";
+
+    /// <summary>
+    /// The error for a non-2xx answer: the envelope's fields, else the status's class. Nothing of a
+    /// redirect's body is read: its error has the fixed message, the status's class and no code.
+    /// </summary>
     internal static LoomException FromResponse(
         string op, int status, JsonElement? body, string requestId, double? retryAfterHeader)
     {
+        if (status is 301 or 302 or 303 or 307 or 308)
+        {
+            return new LoomException(
+                op, status, "", RedirectMessage, CategoryOf(status), RetryableOf(status), retryAfterHeader, requestId, null, null);
+        }
         JsonElement detail = Json.EmptyObject;
         if (body is { ValueKind: JsonValueKind.Object } b && b.TryGetProperty("detail", out var d))
         {

@@ -263,7 +263,7 @@ async def _embed_chunks(embedder: Any, texts: list[str]) -> list[list[float]]:
     answering []. A held call (`customer.HOLDS`) raises: no chunk is
     unembeddable then, and the caller keeps the projection to retry."""
     try:
-        return await document_vectors(embedder, texts)
+        return await document_vectors(embedder, texts, path="memory")
     except customer.HOLDS:
         raise
     except Exception as e:  # noqa: BLE001 — falls back to one embed per chunk
@@ -271,7 +271,7 @@ async def _embed_chunks(embedder: Any, texts: list[str]) -> list[list[float]]:
         out: list[list[float]] = []
         for i, chunk in enumerate(texts):
             try:
-                out.append(await document_vector(embedder, chunk))
+                out.append(await document_vector(embedder, chunk, path="memory"))
             except customer.HOLDS:
                 raise
             except Exception as chunk_error:  # noqa: BLE001 — this chunk stays unembedded

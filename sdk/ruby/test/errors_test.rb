@@ -99,6 +99,49 @@ class ErrorsTest < LoomTest
     assert_equal 1, @server.requests.size
   end
 
+  REDIRECT_SENTENCE = "the server answered a redirect, which the client does not follow: " \
+                      "set base_url to the address it redirects to"
+
+  # What a redirect's answer can hold: a page, an error body that names a code with a
+  # class of its own, a category, a retry and a wait, a plain detail, and nothing.
+  REDIRECT_BODIES = ["moved to https://other.example/x",
+                     JSON.generate({ detail: { code: "PINNED_CONFLICT", message: "word-a", category: "capacity",
+                                               retryable: true, retry_after_s: 7, pinned_blocker_id: "key-1" } }),
+                     JSON.generate({ code: "RATE_LIMITED", message: "word-a", retryable: true }),
+                     JSON.generate({ detail: "word-a" }), ""].freeze
+
+  [301, 302, 303, 307, 308].each do |status|
+    define_method("test_a_#{status}_answer_is_named_in_a_fixed_sentence_and_sent_once") do
+      REDIRECT_BODIES.each do |body|
+        @server.respond(status, body, { "Location" => "https://other.example/x", "X-Request-Id" => "req-1" })
+        # memory.set is a write the default policy sends again after a retryable answer.
+        loom = client(api_key: "tok", retry_policy: { max_attempts: 3, backoff: 0.0 }, sleeper: ->(_) {})
+
+        error = assert_raises(Loom::Error) { loom.set("k", "word-b") }
+
+        assert_instance_of Loom::Error, error, body
+        assert_equal [status, "", "input", false, nil, "req-1", {}],
+                     [error.status, error.code, error.category, error.retryable?, error.retry_after,
+                      error.request_id, error.detail], body
+        assert_equal "memory.set: HTTP #{status}: #{REDIRECT_SENTENCE}", error.message
+        %w[word-a moved other.example PINNED_CONFLICT RATE_LIMITED key-1].each do |part|
+          refute_includes error.message, part
+        end
+      end
+      assert_equal REDIRECT_BODIES.size, @server.requests.size
+    end
+  end
+
+  def test_an_answer_that_is_no_redirect_keeps_its_body
+    [300, 400].each do |status|
+      respond_json(status, { detail: { code: "VALIDATION", message: "word-a" } })
+
+      error = assert_raises(Loom::Error) { client.get("k") }
+
+      assert_equal "memory.get: HTTP #{status} VALIDATION: word-a", error.message
+    end
+  end
+
   def test_a_connection_that_never_answers_is_a_network_error_that_is_not_retryable
     error = assert_raises(Loom::Error) do
       Loom::Client.new(base_url: "http://127.0.0.1:1", open_timeout: 2).get("k")

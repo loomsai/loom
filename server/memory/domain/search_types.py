@@ -10,7 +10,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+
+if TYPE_CHECKING:
+    from clickhouse_connect.driver.external import ExternalData
 
 # The agent of a promoted row's embedding: shared rows are not agent-scoped.
 SHARED_AGENT = "_shared"
@@ -24,7 +27,34 @@ class _CHClient(Protocol):
         self,
         sql: str,
         params: dict[str, Any] | None = ...,
+        *,
+        external_data: ExternalData | None = ...,
     ) -> list[dict[str, Any]]: ...
+
+
+class OverlayTables(NamedTuple):
+    """An overlay's documents as the gap leg sends them, external tables in the request's
+    body (`server.memory.app.retrieval.gap_leg.overlay`): each document's columns but its
+    vectors as one JSONEachRow line numbered `i`, and its value and key vectors as
+    RowBinary rows of that number."""
+
+    rows: bytes
+    vectors: bytes
+    keys: bytes
+
+
+@dataclass(frozen=True)
+class Overlay:
+    """A namespace's revisions ClickHouse may not hold yet, as a search under the Postgres
+    authority scores them (`server.memory.app.search.overlay`): the search documents the
+    publication lanes will send, scored beside the fact leg and encoded once for every leg
+    of the pass (`tables`), and for each key, (agent, user_id, session_id, memory_key) as
+    `rows.key_in_namespace` reads it, the version through which the fact leg's rows of the
+    key are replaced. Built by `gap_leg.overlay`, which encodes `tables` from `documents`."""
+
+    documents: tuple[dict[str, Any], ...]
+    replaced: Mapping[tuple[str, str, str, str], int]
+    tables: OverlayTables
 
 
 @dataclass(frozen=True)
@@ -41,6 +71,8 @@ class SearchQuery:
     query_vec: list[float]
     top_k: int
     memory_type: str | None = None
+    # Internal, never on the wire: rows of any of these types, when `memory_type` is unset.
+    memory_types: tuple[str, ...] = ()
     user_id: str | None = None
     run_id: str | None = None
     # Read scope (server/identity/domain/read_scope.py): when set, only rows written
@@ -62,6 +94,10 @@ class SearchQuery:
     # cross-namespace fan-out, so multi-workspace search honors the
     # filter uniformly across every namespace the search reads.
     tags: list[str] = field(default_factory=list)
+    # Under a hard `tags` filter, a row must carry every one of them, not any one.
+    tags_every: bool = False
+    # Rows carrying any of these tags are not eligible, whatever `tags_soft` says.
+    exclude_tags: list[str] = field(default_factory=list)
     # Soft-metadata ranking. When *_soft is set, the corresponding filter
     # (tags / category) is dropped from WHERE and instead contributes an
     # additive rank boost (scaled by *_boost), so relevant rows keep surfacing
@@ -199,6 +235,9 @@ class SearchQuery:
     # parameters. When set, the fact leg ranks only the stored vectors that statement
     # names, in place of its live-state tests and its filters. None = today's rows.
     as_of_set: tuple[str, dict[str, Any]] | None = None
+    # Under the Postgres authority, the namespace's revisions ClickHouse may not hold yet,
+    # scored beside the fact leg (`Overlay`). None = the fact leg reads ClickHouse alone.
+    overlay: Overlay | None = None
     # Recency-intent boost. When the query is asking about
     # CURRENT state ("what is my latest X", "where do I work now",
     # "what is my most recent Y"), bias the rank_score toward rows

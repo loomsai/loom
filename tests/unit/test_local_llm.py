@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import asyncio
 
+import httpx
 import pytest
 
 from server.core.llm_provider import resolve_llm_provider
 from server.llm import client as llm_client
 from server.llm import openai as oa
 from server.llm import traits
-from server.llm.local import LocalLLMClient
+from server.llm.local import LocalLLMClient, is_free_local_request
 
 
 class _Resp:
@@ -71,6 +72,46 @@ def test_a_call_goes_to_the_local_root_with_no_key(_setup: _Client) -> None:
     # Ollama ignores the newer cap field without refusing it.
     assert payload["max_tokens"] >= 10 and "max_completion_tokens" not in payload
     assert (result.text, result.provider, result.model) == ("ok", "local", "qwen2.5:3b")
+
+
+def test_model_jobs_use_the_dashboard_root_and_follow_the_live_root_after_reset(
+    _setup: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.llm import local
+
+    saved = "http://localhost:8080/v1"
+    live = "http://localhost:9090/v1"
+    client = LocalLLMClient("custom:3b")
+    settings = local.settings.model_copy()
+    monkeypatch.setattr(local, "settings", settings)
+    settings._dashboard_local_llm_root = saved
+    settings.local_llm_base_url = live
+    asyncio.run(client.complete("s", "u"))
+    assert _setup.calls[-1][0] == saved + "/chat/completions"
+    for root in (saved, live):
+        assert is_free_local_request(httpx.Request("POST", root + "/chat/completions"))
+    settings._dashboard_local_llm_root = ""
+    asyncio.run(client.complete("s", "u"))
+    assert _setup.calls[-1][0] == live + "/chat/completions"
+    assert not is_free_local_request(httpx.Request("POST", saved + "/chat/completions"))
+
+
+def test_removing_a_saved_hosts_permission_stops_the_next_call(
+    _setup: _Client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.core.errors import ModelEndpointInsecure
+    from server.llm import local
+
+    settings = local.settings.model_copy()
+    monkeypatch.setattr(local, "settings", settings)
+    settings._dashboard_local_llm_root = "http://models.example/v1"
+    settings.model_endpoint_insecure_allowed = '{"models.example":"local model server"}'
+    client = LocalLLMClient("custom")
+    asyncio.run(client.complete("s", "u"))
+    settings.model_endpoint_insecure_allowed = "{}"
+    with pytest.raises(ModelEndpointInsecure):
+        asyncio.run(client.complete("s", "u"))
+    assert len(_setup.calls) == 1
 
 
 @pytest.mark.parametrize(("bearer_mode", "priced_as"), [("", "local"), ("bearer", "qwen2.5:3b")])
@@ -282,6 +323,52 @@ def test_the_deployments_model_named_again_runs_on_its_provider(
     monkeypatch.setattr(settings, "conflict_resolver_model", "gpt-oss:20b")
     assert settings.conflict_resolver_provider() == "local"
     assert settings.provider_of("gpt-6-luna") == "openai"
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_model"),
+    [
+        ("", "qwen3:4b"),
+        ("   ", "qwen3:4b"),
+        ("llama3.2:3b", "llama3.2:3b"),
+    ],
+)
+def test_blank_model_uses_the_deployment_default_without_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    expected_model: str,
+) -> None:
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "llm_provider", "local")
+    monkeypatch.setattr(settings, "llm_model", "qwen3:4b")
+
+    llm_client.reset()
+    try:
+        client = llm_client.get_llm_client_without_fallback(model)
+
+        assert client.provider == "local"
+        assert client.model == expected_model
+    finally:
+        llm_client.reset()
+
+
+def test_blank_model_and_default_return_fake_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from server.llm.fake import FakeLLMClient
+    from server.settings import settings
+
+    monkeypatch.setattr(settings, "llm_provider", "local")
+    monkeypatch.setattr(settings, "llm_model", "")
+
+    llm_client.reset()
+    try:
+        client = llm_client.get_llm_client_without_fallback("")
+
+        assert isinstance(client, FakeLLMClient)
+    finally:
+        llm_client.reset()
 
 
 def test_the_setup_check_and_the_runtime_name_one_provider() -> None:

@@ -17,6 +17,7 @@ import server.memory.app.loom_search.repo_decisions as repo_decisions
 from server.auth.context import set_current_auth
 from server.auth.jwt import AuthInfo
 from server.code.domain.index import repos
+from server.core.read_envelope import finish_coverage
 from server.memory.api.models_search import (
     MemorySearchInput,
     MemorySearchOutput,
@@ -28,6 +29,7 @@ from server.memory.app.search.telemetry import credit_merged_hits
 from server.memory.app.search_tag_filter import stamp_row_tags
 from server.memory.domain import code_change
 from server.memory.domain.search_types import SearchHit
+from tests.unit._search_plan import NO_DEADLINE, answered, search_plan, turns_found
 from tests.unit.checked_repo_search_fakes import install_repo_search
 from tests.unit.memory_search_fakes import install_search_fakes
 
@@ -86,9 +88,7 @@ def _svc_hit(key: str, *, sim: float, mtype: str) -> SearchHit:
 
 
 async def _no_conversations(*a: Any) -> Any:
-    from server.knowledge.api.models_conversations import ConversationSearchOutput
-
-    return ConversationSearchOutput(hits=[])
+    return turns_found()
 
 
 def _output(hits: list[_MemorySearchHit]) -> MemorySearchOutput:
@@ -130,7 +130,7 @@ async def _assemble(
 ) -> dict[str, Any]:
     """The loom_search payload search_sections assembles around a memory
     leg that answers `out` (no knowledge hits) for a search addressed to
-    `namespace`; `explain` keeps every row."""
+    `namespace`, with its finished coverage block; `explain` keeps every row."""
     from server.knowledge.api.models_knowledge import KnowledgeSearchOutput
 
     async def memory_leg(inp: MemorySearchInput, *, repo_namespace: str) -> MemorySearchOutput:
@@ -142,22 +142,41 @@ async def _assemble(
     _stub_side_legs(monkeypatch)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory_leg)
     install_repo_search(monkeypatch, knowledge_leg)
-    return await fanout.search_sections(
-        org=ORG,
-        namespace=namespace,
-        agent="a",
-        query=BASE.query,
-        top_k=5,
-        tags=[],
-        kinds_first=[],
-        namespace_scope=namespace_scope,
-        recipe="",
-        bodies="excerpt",
-        page=page,
-        explain=explain,
-        repo_namespace=TRUNK,
-        tracker_plan=None,
+    payload, cov = await fanout.search_sections(
+        await search_plan(
+            org=ORG,
+            namespace=namespace,
+            agent="a",
+            query=BASE.query,
+            top_k=5,
+            tags=[],
+            kinds_first=[],
+            namespace_scope=namespace_scope,
+            recipe="",
+            bodies="excerpt",
+            page=page,
+            explain=explain,
+            repo_namespace=TRUNK,
+            tracker_plan=None,
+        ),
+        NO_DEADLINE,
     )
+    return {**payload, "coverage": finish_coverage(cov, empty=False, view="full").model_dump()}
+
+
+def _held_back(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """The held-back counts of each leg that holds some back."""
+    return {
+        leg["leg"]: leg["held_back"] for leg in payload["coverage"]["legs"] if leg.get("held_back")
+    }
+
+
+def _lead(payload: dict[str, Any]) -> str | None:
+    """The home fact that led and held other hits back: the first memory row; None when
+    no fact led or nothing was held back for it."""
+    if not any(h["reason"] == "home_fact_leads" for h in _held_back(payload).values()):
+        return None
+    return payload["memory"]["results"][0]["memory_key"]
 
 
 def _gate(allowed: set[str]):
@@ -492,18 +511,19 @@ async def test_capture_consent_is_narrowed_to_the_repository_before_any_leg(
     async def narrow_to(org, namespaces):
         order.append(f"narrow:{','.join(namespaces)}")
 
-    async def search_sections(**kw):
-        order.append(f"search:{kw['repo_namespace']}")
-        return {
-            "namespaces_skipped": [],
-            "memory": {"results": []},
-            "knowledge": {"results": []},
-            "profile": {"results": []},
-            "conversations": {"results": []},
-        }
+    async def search_sections(plan, deadline):
+        order.append(f"search:{plan.repo_namespace}")
+        return answered(
+            {
+                "memory": {"results": []},
+                "knowledge": {"results": []},
+                "profile": {"results": []},
+                "conversations": {"results": []},
+            }
+        )
 
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces_to_search)
-    monkeypatch.setattr(handler, "repo_namespace_in_scope", repo_ns)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.repo_namespace_in_scope", repo_ns)
     monkeypatch.setattr("server.observability.capture_consent.narrow_to", narrow_to)
     monkeypatch.setattr(handler, "search_sections", search_sections)
     await handler.handle_search(SearchInput(org=ORG, namespace="me", agent="a", query="why"))
@@ -763,11 +783,16 @@ async def test_a_later_page_keeps_the_repository_docs_and_skips_the_decisions(
         return KnowledgeSearchOutput(results=[doc] if repo_namespace else [], embedding_model="f")
 
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", namespaces_to_search)
-    monkeypatch.setattr(handler, "repo_namespace_in_scope", repo_ns)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.repo_namespace_in_scope", repo_ns)
     monkeypatch.setattr("server.observability.capture_consent.narrow_to", narrow_to)
     _stub_side_legs(monkeypatch)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory_leg)
     install_repo_search(monkeypatch, knowledge_leg)
+
+    async def parked(op: str, org: str, namespace: str, handle: str) -> Any:
+        return "page/p2", 10, {"v": 2, "hits": []}  # the page is still parked
+
+    monkeypatch.setattr("server.memory.app.loom_search.parked.read_page", parked)
     out = await handler.handle_search(
         SearchInput(org=ORG, namespace="me", agent="a", query="why", page="p2")
     )
@@ -799,8 +824,8 @@ async def test_a_decision_answer_first_withholds_leaves_the_mcp_text(monkeypatch
 
     out = _output([_hit("home_fact", 0.8, "me"), _hit("decision:evict", 0.5, TRUNK, "decision")])
     payload = await _assemble(monkeypatch, out)
-    assert payload["withheld"]["memory"] == 1
-    text = mcp_tools.search_answer(payload, {"query": BASE.query}, "me", "s1")["content"][0]["text"]
+    assert _held_back(payload)["memory"]["count"] == 1
+    text = mcp_tools.search_answer(payload, {"query": BASE.query}, "me")["content"][0]["text"]
     assert "[home_fact]" in text and "decision:evict" not in text
 
 
@@ -871,6 +896,7 @@ async def test_a_later_page_says_a_hits_code_changed_on_its_plain_line(monkeypat
         tail=tail,
         namespaces_searched=["me"],
         namespaces_skipped=[],
+        tag_filter=[["repo:kj"], "exact_any", []],  # what a BASE first page parks
     )
 
     class _Parked:
@@ -882,7 +908,7 @@ async def test_a_later_page_says_a_hits_code_changed_on_its_plain_line(monkeypat
     parked = await handle_memory_search(BASE.model_copy(update={"page": handle}))
     assert parked.reader_block == ""
     payload = await _assemble(monkeypatch, parked, page=handle)
-    answer = mcp_tools.search_answer(payload, {"query": BASE.query, "page": handle}, "me", "s1")
+    answer = mcp_tools.search_answer(payload, {"query": BASE.query, "page": handle}, "me")
     assert (
         "  - [evict_rule] (ns=me) (code_state=changed)"
         " (its code changed since it was written: check before relying on it)"
@@ -1062,9 +1088,10 @@ async def test_a_decision_pushes_no_home_match_out(monkeypatch) -> None:
     )
     assert [h.memory_key for h in out.results] == ["note-a", "decision:evict", "note-b"]
     assert out.candidates_total == 3 and out.next_page == ""
-    section = out.model_dump()
+    section = fanout.memory_section(out.model_dump(), BASE.query, BASE.namespace)
+    assert "cut" not in section and "next_page" not in section
     text = "\n".join(mcp_tools._memory_section_lines(section, section["results"], top_k=2))
-    assert "next_page serves the rest" not in text
+    assert "reads the rest" not in text
 
 
 def test_a_decision_goes_after_the_last_home_hit_that_matched_better() -> None:
@@ -1274,8 +1301,7 @@ async def test_loom_search_never_lifts_a_fact_the_search_moved_to_lead(monkeypat
     far = _hit("unrelated", 0.1, "me")  # a lead fact withholds it
     out = MemorySearchOutput(results=[chunk, fact, far], embedding_model="fake")
     payload = await _assemble(monkeypatch, out, namespace_scope="this")
-    lead = (payload.get("withheld") or {}).get("lead")
-    assert lead == ("where_i_live" if moved is None else None)
+    assert _lead(payload) == ("where_i_live" if moved is None else None)
 
 
 @pytest.mark.asyncio
@@ -1298,4 +1324,4 @@ async def test_a_fact_the_search_ranked_down_never_leads_from_the_top(
     far = _hit("unrelated", 0.1, "me")  # a lead fact withholds it
     out = MemorySearchOutput(results=[*rows, far], embedding_model="fake")
     payload = await _assemble(monkeypatch, out, namespace_scope="this")
-    assert (payload.get("withheld") or {}).get("lead") == lead
+    assert _lead(payload) == lead

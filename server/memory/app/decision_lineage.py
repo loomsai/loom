@@ -122,13 +122,15 @@ def fresh_edge(
 
 
 def differs(stored: LineageEdge, fresh: LineageEdge) -> bool:
-    """A live edge of the row says other than what the extractor just mined."""
-    return (stored.section, stored.doc_revision, stored.quotes, stored.source_name) != (
-        fresh.section,
-        fresh.doc_revision,
-        fresh.quotes,
-        fresh.source_name,
-    )
+    """A live edge of the row says other than what the extractor just mined; its check
+    flags too, so a re-mine gives an edge written before flags were found its flags."""
+    return (
+        stored.section,
+        stored.doc_revision,
+        stored.quotes,
+        stored.source_name,
+        stored.check_flags,
+    ) != (fresh.section, fresh.doc_revision, fresh.quotes, fresh.source_name, fresh.check_flags)
 
 
 def edge_wanted(stored: LineageEdge | None, row: MemoryRow, fresh: LineageEdge) -> bool:

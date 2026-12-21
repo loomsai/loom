@@ -11,7 +11,7 @@ from datetime import datetime
 from types import SimpleNamespace
 from typing import Any
 
-from server.core import pg
+from server.core import governance_journal, pg
 from server.core.ch import get_client
 from server.core.repo_base import query_all_sliced
 from server.memory.api.models_bulk import MemoryBulkSetInput, _BulkSetEntry, _BulkSetResult
@@ -227,14 +227,15 @@ async def _drop_links_of(
     # a pair in `keep`, and one its row names now is of a pair in `high`. It also matches
     # a link a write made since the last read to a pair in neither, which no read here
     # saw: the restore writes those back from the two lists.
-    await edge_row_links.delete_links_outside(
-        ch,
-        org=input.org,
-        namespace=input.namespace,
-        values=sorted({(memory_id, sha) for memory_id, sha, *_ in deleted}),
-        kept=keep,
-        named=high,
-    )
+    with governance_journal.not_journalled("store.derived"):
+        await edge_row_links.delete_links_outside(
+            ch,
+            org=input.org,
+            namespace=input.namespace,
+            values=sorted({(memory_id, sha) for memory_id, sha, *_ in deleted}),
+            kept=keep,
+            named=high,
+        )
     try:
         await _restore_kept_links(
             input, drop, set(deleted), close_ids, ch=ch, kept=keep, named=high
@@ -428,10 +429,17 @@ async def drop_undeclared_edges(
 
 
 async def _record_drop(
-    input: Any, versions: Mapping[str, int], *, op: str, error: Any, ch: Any = None
+    input: Any,
+    versions: Mapping[str, int],
+    *,
+    op: str,
+    error: Any,
+    ch: Any = None,
+    intent: bool = False,
 ) -> str:
     """An EDGES_DROP_UNDECLARED failure for the rows `versions`: the drop the projection
-    repair owes. Returns its id."""
+    repair owes, or with `intent` the one a write owes until it settles it. Returns its
+    id."""
     return await record_projection_failure(
         org=input.org,
         namespace=input.namespace,
@@ -442,6 +450,7 @@ async def _record_drop(
         payload=drop_payload(versions),
         ch=ch,
         user_id=str(getattr(input, "user_id", "") or ""),
+        intent=intent,
     )
 
 
@@ -459,7 +468,7 @@ async def drop_undeclared_edges_beside(input: Any, versions: Mapping[str, int], 
         return
     try:
         intent = await _record_drop(
-            input, versions, op=op, error="rows made high: undeclared edges to drop"
+            input, versions, op=op, error="rows made high: undeclared edges to drop", intent=True
         )
     except Exception as e:  # noqa: BLE001 — the drop still runs; a failure is recorded then
         log.warning("%s: drop intent not written for %d rows: %s", op, len(versions), e)
@@ -536,12 +545,13 @@ async def drop_redeclared_links(
     await projections.reopen_closed_by(
         ch, org=org, namespace=namespace, close_ids=close_ids, pairs=made
     )
-    await edge_row_links.delete_links(
-        ch,
-        org=org,
-        namespace=namespace,
-        links=[(memory_id, sha, a, b) for a, b in drop if (a, b) not in made],
-    )
+    with governance_journal.not_journalled("store.derived"):
+        await edge_row_links.delete_links(
+            ch,
+            org=org,
+            namespace=namespace,
+            links=[(memory_id, sha, a, b) for a, b in drop if (a, b) not in made],
+        )
 
 
 def drop_redeclared_edges_beside(

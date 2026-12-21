@@ -402,6 +402,9 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
     async def _no_shared_copies(org, namespace, source):
         return []
 
+    async def _no_suggestions(org, namespace, key, memory_id, sha):
+        return 0
+
     monkeypatch.setattr(memory_repo, "profile_keys_built_from", _profiles)
     monkeypatch.setattr(memory_repo, "shared_copies", _no_shared_copies)
     monkeypatch.setattr(memory_repo, "redact_versions", _redact_versions)
@@ -421,6 +424,7 @@ async def test_redact_handler_reports_the_cache_and_precedent_rows_it_deleted(mo
     monkeypatch.setattr(memory_repo, "delete_llm_response_cache_by_key", _cache)
     monkeypatch.setattr(memory_repo, "delete_ask_precedents_by_key", _prec)
     monkeypatch.setattr(memory_repo, "delete_code_answers_by_key", _code)
+    monkeypatch.setattr("server.memory.app.link_suggestions.scrub_redacted", _no_suggestions)
     inp = SimpleNamespace(
         org="o",
         memory_id=_MEMORY,
@@ -466,8 +470,9 @@ def test_events_scrub_rewrites_memory_key_and_identifier_args_in_both_streams() 
     for table, (sql, params) in zip(
         ("loom.agent_events", "loom.agent_events_private"), scrubs, strict=True
     ):
+        # The user's own calls lose their user_id; a call answered to them keeps its caller's.
         assert sql.startswith(
-            f"ALTER TABLE {table} UPDATE user_id = '<erased>', memory_key = if(memory_key = '', '', '<erased>'), args = mapApply((k, v) -> (k, if(k IN ("
+            f"ALTER TABLE {table} UPDATE user_id = if(user_id = {{uid:String}} OR subject = {{p:String}}, '<erased>', user_id), memory_key = if(memory_key = '', '', '<erased>'), args = mapApply((k, v) -> (k, if(k IN ("
         )
         for key in (
             "memory_key",
@@ -480,11 +485,14 @@ def test_events_scrub_rewrites_memory_key_and_identifier_args_in_both_streams() 
             "subject",
         ):
             assert f"'{key}'" in sql, key
-        # A gateway's end user is named by its subject too.
+        # A gateway's end user is named by its subject too, and a call answered to the
+        # user by its audience.
         assert (
-            "WHERE (org = {org:String} AND (user_id = {uid:String} OR subject = {p:String}))" in sql
+            "WHERE (org = {org:String} AND (user_id = {uid:String} OR subject = {p:String} "
+            "OR audience = {p:String}))" in sql
         )
         assert "subject = if(subject = {p:String}, '<erased>', subject)" in sql
+        assert "audience = if(audience = {p:String}, '<erased>', audience)" in sql
         assert (params["uid"], params["p"]) == ("alice", "user:alice")
     # the identity tuple never reaches args (event_args strips it); the scrub list is the rest
     assert not (set(memory_steps.ARGS_SCRUB_KEYS) & IDENTITY_KEYS)

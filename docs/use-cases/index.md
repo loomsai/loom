@@ -23,6 +23,7 @@ does for that need and where to start.
 | What the code index gives per language (C++, Python, TypeScript, Go, Rust, Java, C#, PHP, Kotlin, Swift, Scala) | [Code index by language](code-intelligence-by-language.md)                          |
 | Detecting stale memories after code changes                                                                     | [Memory linked to code](memory-linked-to-code.md)                                   |
 | Recording engineering decisions for coding agents                                                               | [Decisions](decisions.md)                                                           |
+| Linked requirements, hypotheses, experiments and decisions, and what rests on an assumption a test refuted      | [Development knowledge](development-knowledge.md)                                   |
 | Several people and their agents, each with a token                                                              | [Team namespaces](team-namespaces.md)                                               |
 | A local memory server with no Docker (coming soon)                                                              | [Loom Lite](loom-lite.md)                                                           |
 | Lower model cost for coding agents                                                                              | [Coding-agent cost](coding-agent-cost.md)                                           |

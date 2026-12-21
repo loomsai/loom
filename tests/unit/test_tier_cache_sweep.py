@@ -339,13 +339,11 @@ async def test_entries_another_pod_keeps_are_not_named(
     that moved to another pod's shard, and the registry row on its mirror, are not named
     here, so their caches go; the pod's own entry stays. Outside a workers pod every
     entry is named."""
-    moved = _cfg("code-moved", git_dir=repo_registry.git_dir_for("o/moved"))
-    mine = _cfg("code-mine", git_dir=repo_registry.git_dir_for("o/mine"))
+    row = {"org": "o", "namespace": "code-moved-b", "repo": "o/moved", "active": 1}
+    moved = _cfg("code-moved", git_dir=repo_registry.row_git_dir(row))
+    mine = _cfg("code-mine", git_dir=repo_registry.row_git_dir({"org": "o", "repo": "o/mine"}))
     _entries(monkeypatch, [moved, mine])
-    _registry(
-        monkeypatch,
-        [{"org": "o", "namespace": "code-moved-b", "repo": "o/moved", "active": 1}],
-    )
+    _registry(monkeypatch, [row])
 
     async def kept(entries: list[Any]) -> list[Any]:
         return [c for c in entries if c.namespace != "code-moved"]

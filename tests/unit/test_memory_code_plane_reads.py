@@ -1332,16 +1332,17 @@ def test_scope_decisions_list_and_count_are_read_apart(monkeypatch: pytest.Monke
     assert _in_scope(limit=6).truncated is False
 
 
-def test_a_head_that_became_private_or_undecided_is_left_out(
+def test_a_merged_head_the_statement_would_leave_out_is_not_listed(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    keys = ["decision:0000000000000001", "decision:0000000000000002", "decision:0000000000000003"]
+    keys = [f"decision:{n:016x}" for n in range(1, 5)]
 
     def heads(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
             rows[0] | {"user_id": "u1"},
             rows[1] | {"tags": ["decision", "decision:proposed"]},
-            rows[2],
+            rows[2] | {"tags": [*rows[2]["tags"], "set-aside:priority"]},
+            rows[3],
         ]
 
     _scope_world(
@@ -1352,7 +1353,7 @@ def test_a_head_that_became_private_or_undecided_is_left_out(
         heads=heads,
     )
     found = _in_scope()
-    assert [d.key for d in found.listed] == [keys[2]]
+    assert [d.key for d in found.listed] == [keys[3]]
     assert found.undecided == 4
 
 
@@ -1407,13 +1408,16 @@ def test_the_newest_of_two_active_records_is_shown(monkeypatch: pytest.MonkeyPat
 async def test_scope_statements_read_files_and_links(tmp_path: Path) -> None:
     """The decided list and the undecided count of a scope: a file under it, an absolute
     path ending in one, the directory itself or a code link to a file of it; never a
-    sibling directory sharing its prefix, a bare file name, a private, sensitive or superseded
-    row, or another namespace's."""
+    sibling directory sharing its prefix, a bare file name, a private, sensitive,
+    superseded or set-aside row, or another namespace's."""
     from server.memory.store import code_plane_reads as reads
 
     ch = KeptCH(tmp_path, ddl("memory"), ddl("memory_code_links"))
     decided = "['decision', 'decision:decided']"
     proposed = "['decision', 'decision:proposed']"
+    aside = "'set-aside:priority', 'set-aside-on:2026-12-14'"
+    decided_aside = f"['decision', 'decision:decided', {aside}]"
+    proposed_aside = f"['decision', 'decision:proposed', {aside}]"
     rows = {  # key -> (files, tags, user_id, sensitivity, status, namespace)
         "under": ("['svc/a.py']", decided, "-", "low", "active", "code-shop"),
         "absolute": ("['/home/u/shop/svc/b.py']", decided, "-", "low", "active", "code-shop"),
@@ -1428,6 +1432,8 @@ async def test_scope_statements_read_files_and_links(tmp_path: Path) -> None:
         "open1": ("['svc/a.py']", proposed, "-", "low", "active", "code-shop"),
         "open2": ("['svc/c.py']", proposed, "-", "low", "active", "code-shop"),
         "open_user": ("['svc/a.py']", proposed, "u1", "low", "active", "code-shop"),
+        "aside": ("['svc/a.py']", decided_aside, "-", "low", "active", "code-shop"),
+        "open_aside": ("['svc/c.py']", proposed_aside, "-", "low", "active", "code-shop"),
     }
     ids = {key: f"00000000-0000-4000-8000-{n:012d}" for n, key in enumerate(rows, 1)}
     await ch.execute(

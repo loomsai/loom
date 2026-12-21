@@ -28,7 +28,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from server.auth import authz, service_accounts
+from server.auth import authz, service_accounts, sharing
 from server.auth.jwt import AuthInfo
 from server.code.app import backport, memory_links
 from server.code.app import symbol as code_symbol
@@ -37,8 +37,9 @@ from server.code.domain.declaration import fingerprint_version
 from server.code.domain.index import repos
 from server.code.workers import backport_gaps, graph_stats
 from server.core import grant_cache
-from server.identity.api.models import NamespaceListMineInput
+from server.identity.api.models import NamespaceListInput, NamespaceListMineInput
 from server.identity.app import me_service_accounts as tokens
+from server.identity.app import namespace as namespace_app
 from server.identity.app import namespace_kinds, namespace_membership
 from server.identity.store import grants as grants_store
 from server.insights.app import admin_routes
@@ -283,6 +284,66 @@ async def test_a_tokens_namespace_list_derives_the_configured_entries_once(
     assert derivations == [1], f"one listing derived the operator's entries {derivations[0]} times"
 
 
+# the namespaces of org `o` restricted by their directory row; `code-safe` and
+# `code-vault` are restricted by their entry
+ROW_RESTRICTED = ("crypt", "vault")
+
+
+def _registry_row(namespace: str) -> dict[str, Any]:
+    """The directory row of a standard namespace, as `namespace.list` reads it."""
+    return {
+        "namespace": namespace,
+        "kind": "memory",
+        "owner_email": OWNER,
+        "description": "",
+        "tags": [],
+        "active": 1,
+        "conflict_threshold": None,
+        "created_at": datetime(2026, 1, 1),
+        "updated_at": datetime(2026, 1, 1),
+    }
+
+
+async def _org_listed(monkeypatch: pytest.MonkeyPatch) -> tuple[list[str], list[str]]:
+    """(the namespaces `namespace.list` answers, the ones its statement leaves out) for
+    an org admin of `o` whose claim is every name. The directory's rows are the test's,
+    and the caller reads no collection."""
+    ch = RecordingCH(strict=False)
+    ch.on(
+        "classification = 'restricted' AS restricted",
+        [{"namespace": ns, "restricted": 1, "closed": 0} for ns in ROW_RESTRICTED],
+    )
+    ch.on("ORDER BY namespace", [_registry_row("billing"), _registry_row("notes")])
+    ch.install(monkeypatch, "server.identity.app.namespace")
+    monkeypatch.setattr(sharing, "readable", AsyncMock(return_value=[]))
+    admin = principal(
+        Role.ORG_ADMIN, org="o", namespaces=("*",), subject=OWNER, service_account=False
+    )
+    with acting_as(admin):
+        out = await namespace_app.handle_namespace_list(NamespaceListInput(org="o"))
+    (statement,) = ch.statements("ORDER BY namespace")
+    return [r.namespace for r in out.rows], statement.params["ns_hidden"]
+
+
+async def test_an_org_listing_leaves_out_each_restricted_namespace_its_caller_may_not_read(
+    derivations: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The two restricted by their entry and the two restricted by their directory row."""
+    assert await _org_listed(monkeypatch) == (
+        ["billing", "notes"],
+        ["code-safe", "code-vault", "crypt", "vault"],
+    )
+
+
+async def test_an_org_listing_derives_the_configured_entries_once(
+    derivations: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The restricted names, then each is asked of the gate, which asks for its
+    classification and whether it is a repository."""
+    await _org_listed(monkeypatch)
+    assert derivations == [1], f"one listing derived the operator's entries {derivations[0]} times"
+
+
 WHO = {"agent": "a", "user_id": "-", "session_id": "-"}
 CODE_SYMBOL = code_symbol.handle_code_symbol  # the handler, before a test's world replaces it
 
@@ -324,7 +385,7 @@ async def _file_lookup(
         asked.append((trunks, kw["namespaces"]))
         return links
 
-    async def heads_by_identity(org: str, idents: list[Any]) -> list[dict[str, Any]]:
+    async def heads_by_identity(org: str, idents: list[Any], *, scope: Any) -> list[dict[str, Any]]:
         return heads
 
     def linked(sql: str, params: dict[str, Any]) -> list[dict[str, Any]]:

@@ -26,6 +26,7 @@ from server.knowledge.domain.connected_accounts import stopped
 from server.knowledge.domain.sources import SYNC_WORKER_ACTOR, home, mirror_uri
 from server.knowledge.store import blobs, chunks, documents
 from server.memory.domain.provenance import pipeline_actor
+from tests.unit.embedder_tokens import CountsTokens
 from tests.unit.principals import acting_as
 from tests.unit.source_claims_fake import FakeLeases
 from tests.unit.test_connected_source_authority import _World as _AuthorityWorld
@@ -36,7 +37,7 @@ _MIRROR = "acl-" + "a" * 24
 _PERMISSIONS = AccessList(owner="person", emails=("reader@example.com",))
 
 
-class _World(_AuthorityWorld):
+class _World(_AuthorityWorld, CountsTokens):
     """External embedding/storage writes and the lease store's scheduling boundary."""
 
     model_name = "publication-test-embedder"

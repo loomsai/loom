@@ -116,6 +116,12 @@ See [tasks and decisions](features/tasks-and-decisions.md).
 `loom.run_intents`: the files, the symbols, and the files that call a changed symbol,
 each `edited` or `declared`. See [intents and overlaps](features/runs.md#intents-and-overlaps).
 
+**Kind (development knowledge)** — a row's `memory_type` when it is `requirement`,
+`hypothesis`, `experiment` or `decision`. Such a row can be set aside, and a read serves its
+state in `kind_state` (a decision's only while it is set aside). It is not the `kind:<name>`
+tag, which `memory.search` reads for `kinds_first`.
+See [development knowledge](concepts/memory.md#development-knowledge).
+
 **Knowledge document** — a document added with `knowledge.add`, chunked and embedded for
 retrieval. Distinct from a memory: it is reference material, not a belief.
 See [knowledge documents](features/knowledge.md).

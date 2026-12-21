@@ -652,11 +652,14 @@ async def test_a_scoped_callers_session_run_is_its_own(ch: Any) -> None:
         defaults = {"org": ORG, "namespace": namespace, "agent": AGENT}
         run = await mcp_runs.ensure(session, defaults, caller)
         await mcp_runs.drain_ledger_writes()
-        assert run is not None and run.run_id == session_run_id(ORG, caller.subject, session)
+        pinned = session_run_id(ORG, caller.subject, session, caller.pinned_user)
+        assert caller.pinned_user == "review-user" and run is not None and run.run_id == pinned
         got = await handle_run_get(RunGetInput(org=ORG, namespace=namespace, run_id=run.run_id))
         assert got.found and got.run is not None and got.run.user_id == "review-user"
         mcp_runs.reset()  # the DELETE reaches a web process that never served it
-        assert await mcp_runs.close_session(session, ORG, caller.subject) is True
+        assert (
+            await mcp_runs.close_session(session, ORG, caller.subject, caller.pinned_user) is True
+        )
         got = await handle_run_get(RunGetInput(org=ORG, namespace=namespace, run_id=run.run_id))
         assert got.run is not None and got.run.status == "completed"
     finally:
@@ -689,7 +692,7 @@ async def test_two_callers_sending_one_session_id_keep_their_own_runs(ch: Any) -
         assert runs["alice"] is not None and runs["bob"] is not None
         assert runs["alice"].run_id != runs["bob"].run_id
         mcp_runs.reset()
-        assert await mcp_runs.close_session(session, ORG, "bob") is True
+        assert await mcp_runs.close_session(session, ORG, "bob", "") is True
         assert await active_session_runs(ORG, runs["bob"].run_id) == []
         alice = await active_session_runs(ORG, runs["alice"].run_id)
         assert [r["namespace"] for r in alice] == [first]
@@ -791,7 +794,7 @@ async def test_a_close_completes_every_row_under_the_run_id(ch: Any) -> None:
             )
         assert len(await active_session_runs(ORG, run_id)) == 2
         mcp_runs.reset()
-        assert await mcp_runs.close_session(session, ORG, "sub") is True
+        assert await mcp_runs.close_session(session, ORG, "sub", "") is True
         assert await active_session_runs(ORG, run_id) == []
     finally:
         await ch.execute(

@@ -5,6 +5,7 @@ as `\\uXXXX` escapes, and that the fixture its ports read holds every range it t
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 from server.core.invisible_chars import escape_invisible, json_literal
@@ -30,12 +31,35 @@ def test_an_escape_is_escaped_once() -> None:
 
 def test_a_json_literal_escapes_what_renders_as_nothing() -> None:
     """Fails when a value quoted into a ready-to-run call carries a character the line
-    escape rewrites (the call would then name another value), a line or paragraph
-    separator raw, or other non-ASCII text as escapes."""
-    value = ["Größe 日本", "a\U000e0041b\u202ec\u200bd\u2028e\u2029f"]
+    escape rewrites (the call would then name another value), DEL or a C1 control (NEL
+    among them) or a line or paragraph separator raw, or other non-ASCII text as escapes."""
+    value = ["Größe 日本", "a\U000e0041b\u202ec\u200bd\u2028e\u2029f\x7fg\x85h\x9bi"]
     literal = json_literal(value)
-    assert literal == ('["Größe 日本", "a\\udb40\\udc41b\\u202ec\\u200bd\\u2028e\\u2029f"]')
+    assert literal == (
+        '["Größe 日本", "a\\udb40\\udc41b\\u202ec\\u200bd\\u2028e\\u2029f\\u007fg\\u0085h\\u009bi"]'
+    )
     assert json.loads(escape_invisible(literal)) == value
+
+
+def test_a_json_literal_writes_a_value_json_lacks_through_its_default() -> None:
+    """Fails when a value JSON has no type for (a datetime in a tool result) is refused
+    although a `default` is given, or when what the default returns carries a character
+    that renders as nothing raw."""
+
+    class _Shown:
+        def __str__(self) -> str:
+            return "a\u202eb"
+
+    at = datetime(2030, 3, 1, tzinfo=UTC)
+    literal = json_literal({"at": at, "by": "Jürgen", "tag": _Shown()}, default=str)
+    assert literal == '{"at": "2030-03-01 00:00:00+00:00", "by": "Jürgen", "tag": "a\\u202eb"}'
+
+
+def test_a_compact_json_literal_keeps_the_same_escapes() -> None:
+    """Fails when the compact separators a ready-to-run call is written with drop the
+    escapes or write non-ASCII text as escapes."""
+    literal = json_literal({"ranges": ["src/über.py:3-11", "a\u202eb"]}, separators=(",", ":"))
+    assert literal == '{"ranges":["src/über.py:3-11","a\\u202eb"]}'
 
 
 def test_the_fixture_holds_every_range_the_rule_takes() -> None:

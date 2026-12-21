@@ -142,7 +142,9 @@ process's recorded PID namespace, such as the container that still runs. Once
 `docker kill` stopped that container, or `docker compose up -d --force-recreate` or
 `docker run` removed or replaced it, run it as root from the host's initial PID
 namespace before the host reboots, which proves that no process of the old container
-is left:
+is left. A recreated container usually gets the old container's PID namespace number;
+the command tells them apart because the new namespace's first process started after
+the recorded process:
 
 ```bash
 cat > retire-from-host.yaml <<'EOF'

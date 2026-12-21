@@ -115,18 +115,16 @@ function BuiltInto({ place, sourceUri, onOpen }: Omit<BuiltFromPanelProps, "deri
  * The documents this page was built from, each at the revision used with its state now,
  * and those built from it (read on first open). A source the caller cannot read, or one no
  * longer available, is a chip with no name; a live source opens in the Library. Shown only
- * by a server that serves `derived_from`.
+ * by a server that serves `derived_from`; a page built from nothing shows Built into alone.
  */
 export function BuiltFromPanel(props: BuiltFromPanelProps) {
   const { derivedFrom, place, onOpen } = props;
   if (!derivedFrom) return null;
   return (
     <>
-      <FoldedPanel name="built_from" label={docsText("ui.links.built_from")}>
-        {() =>
-          derivedFrom.length === 0 ? (
-            <p className="m-0 text-xs text-text-muted">{docsText("ui.links.from_empty")}</p>
-          ) : (
+      {derivedFrom.length > 0 && (
+        <FoldedPanel name="built_from" label={docsText("ui.links.built_from")}>
+          {() => (
             <ul className="m-0 list-none p-0 text-xs">
               {derivedFrom.map((s, i) => (
                 <LinkRow
@@ -140,9 +138,9 @@ export function BuiltFromPanel(props: BuiltFromPanelProps) {
                 />
               ))}
             </ul>
-          )
-        }
-      </FoldedPanel>
+          )}
+        </FoldedPanel>
+      )}
       <FoldedPanel name="built_into" label={docsText("ui.links.built_into")}>
         {() => <BuiltInto {...props} />}
       </FoldedPanel>

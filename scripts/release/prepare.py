@@ -74,6 +74,7 @@ FOLLOWERS = [
     Pin("sdk/python/pyproject.toml", _PROJECT),
     # Loom Lite's package and the server release it installs.
     Pin("lite/pyproject.toml", _PROJECT),
+    Pin("lite/npm/package.json", _TOP_JSON),
     Pin("lite/pyproject.toml", r'"clickhouse-loom-server\[[a-z0-9,-]+\]==(?P<v>[^"]+)"'),
     Pin("sdk/python/loom/_version.py", r'^__version__ = "(?P<v>[^"]+)"$'),
     Pin("sdk/typescript/package.json", _TOP_JSON),
@@ -96,6 +97,10 @@ FOLLOWERS = [
     Pin(_FRAMEWORKS, r"@clickhouse/loom@(?P<v>\d+\.\d+\.\d+)", every=True),
     Pin("docs/features/integrations/mcp-clients.md", r"--ref v(?P<v>\d+\.\d+\.\d+)$", every=True),
     Pin("docs/features/integrations/gemini-cli.md", r"--ref v(?P<v>\d+\.\d+\.\d+)$", every=True),
+    # The example CronJob runs this release's command names.
+    Pin(
+        "deploy/okf-sync/cronjob.yaml", r"ghcr\.io/clickhouse/loom:(?P<v>\d+\.\d+\.\d+)", every=True
+    ),
 ]
 PINS = [SERVER, *FOLLOWERS]
 CHART = Pin("deploy/helm/loom/Chart.yaml", r"^version: (?P<v>\S+)$")

@@ -13,7 +13,13 @@ import pytest
 
 from server.core import ch_params
 from server.knowledge.app.removal_audit import address_sha256
-from server.knowledge.domain.removals import NIL_DOC_ID, deferral_id, removal_id_for
+from server.knowledge.domain.removals import (
+    NIL_DOC_ID,
+    Decided,
+    deferral_id,
+    listing_digest,
+    removal_id_for,
+)
 from server.knowledge.store import document_removals as store
 from tests.unit import schema_ddl
 from tests.unit.ch_fake import RecordingCH
@@ -51,6 +57,10 @@ def _row(uri: str, state: str, *, days_ago: float = 0, **over: Any) -> dict[str,
         "actor": "worker:test",
         "created_at": at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
         "changed_at": at.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3],
+        "mechanism": "retention",
+        "listing_count": 0,
+        "listing_digest": "",
+        "profile_digest": "",
         **over,
     }
 
@@ -90,6 +100,22 @@ async def test_a_key_finished_121_days_ago_goes_with_every_version(kept: KeptCH)
     )
     assert sent == 1
     assert await _count(kept) == 0 and await _count(kept, final=True) == 0
+
+
+@needs_clickhouse
+async def test_a_retirement_candidate_a_crash_left_is_finished_after_120_days(
+    kept: KeptCH,
+) -> None:
+    """Fails when the candidate a retirement wrote before a crash, which nothing settles
+    once its pass is over, is kept for good, or one of a pass still running goes."""
+    retiring = {"kind": "restorable", "cause": "store_retired"}
+    await _versions(
+        kept,
+        _row("doc://a", "candidate", days_ago=121, **retiring),
+        _row("doc://b", "candidate", days_ago=0, removal_id="b1", **retiring),
+    )
+    _, keys = await store.expired_finished_keys(ch=kept)
+    assert [k.address_sha256 for k in keys] == [address_sha256("doc://a")]
 
 
 @needs_clickhouse
@@ -142,11 +168,14 @@ async def test_the_reads_answer_each_address_and_state(kept: KeptCH) -> None:
         _row("doc://b", "deferred", removal_id="b1", hold_ids=[7, 9], doc_id=NIL_DOC_ID),
         _row("doc://c", "removed", removal_id="c1", namespace="other"),
         _row("doc://d", "cancelled", removal_id="d1"),
+        # A source's retirement after the privacy records: not what a request waits on.
+        _row("doc://a", "candidate", removal_id="r1", kind="restorable", cause="store_retired"),
+        _row("doc://e", "candidate", removal_id="e1", kind="restorable", cause="store_retired"),
     )
-    a, b, d = (address_sha256(u) for u in ("doc://a", "doc://b", "doc://d"))
-    latest = await store.latest(ORG, NS, [a, b, d], ch=kept)
+    a, b, d, e = (address_sha256(u) for u in ("doc://a", "doc://b", "doc://d", "doc://e"))
+    latest = await store.latest(ORG, NS, [a, b, d, e], ch=kept)
     assert latest[a].removal_id == "newer" and latest[b].hold_ids == (7, 9)
-    assert latest[b].doc_id == "" and d not in latest
+    assert latest[b].doc_id == "" and d not in latest and e not in latest
     by_cause = await store.records_of_cause(ORG, NS, [a], "retention", ch=kept)
     assert a not in by_cause  # purged: no record of the cause to write over
     removed = await store.removed_records(ORG, NS, [a, b], ch=kept)
@@ -167,6 +196,30 @@ async def test_the_reads_answer_each_address_and_state(kept: KeptCH) -> None:
     due = await store.due_for_purge(("", "", "", ""), 10, ch=kept)
     assert [(org, ns, r.source_uri) for org, ns, r in due] == [(ORG, "other", "doc://c")]
     assert await store.oldest_removed_age_s(ch=kept) < 60
+
+
+@needs_clickhouse
+async def test_retirements_of_an_address_never_crowd_out_its_privacy_removal(
+    kept: KeptCH,
+) -> None:
+    """Fails when the bound on an address's removed records counts both kinds together:
+    a source writes a restorable record per retirement, so enough of them newer than a
+    privacy removal would hide it from every reader of `privacy_removal`."""
+    retired = {"kind": "restorable", "cause": "store_retired", "mechanism": "lookup"}
+    count = store.REMOVED_PER_ADDRESS + 1
+    await _versions(
+        kept,
+        _row("doc://a", "purged", days_ago=count + 1),
+        *(
+            _row("doc://a", "removed", days_ago=n, removal_id=f"r{n}", **retired)
+            for n in range(count)
+        ),
+    )
+    a = address_sha256("doc://a")
+    records = (await store.removed_records(ORG, NS, [a], ch=kept))[a]
+    kinds = [r.kind for r in records]
+    assert kinds == ["restorable"] * store.REMOVED_PER_ADDRESS + ["privacy"]
+    assert records[-1].state == "purged"
 
 
 @needs_clickhouse
@@ -236,8 +289,144 @@ def test_a_new_record_and_a_rewrite_carry_every_column_but_the_version() -> None
         hold_ids=(),
         pass_id="p",
         actor="system:test",
+        decided=Decided("retention"),
     )
     assert set(row) == set(store._STORED) == schema - {"version"}
+
+
+def test_a_record_carries_how_its_removal_was_decided() -> None:
+    from server.knowledge.app.document_removals import _new_row
+
+    digest = listing_digest(["b", "a"])
+    decided = Decided("listing", 2, digest, "ab" * 32)
+    row = _new_row(
+        ORG,
+        NS,
+        "doc://a",
+        removal_id="r",
+        kind="restorable",
+        cause="store_retired",
+        state="candidate",
+        head=None,
+        source_name="drive",
+        hold_ids=(),
+        pass_id="p",
+        actor="worker:test",
+        decided=decided,
+    )
+    assert {k: row[k] for k in decided.columns()} == {
+        "mechanism": "listing",
+        "listing_count": 2,
+        "listing_digest": digest,
+        "profile_digest": "ab" * 32,
+    }
+    read = store.removal({**row, "address_sha256": "a" * 64})
+    columns = (read.mechanism, read.listing_count, read.listing_digest, read.profile_digest)
+    assert columns == ("listing", 2, digest, "ab" * 32)
+    # A rewrite carries them, and the state it moves to.
+    assert store.rewritten(row, state="removed")["listing_digest"] == digest
+
+
+@pytest.mark.parametrize(
+    ("cause", "mechanism"), [("store_retired", "lookup"), ("channel_change", "scope_change")]
+)
+def test_a_record_written_before_mechanisms_takes_its_causes_on_a_rewrite(
+    cause: str, mechanism: str
+) -> None:
+    row = _row("doc://a", "deferred", cause=cause, mechanism="")
+    assert store.rewritten(row, state="removed")["mechanism"] == mechanism
+    # A named one is kept, and a rewrite that names one wins.
+    assert store.rewritten({**row, "mechanism": "feed"}, state="removed")["mechanism"] == "feed"
+    assert store.rewritten(row, mechanism="rule")["mechanism"] == "rule"
+
+
+async def test_the_retirement_reads_count_a_sources_decided_records_in_its_window() -> None:
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    ch = (
+        RecordingCH()
+        .on(
+            "GROUP BY mechanism, cause",
+            [{"mechanism": "listing", "cause": "store_retired", "n": 3, "last_at": at}],
+        )
+        .on("mechanism = 'listing'", [])
+    )
+    (count,) = await store.retirement_summary(ORG, NS, source_name="drive", days=30, ch=ch)
+    assert count == store.RetirementTally("listing", "store_retired", 3, at)
+    assert await store.last_listing(ORG, NS, source_name="drive", days=30, ch=ch) is None
+    for call in ch.calls:
+        assert "FROM loom.document_removals FINAL" in call.sql
+        assert "source_name = {name:String}" in call.sql
+        # Both bounds: created in the window, and changed in it, which the minmax index
+        # of `changed_at` skips granules by under FINAL without the exact mode.
+        for column in ("created_at", "changed_at"):
+            assert f"{column} >= now64(3) - toIntervalDay({{days:UInt16}})" in call.sql
+        assert call.sql.endswith(
+            "SETTINGS use_skip_indexes_if_final_exact_mode = 0,"
+            " ignore_data_skipping_indices = 'state_set'"
+        )
+        assert {k: call.params[k] for k in ("org", "ns", "name", "days")} == {
+            "org": ORG,
+            "ns": NS,
+            "name": "drive",
+            "days": 30,
+        }
+    summary, last = ch.calls
+    assert "state IN ('removed', 'purged', 'deferred')" in summary.sql
+    assert summary.params["lim"] == store.RETIREMENT_ROWS
+    assert (
+        "GROUP BY pass_id, listing_count, listing_digest, profile_digest ORDER BY at DESC LIMIT 1"
+    ) in last.sql
+    assert "AND listing_digest != ''" in last.sql  # a repository's deferral records none
+
+
+@needs_clickhouse
+async def test_the_retirement_reads_answer_the_newest_versions_inside_the_window(
+    kept: KeptCH,
+) -> None:
+    """Fails when a retirement read counts a record created before the window, or one
+    whose newest version is `cancelled`, or answers a listing that recorded no digest
+    (a repository's deferral) as the newest listing decision."""
+    listed = Decided("listing", 2, listing_digest(["file-1", "file-2"]), "ab" * 32).columns()
+    retiring = {"kind": "restorable", "cause": "store_retired", "source_name": "drive"}
+    await _versions(
+        kept,
+        _row("doc://a", "removed", days_ago=2, pass_id="p_list", **retiring, **listed),
+        _row("doc://b", "candidate", days_ago=2, pass_id="p_list", **retiring, **listed),
+        _row("doc://b", "cancelled", days_ago=2, pass_id="p_list", **retiring, **listed),
+        _row("doc://c", "removed", days_ago=40, pass_id="p_old", **retiring, **listed),
+        _row("doc://d", "deferred", days_ago=1, pass_id="p_repo", **retiring, mechanism="listing"),
+    )
+    counts = await store.retirement_summary(ORG, NS, source_name="drive", days=30, ch=kept)
+    assert [(c.mechanism, c.cause, c.count) for c in counts] == [("listing", "store_retired", 2)]
+    last = await store.last_listing(ORG, NS, source_name="drive", days=30, ch=kept)
+    assert last is not None
+    assert (last.pass_id, last.listing_count, last.retired) == ("p_list", 2, 1)
+    assert (last.listing_digest, last.profile_digest) == (
+        listed["listing_digest"],
+        listed["profile_digest"],
+    )
+
+
+@needs_clickhouse
+async def test_the_newest_listing_decision_is_one_listing_whole(kept: KeptCH) -> None:
+    """Fails when a pass that recorded two listings is answered with one listing's count
+    beside another's digest, a pair that matches no listing read."""
+    first = Decided("listing", 2, listing_digest(["file-1", "file-2"])).columns()
+    second = Decided("listing", 3, listing_digest(["file-1", "file-2", "file-3"])).columns()
+    retiring = {"kind": "restorable", "cause": "store_retired", "source_name": "drive"}
+    await _versions(
+        kept,
+        _row("doc://a", "removed", days_ago=0.5, pass_id="p_two", **retiring, **first),
+        _row("doc://b", "removed", days_ago=0.1, pass_id="p_two", **retiring, **second),
+    )
+    last = await store.last_listing(ORG, NS, source_name="drive", days=30, ch=kept)
+    assert last is not None
+    assert (last.pass_id, last.listing_count, last.listing_digest, last.retired) == (
+        "p_two",
+        3,
+        second["listing_digest"],
+        1,
+    )
 
 
 def _within_a_field(ch: RecordingCH) -> None:

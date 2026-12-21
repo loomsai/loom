@@ -1,0 +1,5 @@
+{
+  "word": "service_auth",
+  "outcome": "failed",
+  "reason": "scopes_not_read_only"
+}

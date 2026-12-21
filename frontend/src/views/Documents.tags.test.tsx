@@ -64,7 +64,7 @@ describe("Library: filtering by tags", () => {
 
     const bar = screen.getByLabelText("Search and filters");
     // The field says the tags; no chip beside it repeats them.
-    expect(screen.getByLabelText("Search library")).toHaveValue("tag:Specs tag:onboarding");
+    expect(screen.getByLabelText("Search documents")).toHaveValue("tag:Specs tag:onboarding");
     expect(within(bar).queryByText("tag:Specs")).toBeNull();
     await waitFor(() =>
       expect(api.listKnowledge).toHaveBeenLastCalledWith(
@@ -76,7 +76,7 @@ describe("Library: filtering by tags", () => {
     await userEvent.click(within(row("Both")).getByRole("button", { name: "Filter by tag Specs" }));
     await settle();
     expect(shown()).toEqual(["Both", "Onboarding only"]);
-    await userEvent.click(within(bar).getAllByRole("button", { name: "Clear filters" })[0]);
+    await userEvent.click(within(bar).getByRole("button", { name: "Clear tags" }));
     await settle();
     expect(shown()).toEqual(["Both", "Specs only", "Onboarding only"]);
   });
@@ -84,10 +84,10 @@ describe("Library: filtering by tags", () => {
   it("matches a tag whole, in any case", async () => {
     render(<Documents />);
     await settle();
-    await userEvent.type(screen.getByLabelText("Search library"), "tag:spec");
+    await userEvent.type(screen.getByLabelText("Search documents"), "tag:spec");
     await settle();
     expect(shown()).toEqual([]);
-    await userEvent.type(screen.getByLabelText("Search library"), "s");
+    await userEvent.type(screen.getByLabelText("Search documents"), "s");
     await settle();
     expect(shown()).toEqual(["Both", "Specs only"]);
   });
@@ -96,7 +96,7 @@ describe("Library: filtering by tags", () => {
   it("reads the tag: prefix in any case", async () => {
     render(<Documents />);
     await settle();
-    await userEvent.type(screen.getByLabelText("Search library"), "TAG:onboarding");
+    await userEvent.type(screen.getByLabelText("Search documents"), "TAG:onboarding");
     await settle();
     expect(shown()).toEqual(["Both", "Onboarding only"]);
     await waitFor(() =>
@@ -108,7 +108,7 @@ describe("Library: filtering by tags", () => {
   });
 
   // A tag the server matches nothing for says nothing matches and keeps the search; a failed
-  // read is the error state, not "Your library is empty".
+  // read is the error state, not "No documents yet".
   it("a tag that matches nothing keeps the search and offers to clear it", async () => {
     api.listKnowledge.mockImplementation(async (_id: unknown, opts: { tags?: string[] }) => ({
       rows: opts?.tags?.length ? [] : ROWS,
@@ -116,19 +116,19 @@ describe("Library: filtering by tags", () => {
     }));
     render(<Documents />);
     await settle();
-    await userEvent.type(screen.getByLabelText("Search library"), "tag:nomatch");
+    await userEvent.type(screen.getByLabelText("Search documents"), "tag:nomatch");
     expect(
       await screen.findByText((_, el) => el?.textContent === "No documents match tag:nomatch"),
     ).toBeInTheDocument();
-    expect(screen.queryByText("Your library is empty")).toBeNull();
-    expect(screen.getByLabelText("Search library")).toHaveValue("tag:nomatch");
+    expect(screen.queryByText("No documents yet")).toBeNull();
+    expect(screen.getByLabelText("Search documents")).toHaveValue("tag:nomatch");
   });
 
   it("a failed read says so and offers to retry, never the empty library", async () => {
     api.listKnowledge.mockRejectedValueOnce(new Error("boom")).mockResolvedValueOnce({ rows: ROWS, next_cursor: null });
     render(<Documents />);
     expect(await screen.findByText("Couldn't load documents")).toBeInTheDocument();
-    expect(screen.queryByText("Your library is empty")).toBeNull();
+    expect(screen.queryByText("No documents yet")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("Both")).toBeInTheDocument();
   });
@@ -138,7 +138,7 @@ describe("Library: filtering by tags", () => {
   it("does not say a typed tag matches nothing before it is read", async () => {
     render(<Documents />);
     await settle();
-    fireEvent.change(screen.getByLabelText("Search library"), { target: { value: "tag:onb" } });
+    fireEvent.change(screen.getByLabelText("Search documents"), { target: { value: "tag:onb" } });
     expect(screen.queryByText(/No documents match/)).toBeNull();
     await settle();
   });

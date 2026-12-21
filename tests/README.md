@@ -16,16 +16,19 @@
 
 Marks must be registered (`strict_markers`). An unknown mark fails collection.
 
-| Marker              | Meaning                                                               | Where it runs                                                              |
-| ------------------- | --------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| none                | ordinary test of its directory's layer                                | the directory's job                                                        |
-| `slow`              | takes more than a few seconds                                         | `integration`                                                              |
-| `destructive`       | stops merges, or drops or rewrites shared objects                     | a disposable ClickHouse only                                               |
-| `provider`          | calls a real LLM or embedding provider                                | skips without its key                                                      |
-| `recovery`          | kills, restarts or resumes a worker, saga or migration mid-flight     | `integration`                                                              |
-| `oldest_clickhouse` | an integration file whose behaviour depends on the ClickHouse release | `integration`, and `integration-oldest` on the oldest release Loom runs on |
+| Marker              | Meaning                                                               | Where it runs                                                                     |
+| ------------------- | --------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| none                | ordinary test of its directory's layer                                | the directory's job                                                               |
+| `slow`              | takes more than a few seconds                                         | `integration`                                                                     |
+| `destructive`       | stops merges, or drops or rewrites shared objects                     | a disposable ClickHouse only                                                      |
+| `provider`          | calls a real LLM or embedding provider                                | skips without its key                                                             |
+| `local_model`       | runs the local embedder's libraries: a tokenizer count, a model build | `local-model`; elsewhere a case skips without the libraries or the files it needs |
+| `recovery`          | kills, restarts or resumes a worker, saga or migration mid-flight     | `integration`                                                                     |
+| `oldest_clickhouse` | an integration file whose behaviour depends on the ClickHouse release | `integration`, and `integration-oldest` on the oldest release Loom runs on        |
 
 `pytest.mark.flaky` (rerunfailures) hides a flake instead of fixing it. The inventory lists every use as a smell.
+
+A unit file whose cases run this tree's code as real processes stays in `tests/unit`, unmarked, though a case takes a few seconds: `tests/unit/test_lite_ephemeral_process.py` sends real signals and closes real pipes on the Lite supervisor. It needs no ClickHouse and no Loom server, which is what the `integration` job provides.
 
 ## Rules every test keeps
 
@@ -37,6 +40,7 @@ Marks must be registered (`strict_markers`). An unknown mark fails collection.
 - **State goes back as it was found.** `tests/unit/conftest.py` holds autouse guards. Each one resets its state and fails the test that leaked it:
   - settings fields: use the `settings_override` fixture or `monkeypatch.setattr(settings, ...)`;
   - the auth principal; the query tag, the cost accumulator and the saved provider keys (reset, not failed);
+  - a worker pass that a sync test or fixture bound with `pass_context.begin`: clear it with `pass_context.clear()` in a `finally` or the fixture's teardown;
   - environment variables, the working directory, `logging.disable` and non-daemon threads left running: use `monkeypatch`, and join what you start. The root logger (handlers, level and the CLI's logging latch) is reset after every test without failing it. `sys.path` is not checked, because bench modules insert their directory on first import;
   - pending tasks on the session loop;
   - the LLM and embedder singletons. A test double left in either cache fails the test, and the embedding cache is emptied after every test;
@@ -52,26 +56,34 @@ Marks must be registered (`strict_markers`). An unknown mark fails collection.
 
 Each helper is narrow, typed and has its own test. A helper builds the input or plays a boundary; the scenario and its assertions stay in the test.
 
-| Module                                | What it gives a test                                                                                                                               |
-| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tests/unit/ch_fake.py`               | `RecordingCH`: routed reads, recorded writes, and a failure on an unrouted read                                                                    |
-| `tests/unit/llm_fake.py`              | `ScriptedLLM`: scripted replies and faults, recorded prompts                                                                                       |
-| `tests/unit/clock_fake.py`            | `ManualClock`: time that moves only when told, and a record of every sleep; `idle_time`: a loop whose deadlines expire only while every task waits |
-| `tests/unit/principals.py`            | `principal(...)` builds an `AuthInfo`; `acting_as(...)` sets it and always resets it                                                               |
-| `tests/unit/memory_rows.py`           | a full `loom.memory` FINAL projection row                                                                                                          |
-| `tests/unit/schema_ddl.py`            | one object's DDL and columns from `schemas/schema.sql`                                                                                             |
-| `tests/unit/_tracker_config.py`       | the tracker source and credential JSON, the way a deploy sets them                                                                                 |
-| `tests/unit/install_versions.py`      | `GUARD_CASES`: release versions as `install.sh`'s downgrade guard orders them                                                                      |
-| `tests/unit/_memory_search_pkg.py`    | patching a name every module of `server/memory/app/search/` binds                                                                                  |
-| `tests/unit/git_repo.py`              | `git(repo, ...)`: git in a repository the test made, no signing, no hooks                                                                          |
-| `tests/unit/markdown_links.py`        | the links and GitHub heading anchors of a Markdown page                                                                                            |
-| `tests/unit/workflow_expressions.py`  | `expression_value(...)`: a workflow's `${{ }}` expression worked out as Python, over the contexts the test supplies                                |
-| `tests/unit/code_edit_fakes.py`       | `EditRepo` and `run_edit_context(...)`: `code.edit_context` over made-up index rows                                                                |
-| `tests/unit/code_bundle_fakes.py`     | `World`, `FakeRepo` and `install(...)`: `code.read` with `prefix` over made-up index rows, mirror blobs and call sites                             |
-| `tests/unit/join_fake.py`             | `wire_join(...)` and `directory_row(...)`: `namespace.join` over a fake directory row, admin list and grant lookup, with the rows it writes        |
-| `tests/unit/sdk_signin_header.py`     | `assert_refusal(...)`, `Op` and `blocking_get(...)`: the SDK's refusal of a sign-in token, an op that keeps each header, one blocking request      |
-| `tests/knowledge_factory_example.py`  | `comparable(...)`: an example result without the values that differ between runs                                                                   |
-| `tests/knowledge_factory_scripted.py` | `ScriptedLoom`: a scripted server for the knowledge factory example, with `run(...)` and `cleanup(...)` of its two commands                        |
+| Module                                | What it gives a test                                                                                                                                                                                    |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `tests/unit/ch_fake.py`               | `RecordingCH`: routed reads, recorded writes, and a failure on an unrouted read                                                                                                                         |
+| `tests/unit/llm_fake.py`              | `ScriptedLLM`: scripted replies and faults, recorded prompts                                                                                                                                            |
+| `tests/unit/clock_fake.py`            | `ManualClock`: time that moves only when told, and a record of every sleep; `idle_time`: a loop whose deadlines expire only while every task waits                                                      |
+| `tests/unit/principals.py`            | `principal(...)` builds an `AuthInfo`; `acting_as(...)` sets it and always resets it                                                                                                                    |
+| `tests/unit/not_public.py`            | `not_public(kind)`, `NOT_PUBLIC`: a block where diagnostics are not public (private work, a mirror-marked owner); `unfiltered_lines`: what it logs                                                      |
+| `tests/unit/posture_world.py`         | `RestrictedDirectory`, `ORG`, `MIRROR`, `sent`, `wire_client`, `WireLLM`, `LLM_URL`, `EMBED_URL`, `reranker`, `memory_hit`, `knowledge_hit`, `code_unit`, `ask`, `assistant`: calls by text's namespace |
+| `tests/unit/bisect_world.py`          | `BisectSource`, `BisectRepo`, `issue_record`, `scan_prs`, `BODY`, `STATS`, `SRC`: a bisect's reads; `WindowSource`, `window_row`: a fusion window                                                       |
+| `tests/unit/code_search_world.py`     | `ChunkRepo`, `chunk_row`, `Embedder`, `ISSUE`, `PickModel`: code.search over four made-up units, and a pick model that keeps what it was sent                                                           |
+| `tests/unit/tracker_ask_world.py`     | `wired`, `RouteSource`, `ask_input`, `ORG`, `CODE_NS`, `QA`: memory.ask's code namespace bound to a tracker with test, release, component records                                                       |
+| `tests/unit/identity_world.py`        | `IdentityDirectory`, `directory`: identity headers' reads, stubbed; `request_as(...)`: a token's request; `embedding_stub(...)`: a job's row                                                            |
+| `tests/unit/memory_ask_world.py`      | `make_env(...)` and `ask_memory(...)`: a two-call `memory.ask` against fakes, whose model records each call                                                                                             |
+| `tests/unit/model_cache_fake.py`      | `CacheTables`: the model caches' tables; `settle()`: waits for the cache writes left running                                                                                                            |
+| `tests/unit/memory_rows.py`           | a full `loom.memory` FINAL projection row                                                                                                                                                               |
+| `tests/unit/schema_ddl.py`            | one object's DDL and columns from `schemas/schema.sql`                                                                                                                                                  |
+| `tests/unit/_tracker_config.py`       | the tracker source and credential JSON, the way a deploy sets them                                                                                                                                      |
+| `tests/unit/install_versions.py`      | `GUARD_CASES`: release versions as `install.sh`'s downgrade guard orders them                                                                                                                           |
+| `tests/unit/_memory_search_pkg.py`    | patching a name every module of `server/memory/app/search/` binds                                                                                                                                       |
+| `tests/unit/git_repo.py`              | `git(repo, ...)`: git in a repository the test made, no signing, no hooks                                                                                                                               |
+| `tests/unit/markdown_links.py`        | the links and GitHub heading anchors of a Markdown page                                                                                                                                                 |
+| `tests/unit/workflow_expressions.py`  | `expression_value(...)`: a workflow's `${{ }}` expression worked out as Python, over the contexts the test supplies                                                                                     |
+| `tests/unit/code_edit_fakes.py`       | `EditRepo` and `run_edit_context(...)`: `code.edit_context` over made-up index rows                                                                                                                     |
+| `tests/unit/code_bundle_fakes.py`     | `World`, `FakeRepo` and `install(...)`: `code.read` with `prefix` over made-up index rows, mirror blobs and call sites                                                                                  |
+| `tests/unit/join_fake.py`             | `wire_join(...)` and `directory_row(...)`: `namespace.join` over a fake directory row, admin list and grant lookup, with the rows it writes                                                             |
+| `tests/unit/sdk_signin_header.py`     | `assert_refusal(...)`, `Op` and `blocking_get(...)`: the SDK's refusal of a sign-in token, an op that keeps each header, one blocking request                                                           |
+| `tests/knowledge_factory_example.py`  | `comparable(...)`: an example result without the values that differ between runs                                                                                                                        |
+| `tests/knowledge_factory_scripted.py` | `ScriptedLoom`: a scripted server for the knowledge factory example, with `run(...)` and `cleanup(...)` of its two commands                                                                             |
 
 A new shared helper earns its place when several independent files need the same stable boundary. Don't create a catch-all utils module.
 

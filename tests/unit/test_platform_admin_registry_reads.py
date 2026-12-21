@@ -384,3 +384,16 @@ async def test_the_read_is_kept_per_org(registry: RecordingCH) -> None:
         assert not await directory().is_repository(ORG, "team-a")
     assert _reads(registry) == ["org", "org"]
     assert [s.params["org"] for s in registry.statements(REGISTRY_READS)] == [ORG, "other"]
+
+
+async def test_an_org_wide_read_and_its_checks_share_one_read(registry: RecordingCH) -> None:
+    """With no namespaces named, as `erasure.status` and `erasure.list` open it, the org's
+    repository list and every check after it answer from one read."""
+    from server.auth.directory import directory, repositories_read_once
+
+    with repositories_read_once():
+        assert "repo-page" in await directory().repositories(ORG)
+        found = [ns for ns in NAMES if await directory().is_repository(ORG, ns)]
+        assert "repo-page" in await directory().repositories(ORG)
+    assert found == ["repo-page", CONFIGURED]
+    assert _reads(registry) == ["org"]

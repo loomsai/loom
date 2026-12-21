@@ -32,7 +32,13 @@ import httpx
 import pytest
 
 from tests.integration._eventually import eventually
-from tests.integration._resources import past_rate_limit, unique_org
+from tests.integration._resources import (
+    GRANT_COLUMNS,
+    grant_rows,
+    past_rate_limit,
+    seed_namespaces,
+    unique_org,
+)
 from tests.integration.test_pg_authority import pg_authority as pg_authority
 from tests.integration.test_pg_authority import pg_conn as pg_conn
 
@@ -311,6 +317,7 @@ async def registered(
 ) -> _Registered:
     """A registered source in an org of its own, its worker and directory scripted where
     the turn and the read gate read them."""
+    from server.core.ch import get_client
     from server.knowledge.app import connected_accounts, mcp_worker_runtime, source_sync_worker
     from server.knowledge.app.mcp_worker_authority import CurrentConnection
     from server.knowledge.app.mcp_worker_protected import LiveSourceDirectory
@@ -341,11 +348,8 @@ async def registered(
     monkeypatch.setattr(connected_accounts, "_standing", AsyncMock())
     monkeypatch.setattr(connected_accounts.aliases, "verified_spellings", spellings)
     _copies_on(monkeypatch)
-    ch_client.insert(
-        "loom.namespace_grants",
-        [[world.org, TEAM, who, "writer", "ada", 1] for who in (OWNER, MEMBER)],
-        column_names=["org", "namespace", "subject", "role", "granted_by", "version"],
-    )
+    seeds = [(world.org, TEAM, who, "writer", "ada", 1) for who in (OWNER, MEMBER)]
+    await grant_rows(get_client(), [dict(zip(GRANT_COLUMNS, seed, strict=True)) for seed in seeds])
     await sources.insert_worker_registration(world.src)
     return world
 
@@ -442,21 +446,18 @@ async def assigned(stores: None, ch_client: Any, worker_source_org: Any) -> _Ass
     through its handler by the host."""
     from server.auth.context import current_auth_var
     from server.auth.jwt import AuthInfo
+    from server.core.ch import get_client
     from server.knowledge.api.models_sources import KnowledgeSourceWorkerAssignInput
     from server.knowledge.app.assigned_sources import handle_knowledge_source_worker_assign
     from server.operations.base import Role
 
     org = worker_source_org(unique_org("wbr-assigned"))
-    ch_client.insert(
-        "loom.namespaces",
-        [[org, HOME, SUBJECT, ["machine:fleet"]]],
-        column_names=["org", "namespace", "owner_email", "tags"],
+    seed_namespaces(
+        ch_client,
+        [{"org": org, "namespace": HOME, "owner_email": SUBJECT, "tags": ["machine:fleet"]}],
     )
-    ch_client.insert(
-        "loom.namespace_grants",
-        [[org, HOME, SUBJECT, "admin", SUBJECT, 1]],
-        column_names=["org", "namespace", "subject", "role", "granted_by", "version"],
-    )
+    seed = (org, HOME, SUBJECT, "admin", SUBJECT, 1)
+    await grant_rows(get_client(), [dict(zip(GRANT_COLUMNS, seed, strict=True))])
     host = AuthInfo(
         subject=HOST, org=org, namespaces=("*",), roles=(Role.ADMIN,), is_service_account=True
     )

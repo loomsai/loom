@@ -3,10 +3,10 @@
 `server.core.idempotency` covers every branch: the row key is scoped to (org,
 subject, operation, client key); a stored answer replays only under that
 exact scope and body; a changed body under the same key is a conflict; an
-expired row is a miss; and the cache fails open. A read or write that
-raises is a miss or a no-op, so a retry re-runs the handler rather than
-failing the call. There is no in-flight state: two racing first calls both
-miss and both run, and the rows collapse to one (module docstring).
+expired row is a miss. A keyed call fails closed: a stored answer that cannot be
+read, or an in-progress claim that cannot be taken, refuses it with a retryable 503
+before the handler runs. A failed write of the answer after the handler is a no-op:
+the write has applied.
 
 The table is faked as a dict with the row semantics `check` reads.
 """
@@ -18,9 +18,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import server.core.idempotency as idem
+from server.core.errors import BackendUnavailableError
+from server.operations.base import CREDENTIAL
 
 
 class _Table:
@@ -67,6 +69,8 @@ async def _store(
     *,
     org: str = "acme",
     subject: str = "alice",
+    row_namespace: str = "",
+    handler_checks: dict[str, str] | None = None,
 ) -> None:
     await idem.store(
         key,
@@ -77,6 +81,8 @@ async def _store(
         {"X-Request-Id": "r1"},
         org=org,
         subject=subject,
+        row_namespace=row_namespace,
+        handler_checks=handler_checks or {},
     )
 
 
@@ -108,6 +114,31 @@ async def test_the_same_caller_and_body_replay_the_stored_answer(table: _Table) 
         {"version": 1},
         {"X-Request-Id": "r1"},
     )
+
+
+@pytest.mark.parametrize("recorded", ["team", "-", ""])
+async def test_the_stored_answer_returns_the_namespace_it_records(
+    table: _Table, recorded: str
+) -> None:
+    """Fails when the namespace an answer is stored with is not the one its read returns:
+    a name, "-" for a call admitted on no namespace, or "" for a row that records none."""
+    await _store(_key(), row_namespace=recorded)
+    assert table.rows[_key()]["row_namespace"] == recorded
+    got = await idem.check(_key(), idem.hash_body(BODY))
+    assert got.hit is not None and got.hit.row_namespace == recorded
+
+
+@pytest.mark.parametrize("recorded", [{"team": "ADMIN", "other": "VIEWER"}, {}])
+async def test_the_stored_answer_returns_the_checks_it_records(
+    table: _Table, recorded: dict[str, str]
+) -> None:
+    """Fails when the checks an answer is stored with (namespace to role name) are not
+    the ones its read returns, or when a row that records none reads as anything but
+    none."""
+    await _store(_key(), handler_checks=recorded)
+    assert table.rows[_key()]["handler_checks"] == recorded
+    got = await idem.check(_key(), idem.hash_body(BODY))
+    assert got.hit is not None and got.hit.handler_checks == recorded
 
 
 @pytest.mark.parametrize(
@@ -192,28 +223,95 @@ async def test_non_dict_answers_round_trip(table: _Table) -> None:
     assert got.hit is not None and got.hit.body == [1, "two"]
 
 
-# ------------------------------------------------------------------ fail open
+# ------------------------------------------------------------------ fail closed
 
 
-async def test_a_failed_read_is_a_miss_and_is_logged(
+async def test_a_failed_read_refuses_the_call_as_retryable(
     table: _Table, caplog: pytest.LogCaptureFixture
 ) -> None:
     await _store(_key())
     table.fail_reads = True
-    with caplog.at_level(logging.ERROR, logger="server.core.idempotency"):
-        got = await idem.check(_key(), idem.hash_body(BODY))
-    assert got == idem.CacheResult(hit=None, conflict=False)
-    assert any("treating as miss" in r.getMessage() for r in caplog.records)
+    with (
+        caplog.at_level(logging.WARNING, logger="server.core.idempotency"),
+        pytest.raises(BackendUnavailableError) as refused,
+    ):
+        await idem.check(_key(), idem.hash_body(BODY))
+    assert refused.value.status_code == 503 and refused.value.extra["retryable"] is True
+    assert refused.value.extra["retry_after_s"] == 1
+    # the error's type, never its text: the message may quote a stored answer
+    assert any("ConnectionError" in r.getMessage() for r in caplog.records)
+    assert not any("replica down" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_claim_the_lease_store_cannot_take_refuses_the_call(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from server.core import leases, request_tail
+
+    async def _take(*_a: Any, **_k: Any) -> Any:
+        raise leases.LeaseUnavailable("lease store down")
+
+    monkeypatch.setattr(request_tail, "active", lambda: True)
+    monkeypatch.setattr(leases, "take", _take)
+    with pytest.raises(BackendUnavailableError) as refused:
+        await idem.check(_key(), idem.hash_body(BODY))
+    assert refused.value.code == "BACKEND_UNAVAILABLE" and refused.value.extra["retryable"]
+    assert refused.value.extra["reason"] == "idempotency_unavailable"
+
+
+async def test_a_stored_answer_or_a_conflict_needs_no_claim(
+    table: _Table, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hit and another body under the key run no handler: a lease store that cannot
+    answer refuses only a miss."""
+    from server.core import leases, request_tail
+
+    async def _take(*_a: Any, **_k: Any) -> Any:
+        raise leases.LeaseUnavailable("lease store down")
+
+    await _store(_key())
+    monkeypatch.setattr(request_tail, "active", lambda: True)
+    monkeypatch.setattr(leases, "take", _take)
+    got = await idem.check(_key(), idem.hash_body(BODY))
+    assert got.hit is not None and got.hit.body == {"version": 1}
+    other = await idem.check(_key(), idem.hash_body({**BODY, "value": "y"}))
+    assert other == idem.CacheResult(hit=None, conflict=True)
+    with pytest.raises(BackendUnavailableError):
+        await idem.check(_key(k="k2"), idem.hash_body(BODY))
+
+
+async def test_a_postgres_that_cannot_answer_refuses_the_call_as_the_store_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under the Postgres authority the key's row lives in Postgres: one that cannot
+    answer refuses the keyed call as `check` does, so a client resends it with its key."""
+    from contextlib import asynccontextmanager
+
+    from server.core import pg
+
+    @asynccontextmanager
+    async def _down() -> Any:
+        raise pg.PostgresUnavailableError("could not connect")
+        yield
+
+    monkeypatch.setattr(pg, "transaction", _down)
+    owner = idem.Scope(key=_key(), org="acme", subject="alice")
+    with pytest.raises(BackendUnavailableError) as refused:
+        await idem.check_owned(owner, "memory.update", idem.hash_body(BODY))
+    assert refused.value.status_code == 503 and refused.value.extra["retryable"] is True
+    assert refused.value.extra["reason"] == "idempotency_unavailable"
 
 
 async def test_a_failed_write_never_raises_and_stores_nothing(
     table: _Table, caplog: pytest.LogCaptureFixture
 ) -> None:
     table.fail_writes = True
+    before = idem.outcomes().get(("memory.set", "store_failed"), 0)
     with caplog.at_level(logging.ERROR, logger="server.core.idempotency"):
         await _store(_key())
     assert table.rows == {}
     assert any("idempotency.store failed" in r.getMessage() for r in caplog.records)
+    assert idem.outcomes()[("memory.set", "store_failed")] == before + 1
 
 
 # ------------------------------------------------------------------ the body hash
@@ -246,3 +344,36 @@ def test_the_request_hash_is_the_validated_input_with_transport_fields_reset() -
 def test_the_request_hash_of_a_raw_body_is_its_body_hash() -> None:
     assert idem.request_hash({"a": 1}) == idem.hash_body({"a": 1})
     assert idem.request_hash(["x"], unset=("a",)) == idem.hash_body(["x"])
+
+
+class _WithCredential(BaseModel):
+    org: str
+    password: str = Field(json_schema_extra=CREDENTIAL)
+
+
+def test_a_body_with_a_credential_is_hashed_under_the_deployments_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stored hash of a body that carries a password gives a reader of the table
+    nothing to test a guessed one against: without the deployment's key it is not the
+    plain hash, and it still tells two credentials apart."""
+    from server.settings import settings
+
+    body = _WithCredential(org="o", password="hunter2")
+    keyed = idem.request_hash(body)
+    assert keyed != idem.hash_body(body.model_dump(mode="json"))
+    assert keyed == idem.request_hash(_WithCredential(org="o", password="hunter2"))
+    assert keyed != idem.request_hash(_WithCredential(org="o", password="hunter3"))
+    monkeypatch.setattr(settings, "jwt_secret", "another-deployment-secret-" + "0" * 32)
+    assert idem.request_hash(body) != keyed
+
+
+def test_every_input_that_carries_a_credential_is_hashed_under_the_key() -> None:
+    """A credential the op's input holds at any depth: a nested one would need the
+    check to walk the model."""
+    from server.operations.registry import ALL_OPERATIONS
+    from tests.unit._credential_fields import input_fields, marked
+
+    for op in ALL_OPERATIONS:
+        held = [path for path, info in input_fields(op.input_model) if marked(info)]
+        assert idem._carries_credential(op.input_model) == bool(held), (op.name, held)

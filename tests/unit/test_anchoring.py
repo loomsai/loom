@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -24,7 +24,7 @@ from server.core.hashing import sha256_document_text
 from server.core.yaml_shape import FRONTMATTER_BYTES_MAX
 from server.knowledge.app import anchor_views, anchoring
 from server.knowledge.app.document_rules import NamespaceAnchorRules
-from server.knowledge.domain import hidden_text
+from server.knowledge.domain import hidden_text, mark_notes
 from server.knowledge.domain.anchor_grammar import (
     PARSE_VERSION,
     WARNINGS_MAX,
@@ -1335,8 +1335,12 @@ async def test_unknown_and_unreadable_default_repositories_answer_alike(world: _
     registry lacks: the same warnings and no automatic anchor in it."""
     text = "# Guide\n\n<!-- loom:covers src/billing.py -->\n\nCall `charge`.\n"
 
+    stored: list[dict[str, str]] = []
+
     async def answer() -> tuple[list[AnchorWarning], list[AnchorRow]]:
         plan = await _plan(_doc(text, namespace="docs"), reads=_reads())
+        assert plan.parse is not None
+        stored.append(json.loads(plan.parse["anchor_warnings"])[-1])
         return plan.outcome.warnings, _automatic_rows(plan)
 
     world.namespace_rules = NamespaceAnchorRules(
@@ -1346,7 +1350,42 @@ async def test_unknown_and_unreadable_default_repositories_answer_alike(world: _
     world.repos.pop(PRIVATE.repo_id)
     unknown = await answer()
     assert unknown == unreadable
-    assert unknown[0] == [AnchorWarning("repository_unknown", "acme/private", detail="default")]
+    # the warning of a default repository carries no reference, answered or stored
+    assert unknown[0] == [AnchorWarning("repository_unknown", "", detail="default")]
+    for held in stored:
+        assert (held["code"], held["detail"], held["declared"]) == (
+            "repository_unknown",
+            "default",
+            "",
+        )
+
+
+def test_a_stored_default_warning_is_read_without_its_reference_and_parsed_again_by_a_reader(
+    world: _World,
+) -> None:
+    """Fails when a record's `repository_unknown` warning of a default repository is
+    decoded with the reference it stores, or when a writer who reads the record's
+    repository does not parse such a record again because its `declared` names none."""
+    default = AnchorWarning("repository_unknown", "", detail="default")
+    tagged = _unknown_tag(BILLING.repo_id)
+    stored = [
+        {**default.as_json(), "declared": held} for held in ("ci/made-up@git.example/acme", "")
+    ]
+    text = json.dumps([*stored, tagged.as_json()])
+    assert anchoring.decode_warnings(text) == [default, default, tagged]
+    assert mark_notes.warning_text(default) == (
+        "the namespace's default repository is unknown to this server, or you cannot read it"
+    )
+
+    def rec(warning: dict[str, str], repo_id: str) -> ParseRow:
+        return cast(ParseRow, {"anchor_warnings": json.dumps([warning]), "repo_ids": [repo_id]})
+
+    reader = {PRIVATE.repo_id}
+    for held in stored:
+        assert anchoring._unknown_now_readable(ORG, rec(held, PRIVATE.repo_id), reader)
+        assert not anchoring._unknown_now_readable(ORG, rec(held, PRIVATE.repo_id), set())
+        # a reader of another repository than the record's resolves nothing in it
+        assert not anchoring._unknown_now_readable(ORG, rec(held, BILLING.repo_id), reader)
 
 
 def _open_mark_on(row: AnchorRow) -> Mark:

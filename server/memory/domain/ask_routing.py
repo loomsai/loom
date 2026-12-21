@@ -39,31 +39,34 @@ def pick_documents(
     max_docs: int = 3,
     min_hits: int = 2,
     min_share: float = 0.5,
-) -> list[str]:
-    """Documents the knowledge search concentrates on: source_uris ordered by
-    hit count, keeping those with at least `min_hits` hits, until the kept
-    documents hold `min_share` of all hits or `max_docs` is reached. Empty
-    when the hits are spread thin (then a whole-document read has no target)."""
-    counts: Counter[str] = Counter()
-    order: dict[str, int] = {}
+) -> list[tuple[str, str]]:
+    """Documents the knowledge search concentrates on, as (namespace, source_uri), ordered
+    by hit count, keeping those with at least `min_hits` hits, until the kept documents
+    hold `min_share` of all hits or `max_docs` is reached. Empty when the hits are spread
+    thin (then a whole-document read has no target). A document is its namespace and its
+    uri: a search of a collection reads the collections inside it, where two documents can
+    share a uri."""
+    counts: Counter[tuple[str, str]] = Counter()
+    order: dict[tuple[str, str], int] = {}
     for i, h in enumerate(hits):
         uri = str(getattr(h, "source_uri", "") or "")
         if not uri:
             continue
-        counts[uri] += 1
-        order.setdefault(uri, i)
+        doc = (str(getattr(h, "namespace", "") or ""), uri)
+        counts[doc] += 1
+        order.setdefault(doc, i)
     if not counts:
         return []
     total = sum(counts.values())
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], order[kv[0]]))
-    chosen: list[str] = []
+    chosen: list[tuple[str, str]] = []
     covered = 0
-    for uri, n in ranked:
+    for doc, n in ranked:
         if n < min_hits and chosen:
             break
         if n < min_hits and not chosen:
             return []
-        chosen.append(uri)
+        chosen.append(doc)
         covered += n
         if len(chosen) >= max_docs or covered / total >= min_share:
             break

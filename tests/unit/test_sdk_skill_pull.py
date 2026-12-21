@@ -272,7 +272,8 @@ def test_a_lock_of_another_format_or_shape_is_refused(tmp_path: Path) -> None:
 
 def test_the_lock_holds_no_credential(to: Path) -> None:
     """Fails when the lock records anything of the address but scheme, host, port and
-    path, or a field beyond the documented ones."""
+    path, or a field beyond the documented ones; or when the refusal of an address that
+    is not a URL carries another error."""
     address = "https://user:secret@Example.invalid:8443/loom/?api_key=k123#frag"
     lock = skills.write_skill(_answer(), to, server=address)
     text = (to / "deploy-notes" / LOCK_FILE).read_text("utf-8")
@@ -294,6 +295,10 @@ def test_the_lock_holds_no_credential(to: Path) -> None:
     }
     with pytest.raises(PullError, match="not an http"):
         skills.write_skill(_answer(), to, server="file:///etc", force=True)
+    with pytest.raises(PullError) as unread:
+        skills.write_skill(_answer(), to, server="https://ci:made-up%40git.example", force=True)
+    assert str(unread.value) == "the server's address is not a URL"
+    assert unread.value.__cause__ is None and unread.value.__context__ is None
 
 
 # ---------------------------------------------------------------- pull
@@ -556,8 +561,8 @@ def test_the_pull_command_of_a_status_row_holds_no_credential_of_the_server_addr
     server: _Server, to: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Fails when `pull` of a `--json` row, or anything else the status prints, holds
-    the `user:password@` of the `--server` the run was given."""
-    held = ["--server", "https://ci:s3cret@loom.example"]
+    the fragment of the `--server` the run was given, where a credential can ride."""
+    held = ["--server", "https://loom.example#s3cret"]
     server.serve(_answer(name="behind"))
     assert _pull(to, *held, skill="team/behind") == 0
     server.listed["team"] = [_row(_answer(FILES[:2], name="behind", revision=2))]
@@ -566,7 +571,7 @@ def test_the_pull_command_of_a_status_row_holds_no_credential_of_the_server_addr
     assert cli.main(["skill", "status", str(to), "--json", *held]) == 1
     printed = capsys.readouterr()
     (report,) = json.loads(printed.out)
-    assert report["pull"] == pull and "ci:" not in pull and "@" not in pull
+    assert report["pull"] == pull and "#" not in pull
     assert "s3cret" not in printed.out + printed.err
     assert cli.main(["skill", "status", str(to), *held]) == 1
     printed = capsys.readouterr()

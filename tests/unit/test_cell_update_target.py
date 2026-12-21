@@ -28,7 +28,7 @@ def _config(**overrides: Any) -> Settings:
         "document_s3_prefix": "originals",
         "code_repos_json": "[]",
         "code_org": "",
-        "tracker_org": "",
+        "tracker_sources_json": "",
         "oidc_jit_org": "",
         "self_signup": "off",
         "scim_token": "",
@@ -36,13 +36,18 @@ def _config(**overrides: Any) -> Settings:
     return Settings(_env_file=None, **(values | overrides))
 
 
+def _tracker_entry_of(org: str) -> str:
+    """A tracker source configuration with one namespace entry of `org`."""
+    return json.dumps({"namespaces": {"tracker-x": {"org": org, "source": "qa"}}})
+
+
 def test_target_uses_explicit_settings_and_the_existing_code_reader() -> None:
     from server.cli.cell_update_config import target_fingerprint
 
-    config = _config(code_org="configured", tracker_org="tracker")
+    config = _config(code_org="configured", tracker_sources_json=_tracker_entry_of("tracker"))
     before_config, before_registration = config.model_dump(), deepcopy(REGISTERED)
     value = target_fingerprint(config, "deployment", REGISTERED)
-    assert value == cell.as_value(cell.fingerprint_for(config, "deployment", {"configured"}))
+    assert value == cell.as_value(cell.fingerprint_for(config, "deployment", {"tracker"}))
     assert value["fields"]["configured_orgs"] == ["configured", "tracker"]
     assert config.model_dump() == before_config
     assert REGISTERED == before_registration
@@ -96,7 +101,9 @@ def test_target_refuses_reserved_or_oversized_configured_orgs(org: str) -> None:
 
     # A fully validated Settings model may still name a non-tenant configured org.
     with pytest.raises(ValueError, match="fingerprint"):
-        target_fingerprint(_config(tracker_org=org), "deployment", REGISTERED)
+        target_fingerprint(
+            _config(tracker_sources_json=_tracker_entry_of(org)), "deployment", REGISTERED
+        )
 
 
 def test_target_must_fit_a_live_placement() -> None:

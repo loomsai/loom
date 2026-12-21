@@ -10,10 +10,11 @@ lifecycle is tag-driven (`observation` → `crystallize:ready` →
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
 
+from server.core.content_tag import CONTENT
 from server.core.naming import SENTINEL
 from server.memory.api.models_common import IdentityName
 
@@ -65,10 +66,10 @@ class ObserveRecordOutput(BaseModel):
     # file_edit / command_run / error / web_fetch / file_read / tool_use.
     kind: str = ""
     # The tags stored on the row (at most 32).
-    tags: list[str] = Field(default_factory=list)
+    tags: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # File paths stored on the row: the ones sent plus those found in the input and
     # narrative; empty for a self-referential call.
-    file_paths: list[str] = Field(default_factory=list)
+    file_paths: Annotated[list[str], CONTENT] = Field(default_factory=list)
     # Hash of the stored observation value (kind, tool, narrative, paths, error).
     content_sha256: str = ""
     # What the row holds, on the ledger as out_tool_name /

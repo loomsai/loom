@@ -18,7 +18,7 @@ from server.memory.api.models_instructions import InstructionMarker, Instruction
 from server.memory.api.ops_instructions import _sync_audit_subject, memory_instructions_sync
 from server.memory.app import instruction_hide, instructions
 from server.memory.domain.instruction_lines import NIL_ID, id12, marker_for
-from server.memory.store.instructions import Located, LocateTooBroad, RefRow
+from server.memory.store.instructions import Located, LocateTooBroad, MemoryRef, RefRow
 from server.observability import degradations
 from server.operations.base import Role
 from tests.unit.clock_fake import ManualClock
@@ -540,6 +540,87 @@ async def test_carried_columns_on_every_write(world: World) -> None:
     assert (row.state, row.loaded_by, row.declined_sha8) == ("declined", ("claude-code",), H2)
 
 
+WITH_USER_INFO = "https://ci:made-up@git.example/acme/api.git"
+NAMED = "https://git.example/acme/api.git"
+
+
+async def test_a_repo_name_is_stored_carried_and_answered_without_the_user_info_of_a_url(
+    world: World,
+) -> None:
+    """Fails when a sync stores the user info of the URL sent as `repo_name`, when a sync
+    that sends none carries a stored one forward with its user info, or when a memory
+    read answers a stored ref's `repo_name` with it."""
+    world.memory(1)
+    await sync(commit=C1, committed_at=T1, repo_name=WITH_USER_INFO, markers=[marker(1)])
+    assert world.row(1).repo_name == world.latest()[("P", NIL_ID)].repo_name == NAMED
+
+    world.ref(2, state="present", repo_name=WITH_USER_INFO)
+    await sync(kept=[marker(2, path="")])
+    assert (world.row(2).state, world.row(2).repo_name) == ("kept", NAMED)
+
+    world.ref(3, state="declined", repo_name=WITH_USER_INFO)
+    await sync(undeclined=[id12(mid(3))])
+    assert world.row(3).repo_name == NAMED
+
+    stored = MemoryRef(
+        repo_id="0123456789",
+        repo_name=WITH_USER_INFO,
+        path="AGENTS.md",
+        commit=C1,
+        state="present",
+        content_sha8=H1,
+        declined_sha8="",
+    )
+    answered = instructions._instruction_ref(stored, H1)
+    assert answered.repo_name == NAMED and "made-up" not in answered.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "ci:made-up@git.example/acme/api",
+        "https:///ci:made-up@git.example/acme/api",
+        "https:///made-up@git.example/acme/api",
+    ],
+    ids=["no-scheme", "past-the-scheme", "login-after-an-empty-authority"],
+)
+async def test_a_stored_repo_name_the_type_refuses_is_answered_empty(
+    world: World, refused: str
+) -> None:
+    """Fails when a memory read answers a stored ref's `repo_name` that the wire type of
+    a repository reference refuses (a value that, as read, may still hold user info:
+    with no scheme at its start, past the scheme it starts with, or after an empty
+    authority) as written, when a sync that sends no name writes it to the ref's row,
+    when a decline of a line that stays or an undecline, which copy the stored row,
+    write it, or when a sync that sends a name and builds the row stores another name."""
+    stored = MemoryRef(
+        repo_id="0123456789",
+        repo_name=refused,
+        path="AGENTS.md",
+        commit=C1,
+        state="present",
+        content_sha8=H1,
+        declined_sha8="",
+    )
+    answered = instructions._instruction_ref(stored, H1)
+    assert answered.repo_name == "" and "made-up" not in answered.model_dump_json()
+
+    world.ref(2, state="present", repo_name=refused)
+    await sync(kept=[marker(2, path="")])
+    assert (world.row(2).state, world.row(2).repo_name) == ("kept", "")
+
+    world.ref(3, state="present", repo_name=refused)
+    await sync(repo_name="acme/api", declined=[marker(3, sha=H2)])
+    assert (world.row(3).declined_sha8, world.row(3).repo_name) == (H2, "")
+    world.ref(4, state="declined", declined_sha8=H2, repo_name=refused)
+    await sync(repo_name="acme/api", undeclined=[id12(mid(4))])
+    assert (world.row(4).declined_sha8, world.row(4).repo_name) == ("", "")
+
+    world.ref(5, state="present", repo_name=refused)
+    await sync(repo_name="acme/api", kept=[marker(5, path="")])
+    assert (world.row(5).state, world.row(5).repo_name) == ("kept", "acme/api")
+
+
 async def test_one_row_per_key_per_insert(world: World) -> None:
     world.memory(1)
     await sync(commit=C1, committed_at=T1, markers=[marker(1)], declined=[marker(1, sha=H2)])
@@ -738,14 +819,39 @@ async def test_a_marker_whose_ref_sits_here_is_never_unwritable(world: World) ->
 
 
 def test_repo_given_as_a_remote_url_is_its_tag() -> None:
-    from server.code.domain.index.remote import repo_tag
+    from server.code.domain.index.remote import reference_tag
 
-    url = "https://user:secret@github.com/Owner/App.git"
-    assert instructions.normalise_repo(url) == repo_tag(url)
+    url = "https://ci:made-up@git.example/Acme/Api.git"
+    assert instructions.normalise_repo(url) == reference_tag(url) == "repo:f838eeb29e"
     assert instructions.normalise_repo(TAG) == TAG
     with pytest.raises(ValidationError) as e:
         instructions.normalise_repo("not a repository")
     assert "not a repository" not in str(e.value)
+
+
+def test_a_login_that_holds_an_at_sign_gives_the_repository_its_own_tag() -> None:
+    """Fails when a `repo` whose login holds an `@` is refused, or gives the repository
+    another tag than its own."""
+    login = "first.last@corp.example@git.example:acme/api.git"
+    assert instructions.normalise_repo(login) == "repo:f838eeb29e"
+
+
+def test_a_repo_whose_reduction_holds_an_at_sign_in_a_part_is_refused() -> None:
+    """Fails when a `repo` whose reduction holds an `@` in a part is given a tag, or when
+    its refusal holds a part of the value."""
+    for repo in ("https://git.example/acme/api@v2", "ci:made/up/more@git.example/acme/api"):
+        with pytest.raises(ValidationError) as e:
+            instructions.normalise_repo(repo)
+        assert "git.example" not in str(e.value) and "made" not in str(e.value)
+
+
+def test_a_repo_that_is_a_path_on_the_machine_is_refused() -> None:
+    """Fails when a `repo` that is a path on the machine, plain or as a `file` URL, is
+    given a tag from its folders, or when its refusal holds a part of the value."""
+    for repo in ("/srv/git/acme/api.git", "file:///srv/git/acme/api.git"):
+        with pytest.raises(ValidationError) as e:
+            instructions.normalise_repo(repo)
+        assert "srv" not in str(e.value) and "acme" not in str(e.value)
 
 
 def test_audit_subject_compact() -> None:

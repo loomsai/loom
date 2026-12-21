@@ -1035,9 +1035,120 @@ def test_a_lease_read_older_than_a_live_instance_row_answers_nothing(
     assert leader.holder_live() is None
 
 
+async def test_a_loop_that_stalls_past_the_deadline_does_not_stop_the_workers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live on image 13.1 a step of some worker held the workers' event loop for 25 s with
+    the lease healthy in Keeper: no step of the lease loop ran to renew it, `lose_after`
+    (15 s) passed, and the deadline stopped all 54 workers with the pass in flight. The
+    renewals run on a thread of their own, so a stalled loop is not an unrenewed lease."""
+    monkeypatch.setattr(leader.asyncio, "sleep", _fast_sleep)
+    lock = _Lock([True], cfg=LeaseConfig(ttl_s=30, renew_after_s=0.05, lose_after_s=0.3))
+    lease = _auto(lock)
+    lease.step()
+    events: list[str] = []
+
+    async def lost() -> None:
+        events.append("stop")
+
+    task = asyncio.create_task(keep_lease(lease, lambda: events.append("start"), lost))
+    await _real_sleep(0.05)
+    time.sleep(1.0)  # noqa: ASYNC251 — the loop is held three times longer than the lease may go unrenewed
+    await _real_sleep(0.1)  # the loop's own turn: the overdue check runs now
+    assert "stop" not in events
+    assert lease.fresh()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_a_renewal_that_fails_still_stops_the_workers_at_the_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(leader.asyncio, "sleep", _fast_sleep)
+    lock = _Lock([True], cfg=LeaseConfig(ttl_s=30, renew_after_s=0.05, lose_after_s=0.3))
+    lease = _auto(lock)
+    lease.step()
+
+    def broken() -> None:
+        raise OSError("ClickHouse unreachable")
+
+    lock.renew_if_due = broken  # type: ignore[method-assign]
+    events: list[str] = []
+
+    async def lost() -> None:
+        events.append("stop")
+
+    task = asyncio.create_task(keep_lease(lease, lambda: events.append("start"), lost))
+    await _until(lambda: "stop" in events)
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+
+
 # -- under the Postgres authority: the election is a loom.leases row --------------------
 
 TTL = 30
+
+
+def test_a_keeper_supervisor_lock_renews_from_its_thread() -> None:
+    lease = _auto(_Lock([True]))
+    assert lease.renews_on_thread()
+
+
+def test_a_keeper_renewal_that_loses_the_key_clears_held_at_once() -> None:
+    lock = _Lock([True])
+    lease = _auto(lock)
+    lease.step()
+    lock.lost = True
+    lease.renew()  # the thread's call
+    assert not lease.held and lease.reason == "workers_supervisor: its key was lost"
+    # The loss is latched: a round takes no new term until the workers stopped.
+    lock.lost = False
+    lock.free[0] = True  # the key is free again
+    lease.step()
+    assert not lease.held and "the workers stop first" in lease.reason
+    lease.loss_stopped()  # the round that stops the workers has run
+    lease.step()
+    assert lease.held
+
+
+async def test_a_keeper_loss_reacquired_at_once_stops_the_workers_first(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The renewal thread can clear `held` between the lease loop's steps while the key
+    is already free again: the next step would take a new term and the old pass continue
+    into it with `on_lost` never called. The loss is latched until the workers stopped."""
+    lock = _Lock([True])
+    lease = _auto(lock)
+    lease.step()  # held: the lifespan started the supervisor
+    assert lease.held
+    events: list[str] = []
+    real_sleep = asyncio.sleep
+    first = True
+
+    async def sleeping(_s: float) -> None:
+        nonlocal first
+        if first:
+            first = False
+            lock.lost = True  # the key is lost during the first sleep
+            lease.renew()  # the thread's renewal clears `held`
+            lock.lost = False
+            lock.free[0] = True  # the key is free again before the sleep ends
+        await real_sleep(0.001)
+
+    monkeypatch.setattr(leader.asyncio, "sleep", sleeping)
+
+    async def lost() -> None:
+        events.append("stop")
+
+    task = asyncio.create_task(keep_lease(lease, lambda: events.append("start"), lost))
+    try:
+        # The workers stop before any new term: no start precedes the stop.
+        await _until(lambda: events[:1] == ["stop"])
+        await _until(lambda: events == ["stop", "start"])  # the next round takes the term
+        assert lease.held
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 class _Session:
@@ -1228,6 +1339,27 @@ async def test_a_second_contender_takes_the_row_only_after_expiry_with_a_larger_
     await postgres.step(second, TTL + 1)  # the first stopped renewing
     assert second.held and second.token is not None and first.token is not None
     assert second.token > first.token
+
+
+async def test_under_postgres_a_renewal_call_leaves_the_row_election_to_the_steps(
+    postgres: _Postgres,
+) -> None:
+    """The thread's `renew` does nothing for a row election: its renewal finds the row
+    gone on the loop's own step, which ends the term before any new one is taken."""
+    lease = postgres.lease()
+    await postgres.step(lease)
+    first = lease.token
+    postgres.rows.rows.clear()  # loom reconcile --restored postgres
+    await asyncio.to_thread(lease.renew)  # what the supervisor renewal thread would call
+    assert postgres.sessions == [] and postgres.pooled == ["take"]
+    assert lease.held and lease.token == first
+    assert _election(lease).held and _election(lease)._term is not None
+    assert not lease.renews_on_thread()
+    await postgres.step(lease, TTL / 6)
+    assert not lease.held and lease.token is None
+    assert lease.reason == "workers_supervisor: its row is gone; a later round takes a new term"
+    assert postgres.pooled == ["take"] and len(postgres.sessions) == 1
+    assert postgres.sessions[0].ended == "closed"
 
 
 async def test_a_renewal_that_finds_no_row_ends_the_term_and_takes_none_that_round(

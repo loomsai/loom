@@ -16,7 +16,8 @@ describe("the page each mentor plane links to", () => {
   it("links an admin page only for a namespace admin, and nothing for a plane with no page", () => {
     expect(planePage("conflicts", false)).toBeNull();
     expect(planePage("conflicts", true)).toMatchObject({ view: "admin:review_queue", page: "Review queue" });
-    expect(planePage("erasure", true)).toBeNull();
+    expect(planePage("erasure", true)).toMatchObject({ view: "admin:legal_holds", query: { tab: "erasures" } });
+    expect(planePage("erasure", false)).toBeNull();
     expect(planePage("tracker", false)).toMatchObject({ view: "code", arriveFocus: "trackers-heading" });
     expect(planePage("claims", false)).toMatchObject({ view: "memories", page: "Memories" });
     // Typed records live on Settings' Structure tab.

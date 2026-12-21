@@ -112,7 +112,7 @@ test("lists the area's PRs by module, walks one in reading order, and says why i
   await expect(tab.getByRole("heading", { name: /server\/tasks\/domain\// })).toBeVisible();
   await expect(tab.getByRole("heading", { name: /server\/tasks\/app\// })).toBeVisible();
   await expect(tab.getByRole("button", { name: /^#8\d\d / })).toHaveCount(3);
-  await expect(tab.getByText(/^Since .+, the last 30 days \(no catch-up of yours here/)).toBeVisible();
+  await expect(tab.getByText(/^Since .+, the last 30 days \(no catch-up of yours is still saved here\)/)).toBeVisible();
   expect(await violations(page)).toEqual([]);
 
   await tab.getByRole("button", { name: "#830 Move the lease check" }).click();

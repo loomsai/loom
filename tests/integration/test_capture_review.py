@@ -29,6 +29,7 @@ from server.memory.domain.provenance import pipeline_actor
 from server.memory.domain.trust import actor_for
 from server.memory.store import usage
 from tests.integration._eventually import wait_until
+from tests.integration._extraction_claims import claim_org
 from tests.integration.test_proposals_own import _Space, needs_own, needs_sign_in
 
 NOTE = re.compile(r"Note (\w+) reads ([^.]+)\.")
@@ -96,13 +97,7 @@ async def _capture(
 
 async def _replay(space: _Space) -> int:
     """Run the namespace's one queued capture as the worker does; the rows it wrote."""
-    [row] = await extraction_queue.claim_batch(
-        limit=10,
-        lease_seconds=300,
-        org_filter=space.org,
-        namespace_filter=space.scope["namespace"],
-        exclude_orgs=(),
-    )
+    [row] = await claim_org(space.org, space.scope["namespace"], limit=10, lease_seconds=300)
     written = await extraction_queue.replay_row(row)
     await extraction_queue.mark_done(row, written=written)
     return written
@@ -180,7 +175,7 @@ def test_a_namespace_not_the_writers_own_serves_the_capture(space: _Space) -> No
 @needs_sign_in
 def test_a_capture_waits_unseen_by_all_but_its_writer(space: _Space) -> None:
     """Fails when, in a namespace that is not the caller's own, the listing, its count or
-    the Review queue badge shows a writer's capture to another caller, or hides it from
+    the Review queue's count shows a writer's capture to another caller, or hides it from
     its writer. A proposal for the whole namespace stays seen by all."""
     space.propose("held", "Deploys run on Tuesdays", space.agent)
     space.propose("plain", "The release is frozen", space.other, capture=False)

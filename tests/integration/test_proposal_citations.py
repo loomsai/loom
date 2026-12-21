@@ -170,6 +170,23 @@ class Space:
 
         await eventually(held, description=f"ClickHouse to hold a row under {len(keys)} keys")
 
+    async def revised(self, key: str, version: int) -> None:
+        """ClickHouse holds `version` of `key`. Under the Postgres authority a revision
+        without relations answers at its commit and is published afterwards."""
+        if not self.postgres:
+            return
+
+        async def held() -> bool:
+            rows = self.ch.query(
+                "SELECT max(version) FROM loom.memory FINAL"
+                " WHERE org = {org:String} AND namespace = {ns:String}"
+                " AND memory_key = {key:String}",
+                parameters={"org": self.org, "ns": self.ns, "key": key},
+            ).result_rows
+            return int(rows[0][0]) >= version
+
+        await eventually(held, description=f"ClickHouse to hold version {version} of {key}")
+
     def restamp(self, key: str, grounding: str, evidence: str) -> None:
         """The row's next version with other `grounding` and `evidence`, as a write that
         sets the two columns directly stores them."""
@@ -553,7 +570,7 @@ async def test_a_later_write_carries_only_its_own_citations(space: Space) -> Non
     await space.published("window")
     assert [r[1] for r in space.stored("window")] == ["cited"]
     again = {"agent": "cite-bot", "memory_key": "window", "value": _value(), "proposed": True}
-    await space.ok("memory.set", again)
+    await space.revised("window", (await space.ok("memory.set", again))["version"])
     assert [(r[0], r[1], r[2]) for r in space.stored("window")] == [("proposed", "", "")]
     assert (await space.listed())["window"]["citation_check"] is None
 

@@ -1,0 +1,13 @@
+{
+  "op": "code.repos",
+  "request": {
+    "org": "acme",
+    "namespace": "team",
+    "agent": "parity"
+  },
+  "answer": {
+    "repos": [],
+    "self_service": true
+  },
+  "volatile": []
+}

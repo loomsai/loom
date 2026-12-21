@@ -23,7 +23,13 @@ from collections.abc import Callable
 from typing import Any
 
 from server.cli._apply import add_apply_flags
-from server.cli._client import detail_line, not_signed_in, post_op, print_notes
+from server.cli._client import (
+    answered_detail,
+    detail_line,
+    not_signed_in,
+    post_op,
+    print_notes,
+)
 from server.cli.knowledge_source import _common, _json_file, _phrase, _principal
 from server.tracker.domain.contract import unwrap
 
@@ -217,9 +223,7 @@ def _failure(op: str, status: int, out: dict[str, Any]) -> str:
 
 
 def _refusal(status: int, out: dict[str, Any]) -> str:
-    detail = out.get("detail")
-    # A string detail is another server's page (a proxy's), never printed.
-    return detail_line(status, _phrase(status), None if isinstance(detail, str) else detail)
+    return detail_line(status, _phrase(status), answered_detail(out))
 
 
 class _Calls:

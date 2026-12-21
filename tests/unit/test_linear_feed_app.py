@@ -531,7 +531,10 @@ async def test_a_version_4_record_holds_a_linear_teams_issues_as_private_documen
     # The items stream composes both issues; the comments stream composes issue 2 again.
     assert [row["number"] for row in written] == [2, 3, 2]
     first, gone, live = written
-    assert first["body"] == "kept\nState: open.\n\nIssue body"
+    # A Linear issue is headed by its team key and its team.
+    head = "ENG-2 kept\nTeam: acme/ENG\nState: open\nAuthor: unknown\nOpened: 2025-01-02"
+    assert first["body"] == head + "\n\nIssue body"
+    assert first["labels"] == ["repository:acme/ENG"]
     assert live["body"] == first["body"] + "\n\nAda commented at 2025-01-02T00:00:01Z:\nreply"
     assert (live["item_id"], live["title"], live["deleted"]) == ("acme/ENG#2", "kept", 0)
     assert live["link"] == "https://linear.app/acme/issue/ENG-2"
@@ -540,7 +543,7 @@ async def test_a_version_4_record_holds_a_linear_teams_issues_as_private_documen
         "acme/ENG#3",
         "",
         "",
-        [],
+        ["repository:acme/ENG"],
         1,
     )
     for row in written:

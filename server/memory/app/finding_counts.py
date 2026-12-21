@@ -118,7 +118,11 @@ def _fold_knowledge(found: Counts, checks: DocumentChecks | None) -> None:
 async def _waiting(org: str, namespace: str) -> Waiting:
     """The namespace's worklist as an admin reads it, with every kind counted and none
     listed. The op's handler would read as the caller of a request, and a pass has
-    none."""
+    none. Its proposals are those `memory.proposals` shows a caller with no token
+    (`capture_review.visible_to`): where the deployment requires a token, no session
+    memory a writer captured, which waits for its own writer, since the stored count is
+    shown to readers who are not shown another writer's capture; where it requires none,
+    every proposal, all of them the single user's to see."""
     defaults = NamespaceWorklistInput.model_fields
     async with pg_validation.published_reads(org, [namespace]):
         return await worklist.waiting(

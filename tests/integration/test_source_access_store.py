@@ -259,6 +259,66 @@ async def test_coarse_access_keys_do_not_drop_strictly_admitted_permissions() ->
         await ch.disconnect()
 
 
+async def test_python_access_keys_equal_the_materialized_column() -> None:
+    """Fails when `access_list.access_keys` answers other keys, or another order, than the
+    MATERIALIZED `access_keys` column of a row stored with `to_json` of the same list."""
+    os.environ.get("LOOM_CH_HOST") or pytest.skip("LOOM_CH_HOST not set")
+    from server.core.ch import get_client, set_query_tag
+    from server.core.naming import new_mirror_name
+    from server.knowledge.domain.access_list import AccessList, access_keys, to_json
+
+    ch = get_client()
+    set_query_tag("test.source_access_keys_parity")
+    org, mirror = unique_org("access-key-parity"), new_mirror_name()
+    lists = [
+        AccessList(unread=False),
+        AccessList(unread=False, owner="owner-subject"),
+        AccessList(unread=False, groups=("team@example.com", "ops@example.com")),
+        AccessList(unread=False, anyone=True),
+        AccessList(unread=False, emails=("Ana@EXAMPLE.com", "ben@example.com")),
+        AccessList(unread=False, emails=(" \tAna@example.com \n", "\x1cben@example.com\x1f")),
+        AccessList(unread=False, emails=("zoë@example.com",)),
+        AccessList(unread=False, domains=("bücher.example",)),
+        AccessList(unread=False, emails=("ana@example.com", "ANA@example.com", " ana@example.com")),
+        AccessList(unread=False, domains=("Example.COM", "example.com")),
+        AccessList(
+            unread=False,
+            emails=("ana@example.com",),
+            groups=("team@example.com",),
+            domains=("example.com",),
+            owner="owner-subject",
+            anyone=True,
+        ),
+        AccessList(
+            unread=False, emails=("ana@example.com",), checked_at="2030-01-02T03:04:05+00:00"
+        ),
+        # The class changes who finds the copy, never its keys.
+        AccessList(unread=False, domains=("example.com",), discoverability="public"),
+    ]
+    rows = [
+        {
+            "org": org,
+            "namespace": mirror,
+            "source_uri": f"doc:{i:02d}",
+            "doc_id": str(uuid4()),
+            "access_json": to_json(access),
+            "version": 1,
+        }
+        for i, access in enumerate(lists)
+    ]
+    try:
+        await ch.connect()
+        await ch.insert("loom.documents", rows)
+        stored = await ch.query_all(
+            "SELECT source_uri, access_keys FROM loom.documents FINAL WHERE org = {org:String} "
+            "AND namespace = {ns:String} ORDER BY source_uri LIMIT 100",
+            {"org": org, "ns": mirror},
+        )
+        assert [list(row["access_keys"]) for row in stored] == [access_keys(a) for a in lists]
+    finally:
+        await ch.disconnect()
+
+
 async def test_both_chunk_frequency_views_exclude_private_namespaces() -> None:
     os.environ.get("LOOM_CH_HOST") or pytest.skip("LOOM_CH_HOST not set")
     from server.core.ch import get_client, set_query_tag

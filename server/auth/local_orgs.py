@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from server.auth.directory import directory
-from server.core import cell, instances, leases, org_admins, org_names, org_registry
+from server.core import cell, instances, leases, org_admins, org_names, org_registry, pg
 from server.core.ch import get_client, sequential_reads
 from server.core.datetimes import as_aware_utc
 from server.core.errors import (
@@ -36,6 +36,7 @@ from server.core.errors import (
     PreconditionFailedError,
     ValidationError,
 )
+from server.core.listed_names import quoted_name
 from server.observability import audit
 from server.settings import settings
 
@@ -76,6 +77,12 @@ _LIST = (
     "AND ({state:String} = '' OR state = {state:String}) "
     "AND ({unclaimed:UInt8} = 0 OR (origin IN ('admin', 'self_service') "
     "AND claimed_at IS NULL AND owner_claim_expires_at < {before:DateTime64(3)})) "
+    "ORDER BY org LIMIT {limit:UInt32}"
+)
+# The orgs holding a namespace registry row, live or not, with no row here: an org with no
+# row serves as its tokens' claim, so it is in use and unlisted until org.create registers it.
+_UNREGISTERED = (
+    f"SELECT DISTINCT org FROM loom.namespaces WHERE org NOT IN (SELECT org FROM {TABLE}) "
     "ORDER BY org LIMIT {limit:UInt32}"
 )
 
@@ -126,7 +133,7 @@ async def get(org: str) -> dict[str, Any]:
     """`org`'s row; NotFoundError when it has none."""
     row = await _read(org)
     if row is None:
-        raise NotFoundError(f"the org directory has no org {org!r}")
+        raise NotFoundError(f"the org directory has no org {quoted_name(org)}")
     return answer(row)
 
 
@@ -169,7 +176,7 @@ async def _changing(org: str) -> AsyncIterator[dict[str, Any] | None]:
     ) as held:
         if not held:
             raise OverloadedError(
-                f"another change of org {org!r} is running; retry", retry_after_s=1
+                f"another change of org {quoted_name(org)} is running; retry", retry_after_s=1
             )
         yield await _read(org)
 
@@ -204,9 +211,11 @@ async def create(
                 raise OrgNameRetiredError(name)
             if row["request_hash"] == digest:
                 return answer(row)
-            raise OrgExistsError(f"org {name!r} exists: another request created it", name)
+            raise OrgExistsError(
+                f"org {quoted_name(name)} exists: another request created it", name
+            )
         if origin != "admin" and await in_use(name):
-            raise OrgExistsError(f"org {name!r} exists: it is in use", name)
+            raise OrgExistsError(f"org {quoted_name(name)} exists: it is in use", name)
         now = _now()
         new = {
             "org": name,
@@ -253,15 +262,17 @@ async def update(
         )
     async with _changing(name) as row:
         if row is None:
-            raise NotFoundError(f"the org directory has no org {name!r}")
+            raise NotFoundError(f"the org directory has no org {quoted_name(name)}")
         if row["version"] != version:
             raise PreconditionFailedError(
-                f"org {name!r} is at version {row['version']}, not {version}: read it again",
+                f"org {quoted_name(name)} is at version {row['version']}, not {version}: "
+                "read it again",
                 reason="version",
             )
         if row["state"] in org_names.RETIRED:
             raise PreconditionFailedError(
-                f"org {name!r} is {row['state']}: only an active or suspended org changes",
+                f"org {quoted_name(name)} is {row['state']}: "
+                "only an active or suspended org changes",
                 reason="state",
             )
         now = _now()
@@ -272,8 +283,8 @@ async def update(
             claim_hash, claim_version, ttl_s = claim
             if claim_version != row["owner_claim_version"] + 1:
                 raise PreconditionFailedError(
-                    f"org {name!r} is at claim version {row['owner_claim_version']}, so a "
-                    f"reissue is claim version {row['owner_claim_version'] + 1}",
+                    f"org {quoted_name(name)} is at claim version {row['owner_claim_version']}, "
+                    f"so a reissue is claim version {row['owner_claim_version'] + 1}",
                     reason="version",
                 )
             new["owner_claim_sha256"] = claim_hash.hex()
@@ -308,19 +319,20 @@ async def delete(
         )
     async with _changing(name) as row:
         if row is None:
-            raise NotFoundError(f"the org directory has no org {name!r}")
+            raise NotFoundError(f"the org directory has no org {quoted_name(name)}")
         if row["state"] in org_names.RETIRED:
             return answer(row)
         if row["state"] != "suspended":
             raise OrgNotSuspendedError(
-                f"org {name!r} is {row['state']}: suspend it with org.update before deleting it",
+                f"org {quoted_name(name)} is {row['state']}: "
+                "suspend it with org.update before deleting it",
                 name,
             )
         now = _now()
         deletable_at = (row["suspended_at"] or now) + timedelta(seconds=grace_s)
         if deletable_at > now and not immediate:
             raise OrgDeleteGraceError(
-                f"org {name!r} was suspended less than its grace ago: delete it after "
+                f"org {quoted_name(name)} was suspended less than its grace ago: delete it after "
                 f"{_iso(deletable_at)}, or now with immediate and a reason",
                 name,
                 _iso(deletable_at) or "",
@@ -343,11 +355,13 @@ async def mark_deleted(name: str) -> dict[str, Any]:
     the org's tombstone. A row already deleted answers as it is."""
     async with _changing(name) as row:
         if row is None:
-            raise NotFoundError(f"the org directory has no org {name!r}")
+            raise NotFoundError(f"the org directory has no org {quoted_name(name)}")
         if row["state"] == org_names.DELETED:
             return answer(row)
         if row["state"] != org_names.DELETING:
-            raise PreconditionFailedError(f"org {name!r} is {row['state']}, not deleting")
+            raise PreconditionFailedError(
+                f"org {quoted_name(name)} is {row['state']}, not deleting"
+            )
         now = _now()
         new = {
             **row,
@@ -379,7 +393,9 @@ async def claimed(name: str, claim_version: int, claim_hash: bytes) -> dict[str,
             or expires is None
             or expires <= datetime.now(UTC)
         ):
-            raise OwnerClaimSpentError(f"org {name!r}'s owner claim is spent, expired or reissued")
+            raise OwnerClaimSpentError(
+                f"org {quoted_name(name)}'s owner claim is spent, expired or reissued"
+            )
         now = _now()
         new = {
             **row,
@@ -390,6 +406,16 @@ async def claimed(name: str, claim_version: int, claim_hash: bytes) -> dict[str,
             "version": row["version"] + 1,
         }
         return await _write(new, "-", "claimed")
+
+
+async def unregistered(limit: int = _LIST_MAX) -> list[str]:
+    """The orgs in use with no row here (`_UNREGISTERED`), in name order, at most `limit`.
+    Empty under Postgres, where `loom.namespaces` is the registry head's mirror and no org
+    directory is kept here."""
+    if pg.enabled():
+        return []
+    rows = await get_client().query_all(_UNREGISTERED, params={"limit": limit})
+    return [str(r["org"]) for r in rows]
 
 
 async def list_rows(

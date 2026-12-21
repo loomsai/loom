@@ -830,3 +830,63 @@ def test_merge_does_not_truncate_an_input_named_like_the_temporary(tmp_path: Pat
         "result.scip.tmp",
         "second.scip",
     ]
+
+
+def test_merge_dedupes_external_symbols_on_the_raw_payload(tmp_path: Path) -> None:
+    """Every member's part names the same external package; the merged index
+    keeps one copy of each, the way documents are keyed on their raw path."""
+    scip_pb2 = _scip_pb2()
+    parts = []
+    for own in ("lodash", "react"):
+        idx = scip_pb2.Index()
+        idx.metadata.project_root = "file:///repo"
+        shared = idx.external_symbols.add()
+        shared.symbol = "scip-typescript npm lodash 1.0.0 `index.d.ts`/"
+        other = idx.external_symbols.add()
+        other.symbol = f"scip-typescript npm {own} 1.0.0 `index.d.ts`/"
+        part = tmp_path / f"{own}.scip"
+        part.write_bytes(idx.SerializeToString())
+        parts.append(part)
+    out = tmp_path / "merged.scip"
+    _MOD.merge_indexes(parts, out)
+    merged = scip_pb2.Index()
+    merged.ParseFromString(out.read_bytes())
+    assert [s.symbol for s in merged.external_symbols] == [
+        "scip-typescript npm lodash 1.0.0 `index.d.ts`/",
+        "scip-typescript npm react 1.0.0 `index.d.ts`/",
+    ]
+
+
+def test_merge_keys_external_symbols_on_the_payload_bytes(tmp_path: Path, monkeypatch) -> None:
+    """A part's payload is a memoryview slice of the mmap, and only a read-only
+    byte view is hashable: the same slice of a *writable* mapping raises in
+    `setdefault` before the merge can write the index. The key is the payload
+    bytes, so a part read through a writable mapping merges the way one read
+    read-only does — the dedupe cannot ride on a property of the buffer."""
+    import mmap as _mmap
+    import os as _os
+
+    scip_pb2 = _scip_pb2()
+    idx = scip_pb2.Index()
+    idx.metadata.project_root = "file:///repo"
+    for name in ("lodash", "react"):
+        idx.external_symbols.add().symbol = f"scip-typescript npm {name} 1.0.0 `index.d.ts`/"
+    part = tmp_path / "part.scip"
+    part.write_bytes(idx.SerializeToString())
+    out = tmp_path / "merged.scip"
+
+    def _writable_mapping(index_path: str):
+        """The part as a memoryview over a read-write mmap of the same file."""
+        with open(index_path, "r+b") as fh:
+            if _os.fstat(fh.fileno()).st_size == 0:
+                return b""
+            return memoryview(_mmap.mmap(fh.fileno(), 0))
+
+    monkeypatch.setattr(_MOD, "_read_index", _writable_mapping)
+    _MOD.merge_indexes([part, part], out)
+    merged = scip_pb2.Index()
+    merged.ParseFromString(out.read_bytes())
+    assert [s.symbol for s in merged.external_symbols] == [
+        "scip-typescript npm lodash 1.0.0 `index.d.ts`/",
+        "scip-typescript npm react 1.0.0 `index.d.ts`/",
+    ]

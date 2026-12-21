@@ -20,6 +20,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, Literal
 
+from server.code.app.index.cpu_gate import off_loop
 from server.code.app.index.denylist import GENERATED_REFUSAL, Denylist, default_denylist
 from server.code.app.index.describe import _describe_new_chunks
 from server.code.app.index.ingest_chunks import (
@@ -116,7 +117,7 @@ async def _embed_texts(texts: list[str], embedder: Any) -> EmbedResult:
 
         for i, text in enumerate(batch):
             try:
-                result.vectors[start + i] = await embed_shrinking(embedder, text)
+                result.vectors[start + i] = await embed_shrinking(embedder, text, path="code")
             except customer.HOLDS:
                 raise
             except Exception as e:  # noqa: BLE001 — a failed chunk becomes a stub, not a failed ingest
@@ -248,7 +249,7 @@ async def ingest_file(
         chunks, structural_prefixes, facets, contracts = (
             ([], {}, [], [])
             if declared_only
-            else await asyncio.to_thread(
+            else await off_loop(
                 chunks_and_facets, pf, path, source, max_chunk_chars, layout, stats.error
             )
         )
@@ -775,8 +776,8 @@ async def _embed_new_chunks(
     if todo:
         from server.code.app.index.embed_text import clip_for_embedding
 
-        counter = getattr(embedder, "_count_tokens", None)
-        clipped = {i: clip_for_embedding(context_texts[i], count_tokens=counter) for i in todo}
+        texts = await clip_for_embedding([context_texts[i] for i in todo], embedder)
+        clipped = dict(zip(todo, texts, strict=True))
         # The round embedded these exact texts already
         hints = getattr(repo, "embed_hints", None) or {}
         for i in todo:

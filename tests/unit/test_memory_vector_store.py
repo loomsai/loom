@@ -6,8 +6,8 @@ search does not serve, a stub, another model or width, or an older version under
 deleted head; a fill that copies a row twice; a walk whose cursor skips or repeats a
 key; a dead row (a superseded version, the version under a tombstone, a key the source
 no longer holds) counted live, or a live head counted dead; a recall check that compares
-the vector's own key or reads across the scopes' partitions; partition rows not told
-apart by scope; and a selection count that filters by width.
+the vector's own key or reads across the scopes' partitions; and partition rows not
+told apart by scope.
 """
 
 from __future__ import annotations
@@ -191,24 +191,3 @@ def test_the_recall_check_reads_one_scope_without_the_vectors_own_key(tmp_path: 
     assert int(held[0]["n"]) == 1
     ids = ch.run(repo.PARTITION_IDS, org="o", ns="n", model="m")
     assert sorted(r["scope"] for r in ids) == ["private", "shared"]
-
-
-@needs_clickhouse
-def test_the_selection_counts_every_row_the_shared_and_the_live_ones(tmp_path: Path) -> None:
-    """An erased namespace, every row of it tombstoned, is left out of the answer. Each
-    row is of its own key, so no merge collapses two."""
-    ch = _Local(tmp_path)
-    ch.row("a", 1)
-    ch.row("gone", 2, tomb=True)
-    ch.row("stub", 1, dim=0)
-    ch.row("promoted", 1, agent="_shared", scope="shared")
-    ch.row("small", 1, ns="n2")
-    for key in ("x", "y", "z"):
-        ch.row(key, 1, ns="erased", tomb=True)
-    rows = ch.run(repo.SIZES, min_rows=2)
-    counted = [
-        (r["namespace"], int(r["rows"]), int(r["shared_rows"]), int(r["live_rows"])) for r in rows
-    ]
-    assert counted == [("n", 4, 1, 3), ("n2", 1, 0, 1)]
-    assert [r["namespace"] for r in ch.run(repo.SIZES, min_rows=6)] == ["n"]
-    assert [r["namespace"] for r in ch.run(repo.SIZES, min_rows=8)] == []

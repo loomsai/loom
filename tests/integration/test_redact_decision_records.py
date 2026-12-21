@@ -205,7 +205,7 @@ def test_redacting_the_version_a_revised_row_was_recorded_with_deletes_its_activ
     assert _stored_rows(ch_client, record_id) == dict.fromkeys(_RECORD_TABLES, 0)
     # The decision reads answer as for a row without a record; the revised row is live.
     chain = _ok(
-        control_plane_url, token, "decision.chain", {"org": ORG, "namespace": ns, "memory_key": key}
+        control_plane_url, token, "memory.chain", {"org": ORG, "namespace": ns, "memory_key": key}
     )
     assert chain["seed_decision"] is None
     outcome = _call(

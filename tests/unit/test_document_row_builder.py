@@ -20,6 +20,7 @@ from server.knowledge.store import chunks as knowledge_repo
 from server.knowledge.store import datasets as datasets_repo
 from server.knowledge.store import documents as documents_repo
 from server.knowledge.store.documents import DocumentRow
+from tests.unit.embedder_tokens import CountsTokens
 from tests.unit.schema_ddl import column_names
 from tests.unit.source_claims_fake import claims as claims  # the fixture
 
@@ -27,6 +28,8 @@ ERASED = datetime(2026, 5, 1, 12, 0, 0)
 INGESTED = datetime(2026, 4, 1, 9, 0, 0)
 LISTED_ACCESS = access_list.AccessList(emails=("a@example.com",))
 LISTED = access_list.to_json(LISTED_ACCESS)
+# A mirror: the one namespace a document's permission list is stored in.
+MIRROR = "acl-0123456789abcdef01234567"
 
 
 def _doc(**over: Any) -> DocumentRow:
@@ -222,8 +225,8 @@ def test_a_metadata_edit_awaiting_publication_still_reindexes(monkeypatch) -> No
 
     reindexed: list[Any] = []
 
-    async def _upsert(inp, *, read_version=None, review_route=""):
-        assert review_route == "internal:reindex"
+    async def _upsert(inp, *, read_version=None, review_route="", rewrite=False):
+        assert review_route == "internal:reindex" and rewrite  # screened as stored text
         reindexed.append((inp.title, read_version))
         return type("Out", (), {"chunks_superseded": 2, "revision": 1})()
 
@@ -260,7 +263,7 @@ def test_a_reindex_refused_after_the_edit_says_the_metadata_was_committed(
     async def _pending(row, **kw):
         raise PublicationPending()
 
-    async def _moved(inp, *, read_version=None, review_route=""):
+    async def _moved(inp, *, read_version=None, review_route="", rewrite=False):
         raise HeadMoved(inp.source_uri)
 
     monkeypatch.setattr(documents_repo, "get_one", _get_one)
@@ -293,8 +296,8 @@ def test_a_metadata_edit_with_nothing_changed_still_reindexes(monkeypatch) -> No
 
     reindexed: list[Any] = []
 
-    async def _upsert(inp, *, read_version=None, review_route=""):
-        assert review_route == "internal:reindex"
+    async def _upsert(inp, *, read_version=None, review_route="", rewrite=False):
+        assert review_route == "internal:reindex" and rewrite  # screened as stored text
         reindexed.append(read_version)
         return type("Out", (), {"chunks_superseded": 2, "revision": 1})()
 
@@ -451,7 +454,7 @@ def test_a_delete_retires_older_chunks_even_when_its_count_saw_none(monkeypatch)
     assert seen == [True]
 
 
-class _FakeEmbedder:
+class _FakeEmbedder(CountsTokens):
     model_name = "fake"
     dim = 4
 
@@ -975,7 +978,7 @@ def test_a_delete_left_to_the_delivery_worker_forgets_its_datasets(monkeypatch) 
 
 
 def test_a_permission_list_is_written_only_by_the_writer_that_passes_it() -> None:
-    doc = _doc(access_json=LISTED)
+    doc = _doc(namespace=MIRROR, access_json=LISTED)
     assert documents_repo.build_document_row(doc, version=2)["access_json"] == ""
     kept = documents_repo.build_document_row(doc, version=2, access_json=LISTED)
     assert kept["access_json"] == LISTED
@@ -996,7 +999,7 @@ def test_a_metadata_edit_and_a_delete_write_no_permission_list(
     rows = _capture_inserts(monkeypatch)
 
     async def _get_one(*a: Any, **kw: Any) -> DocumentRow:
-        return _doc(access_json=LISTED)
+        return _doc(namespace=MIRROR, access_json=LISTED)
 
     async def _one_chunk(*a: Any, **kw: Any) -> int:
         return 1
@@ -1009,18 +1012,20 @@ def test_a_metadata_edit_and_a_delete_write_no_permission_list(
     monkeypatch.setattr(datasets_repo, "forget_published", _noop)
     asyncio.run(
         kh.handle_knowledge_update_metadata(
-            KnowledgeUpdateMetadataInput(org="o", namespace="n", source_uri="doc-a", title="New")
+            KnowledgeUpdateMetadataInput(org="o", namespace=MIRROR, source_uri="doc-a", title="New")
         )
     )
     asyncio.run(
-        kh.handle_knowledge_delete(KnowledgeDeleteInput(org="o", namespace="n", source_uri="doc-a"))
+        kh.handle_knowledge_delete(
+            KnowledgeDeleteInput(org="o", namespace=MIRROR, source_uri="doc-a")
+        )
     )
     assert [r["access_json"] for r in rows] == ["", ""]
 
 
 def _stub_upsert_over_a_listed_row(monkeypatch: pytest.MonkeyPatch) -> None:
     async def _prior(*a: Any, **kw: Any) -> DocumentRow:
-        return _doc(access_json=LISTED)
+        return _doc(namespace=MIRROR, access_json=LISTED)
 
     async def _none(*a: Any, **kw: Any) -> None:
         return None
@@ -1047,7 +1052,7 @@ def test_an_upsert_writes_the_list_its_caller_passes_and_none_otherwise(
 
     rows = _capture_inserts(monkeypatch)
     _stub_upsert_over_a_listed_row(monkeypatch)
-    body = KnowledgeUpsertInput(org="o", namespace="n", source_uri="doc-a", content="new body")
+    body = KnowledgeUpsertInput(org="o", namespace=MIRROR, source_uri="doc-a", content="new body")
     asyncio.run(kh.handle_knowledge_upsert(body, **passed))
     # Over a listed prior row too: a list is never carried, only passed.
     assert [r["access_json"] for r in rows] == [written]
@@ -1062,11 +1067,11 @@ def test_a_metadata_edit_that_reindexes_writes_no_permission_list(
     _stub_upsert_over_a_listed_row(monkeypatch)
 
     async def _newest(*a: Any, **kw: Any) -> DocumentRow:  # the reindex reads the edit's row
-        return DocumentRow(**rows[-1]) if rows else _doc(access_json=LISTED)
+        return DocumentRow(**rows[-1]) if rows else _doc(namespace=MIRROR, access_json=LISTED)
 
     monkeypatch.setattr(documents_repo, "get_one", _newest)
     body = KnowledgeUpdateMetadataInput(
-        org="o", namespace="n", source_uri="doc-a", title="New", reindex=True
+        org="o", namespace=MIRROR, source_uri="doc-a", title="New", reindex=True
     )
     asyncio.run(kh.handle_knowledge_update_metadata(body))
     assert rows

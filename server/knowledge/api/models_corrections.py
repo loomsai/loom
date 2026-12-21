@@ -7,6 +7,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from server.core.content_tag import CONTENT
 from server.core.naming import named
 from server.knowledge.api.models_citations import MAX_CITATIONS, Citation, Verdict
 from server.knowledge.domain.correction_plan import (
@@ -132,7 +133,7 @@ class CorrectionInspected(CorrectionInput):
 class CorrectionExternal(BaseModel):
     """A source the host read under its own credentials."""
 
-    label: str
+    label: Annotated[str, CONTENT]
     address: str = Field(
         default="", description="The source's URL as scheme, host, port and path; empty with none."
     )
@@ -159,7 +160,7 @@ class CorrectionStoredCost(CorrectionStageCost):
 class CorrectionStage(BaseModel):
     stage: str
     outcome: CorrectionOutcomeWire
-    reason: str = ""
+    reason: Annotated[str, CONTENT] = ""
     inspected: list[CorrectionInspected] = Field(default_factory=list)
     external: list[CorrectionExternal] = Field(default_factory=list)
     outputs: list[str] = Field(
@@ -288,12 +289,12 @@ class CorrectionPlanExisting(BaseModel):
     version: int = 0
     version_text: str = ""
     content_sha256: str = ""
-    graph: dict[str, Any] | None = Field(
+    graph: Annotated[dict[str, Any] | None, CONTENT] = Field(
         default=None, description="procedure: the graph the procedure serves now."
     )
     revision: int = Field(default=0, description="procedure: the revision it serves now.")
     digest: str = Field(default="", description="procedure: the digest of the serving graph.")
-    steps: list[str] = Field(
+    steps: Annotated[list[str], CONTENT] = Field(
         default_factory=list, description="procedure: the serving graph's live steps, in order."
     )
 
@@ -315,7 +316,7 @@ class CorrectionPlanCitation(BaseModel):
     version: int | None = Field(default=None, description="The cited revision, or null.")
     verdict: Verdict
     reason: str = ""
-    passage: str = Field(
+    passage: Annotated[str, CONTENT] = Field(
         default="",
         description="With `found`: the document's text around the quote, in the form"
         " quotes are compared in. Empty with any other verdict.",
@@ -360,17 +361,19 @@ class CorrectionPlanItemServed(BaseModel):
     item: str
     action: CorrectionPlanActionWire
     target: CorrectionPlanTargetServed
-    proposed: dict[str, Any] | list[Any] | str | int | float | bool | None = Field(
-        default=None,
-        description="The item's value; null once a redaction of the version it published"
-        " removed it.",
+    proposed: Annotated[dict[str, Any] | list[Any] | str | int | float | bool | None, CONTENT] = (
+        Field(
+            default=None,
+            description="The item's value; null once a redaction of the version it published"
+            " removed it.",
+        )
     )
     redacted: bool = Field(
         default=False,
         description="True when the version this item published was redacted: the plan"
         " no longer holds its value.",
     )
-    proposed_steps: list[str] = Field(
+    proposed_steps: Annotated[list[str], CONTENT] = Field(
         default_factory=list,
         description="procedure: the steps a revision to the proposed graph serves, in order.",
     )
@@ -383,7 +386,8 @@ class CorrectionPlanItemServed(BaseModel):
         default=None,
         description="revise: whether the row is no longer at the item's version and hash."
         " add: whether the key now holds a row. procedure: whether it serves another"
-        " graph than the item's graph_digest. null when you cannot tell.",
+        " graph than the item's graph_digest. false when the target holds this plan's own"
+        " write; null when you cannot tell.",
     )
     citations: list[CorrectionPlanCitation] = Field(default_factory=list)
     verdict_counts: dict[str, int] = Field(
@@ -489,14 +493,14 @@ class Correction(BaseModel):
         " evidence_unavailable, budget_exhausted or awaiting_review, with a change plan;"
         " empty while it is open or cancelled.",
     )
-    reason: str = ""
+    reason: Annotated[str, CONTENT] = ""
     decided_by: str = Field(
         default="",
         description="The person who cancelled the correction, or accepted or rejected its"
         " plan, or that token's own subject when no person stands behind it; '-' with no"
         " token, empty while nobody has.",
     )
-    decision_reason: str = Field(
+    decision_reason: Annotated[str, CONTENT] = Field(
         default="",
         description="Why the plan was rejected, in the rejecter's words; empty unless"
         " plan_state is rejected, and once a redaction or the rejecter's erasure removed it.",
@@ -574,7 +578,8 @@ class KnowledgeCorrectionsGetOutput(BaseModel):
 class KnowledgeCorrectionsListInput(BaseModel):
     """The namespace's corrections, newest change first: all of them for an admin of the
     namespace, your own for anyone else. Each filter narrows the list, and a page holds
-    `limit` rows while more match. Pass `next_cursor` back as `cursor` for the next page."""
+    `limit` rows while more match, or fewer, with a `next_cursor`, when the read stopped at
+    its scan cap. Pass `next_cursor` back as `cursor` for the next page."""
 
     org: str
     namespace: str
@@ -618,7 +623,9 @@ class CorrectionListItem(BaseModel):
     plan_items: int = Field(default=0, description="Changes in the plan; 0 with no plan.")
     applied_items: int = Field(default=0, description="Changes of the plan that are applied.")
     opened_by: str
-    report_ids: list[str] = Field(default_factory=list)
+    # The knowledge reports the correction was opened on, each about a document or a
+    # memory a reader's permission governs.
+    report_ids: Annotated[list[str], CONTENT] = Field(default_factory=list)
     attempt: int
     cost_usd: float = 0
     interrupted: bool = Field(

@@ -7,7 +7,11 @@ set, and a failed date read drops every row."""
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -27,6 +31,7 @@ from server.observability import degradations
 from tests.unit._memory_search_pkg import patch_handler_name
 from tests.unit.memory_search_fakes import _FakeCH, install_search_fakes
 
+ROOT = Path(__file__).resolve().parents[2]
 HOME = "ns"
 TODAY = datetime(2026, 11, 12, 10, 0)
 # The meeting was held last week; its decision was mined today.
@@ -84,7 +89,13 @@ class _World:
         monkeypatch.setattr(date_window, "row_dates", _dates)
 
     def row(
-        self, key: str, sim: float, *, valid_at: datetime | None, created_at: datetime = TODAY
+        self,
+        key: str,
+        sim: float,
+        *,
+        valid_at: datetime | None,
+        created_at: datetime = TODAY,
+        tags: tuple[str, ...] = (),
     ) -> None:
         sha = hashlib.sha256(key.encode()).hexdigest()
         self.env.hits_by_ns.setdefault(HOME, []).append(
@@ -97,6 +108,7 @@ class _World:
                 version=1,
                 identity=("a", "-", "-"),
                 content_sha256=sha,
+                tags=list(tags),
             )
         )
         # The head the search's guidance reads, which serves the hit.
@@ -314,6 +326,67 @@ async def test_a_page_keeps_its_first_pages_window(world: _World) -> None:
         await _search(top_k=2, page=unfiltered.next_page, since=LAST_MONDAY)
 
 
+async def test_a_page_keeps_its_first_pages_tag_filter(world: _World) -> None:
+    """Fails when a page call serves the parked tail under a hard tag filter the first
+    page did not apply: an agent that saw `wip` rows and asked for the next page with
+    `exclude_tags` would get the parked `wip` rows back."""
+    for i in range(4):
+        world.row(f"row-{i}", 0.9 - i / 10, valid_at=SAID)
+    first = await _search(top_k=2, paging=True, exclude_tags=["wip", "draft"])
+    assert first.next_page
+    again = await _search(top_k=2, page=first.next_page, exclude_tags=["draft", "wip"])
+    assert _keys(again) == ["row-2", "row-3"]
+    # A page call that sends no tag filter reads the page as parked.
+    assert _keys(await _search(top_k=2, page=first.next_page)) == ["row-2", "row-3"]
+    changed = "tags, tags_every and exclude_tags cannot change between pages"
+    for other in ({"exclude_tags": ["draft"]}, {"tags": ["x"], "exclude_tags": ["wip", "draft"]}):
+        with pytest.raises(ValidationError, match=changed):
+            await _search(top_k=2, page=first.next_page, **other)
+    unfiltered = await _search(top_k=2, paging=True)
+    for added in ({"exclude_tags": ["wip"]}, {"tags": ["x"]}):
+        with pytest.raises(ValidationError, match=changed):
+            await _search(top_k=2, page=unfiltered.next_page, **added)
+    # A soft `tags` is a boost, not a filter: it asks nothing of the parked tail.
+    assert _keys(await _search(top_k=2, page=unfiltered.next_page, tags=["x"], tags_soft=True))
+
+
+async def test_a_page_reads_its_tag_filter_by_the_rows_it_keeps(world: _World) -> None:
+    """Fails when a page call is refused for a tag filter spelled otherwise than the first
+    page's that keeps the same rows: a repeated tag, or every one of a single tag."""
+    for i in range(4):
+        world.row(f"row-{i}", 0.9 - i / 10, valid_at=SAID, tags=("kind:decision",))
+    first = await _search(top_k=2, paging=True, tags=["kind:decision", "kind:decision"])
+    assert first.next_page
+    for same in ({}, {"tags_every": True}):
+        again = await _search(top_k=2, page=first.next_page, tags=["kind:decision"], **same)
+        assert _keys(again) == ["row-2", "row-3"]
+
+
+async def test_a_page_parked_by_the_previous_build_keeps_its_plain_tags(world: _World) -> None:
+    """Fails when a page the previous build parked, which stores no tag filter, is refused to
+    a call that repeats the first page's plain `tags`, as `search.query` does on every page:
+    that build kept the tail by the same `tags`, as any one of them."""
+    for i in range(4):
+        world.row(f"row-{i}", 0.9 - i / 10, valid_at=SAID, tags=("kind:decision",))
+    first = await _search(top_k=2, paging=True, tags=["kind:decision"])
+    assert first.next_page
+    assert world.pages.blob is not None
+    parked = json.loads(world.pages.blob)
+    assert parked.pop("tag_filter") == [["kind:decision"], "exact_any", []]
+    world.pages.blob = json.dumps(parked)
+    for same in ({}, {"tags_every": True}):
+        again = await _search(top_k=2, page=first.next_page, tags=["kind:decision"], **same)
+        assert _keys(again) == ["row-2", "row-3"]
+    # What that build never applied: every one of two tags, or an excluded tag.
+    changed = "tags, tags_every and exclude_tags cannot change between pages"
+    for other in (
+        {"tags": ["kind:decision", "service:billing"], "tags_every": True},
+        {"tags": ["kind:decision"], "exclude_tags": ["wip"]},
+    ):
+        with pytest.raises(ValidationError, match=changed):
+            await _search(top_k=2, page=first.next_page, **other)
+
+
 def test_the_fact_leg_narrows_its_scan_to_the_window() -> None:
     """Fails when `until` compares the search copy's created_at, its embed time: an undated
     row revised or re-embedded after the bound would fall out of the leg, though its head
@@ -425,13 +498,13 @@ async def test_search_query_passes_the_window_to_memory_knowledge_and_repo_decis
 
     monkeypatch.setattr("server.memory.app.search.handle_memory_search", decision_search)
     monkeypatch.setattr(fanout, "memory_with_repo_decisions", memory_leg)
-    monkeypatch.setattr(fanout, "_prepare_knowledge", knowledge)
+    monkeypatch.setattr("server.memory.app.loom_search.plan._prepare_knowledge", knowledge)
     monkeypatch.setattr(fanout, "search_profile", nothing)
     monkeypatch.setattr(fanout, "_conversation_leg", nothing)
     monkeypatch.setattr(fanout, "tracker_leg", nothing)
     monkeypatch.setattr("server.auth.fanout.namespaces_to_search", scope)
-    monkeypatch.setattr(loom_handler, "repo_namespace_in_scope", nothing)
-    monkeypatch.setattr(loom_handler, "prepare_tracker_search", nothing)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.repo_namespace_in_scope", nothing)
+    monkeypatch.setattr("server.memory.app.loom_search.plan.prepare_tracker_search", nothing)
     monkeypatch.setattr("server.observability.capture_consent.narrow_to", nothing)
     window = {"since": LAST_MONDAY, "until": YESTERDAY}
     with pytest.raises(_Stop):
@@ -452,3 +525,48 @@ async def test_search_query_passes_the_window_to_memory_knowledge_and_repo_decis
         )
     # Refused before any leg runs.
     assert seen == {}
+
+
+@pytest.mark.parametrize(
+    "window",
+    [
+        {"since": LAST_MONDAY, "until": YESTERDAY},
+        {"since": LAST_MONDAY},
+        {"until": YESTERDAY},
+    ],
+)
+async def test_search_query_passes_the_window_to_the_scoped_repositorys_documents(
+    monkeypatch: pytest.MonkeyPatch, window: dict[str, datetime]
+) -> None:
+    """Fails when the scoped repository's documents are searched without the window: the
+    knowledge section would merge documents dated outside it among the ones inside."""
+    from server.knowledge.api.models_knowledge import KnowledgeSearchInput
+    from server.knowledge.app import repo_docs
+    from server.memory.api.models_loom_search import SearchInput
+    from server.memory.app.loom_search import plan as loom_plan
+
+    asked: list[KnowledgeSearchInput] = []
+
+    async def resolve_search(inp: KnowledgeSearchInput) -> Any:
+        asked.append(inp)
+        return SimpleNamespace(namespaces=(inp.namespace,))
+
+    monkeypatch.setattr("server.knowledge.app.knowledge_search.resolve_search", resolve_search)
+    know = loom_plan.knowledge_input(
+        SearchInput(org="o", namespace=HOME, query="what changed", **window), "all_mine"
+    )
+    await repo_docs.resolve_repo_search(know, repo_namespace="repo-ns")
+    bounds = (window.get("since"), window.get("until"))
+    assert [(i.namespace, (i.since, i.until)) for i in asked] == [
+        (HOME, bounds),
+        ("repo-ns", bounds),
+    ]
+
+
+def test_the_mcp_reference_names_the_window_among_what_a_document_search_gets() -> None:
+    """Fails when the MCP reference says `loom_search` passes a document search no date
+    window: its knowledge leg takes both bounds (the test above)."""
+    text = " ".join((ROOT / "docs/reference/mcp.md").read_text().split())
+    found = re.search(r"`loom_search` passes a document search (.*?)(?:; |\. )", text)
+    assert found, "docs/reference/mcp.md no longer says what loom_search passes a document search"
+    assert {"since", "until"} <= set(re.findall(r"`(\w+)`", found.group(1)))

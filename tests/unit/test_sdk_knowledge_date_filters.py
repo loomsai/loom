@@ -1,5 +1,5 @@
 """The Python SDK's `knowledge.search` and `knowledge.list` send `since`, `until` and
-`tags_every`, `knowledge.search` its `order`, `cursor`, `match` and `contains`, and
+`tags_every`, `knowledge.search` its `order`, `cursor`, `match`, `contains` and `coverage`, and
 `knowledge.search` and `knowledge.synthesize` `include_turns`, when they are given and no
 key for one that is not, so a server that predates a field is not sent it by a call that
 does not use it. `search_page` returns a page with the cursor of the next."""
@@ -180,6 +180,14 @@ def test_a_server_that_ignores_a_match_is_not_read_as_filtered(field: str) -> No
     # A call that did not send the field depends on nothing the server ignored.
     page, _sent_body = _answered(stale, "deploy")
     assert len(page.hits) == 1
+
+
+def test_search_sends_the_coverage_view_only_when_it_is_given() -> None:
+    """Fails when `search` or `search_page` drops `coverage`, so a caller cannot ask for
+    the full view, or sends a key the call did not set."""
+    assert _sent("search", "deploy", coverage="full")["coverage"] == "full"
+    assert _answered({"results": []}, "deploy", coverage="full")[1]["coverage"] == "full"
+    assert "coverage" not in _sent("search", "deploy")
 
 
 @pytest.mark.parametrize(("method", "args"), [("search", ("deploy",)), ("synthesize", (None, "t"))])

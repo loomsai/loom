@@ -84,13 +84,9 @@ async def handle_code_history(input: CodeHistoryInput) -> CodeHistoryOutput:
         from server.code.app.history import history_for_numbers
 
         with code_span("history.numbers", seeds=len(input.numbers)) as sp:
-            section = await history_for_numbers(
-                repo,
-                org,
-                ns,
-                list(input.numbers),
-                max_prs=input.limit,
-            )
+            section = (
+                await history_for_numbers(repo, org, ns, list(input.numbers), max_prs=input.limit)
+            ).section
             span_attrs(sp, results=len(section.get("prs") or []))
         prs = list(section.get("prs") or [])
         runs = await _linked_runs(org, ns, prs)

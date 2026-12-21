@@ -198,7 +198,7 @@ async def read(conn, **kwargs):
     if stage == 'phase':
         raise original
     return cell_prepare._CellRows('dep-first', None, '', None, None, 0)
-async def beats(ch):
+async def beats(ch, conn):
     raise original
 pg.init_connection = initialize
 cell_prepare._read_rows = read

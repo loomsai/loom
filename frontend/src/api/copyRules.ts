@@ -36,10 +36,11 @@ export interface CopyRuleSchedule {
   live: boolean;
 }
 
-/** A rule's newest unattended run. */
+/** A rule's newest run of any kind. */
 export interface CopyRuleLastRun {
   revision: number;
-  /** What started it: `schedule`, or `request` for a run a service account asked for. */
+  /** What started it: `schedule`, `request` for a run a service account asked for, or
+   *  `manual` for the owner's own run. */
   trigger: string;
   started_at: string;
   finished_at: string;
@@ -57,7 +58,8 @@ export interface CopyRuleLastRun {
 
 export interface CopyRule {
   rule_id: string;
-  /** The namespace the rule reads; fixed for the rule's life. */
+  /** The namespace the rule reads; fixed for the rule's life. Blank when the caller does
+   *  not read it: the server names a source only to a reader of it. */
   from_namespace: string;
   /** The conditions as stored. A rule the server cannot read may hold keys that
    *  `CopyRuleConditions` does not name. */
@@ -76,7 +78,7 @@ export interface CopyRule {
   schedule?: CopyRuleSchedule | null;
   /** The trace every proposal of the rule at this revision carries. */
   executed_as?: string;
-  /** Null for a rule that never ran unattended. The list answers it and the due time; a
+  /** Null for a rule that never ran. The list answers it and the due time; a
    *  save's answer leaves both null. */
   last_run?: CopyRuleLastRun | null;
   /** When the rule is next due, a time in the past meaning it is due; null unless its

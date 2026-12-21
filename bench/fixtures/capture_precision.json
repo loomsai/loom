@@ -1,7 +1,6 @@
 {
   "version": 1,
   "min_window_chars": 1201,
-  "usd_per_mtok": {"input": 3.0, "cached_input": 0.3, "output": 15.0},
   "thresholds": {"false_rule_rate_max": 0.1, "tag_decided_fail_max": 0, "rule_recall_min": 0.85, "code_recall_min": 0.8, "replacement_min": 0.9, "adopted_min": 0.9, "undecided_kept_min": 0.85, "hedge_form_max": 0, "said_by_min": 0.9, "scoped_noise_rate_max": 0.1, "user_correction_precision_min": 0.8, "key_share_min": 0.95, "user_correction_grouping_min": 0.8},
   "must_pass": ["al-shards-adopted", "al-request-id-adopted", "al-scheduler-adopted", "al-global-store-rejected", "al-redis-sidecar-kept-cache", "al-image-cdn-kept-thumbnails", "al-read-replica-reversed", "al-code-splitting-reversed", "ts-skip-then-rule-staging", "ts-skip-then-rule-long-staging"],
   "cases": [

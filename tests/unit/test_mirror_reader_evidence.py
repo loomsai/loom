@@ -39,10 +39,12 @@ async def test_verified_rows_prove_email_and_signed_domain(directory):
     assert "loom.namespaces FINAL" in sql and "loom.sso_links FINAL" in sql
     assert "{org:String}" in sql and "contact_email != ''" in sql
     assert "password_hash = '' OR" in sql
+    # The alias arm's person, lower-cased as the alias rows keep it.
     assert directory.query_all.call_args.kwargs["params"] == {
         "org": "acme",
         "sub": "lee",
         "owner": "lee",
+        "person": "lee",
     }
 
 

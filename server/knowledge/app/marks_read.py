@@ -22,6 +22,7 @@ key reads as.
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import hmac
 from collections import defaultdict
@@ -32,6 +33,8 @@ from typing import Literal, cast
 
 from server.auth.authz import CachedGate, row_reach
 from server.auth.context import current_auth
+from server.code.app.repo_scope import shown_reference
+from server.code.domain.index.repos import derived_once
 from server.core.background import gather_or_cancel
 from server.core.datetimes import as_aware_utc
 from server.knowledge.api.models_anchors import (
@@ -90,7 +93,7 @@ class SectionIndex:
     stamp: document_parses.TextStamp  # whether the record is current for the live row
     repo_ids: tuple[str, ...]
     # how the document names its repository (`frontmatter`, `tag`, `default`, `trunk`,
-    # `none`) and the reference as written
+    # `none`) and the reference its record stores (a default's is read by `declared_label`)
     scope_via: str
     scope_ref: str
     sections: tuple[DocSection, ...]
@@ -157,7 +160,7 @@ class DocumentMarks:
 
 @dataclass(frozen=True)
 class PageMarks:
-    """Everything `marks_for` read for a page; `served` reads nothing more."""
+    """Everything `marks_for` read for a page; `served` runs no statement."""
 
     org: str
     docs: dict[Key, DocumentMarks]
@@ -414,11 +417,17 @@ def _anchor_view(row: Mapping[str, object]) -> AnchorView:
     )
 
 
-def declared_label(index: SectionIndex | None, repo_id: str) -> str:
+# (org, repo id, stored reference) -> `repo_scope.shown_reference`
+Shown = Callable[[str, str, str], str]
+
+
+def declared_label(org: str, index: SectionIndex | None, repo_id: str, shown: Shown) -> str:
     """How a caller who cannot read `repo_id` is told of it: as the document names it (its
-    `loom-repo:` value as written, its own `repo:<id>` tag, the namespace's default as the
-    administrator wrote it); never the stored id of a repository the document does not
-    name."""
+    `loom-repo:` value as written, its own `repo:<id>` tag, the namespace's default by the
+    name its administrator used for it when the registry holds that name for the
+    repository, else as the default); never the stored id of a repository the document
+    does not name, nor a default record's reference as stored. `shown`: a page's
+    `shown_reference`, which asks once for each distinct reference."""
     if index is None or repo_id not in index.repo_ids:
         return mark_notes.UNREADABLE_REPOSITORY
     if index.scope_via == "frontmatter" and index.scope_ref:
@@ -426,24 +435,28 @@ def declared_label(index: SectionIndex | None, repo_id: str) -> str:
     if index.scope_via == "tag":
         return f"repo:{repo_id}"
     if index.scope_via == "default":
-        return index.scope_ref or mark_notes.DEFAULT_REPOSITORY
+        return shown(org, repo_id, index.scope_ref) or mark_notes.DEFAULT_REPOSITORY
     return mark_notes.UNREADABLE_REPOSITORY
 
 
 def served(page: PageMarks) -> dict[Key, ServedDocumentMarks]:
-    """Each document of `page` as its reader is told it. Runs no statement."""
-    return {k: _served_document(page, d) for k, d in page.docs.items()}
+    """Each document of `page` as its reader is told it. Runs no statement: a default
+    record's label reads the registry, derived once and asked once for each distinct
+    reference of the page."""
+    shown = functools.cache(shown_reference)
+    with derived_once():
+        return {k: _served_document(page, d, shown) for k, d in page.docs.items()}
 
 
 def _reads(page: PageMarks, code_namespace: str) -> bool:
     return page.code_reads.get(code_namespace, False)  # a namespace not asked reads no
 
 
-def _served_document(page: PageMarks, doc: DocumentMarks) -> ServedDocumentMarks:
+def _served_document(page: PageMarks, doc: DocumentMarks, shown: Shown) -> ServedDocumentMarks:
     lookup = SectionLookup(doc.index.sections) if doc.index is not None else None
     order = {s.key: i for i, s in enumerate(doc.index.sections)} if doc.index else {}
     served_marks = sorted(
-        (_served_mark(page, doc, lookup, r) for r in doc.marks),
+        (_served_mark(page, doc, lookup, r, shown) for r in doc.marks),
         key=lambda m: marks.text_order(order, m),
     )
     named = {r for m in doc.marks if m.mark.cause == "code" for r in m.mark.repo_ids}
@@ -453,7 +466,7 @@ def _served_document(page: PageMarks, doc: DocumentMarks) -> ServedDocumentMarks
         if _reads(page, state.code_namespace):
             checks[rid] = _reader_view(page, state)
         elif rid in named:  # never one only the document's scope names
-            label = declared_label(doc.index, rid)
+            label = declared_label(page.org, doc.index, rid, shown)
             checks[rid] = check_view(state, label, readable=False)
     open_parts = marks.open_source_parts(r.mark for r in doc.marks)
     links = page.links
@@ -609,7 +622,7 @@ def _served_part(page: PageMarks, p: Part, m: Mark) -> ServedPart:
 
 
 def _served_mark(
-    page: PageMarks, doc: DocumentMarks, lookup: SectionLookup | None, r: OpenRead
+    page: PageMarks, doc: DocumentMarks, lookup: SectionLookup | None, r: OpenRead, shown: Shown
 ) -> ServedMark:
     m: Mark = r.mark
     index = doc.index
@@ -621,7 +634,7 @@ def _served_mark(
     labels = tuple(
         page.names[rid]
         if rid in page.names and _reads(page, page.names[rid])
-        else declared_label(index, rid)
+        else declared_label(page.org, index, rid, shown)
         for rid in m.repo_ids
     )
     open_changed = [p for p in parts if p.open and p.state == "changed"]

@@ -94,6 +94,7 @@ describe("The Review queue's Document drafts tab", () => {
     const link = await screen.findByRole("link", { name: "Review the draft by ci-bot (agent)" });
     expect(bodyOf(fetchMock, "knowledge.list")).toMatchObject({ org: "acme", namespace: "team", has_open_draft: true });
     expect(bodyOf(fetchMock, "namespace.list_mine")).toMatchObject({ include_review_counts: true });
+    expect(link.getAttribute("href")).toMatch(/^\/library\?/);
     expect(link.getAttribute("href")).toContain("draft=d1");
     expect(link.getAttribute("href")).toContain("doc=docs%2Frunbook.md");
     expect(screen.getByText("Runbook")).toBeInTheDocument();

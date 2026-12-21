@@ -1,8 +1,10 @@
 """What a `namespace_scope=all_mine` search reads.
 
-The namespace the call addressed, first, and up to
-`memory_search_fanout_max_namespaces` more of the caller's own namespaces
-(`resolve_my_namespaces`, narrowed to the kinds a fan-out sweeps). The
+The namespace the call addressed, first, and up to a cap more of the caller's
+own namespaces (`resolve_my_namespaces`, narrowed to the kinds a fan-out
+sweeps). The cap and kinds default to `memory_search_fanout_max_namespaces`
+and `memory_search_fanout_kinds`; a caller may pass its own, as knowledge.search
+does with `knowledge_search_max_namespaces` and `knowledge_search_fanout_kinds`. The
 transport authorized the addressed namespace, and a fan-out only widens a
 search, so that namespace is read first and no earlier tier can end the search
 before it. Code and QA indexes are readable namespaces too, but they are
@@ -80,8 +82,9 @@ async def resolve_fanout(org: str, cap: int | None = None, kinds: str | None = N
     fan-out's by default). Memoised per org, cap and kinds for the request:
     binding a principal clears the memo."""
     cap = settings.memory_search_fanout_max_namespaces if cap is None else cap
-    cached = context.fanout_memo.get()
-    if cached is not None and (cached.org, cached.cap, cached.kinds) == (org, cap, kinds):
+    key = (org, cap, kinds)
+    memo = context.fanout_memo.get() or {}
+    if (cached := memo.get(key)) is not None:
         return cached
     # With auth off there is no token, but the single user's grants still say
     # which namespaces are theirs. With auth on, no token means no namespaces.
@@ -106,7 +109,7 @@ async def resolve_fanout(org: str, cap: int | None = None, kinds: str | None = N
         public=frozenset(public),
         kinds=kinds,
     )
-    context.fanout_memo.set(fanout)
+    context.fanout_memo.set({**memo, key: fanout})
     return fanout
 
 

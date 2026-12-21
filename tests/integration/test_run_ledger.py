@@ -89,10 +89,30 @@ async def test_run_ledger_roundtrip(control_plane_url: str, ch_client) -> None:
         assert run["memories_used"] == ["ci:flaky-runner"]
         assert run["memories_written"] == ["ci:fix:pin-image"]
         assert run["session_id"] == "sess-1" and run["completed_at"]
-        assert got["memories_written"] == ["ci:fix:pin-image"]
+        assert "memories_written" not in got
 
         listed = await a.run.list(status="completed")
         assert [r["run_id"] for r in listed["runs"]] == [run_id]
+
+        # A second close credits no memory the first reported and keeps how it said the run
+        # ended: the record stays as the first close wrote it, but for the run's end and
+        # the count of its closes.
+        again = await a.run.complete(
+            run_id, status="failed", memories_used=["ci:flaky-runner"], final_response=""
+        )
+        assert again["already_closed"] is True
+        assert (again["status"], again["used_applied"], again["harm_applied"]) == (
+            "completed",
+            0,
+            0,
+        )
+        ended = ("completed_at", "duration_ms")
+        after = (await a.run.get(run_id))["run"]
+        kept = {**run, "metadata": {**run["metadata"], "closes": 2}}
+        assert {k: v for k, v in after.items() if k not in ended} == {
+            k: v for k, v in kept.items() if k not in ended
+        }
+        assert [after[k] >= run[k] for k in ended] == [True, True]
 
         # The reflection is a memory (readable by key) that plain recall never
         # returns; memory_type="reflection" reaches it.
@@ -121,7 +141,81 @@ async def test_run_ledger_roundtrip(control_plane_url: str, ch_client) -> None:
         assert rows[0][0] == 1 and rows[0][1] == "completed"
 
         kinds = await _usage_kinds(ch_client, ns)
-        assert {"used", "evidence"} <= kinds, kinds
+        assert {"used", "evidence"} <= kinds and "harm" not in kinds, kinds
+
+
+@pytest.mark.asyncio
+async def test_an_active_run_is_listed_with_memory_activity_until_its_close(
+    control_plane_url: str,
+) -> None:
+    """run.get reads an active run's writes live; run.list lists an active run with the
+    runs that have memory activity, since its close writes its lists, and folds it by
+    those lists once it closes."""
+    from loom import Agent
+
+    ns = f"run-ledger-{uuid.uuid4().hex[:6]}"
+    async with Agent(org="run-test", namespace=ns, agent="w", base_url=control_plane_url) as a:
+        run_id = (await a.run.begin(goal="Find why the dashboard is slow"))["run_id"]
+        quiet = (await a.run.begin(goal="Nothing written"))["run_id"]
+        await a.memory.set(
+            "dash.slow.cause", {"v": "an unindexed sort"}, memory_type="semantic", run_id=run_id
+        )
+
+        got = await a.run.get(run_id)
+        assert got["run"]["status"] == "active"
+        assert got["run"]["memories_written"] == ["dash.slow.cause"]
+        listed = await a.run.list(memory_activity="with")
+        assert {r["run_id"] for r in listed["runs"]} == {run_id, quiet} and listed["total"] == 2
+        hollow = await a.run.list(memory_activity="without")
+        assert hollow["runs"] == [] and hollow["total"] == 0
+
+        await a.run.complete(run_id)
+        await a.run.complete(quiet)
+        listed = await a.run.list(memory_activity="with")
+        assert [(r["run_id"], r["memories_written"]) for r in listed["runs"]] == [
+            (run_id, ["dash.slow.cause"])
+        ]
+        assert listed["total"] == 1
+        hollow = await a.run.list(memory_activity="without")
+        assert [r["run_id"] for r in hollow["runs"]] == [quiet] and hollow["total"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_close_after_the_agents_adds_what_the_session_end_sends(
+    control_plane_url: str,
+) -> None:
+    """A coding plugin closes its session's run at the session's end, after the agent's own
+    close: the agent's status and credit stand, the run ends at the session's close, a
+    memory it did not report is credited, and the session's response and off-the-record
+    mark are recorded."""
+    from loom import Agent
+
+    ns = f"run-ledger-{uuid.uuid4().hex[:6]}"
+    async with Agent(org="run-test", namespace=ns, agent="w", base_url=control_plane_url) as a:
+        await a.memory.set("ci:flaky-runner", {"v": "pin the image"}, memory_type="semantic")
+        await a.memory.set("ci:cache", {"v": "keyed by lockfile"}, memory_type="semantic")
+        run_id = (await a.run.begin(goal="Pin the CI runner image"))["run_id"]
+        first = await a.run.complete(run_id, memories_used=["ci:flaky-runner"], confidence=0.8)
+        assert (first["already_closed"], first["used_applied"]) == (False, 1)
+        closed = (await a.run.get(run_id))["run"]
+
+        end = await a.run.complete(
+            run_id,
+            outcome="none",
+            final_response="Pinned the runner image.",
+            memories_used=["ci:flaky-runner", "ci:cache"],
+            recalled_keys=["ci:flaky-runner"],
+            metadata={"off_record": True, "off_record_spans": 1},
+        )
+        assert (end["already_closed"], end["used_applied"], end["status"]) == (True, 1, "completed")
+        run = (await a.run.get(run_id))["run"]
+        keep = ("status", "confidence")
+        assert [run[k] for k in keep] == [closed[k] for k in keep] and run["status"] == "completed"
+        assert run["completed_at"] >= closed["completed_at"]
+        assert run["duration_ms"] >= closed["duration_ms"]
+        assert run["memories_used"] == ["ci:flaky-runner", "ci:cache"]
+        assert run["final_response"] == "Pinned the runner image."
+        assert run["metadata"]["off_record"] is True
 
 
 @pytest.mark.asyncio
