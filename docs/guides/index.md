@@ -12,8 +12,9 @@ Choose a task to connect an agent, put shared context to work, or evaluate a wor
 ## Connect and grant access
 
 - [Connect an agent](../getting-started/connect-a-coding-agent.md) through a plugin or MCP.
-- [Connect Loom to a local model and a coding agent](local-model-coding-agent.md). Run
-  Loom's model jobs and Cline's model on Ollama, then connect Cline to Loom over MCP.
+- [Connect Loom to a local model and a coding agent](local-model-coding-agent.md). On
+  macOS with Docker Desktop, run Loom's model jobs and Cline's model on Ollama, then
+  connect Cline to Loom over MCP.
 - [Best memory MCP server for coding agents in 2026](best-memory-mcp-server-for-coding-agents.md).
 - [Local memory server for coding agents that runs without Docker](local-memory-server-without-docker.md).
   ClickHouse Loom on embedded chDB (`loom lite`) for one machine.
